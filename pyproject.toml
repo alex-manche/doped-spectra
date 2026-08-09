@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doped-spectroscopy"
+version = "0.0.1"
+description = "Simulated spectroscopy (IR, Raman, NMR, XAS) of doped/defective solids from VASP, built on top of doped"
+readme = "README.md"
+requires-python = ">=3.10"
+# NOTE (licence): decide early! doped is MIT; Phonopy-Spectroscopy is GPL.
+# Keeping Phonopy-Spectroscopy as an *optional external dependency* (extra
+# "raman" below) keeps this package MIT-compatible. If you vendor/fork its
+# code into this repo instead, this package must become GPL.
+license = { text = "MIT" }
+authors = [{ name = "Alex Manche" }]
+dependencies = [
+    "numpy",
+    "matplotlib",
+    "pymatgen>=2024.1.1",
+    "doped>=3.0",
+]
+
+[project.optional-dependencies]
+phonons = ["phonopy>=2.20"]
+raman = ["phonopy>=2.20"]  # + Phonopy-Spectroscopy fork, installed separately
+tests = ["pytest", "pytest-cov"]
+
+[tool.setuptools.packages.find]
+include = ["doped_spectroscopy*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

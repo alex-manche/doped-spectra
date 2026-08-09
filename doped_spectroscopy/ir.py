@@ -1,0 +1,471 @@
+"""IR spectra of defective supercells.
+
+Workflow
+--------
+1. Relaxed defect supercell (from doped) -> Phonopy finite displacements
+   (``phonon_incar``) -> force sets -> Gamma-point frequencies/eigenvectors.
+2. Born effective charges from ``born_charges_incar`` (LEPSILON) on the
+   undisplaced cell.
+3. IR intensity of mode j:  I_j ∝ | Σ_a Z*_a · X_j,a |²  with Z* the Born
+   tensors and X the mass-weighted eigendisplacements — this is exactly what
+   Phonopy-Spectroscopy implements, so when it is installed we delegate to
+   it; a minimal NumPy fallback is provided here.
+
+Phonopy I/O (steps 1-2 above) lives in this module too, split into a
+"setup" half (``generate_ir_calculation``, wrapped by ``examples/CdTe/
+setup_ir.py``) and a "parse" half (``parse_force_sets``,
+``parse_born_charges``, ``gamma_point_ir_spectrum``) that turns the VASP
+outputs back into the arrays ``ir_spectrum_from_arrays`` needs. The defect
+supercell itself is treated as the Phonopy unit cell with an identity
+supercell matrix (``primitive_matrix="P"``) — we only ever want the Gamma
+point of *that* cell, not a further periodic expansion, so there is no
+"primitive cell" in the usual Phonopy sense here.
+
+Defect-specific notes
+---------------------
+- The defect breaks translational/point symmetry: expect activated modes and
+  split degeneracies relative to the pristine cell. Keep the pristine-cell
+  spectrum computed in the *same supercell* for a like-for-like comparison.
+- Charged defects: LEPSILON in a charged cell is ill-defined with jellium;
+  start with neutral charge states and document.
+- Low symmetry means little to no displacement reduction: expect close to
+  6*natoms displacement calculations (+/- x/y/z per atom) for a genuinely
+  defective cell — budget accordingly.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+import warnings
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
+from pymatgen.core import Structure
+from pymatgen.io.vasp.inputs import Kpoints
+
+from .core import Spectrum
+from .inputs import born_charges_incar, phonon_incar
+from .phonons import THZ_TO_CM1, pmg_to_phonopy
+
+if TYPE_CHECKING:
+    from phonopy import Phonopy
+
+__all__ = [
+    "ir_spectrum_from_arrays",
+    "phonopy_available",
+    "generate_ir_calculation",
+    "setup_ir_calculation",
+    "parse_force_sets",
+    "parse_born_charges",
+    "gamma_point_ir_spectrum",
+]
+
+# Phonopy treats the (defect) supercell as its own unit cell: no further
+# periodic replication, no primitive-cell reduction, only Gamma matters.
+_IDENTITY = np.eye(3, dtype=int)
+
+
+def phonopy_available() -> bool:
+    """True if Phonopy is importable (the ``phonons`` extra is installed)."""
+    return importlib.util.find_spec("phonopy") is not None
+
+
+def _require_phonopy() -> None:
+    if not phonopy_available():
+        raise ImportError(
+            "Phonopy is required for the IR displacement/force workflow but "
+            "was not found. Install it with:\n"
+            '  pip install "doped-spectroscopy[phonons]"'
+        )
+
+
+def ir_spectrum_from_arrays(
+    frequencies_cm1: np.ndarray,
+    eigendisplacements: np.ndarray,
+    born_charges: np.ndarray,
+    metadata: dict | None = None,
+    drop_below_cm1: float = 5.0,
+) -> Spectrum:
+    """Minimal IR intensity calculation.
+
+    Parameters
+    ----------
+    frequencies_cm1
+        (nmodes,) Gamma-point frequencies in cm^-1 (imaginary as negative).
+    eigendisplacements
+        (nmodes, natoms, 3) mass-weighted eigendisplacements.
+    born_charges
+        (natoms, 3, 3) Born effective charge tensors.
+    drop_below_cm1
+        Discard acoustic/imaginary modes below this frequency.
+    """
+    freqs = np.asarray(frequencies_cm1, dtype=float)
+    disp = np.asarray(eigendisplacements, dtype=float)
+    zstar = np.asarray(born_charges, dtype=float)
+
+    nmodes, natoms, _ = disp.shape
+    if zstar.shape != (natoms, 3, 3):
+        raise ValueError(
+            f"born_charges shape {zstar.shape} incompatible with "
+            f"{natoms} atoms"
+        )
+
+    intensities = np.empty(nmodes)
+    for j in range(nmodes):
+        # dipole derivative dμ/dQ_j = Σ_a Z*_a^T · X_(j,a)
+        dmu = np.einsum("aij,ai->j", zstar, disp[j])
+        intensities[j] = float(dmu @ dmu)
+
+    mask = freqs > drop_below_cm1
+    md = {"technique": "IR", **(metadata or {})}
+    return Spectrum(
+        positions=freqs[mask],
+        intensities=intensities[mask],
+        kind="ir",
+        units="cm-1",
+        metadata=md,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Setup: relaxed (defect) supercell -> Phonopy displacements + LEPSILON dirs
+# ---------------------------------------------------------------------------
+
+
+def _build_displacement_phonon(
+    structure: Structure,
+    distance: float,
+    is_diagonal: bool,
+    is_plusminus: bool | str,
+    symprec: float,
+) -> "Phonopy":
+    """Build the Phonopy object for ``structure`` treated as its own unit
+    cell (identity supercell matrix) and generate its displacement dataset.
+    """
+    from phonopy import Phonopy
+
+    atoms = pmg_to_phonopy(structure)
+    phonon = Phonopy(
+        atoms,
+        supercell_matrix=_IDENTITY,
+        primitive_matrix="P",
+        symprec=symprec,
+    )
+    phonon.generate_displacements(
+        distance=distance, is_diagonal=is_diagonal, is_plusminus=is_plusminus
+    )
+    return phonon
+
+
+def generate_ir_calculation(
+    structure: Structure,
+    output_dir: str | Path,
+    distance: float = 0.01,
+    is_diagonal: bool = True,
+    is_plusminus: bool | str = "auto",
+    symprec: float = 1e-5,
+    phonon_incar_settings: dict | None = None,
+    born_incar_settings: dict | None = None,
+    kpoints: Kpoints | None = None,
+    potcar_path: str | Path | None = None,
+) -> dict:
+    """Write Phonopy finite-displacement + LEPSILON VASP inputs for the IR
+    workflow, starting from a relaxed (defect) supercell.
+
+    Layout written under ``output_dir``::
+
+        phonopy_disp.yaml              # dataset, reloaded by parse_force_sets
+        phonon_displacements/
+            disp-001/{POSCAR,INCAR,KPOINTS}
+            disp-002/...
+        born_charges/{POSCAR,INCAR,KPOINTS}   # undisplaced cell, LEPSILON
+
+    Parameters
+    ----------
+    structure
+        The relaxed (defect) supercell, e.g. read from a doped CONTCAR.
+        Treated as the Phonopy unit cell with an identity supercell matrix
+        (see module docstring) — only its own Gamma point is computed.
+    distance, is_diagonal, is_plusminus, symprec
+        Passed to ``Phonopy.generate_displacements``; symmetry (``symprec``)
+        is what reduces the number of displacements, so for a low-symmetry
+        defect cell expect little to no reduction.
+    phonon_incar_settings, born_incar_settings
+        Overrides forwarded to ``inputs.phonon_incar`` /
+        ``inputs.born_charges_incar`` respectively.
+    kpoints
+        Shared across all directories; defaults to Gamma-only, appropriate
+        for the large supercells this workflow targets.
+    potcar_path
+        If given, copied verbatim into every directory (displacements don't
+        change species/ordering, so the relaxation's POTCAR is reused as-is
+        rather than regenerated from a local pseudopotential library).
+
+    Returns
+    -------
+    dict with keys ``phonon`` (the ``Phonopy`` object, dataset populated but
+    *not* force constants — that needs ``parse_force_sets``),
+    ``phonopy_yaml``, ``displacement_dirs``, ``born_charges_dir``.
+    """
+    _require_phonopy()
+    from phonopy.interface.vasp import write_vasp
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    phonon = _build_displacement_phonon(
+        structure, distance, is_diagonal, is_plusminus, symprec
+    )
+
+    kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
+    incar = phonon_incar(phonon_incar_settings)
+
+    disp_root = output_dir / "phonon_displacements"
+    disp_root.mkdir(exist_ok=True)
+    ndisp = len(phonon.supercells_with_displacements)
+    width = max(3, len(str(ndisp)))
+
+    disp_dirs = []
+    for i, cell in enumerate(phonon.supercells_with_displacements, start=1):
+        d = disp_root / f"disp-{i:0{width}d}"
+        d.mkdir(exist_ok=True)
+        write_vasp(d / "POSCAR", cell)
+        incar.write_file(d / "INCAR")
+        kpts.write_file(d / "KPOINTS")
+        if potcar_path is not None:
+            shutil.copy(potcar_path, d / "POTCAR")
+        disp_dirs.append(d)
+
+    # Written *after* generate_displacements: phonon.save() serialises the
+    # displacement dataset, so parse_force_sets can later reload the exact
+    # same ordering via phonopy.load() without re-deriving it (which would
+    # need the symmetry search to reduce to the identical set again).
+    yaml_path = output_dir / "phonopy_disp.yaml"
+    phonon.save(yaml_path)
+
+    born_dir = output_dir / "born_charges"
+    born_dir.mkdir(exist_ok=True)
+    write_vasp(born_dir / "POSCAR", phonon.supercell)  # undisplaced cell
+    born_charges_incar(born_incar_settings).write_file(born_dir / "INCAR")
+    kpts.write_file(born_dir / "KPOINTS")
+    if potcar_path is not None:
+        shutil.copy(potcar_path, born_dir / "POTCAR")
+
+    return {
+        "phonon": phonon,
+        "phonopy_yaml": yaml_path,
+        "displacement_dirs": disp_dirs,
+        "born_charges_dir": born_dir,
+    }
+
+
+def setup_ir_calculation(contcar_path: str | Path, output_dir: str | Path, **kwargs) -> dict:
+    """Convenience wrapper: read a CONTCAR/POSCAR and call
+    ``generate_ir_calculation``. ``**kwargs`` are forwarded unchanged."""
+    structure = Structure.from_file(contcar_path)
+    return generate_ir_calculation(structure, output_dir, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Parse: VASP outputs -> force constants, Born charges, Gamma-point spectrum
+# ---------------------------------------------------------------------------
+
+
+def parse_force_sets(
+    output_dir: str | Path,
+    vasprun_name: str = "vasprun.xml",
+    phonopy_yaml: str | Path | None = None,
+) -> "Phonopy":
+    """Collect forces from finished displacement calculations and build the
+    force constants of the (defect) supercell.
+
+    Expects the layout written by ``generate_ir_calculation``:
+    ``output_dir/phonopy_disp.yaml`` plus one ``vasprun.xml`` per
+    ``output_dir/phonon_displacements/disp-*/`` (in the same order the
+    directories were created — enforced by the zero-padded numbering).
+
+    Also writes ``output_dir/FORCE_SETS`` (standard Phonopy bookkeeping, and
+    lets you re-run ``phonopy.load`` directly later without repeating the
+    parse). Returns the ``Phonopy`` object with force constants produced.
+    """
+    _require_phonopy()
+    import phonopy as phonopy_module
+    from phonopy.file_IO import write_FORCE_SETS
+    from phonopy.interface.vasp import parse_set_of_forces
+
+    output_dir = Path(output_dir)
+    yaml_path = Path(phonopy_yaml) if phonopy_yaml else output_dir / "phonopy_disp.yaml"
+    if not yaml_path.exists():
+        raise FileNotFoundError(
+            f"{yaml_path} not found — run generate_ir_calculation first"
+        )
+    # is_nac=False: Born charges are applied directly to the raw
+    # eigendisplacements in gamma_point_ir_spectrum, not via Phonopy's own
+    # non-analytic-term correction (which needs a q-direction we don't have
+    # a principled choice for at a bare Gamma point) — so don't let a stray
+    # BORN file in the working directory change the dynamical matrix here.
+    phonon = phonopy_module.load(yaml_path, produce_fc=False, is_nac=False)
+
+    disp_dirs = sorted((output_dir / "phonon_displacements").glob("disp-*"))
+    n_expected = len(phonon.supercells_with_displacements)
+    if len(disp_dirs) != n_expected:
+        raise ValueError(
+            f"Found {len(disp_dirs)} 'disp-*' directories under {output_dir} "
+            f"but {yaml_path.name} expects {n_expected} displacements"
+        )
+
+    vaspruns = [d / vasprun_name for d in disp_dirs]
+    missing = [str(v) for v in vaspruns if not v.exists()]
+    if missing:
+        raise FileNotFoundError(f"Missing force output(s): {missing}")
+
+    result = parse_set_of_forces(phonon.dataset["natom"], vaspruns, verbose=False)
+    if not result:
+        raise ValueError(
+            f"Failed to parse forces from one or more of {vaspruns} — check "
+            "the calculations converged and wrote consistent atom counts"
+        )
+
+    phonon.forces = result["forces"]
+    write_FORCE_SETS(phonon.dataset, filename=output_dir / "FORCE_SETS")
+    phonon.produce_force_constants()
+    # Acoustic sum rule + permutation symmetry: for a defect cell there is
+    # little to no space-group symmetry left to constrain the force
+    # constants, so numerical noise in the DFT forces otherwise leaks
+    # straight into spurious low-frequency/imaginary modes.
+    phonon.symmetrize_force_constants()
+
+    # Cheap sanity check on the bare force constants (no Born charges/NAC
+    # yet -- that only matters for the frequencies once gamma_point_ir_
+    # spectrum's nac=True is used, see there). A handful of modes a few
+    # cm^-1 on the imaginary side is normal numerical noise on the acoustic
+    # branch; anything past -20 cm^-1 is not, and usually means an
+    # unconverged relaxation, noisy displacement forces (tighten
+    # EDIFF/EDIFFG), or a genuine structural instability at this geometry.
+    phonon.run_qpoints([[0.0, 0.0, 0.0]])
+    freqs_check = phonon.qpoints.frequencies[0] * THZ_TO_CM1
+    imaginary = sorted(freqs_check[freqs_check < -20.0].tolist())
+    if imaginary:
+        warnings.warn(
+            f"{len(imaginary)} Gamma-point mode(s) below -20 cm^-1 in "
+            f"{output_dir} (bare force constants, no NAC): {imaginary} "
+            "cm^-1 -- check the displacement calculations converged and "
+            "that the starting structure was a genuine minimum.",
+            stacklevel=2,
+        )
+
+    return phonon
+
+
+def parse_born_charges(
+    output_dir: str | Path,
+    vasprun_name: str = "vasprun.xml",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parse the per-atom Born effective-charge tensors and the electronic
+    dielectric tensor from the LEPSILON ``vasprun.xml`` written to
+    ``output_dir/born_charges/`` by ``generate_ir_calculation``.
+
+    Returns ``(born_charges, epsilon)``: ``born_charges`` has shape
+    ``(natoms, 3, 3)`` in POSCAR order, *unreduced* by symmetry — this is
+    the full per-atom set ``ir_spectrum_from_arrays`` needs for its sum over
+    atoms, as opposed to Phonopy's own ``BORN`` file (used for LO-TO
+    non-analytic corrections), which keeps only symmetry-independent atoms.
+    ``epsilon`` has shape ``(3, 3)`` (electronic/high-frequency part).
+    """
+    _require_phonopy()
+    from phonopy.interface.vasp import VasprunxmlExpat, get_io_module_to_decompress
+
+    vasprun_path = Path(output_dir) / "born_charges" / vasprun_name
+    if not vasprun_path.exists():
+        raise FileNotFoundError(vasprun_path)
+
+    myio = get_io_module_to_decompress(vasprun_path)
+    with myio.open(vasprun_path, "rb") as f:
+        vasprun = VasprunxmlExpat(f)
+        vasprun.parse()
+
+    born = vasprun.born
+    if born.size == 0:
+        raise ValueError(
+            f"No Born effective charges found in {vasprun_path} — was this "
+            "a LEPSILON=.TRUE. calculation?"
+        )
+    return born, vasprun.epsilon
+
+
+def gamma_point_ir_spectrum(
+    output_dir: str | Path,
+    drop_below_cm1: float = 5.0,
+    nac: bool = False,
+    metadata: dict | None = None,
+) -> Spectrum:
+    """End-to-end IR post-processing of a completed ``generate_ir_calculation``
+    directory: parse forces -> force constants -> Gamma-point frequencies and
+    mass-weighted eigendisplacements, parse Born charges, and combine via
+    ``ir_spectrum_from_arrays``.
+
+    Parameters
+    ----------
+    nac
+        Whether to attach the non-analytic-term correction (``nac_params``,
+        built from the Born charges and the electronic dielectric tensor of
+        the LEPSILON calc) to the dynamical matrix before evaluating Gamma.
+        Default ``False``.
+
+        TO vs LO-TO for IR absorption: a normal-incidence IR *absorption*
+        spectrum probes transverse-optical (TO) phonons — the longitudinal
+        (LO) branch only becomes IR-active off-normal or in reflectivity,
+        so the frequencies wanted here are the bare, TO-like ones, i.e.
+        ``nac=False`` (the default). This also matches Phonopy's own
+        convention: with no propagation direction given, evaluating exactly
+        at q=[0,0,0] falls back to the non-NAC result regardless of
+        ``nac_params`` (see ``DynamicalMatrix.run``'s ``Q_DIRECTION_
+        TOLERANCE`` branch) — so today ``nac=True`` does not change the
+        frequencies in this Spectrum either; it mainly attaches the
+        physically complete ``nac_params`` to the returned ``Phonopy``
+        object for downstream reuse (e.g. picking a propagation direction
+        to inspect the LO-TO splitting for reflectivity/polarised work,
+        which is out of scope for this stick spectrum).
+    """
+    phonon = parse_force_sets(output_dir)
+    born, epsilon = parse_born_charges(output_dir)
+
+    if nac:
+        from phonopy.interface.calculator import get_calculator_physical_units
+
+        # `born` is already the full per-atom, symmetry-unreduced set from
+        # parse_born_charges, in the same atom order as phonon.primitive --
+        # exactly what NacParams wants, since primitive == supercell here
+        # (identity primitive_matrix, see module docstring). "factor" is the
+        # Gonze-Lee dipole-dipole prefactor (e^2/4*pi*eps0 in eV*Angstrom);
+        # Phonopy only fills it in for us when loading a BORN file through
+        # its own CLI/`load()` machinery, not for a bare `nac_params =`
+        # assignment, so it's set explicitly here for the VASP interface.
+        nac_factor = get_calculator_physical_units("vasp").nac_factor
+        phonon.nac_params = {"born": born, "dielectric": epsilon, "factor": nac_factor}
+
+    phonon.run_qpoints([[0.0, 0.0, 0.0]], with_eigenvectors=True)
+    qpoints = phonon.qpoints
+    freqs_cm1 = qpoints.frequencies[0] * THZ_TO_CM1
+    evecs = qpoints.eigenvectors[0]  # (3*natoms, nmodes), mass-weighted
+
+    masses = phonon.supercell.masses
+    natoms = len(masses)
+    nmodes = evecs.shape[1]
+    eigendisplacements = np.empty((nmodes, natoms, 3))
+    for j in range(nmodes):
+        eigendisplacements[j] = (
+            evecs[:, j].reshape(natoms, 3) / np.sqrt(masses)[:, None]
+        ).real
+
+    md = {
+        "n_displacement_calcs": len(phonon.dataset["first_atoms"]),
+        "epsilon_electronic": epsilon.tolist(),
+        "nac": nac,
+        **(metadata or {}),
+    }
+    return ir_spectrum_from_arrays(
+        freqs_cm1, eigendisplacements, born, metadata=md, drop_below_cm1=drop_below_cm1
+    )
