@@ -22,17 +22,25 @@ plotting.py   ->  pristine-vs-doped stacked/overlaid comparisons
 | Technique | VASP route | Module | Status |
 |-----------|------------|--------|--------|
 | IR | Phonopy phonons + LEPSILON Born charges | `ir.py` | setup (`generate_ir_calculation`) + parse (`parse_force_sets`/`parse_born_charges`/`gamma_point_ir_spectrum`) wired; needs pinning against a real VASP 6.6.x `vasprun.xml` |
-| Raman | Finite-diff d(eps)/dQ via Phonopy-Spectroscopy | `raman.py` | external-dependency detection; wrappers TODO |
+| Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`sites_within`; needs pinning against a real VASP 6.6.x `vasprun.xml` (same status as IR) |
 | NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | INCAR sets done; OUTCAR parser to pin against real output |
 | XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | site enumeration + absorber reordering done; POSCAR/POTCAR writer TODO |
 
-## Licence note (decide before v0.1)
+## Licence
 
-This package is MIT to stay compatible with a possible upstream contribution
-to doped. Phonopy-Spectroscopy (Skelton group) is therefore treated as an
-**external optional dependency** (install the fork separately), not vendored.
-If we ever vendor its code, this repo must switch licence — keep the boundary
-clean.
+This package is MIT throughout, to stay compatible with a possible upstream
+contribution to doped. Phonopy-Spectroscopy (Skelton group) is also MIT, so
+its Raman finite-difference maths (displacement generation, activity-tensor
+derivative, scalar averaging) is **vendored**, not installed as a separate
+dependency: see [`doped_spectroscopy/_vendored/spectroscopy/`
+](doped_spectroscopy/_vendored/spectroscopy/), with the original licence
+text in [`doped_spectroscopy/_vendored/LICENSE`
+](doped_spectroscopy/_vendored/LICENSE) and full provenance (origin repo,
+commit hash, exactly what was and wasn't vendored and why, modifications
+made) in [`doped_spectroscopy/_vendored/README.md`
+](doped_spectroscopy/_vendored/README.md). Every vendored file also carries
+its own attribution header. Vendoring MIT code this way doesn't change
+doped-spectroscopy's own licence — it stays MIT.
 
 ## Roadmap
 
@@ -41,7 +49,8 @@ clean.
 2. **IR on v_Cd / Te_Cd neutral** — first "influence of the defect" result:
    activated modes, local vibrational modes.
 3. **Raman** — same phonons, + dielectric finite differences via the
-   Phonopy-Spectroscopy fork; mode filtering by defect localisation.
+   vendored Phonopy-Spectroscopy maths; mode filtering by defect
+   localisation.
 4. **XAS** — Te and Cd K/L edges, site loop with distance-to-defect
    truncation; energy alignment scheme.
 5. **NMR** — ¹²⁵Te/¹¹³Cd shifts vs distance-to-defect.

@@ -8,10 +8,12 @@ version = "0.0.1"
 description = "Simulated spectroscopy (IR, Raman, NMR, XAS) of doped/defective solids from VASP, built on top of doped"
 readme = "README.md"
 requires-python = ">=3.10"
-# NOTE (licence): decide early! doped is MIT; Phonopy-Spectroscopy is GPL.
-# Keeping Phonopy-Spectroscopy as an *optional external dependency* (extra
-# "raman" below) keeps this package MIT-compatible. If you vendor/fork its
-# code into this repo instead, this package must become GPL.
+# NOTE (licence): Phonopy-Spectroscopy (Skelton group) is MIT, same as
+# this package. The Raman finite-difference maths it provides is vendored
+# under doped_spectroscopy/_vendored/spectroscopy/ (see the LICENSE and
+# README.md there for origin/commit/attribution) rather than kept as an
+# external dependency -- no licence conflict, so no extra install step for
+# raman.py beyond the "phonons" extra below.
 license = { text = "MIT" }
 authors = [{ name = "Alex Manche" }]
 dependencies = [
@@ -22,12 +24,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-phonons = ["phonopy>=2.20"]
-raman = ["phonopy>=2.20"]  # + Phonopy-Spectroscopy fork, installed separately
+# pyyaml: phonopy already depends on it transitively (phonopy_disp.yaml,
+# band.yaml, ...); listed explicitly too since raman.py's
+# raman_manifest.yaml now depends on it directly, not just through phonopy.
+phonons = ["phonopy>=2.20", "pyyaml"]
 tests = ["pytest", "pytest-cov"]
 
 [tool.setuptools.packages.find]
 include = ["doped_spectroscopy*"]
+
+[tool.setuptools.package-data]
+# MIT attribution/provenance files for the vendored code (see
+# doped_spectroscopy/_vendored/README.md) -- not .py, so they need an
+# explicit include to ship in built distributions.
+"doped_spectroscopy._vendored" = ["LICENSE", "README.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,58 +1,665 @@
-"""Raman spectra via the finite-difference workflow (Phonopy-Spectroscopy).
+"""Raman spectra via the finite-difference workflow (vendored Phonopy-
+Spectroscopy).
 
 VASP has no direct Raman-tensor output; the standard route is:
 
-1. Gamma-point phonons of the (defect) supercell -> eigendisplacements.
-2. For each Raman-candidate mode, displace the structure by ±ΔQ along the
-   eigendisplacement and compute the dielectric tensor at each displaced
-   geometry (``raman_dielectric_incar``, LEPSILON — or LCALCEPS for hybrids).
-3. Raman activity tensor of mode j:  α'_j = V/(4π) · d(eps)/dQ_j by central
-   differences; scalar-average for powder spectra, or keep the full tensor
-   for polarised/oriented spectra.
+1. Gamma-point phonons of the (defect) supercell -> eigendisplacements (the
+   same ones ``doped_spectroscopy.ir.gamma_point_ir_spectrum`` computes --
+   reuse them rather than redoing the finite-displacement/force-constant
+   step for a second time).
+2. For each Raman-candidate mode, displace the structure by +/-step along
+   the eigendisplacement and write LEPSILON inputs
+   (``generate_raman_calculation``, ``raman_dielectric_incar`` from
+   ``inputs.py`` -- or LCALCEPS for hybrids).
+3. Raman activity tensor of mode j: alpha'_j = V/(4*pi) * d(eps)/dQ_j by
+   central differences (``collect_dielectric_tensors``, reloaded via
+   ``parse_raman_calculation``); scalar-average for powder spectra, or keep
+   the full tensor for polarised/oriented spectra (``raman_spectrum``).
 
-Phonopy-Spectroscopy implements steps 2-3 (``phonopy-raman`` with run modes
-``raman_disp`` / ``raman_read`` / ``raman_postproc``). To keep this package
-MIT-licensed, we *call* it rather than vendor it: install your fork
-separately and this module shells out / imports it if available.
+The maths for steps 2-3 is vendored from Phonopy-Spectroscopy (MIT; see
+``_vendored/README.md`` for provenance and what was and wasn't brought in)
+rather than kept as an external dependency -- both projects are MIT, so this
+doesn't change doped-spectroscopy's licence. This module is a thin,
+pymatgen/``core.Spectrum``-flavoured wrapper around it; the vendored code
+itself is untouched apart from relative imports.
 
-Defect-specific design decisions to make together
--------------------------------------------------
-- Mode selection: a low-symmetry defect cell can have hundreds of modes; a
-  practical filter is by frequency window and/or projection onto the defect
-  neighbourhood (localisation ratio), rather than doing every mode.
-- Cost control: each mode costs 2 dielectric-tensor calculations in the full
-  supercell. Budget accordingly (this is the expensive spectroscopy here).
+Two layers, mirroring ir.py
+----------------------------
+- Arrays in, arrays/structures out, no I/O: ``generate_raman_displacements``,
+  ``collect_dielectric_tensors``, ``raman_spectrum`` (given the ``dirs``
+  mapping by hand). Useful standalone, or from a driver script/notebook
+  that manages its own directories.
+- Setup/parse, with persistence across sessions:
+  ``generate_raman_calculation`` writes the displaced-structure LEPSILON
+  inputs to disk *and* a self-describing ``raman_manifest.yaml`` (mode/step
+  -> directory, which modes were filtered out and why, the normal-
+  coordinate convention used, a POSCAR hash); ``parse_raman_calculation``
+  reloads that manifest and drives the three functions above without the
+  caller having to reconstruct the ``dirs`` mapping from scratch in a later
+  session. This mirrors ``ir.py``'s ``generate_ir_calculation`` writing
+  ``phonopy_disp.yaml`` for ``parse_force_sets`` to reload.
+
+LO-TO / q_direction caveat
+---------------------------
+If you want the LO component of a polar mode (rather than the bare/TO-like
+result), the eigendisplacements passed in must come from a Gamma-point
+diagonalisation with an **explicit** non-analytic-term ``q_direction`` --
+evaluating exactly at q=[0,0,0] with no direction given makes Phonopy
+silently fall back to the non-NAC (TO-like) result regardless of
+``nac_params`` (see ``doped_spectroscopy.ir.gamma_point_ir_spectrum``'s
+docstring for the same caveat on the IR side). In a low-symmetry defect
+cell this matters more than in the pristine cell: symmetry no longer
+guarantees LO-TO splitting is negligible or that it decouples cleanly from
+other modes, so a silent fall-back to Gamma-nu (no direction) can quietly
+give you the wrong tensor for a mode that is nominally LO-active.
+
+Mode selection
+--------------
+A low-symmetry defect cell can have hundreds of modes; doing full
++/-step LEPSILON calculations for every one is normally intractable
+(2 supercell dielectric-tensor calculations per mode). ``mode_filter`` is
+the hook for cutting that down -- typically a frequency window combined
+with a defect-localisation cut via ``doped_spectroscopy.phonons.
+localization_ratio``/``sites_within``; see ``generate_raman_displacements``'s
+docstring for a worked example. There's no built-in default beyond
+dropping non-positive (acoustic/imaginary) frequencies -- the localisation
+cutoff and frequency window are physically/system-specific choices for the
+caller to make (and, via ``mode_filter_description``, to record).
 """
 
 from __future__ import annotations
 
-import importlib.util
+import hashlib
 import shutil
+import warnings
+from pathlib import Path
+from typing import Callable
 
-__all__ = ["phonopy_spectroscopy_available", "require_phonopy_spectroscopy"]
+import numpy as np
+from pymatgen.core import Structure
+from pymatgen.io.vasp.inputs import Kpoints, Poscar
+
+from ._vendored.spectroscopy import raman as _raman
+from .core import Spectrum
+from .inputs import raman_dielectric_incar
+from .ir import phonopy_available
+
+__all__ = [
+    "generate_raman_displacements",
+    "collect_dielectric_tensors",
+    "raman_spectrum",
+    "generate_raman_calculation",
+    "parse_raman_calculation",
+]
+
+# Recorded verbatim in raman_manifest.yaml's provenance, and referenced from
+# docstrings below, so the normal-mode-coordinate convention behind `step`
+# is pinned down in one place rather than left implicit in the vendored
+# code's step_type argument.
+_NORMAL_COORDINATE_CONVENTION = (
+    "step_type='delta_q' (upstream Phonopy-Spectroscopy convention -- see "
+    "_vendored/spectroscopy/raman.py:generate_displaced_structures): the "
+    "displaced Cartesian position of each atom is "
+    "original_cartesian + (step_multiple * step) * eigendisplacement, where "
+    "eigendisplacement is assumed MASS-WEIGHTED (phonopy eigenvector "
+    "components divided by sqrt(atomic mass in amu), as produced by "
+    "doped_spectroscopy.ir.gamma_point_ir_spectrum / "
+    "_vendored.spectroscopy.utilities.eigenvectors_to_eigendisplacements). "
+    "'step' therefore has units of the normal-mode coordinate Q "
+    "(amu^1/2 * Angstrom), NOT a pure Cartesian Angstrom offset -- pass "
+    "step_type='max_r' instead if you want to fix the maximum Cartesian "
+    "displacement across atoms regardless of eigendisplacement magnitude. "
+    "This convention is inherited as-is from upstream Phonopy-Spectroscopy "
+    "and is not independently re-derived here."
+)
+
+_MANIFEST_SCHEMA_VERSION = 1
 
 
-def phonopy_spectroscopy_available() -> bool:
-    """True if the Phonopy-Spectroscopy module or its CLI scripts are found."""
-    if importlib.util.find_spec("spectroscopy") is not None:
-        return True
-    return shutil.which("phonopy-raman") is not None
-
-
-def require_phonopy_spectroscopy() -> None:
-    if not phonopy_spectroscopy_available():
+def _require_phonopy() -> None:
+    if not phonopy_available():
         raise ImportError(
-            "Phonopy-Spectroscopy is required for Raman workflows but was "
-            "not found. Install your fork, e.g.:\n"
-            "  git clone https://github.com/alex-manche/Phonopy-Spectroscopy\n"
-            "  pip install -e Phonopy-Spectroscopy\n"
-            "(kept as an external dependency for licence separation — see "
-            "pyproject.toml)"
+            "Phonopy is required for the Raman disk workflow -- both to "
+            "parse the LEPSILON vasprun.xml outputs (collect_dielectric_"
+            "tensors) and, transitively, for PyYAML to read/write "
+            "raman_manifest.yaml -- but was not found. Install it with:\n"
+            '  pip install "doped-spectroscopy[phonons]"'
         )
 
 
-# TODO(next session): thin wrappers around the 'spectroscopy' library:
-#   - generate_raman_displacements(structure, phonon_modes, step, mode_filter)
-#   - collect_dielectric_tensors(dirs) -> d(eps)/dQ
-#   - raman_spectrum(...) -> core.Spectrum (scalar-averaged + full tensors in
-#     metadata for polarised spectra)
+def _structure_to_vendored(structure: Structure) -> tuple:
+    """Convert a pymatgen ``Structure`` to the ``(lattice_vectors,
+    atomic_symbols, atom_positions)`` tuple the vendored code expects,
+    fractional coordinates as it requires."""
+    symbols = [site.specie.symbol for site in structure]
+    return (structure.lattice.matrix, symbols, structure.frac_coords)
+
+
+def _poscar_sha256(structure: Structure) -> str:
+    """SHA-256 of the structure's POSCAR text -- a best-effort integrity
+    check (see parse_raman_calculation), not a strict physical-equality
+    guarantee: the *same* structure re-serialised via a different code path
+    (e.g. read back from a different file format) can hash differently
+    even though it's physically identical."""
+    return hashlib.sha256(str(Poscar(structure)).encode()).hexdigest()
+
+
+def _select_mode(
+    index: int, freq_cm1: float, mode_filter: Callable[[int, float], bool] | None
+) -> tuple[bool, str]:
+    """Shared selection logic for generate_raman_displacements and the
+    mode_selection table in generate_raman_calculation's manifest -- kept
+    in one place so the two can't silently disagree on which modes were
+    included."""
+    if mode_filter is not None:
+        return bool(mode_filter(index, freq_cm1)), "mode_filter(index, freq_cm1)"
+    included = freq_cm1 > 0.0
+    reason = "default filter: freq_cm1 > 0.0" if included else "default filter: freq_cm1 <= 0.0"
+    return included, reason
+
+
+def generate_raman_displacements(
+    structure: Structure,
+    freqs_cm1: np.ndarray,
+    eigendisplacements: np.ndarray,
+    step: float = 0.01,
+    mode_filter: Callable[[int, float], bool] | None = None,
+    step_type: str = "delta_q",
+) -> dict[int, dict]:
+    """Generate the +/-step displaced structures needed for a two-point
+    central-difference d(eps)/dQ for each selected mode.
+
+    Parameters
+    ----------
+    structure
+        The relaxed (defect) supercell the phonons were computed for.
+    freqs_cm1
+        (nmodes,) Gamma-point frequencies in cm^-1 (imaginary as negative)
+        -- same convention as ``doped_spectroscopy.ir``.
+    eigendisplacements
+        (nmodes, natoms, 3) *mass-weighted* eigendisplacements, e.g. from
+        ``doped_spectroscopy.ir.gamma_point_ir_spectrum`` (see the LO-TO
+        caveat in the module docstring for how those must be obtained if
+        LO components matter).
+    step
+        Normal-mode-coordinate step size dQ for the +/-step displacements
+        -- see ``_NORMAL_COORDINATE_CONVENTION``/the module docstring for
+        exactly what this means physically with the default
+        ``step_type='delta_q'``.
+    mode_filter
+        Optional ``callable(mode_index, frequency_cm1) -> bool`` selecting
+        which modes to generate displacements for. Default: every mode with
+        a positive, non-acoustic frequency (``frequency_cm1 > 0``).
+    step_type
+        Forwarded to the vendored ``generate_displaced_structures``
+        (``'delta_q'``, ``'max_r'`` or ``'norm_x'`` -- see there for what
+        each means); default ``'delta_q'`` matches ``step`` being a
+        normal-mode-coordinate step.
+
+    Returns
+    -------
+    dict keyed by mode index, each value a dict with:
+        ``frequency_cm1`` -- the mode's frequency.
+        ``q_steps`` -- the two normal-mode-coordinate displacements
+            actually used (``[-step, +step]`` after any ``step_type``
+            rescaling), in the order matching ``structures``. Feed these as
+            the keys of the ``dirs`` mapping ``collect_dielectric_tensors``
+            /``raman_spectrum`` expect.
+        ``structures`` -- the two displaced ``pymatgen.core.Structure``
+            objects, same order as ``q_steps``.
+        ``max_cartesian_displacement`` -- max. Cartesian displacement (A)
+            for each step, for sanity-checking against LEPSILON's
+            linear-response assumption of small displacements.
+
+    Examples
+    --------
+    Combine a frequency window with a defect-localisation cut (the
+    practical filter this is meant for -- doing every mode is normally
+    intractable, see the module docstring)::
+
+        from doped_spectroscopy.phonons import localization_ratio, sites_within
+
+        defect_indices = sites_within(structure, defect_frac_coords, radius=5.0)
+
+        def mode_filter(index, freq_cm1):
+            if not (50.0 <= freq_cm1 <= 600.0):
+                return False
+            return localization_ratio(eigendisplacements[index], defect_indices) > 0.3
+
+        displacement_sets = generate_raman_displacements(
+            structure, freqs_cm1, eigendisplacements, mode_filter=mode_filter,
+        )
+
+    ``generate_raman_calculation`` takes the same ``mode_filter``, plus a
+    ``mode_filter_description`` string to record *why* (e.g. the window and
+    cutoff/radius used above) in ``raman_manifest.yaml`` -- this function
+    itself has no way to know why an arbitrary callable returned what it
+    did, only whether it did.
+    """
+    vendored_structure = _structure_to_vendored(structure)
+    lattice = structure.lattice.matrix
+
+    result: dict[int, dict] = {}
+
+    for j, freq in enumerate(freqs_cm1):
+        included, _ = _select_mode(j, float(freq), mode_filter)
+        if not included:
+            continue
+
+        q_steps, disp_structures, max_disps = _raman.generate_displaced_structures(
+            vendored_structure, eigendisplacements[j], step, 2, step_type=step_type
+        )
+
+        structures = [
+            Structure(lattice, symbols, frac_coords, coords_are_cartesian=False)
+            for _, symbols, frac_coords in disp_structures
+        ]
+
+        result[j] = {
+            "frequency_cm1": float(freq),
+            "q_steps": q_steps,
+            "structures": structures,
+            "max_cartesian_displacement": max_disps,
+        }
+
+    return result
+
+
+def _read_epsilon(vasprun_path: str | Path) -> np.ndarray:
+    """Parse the electronic dielectric tensor from a LEPSILON
+    ``vasprun.xml``.
+
+    Deliberately reuses the same parser as ``doped_spectroscopy.ir.
+    parse_born_charges`` (``phonopy.interface.vasp.VasprunxmlExpat``,
+    reading the ``epsilon`` varray) rather than a vendored/pymatgen OUTCAR
+    parser -- see ``_vendored/README.md`` ("Why not interfaces/
+    vasp_interface.py") for why. As a consequence, only calculations that
+    write the standard ``epsilon`` varray to ``vasprun.xml`` (i.e.
+    ``LEPSILON=.TRUE.``) are supported -- not the "REAL DIELECTRIC
+    FUNCTION"/density-density (``LOPTICS``) fallback that upstream
+    Phonopy-Spectroscopy's OUTCAR parser also handled.
+    """
+    _require_phonopy()
+    from phonopy.interface.vasp import VasprunxmlExpat, get_io_module_to_decompress
+
+    vasprun_path = Path(vasprun_path)
+    if not vasprun_path.exists():
+        raise FileNotFoundError(vasprun_path)
+
+    myio = get_io_module_to_decompress(vasprun_path)
+    with myio.open(vasprun_path, "rb") as f:
+        vasprun = VasprunxmlExpat(f)
+        vasprun.parse()
+
+    epsilon = vasprun.epsilon
+    if epsilon.size == 0:
+        raise ValueError(
+            f"No dielectric tensor found in {vasprun_path} -- was this a "
+            "LEPSILON=.TRUE. calculation?"
+        )
+    return epsilon
+
+
+def collect_dielectric_tensors(
+    dirs: dict[float, str | Path],
+    cell_volume: float,
+    vasprun_name: str = "vasprun.xml",
+) -> np.ndarray:
+    """Parse the electronic dielectric tensor from each finished LEPSILON
+    calculation in ``dirs`` and compute the Raman activity tensor of one
+    mode, alpha'_j = V/(4*pi) * d(eps)/dQ_j, by central differences.
+
+    Parameters
+    ----------
+    dirs
+        Mapping of normal-mode-coordinate displacement step (a key of
+        ``generate_raman_displacements(...)[mode]["q_steps"]``) to the VASP
+        run directory for that displacement, containing a finished
+        ``raman_dielectric_incar``/LEPSILON ``vasprun.xml``. Must have
+        exactly two entries -- only the two-point central-difference
+        stencil is supported (matches the vendored ``calculate_raman_
+        activity_tensor``).
+    cell_volume
+        Volume (Ang^3) of the *undisplaced* cell, e.g. ``structure.volume``.
+    vasprun_name
+        Filename to look for inside each directory.
+
+    Returns
+    -------
+    (3, 3) Raman activity tensor for this mode. Scalar-average with
+    ``doped_spectroscopy._vendored.spectroscopy.raman.
+    scalar_average_raman_activity_tensor`` for a powder intensity (this is
+    what ``raman_spectrum`` does), or keep the full tensor for
+    polarised/oriented work.
+
+    Notes
+    -----
+    Only the standard LEPSILON output is supported -- see ``_read_epsilon``
+    and ``_vendored/README.md`` for the LOPTICS/density-density caveat.
+    """
+    q_disps = list(dirs.keys())
+    eps_tensors = [
+        _read_epsilon(Path(dirs[q]) / vasprun_name) for q in q_disps
+    ]
+    return _raman.calculate_raman_activity_tensor(
+        eps_tensors, q_disps, cell_volume, "finite_difference"
+    )
+
+
+def raman_spectrum(
+    cell_volume: float,
+    displacement_sets: dict[int, dict],
+    dirs: dict[int, dict[float, str | Path]],
+    vasprun_name: str = "vasprun.xml",
+    metadata: dict | None = None,
+) -> Spectrum:
+    """End-to-end Raman post-processing: for each mode in
+    ``displacement_sets``, collect its Raman activity tensor via
+    ``collect_dielectric_tensors``, scalar-average it for a powder/
+    unpolarised spectrum, and pack the result into a stick ``core.Spectrum``
+    -- full per-mode tensors are kept in ``metadata`` for polarised/oriented
+    work.
+
+    Parameters
+    ----------
+    cell_volume
+        Volume (Ang^3) of the undisplaced (defect) supercell, e.g.
+        ``structure.volume`` -- or, when reloading a manifest,
+        ``parse_raman_calculation`` supplies this from the value recorded
+        at ``generate_raman_calculation`` time, so no live ``Structure`` is
+        needed just to get its volume back.
+    displacement_sets
+        A mapping ``{mode_index: {"frequency_cm1": float, ...}}`` -- only
+        ``"frequency_cm1"`` is read here, so both
+        ``generate_raman_displacements``'s output and
+        ``parse_raman_calculation``'s lighter-weight reconstruction of it
+        work directly.
+    dirs
+        ``{mode_index: {q_step: run_dir}}``, one ``q_step -> run_dir``
+        mapping per mode in ``displacement_sets`` (i.e. the same shape
+        ``collect_dielectric_tensors`` expects for a single mode, one level
+        up for "all the modes making up this spectrum").
+    metadata
+        Merged into the returned ``Spectrum.metadata`` (after
+        ``technique``/``mode_indices``/``raman_tensors``, so caller keys
+        win on collision).
+
+    Returns
+    -------
+    A ``core.Spectrum`` with ``kind="raman"``, ``units="cm-1"``,
+    ``positions``/``intensities`` the scalar-averaged stick spectrum
+    (one entry per mode, sorted by mode index), and
+    ``metadata["raman_tensors"]`` the full ``{mode_index: [[...]]}`` 3x3
+    tensors for anything needing more than the powder average.
+
+    See the module docstring for the LO-TO/q_direction caveat that applies
+    to the eigendisplacements ``displacement_sets`` was built from.
+    """
+    mode_indices = sorted(displacement_sets)
+
+    positions = np.empty(len(mode_indices))
+    intensities = np.empty(len(mode_indices))
+    tensors: dict[int, list] = {}
+
+    for i, j in enumerate(mode_indices):
+        tensor = collect_dielectric_tensors(dirs[j], cell_volume, vasprun_name)
+        positions[i] = displacement_sets[j]["frequency_cm1"]
+        intensities[i] = _raman.scalar_average_raman_activity_tensor(tensor)
+        tensors[j] = tensor.tolist()
+
+    md = {
+        "technique": "Raman",
+        "mode_indices": mode_indices,
+        "raman_tensors": tensors,
+        **(metadata or {}),
+    }
+    return Spectrum(
+        positions=positions,
+        intensities=intensities,
+        kind="raman",
+        units="cm-1",
+        metadata=md,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Setup/parse: write LEPSILON inputs + raman_manifest.yaml, reload it later
+# ---------------------------------------------------------------------------
+
+
+def generate_raman_calculation(
+    structure: Structure,
+    freqs_cm1: np.ndarray,
+    eigendisplacements: np.ndarray,
+    output_dir: str | Path,
+    step: float = 0.01,
+    mode_filter: Callable[[int, float], bool] | None = None,
+    mode_filter_description: str | None = None,
+    step_type: str = "delta_q",
+    raman_incar_settings: dict | None = None,
+    kpoints: Kpoints | None = None,
+    potcar_path: str | Path | None = None,
+    phonopy_disp_yaml: str | Path | None = None,
+) -> dict:
+    """Write the +/-step LEPSILON VASP inputs for every mode passing
+    ``mode_filter``, plus ``raman_manifest.yaml`` -- a self-describing
+    record of exactly which modes were included/excluded (and, via
+    ``mode_filter_description``, why), the mode/step -> directory mapping,
+    the normal-coordinate convention used, and a hash of the undisplaced
+    structure -- so ``parse_raman_calculation`` can drive
+    ``collect_dielectric_tensors``/``raman_spectrum`` in a later session
+    without the caller reconstructing any of this by hand.
+
+    Layout written under ``output_dir``::
+
+        raman_manifest.yaml
+        mode-001/
+            disp-1/{POSCAR,INCAR,KPOINTS}   # q_steps[0], typically -step
+            disp-2/{POSCAR,INCAR,KPOINTS}   # q_steps[1], typically +step
+        mode-004/
+            disp-1/...
+            disp-2/...
+        ...                                  # one directory pair per mode
+                                               # that passed mode_filter
+
+    Parameters
+    ----------
+    structure, freqs_cm1, eigendisplacements, step, mode_filter, step_type
+        As ``generate_raman_displacements`` -- this function calls it
+        internally to get the displaced structures.
+    mode_filter_description
+        Free-text description of *why* ``mode_filter`` selects what it
+        does (e.g. ``"50-600 cm^-1 AND localization_ratio(defect radius="
+        "5.0 Ang) > 0.3"``) -- recorded verbatim in the manifest.
+        ``mode_filter`` itself is an opaque callable; this is the only way
+        the manifest can explain the selection beyond a per-mode
+        include/exclude flag. Strongly recommended whenever ``mode_filter``
+        is not ``None``.
+    raman_incar_settings
+        Overrides forwarded to ``inputs.raman_dielectric_incar``.
+    kpoints
+        Shared across all directories; defaults to Gamma-only (as
+        ``ir.generate_ir_calculation``).
+    potcar_path
+        If given, copied verbatim into every directory (as
+        ``ir.generate_ir_calculation``).
+    phonopy_disp_yaml
+        Path to the ``phonopy_disp.yaml`` (if any) that the phonon
+        calculation ``freqs_cm1``/``eigendisplacements`` came from --
+        recorded in the manifest purely for provenance/traceability back to
+        that calculation; not read or validated here.
+
+    Returns
+    -------
+    dict with keys ``manifest_path``, ``displacement_sets`` (as returned by
+    ``generate_raman_displacements``) and ``entries`` (the flat list also
+    written to the manifest: one dict per mode/step directory).
+    """
+    _require_phonopy()  # also guarantees PyYAML (a phonopy dependency)
+    import yaml
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    displacement_sets = generate_raman_displacements(
+        structure, freqs_cm1, eigendisplacements, step, mode_filter, step_type
+    )
+
+    mode_selection = []
+    for j, freq in enumerate(freqs_cm1):
+        included, reason = _select_mode(j, float(freq), mode_filter)
+        mode_selection.append(
+            {"index": j, "freq_cm1": float(freq), "included": included, "reason": reason}
+        )
+
+    kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
+    incar = raman_dielectric_incar(raman_incar_settings)
+
+    nmodes = len(freqs_cm1)
+    width = max(3, len(str(max(nmodes - 1, 0))))
+
+    entries = []
+    for j in sorted(displacement_sets):
+        entry = displacement_sets[j]
+        mode_dir = output_dir / f"mode-{j:0{width}d}"
+        mode_dir.mkdir(exist_ok=True)
+
+        for i, (q_step, disp_structure) in enumerate(
+            zip(entry["q_steps"], entry["structures"]), start=1
+        ):
+            d = mode_dir / f"disp-{i}"
+            d.mkdir(exist_ok=True)
+            Poscar(disp_structure).write_file(d / "POSCAR")
+            incar.write_file(d / "INCAR")
+            kpts.write_file(d / "KPOINTS")
+            if potcar_path is not None:
+                shutil.copy(potcar_path, d / "POTCAR")
+
+            entries.append(
+                {
+                    "mode_index": j,
+                    "freq_cm1": entry["frequency_cm1"],
+                    "step": float(q_step),
+                    "dir": str(d.relative_to(output_dir)),
+                }
+            )
+
+    manifest = {
+        "schema_version": _MANIFEST_SCHEMA_VERSION,
+        "provenance": {
+            "generated_by": "doped_spectroscopy.raman.generate_raman_calculation",
+            "phonopy_disp_yaml": str(phonopy_disp_yaml) if phonopy_disp_yaml else None,
+            "cell_volume_ang3": float(structure.volume),
+            "poscar_sha256": _poscar_sha256(structure),
+            "nominal_step": float(step),
+            "step_type": step_type,
+            "normal_coordinate_convention": _NORMAL_COORDINATE_CONVENTION,
+            "mode_filter_description": mode_filter_description,
+        },
+        "mode_selection": mode_selection,
+        "entries": entries,
+    }
+
+    manifest_path = output_dir / "raman_manifest.yaml"
+    with open(manifest_path, "w") as f:
+        yaml.safe_dump(manifest, f, sort_keys=False)
+
+    return {
+        "manifest_path": manifest_path,
+        "displacement_sets": displacement_sets,
+        "entries": entries,
+    }
+
+
+def parse_raman_calculation(
+    root: str | Path,
+    structure: Structure | None = None,
+    vasprun_name: str = "vasprun.xml",
+    metadata: dict | None = None,
+) -> Spectrum:
+    """Reload ``raman_manifest.yaml`` written by ``generate_raman_
+    calculation`` and run the full parse -> Raman activity tensor ->
+    scalar-averaged ``Spectrum`` pipeline, without reconstructing the
+    mode/step -> directory mapping by hand (possibly in a different
+    session/process than the one that ran ``generate_raman_calculation``).
+
+    Parameters
+    ----------
+    root
+        Directory containing ``raman_manifest.yaml`` (i.e. the
+        ``output_dir`` originally passed to ``generate_raman_calculation``).
+    structure
+        Optional: the undisplaced (defect) supercell, for a best-effort
+        integrity check against the POSCAR hash recorded in the manifest
+        (warns, doesn't raise, on a mismatch -- see ``_poscar_sha256``).
+        Not otherwise needed: the cell volume needed for the Raman
+        activity-tensor normalisation is read from the manifest itself.
+    vasprun_name
+        Filename to look for inside each mode/step directory.
+    metadata
+        Merged into the returned ``Spectrum.metadata``, after the
+        provenance keys this function adds (``raman_manifest_path``,
+        ``phonopy_disp_yaml``, ``mode_filter_description``,
+        ``mode_selection``) and everything ``raman_spectrum`` itself adds,
+        so caller keys win on collision.
+
+    Returns
+    -------
+    Same as ``raman_spectrum``.
+    """
+    _require_phonopy()
+    import yaml
+
+    root = Path(root)
+    manifest_path = root / "raman_manifest.yaml"
+    if not manifest_path.exists():
+        raise FileNotFoundError(
+            f"{manifest_path} not found -- run generate_raman_calculation "
+            "first"
+        )
+
+    with open(manifest_path) as f:
+        manifest = yaml.safe_load(f)
+
+    schema_version = manifest.get("schema_version")
+    if schema_version != _MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported raman_manifest.yaml schema_version "
+            f"{schema_version!r} in {manifest_path} (expected "
+            f"{_MANIFEST_SCHEMA_VERSION})"
+        )
+
+    provenance = manifest["provenance"]
+
+    if structure is not None:
+        actual_hash = _poscar_sha256(structure)
+        expected_hash = provenance.get("poscar_sha256")
+        if expected_hash is not None and actual_hash != expected_hash:
+            warnings.warn(
+                f"POSCAR hash of the supplied structure ({actual_hash[:12]}"
+                f"...) does not match the one recorded in {manifest_path} "
+                f"({expected_hash[:12]}...) -- make sure this is the same "
+                "undisplaced structure generate_raman_calculation was "
+                "given (this is a best-effort text-hash check, not a "
+                "guarantee -- see _poscar_sha256).",
+                stacklevel=2,
+            )
+
+    cell_volume = provenance["cell_volume_ang3"]
+
+    displacement_sets: dict[int, dict] = {}
+    dirs: dict[int, dict[float, Path]] = {}
+    for entry in manifest["entries"]:
+        j = entry["mode_index"]
+        displacement_sets.setdefault(j, {"frequency_cm1": entry["freq_cm1"]})
+        dirs.setdefault(j, {})[entry["step"]] = root / entry["dir"]
+
+    md = {
+        "raman_manifest_path": str(manifest_path),
+        "phonopy_disp_yaml": provenance.get("phonopy_disp_yaml"),
+        "mode_filter_description": provenance.get("mode_filter_description"),
+        "mode_selection": manifest.get("mode_selection"),
+        **(metadata or {}),
+    }
+
+    return raman_spectrum(cell_volume, displacement_sets, dirs, vasprun_name, md)
