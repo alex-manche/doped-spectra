@@ -12,6 +12,7 @@ __all__ = [
     "plot_shifts_vs_distance",
     "plot_xas_comparison",
     "plot_xas_vs_distance",
+    "plot_core_level_shifts",
 ]
 
 _XLABELS = {
@@ -19,6 +20,7 @@ _XLABELS = {
     "raman": r"Raman shift (cm$^{-1}$)",
     "nmr": r"$\delta$ (ppm)",
     "xas": "Energy (eV)",
+    "xps": "Binding energy (eV)",
 }
 
 
@@ -266,3 +268,70 @@ def plot_xas_vs_distance(
     ax.set_xlabel(_XLABELS.get("xas", "Energy (eV)"))
     ax.set_ylabel("Absorption (arb. units)" if normalise else "Im($\\varepsilon$), isotropic")
     return ax
+
+
+def plot_core_level_shifts(
+    rows: list[dict],
+    panels: list[tuple[str, str]] | None = None,
+    sharey: bool = False,
+    axes: np.ndarray | None = None,
+) -> np.ndarray:
+    """Core-level shift vs. distance-to-defect, one panel per
+    (species, level) -- the main defect-XPS plot (see
+    ``xps.shifts_vs_distance``, which produces ``rows``; call it once per
+    level of interest and concatenate the results to get more than one
+    panel here). Structurally the same idea as ``plot_shifts_vs_distance``
+    (NMR's equivalent), just faceted by (species, level) instead of
+    species alone, since a single ``XPSResult`` can carry several core
+    levels per site.
+
+    Parameters
+    ----------
+    rows
+        As returned by (one or more concatenated calls to)
+        ``xps.shifts_vs_distance``: dicts with at least ``species``,
+        ``level``, ``distance_ang``, ``shift_eV``.
+    panels
+        Which ``(species, level)`` pairs get their own panel, and in what
+        order. Default: every pair present in ``rows``, in
+        first-appearance order.
+    sharey
+        Share the y-axis (shift) range across panels.
+    axes
+        Existing array of Axes to plot into (one per panel). A new figure
+        is created if not given.
+
+    Returns
+    -------
+    The array of Axes used (one per panel).
+    """
+    if not rows:
+        raise ValueError("No rows given")
+
+    if panels is None:
+        panels = list(dict.fromkeys((r["species"], r["level"]) for r in rows))
+    if not panels:
+        raise ValueError("No (species, level) panels to plot")
+
+    if axes is None:
+        _, axes = plt.subplots(
+            1, len(panels), figsize=(3.2 * len(panels), 3.2), sharey=sharey, squeeze=False
+        )
+        axes = axes[0]
+    elif len(axes) != len(panels):
+        raise ValueError(f"Got {len(axes)} axes for {len(panels)} panels")
+
+    for ax, (sp, level) in zip(axes, panels):
+        panel_rows = [r for r in rows if r["species"] == sp and r["level"] == level]
+        if not panel_rows:
+            ax.set_title(f"{sp} {level} (no sites)")
+            continue
+        x = [r["distance_ang"] for r in panel_rows]
+        y = [r["shift_eV"] for r in panel_rows]
+        ax.axhline(0.0, color="0.7", lw=0.8, zorder=1)
+        ax.scatter(x, y, s=18, zorder=3)
+        ax.set_title(f"{sp} {level}")
+        ax.set_xlabel(r"Distance to defect ($\mathrm{\AA}$)")
+
+    axes[0].set_ylabel("Core-level shift (eV)")
+    return axes

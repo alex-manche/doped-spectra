@@ -1,6 +1,6 @@
 # doped-spectroscopy
 
-Simulated spectroscopy (IR, Raman, NMR, XAS) of doped/defective solids from
+Simulated spectroscopy (IR, Raman, NMR, XAS, XPS) of doped/defective solids from
 VASP (≥ 6.6.1), designed to interoperate with
 [doped](https://github.com/SMTG-Bham/doped): take the relaxed defect
 supercells that doped produces, generate the spectroscopy inputs, parse the
@@ -25,6 +25,7 @@ plotting.py   ->  pristine-vs-doped stacked/overlaid comparisons
 | Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`sites_within`; needs pinning against a real VASP 6.6.x `vasprun.xml` (same status as IR) |
 | NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; needs pinning against real VASP 6.6.x LCHIMAG/LEFG `OUTCAR`s (same status as IR/Raman's `vasprun.xml`) |
 | XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0** specifically (see `xas.py`'s module docstring for what was and wasn't independently confirmed against the wiki, and pin against a real 6.6.0 `OUTCAR` before trusting it — let alone 6.6.1) |
+| XPS | Core-level eigenvalues: `ICORELEVEL=1` (initial-state, one cheap calc) or `ICORELEVEL=2` (final-state, core-hole per site) | `xps.py` | setup (`generate_xps_calculation`) + parse (`parse_xps_calculation` -> `XPSResult`) wired for both routes; the `final_state` route *calls* `xas.generate_xas_calculation` directly rather than re-implementing the supercell-core-hole machinery (site enumeration, split-absorber `POSCAR`/`POTCAR`, distance truncation) a second time. Built around **core-level shifts**, not absolute binding energies (`core_level_shifts`/`shifts_vs_distance` + `plotting.plot_core_level_shifts`) — see the note below and `xps.py`'s module docstring part 1; also **written and tested against VASP 6.6.0** |
 
 NMR has two first-rank routes, not a primary/secondary split — which one
 applies depends on the nucleus, not on maturity: **CdTe** itself (¹¹³Cd,
@@ -46,6 +47,22 @@ believed correct for **6.6.0**, which `xas.py` was written and tested
 against; they were *not* separately re-checked against a 6.6.1 changelog,
 so treat 6.6.1 (or later) as unverified until someone runs it and checks
 back against `xas.py`'s module docstring ("What's confirmed vs not").
+
+**XPS reports shifts, not absolute binding energies, on purpose.** A
+periodic-cell calculation has no vacuum level, and PAW core-level
+eigenvalues aren't the same kind of well-defined observable a measured
+XPS binding energy is — so `xps.py`'s raw `binding_energy_eV` numbers are
+*not* comparable to a literature/experimental XPS table for any element,
+full stop. What's physically meaningful (between sites, or between
+supercells once aligned via `xas.core_level_shift_from_outcar` — reused,
+not reimplemented) is the **core-level shift**, and the whole module is
+built around that: `core_level_shifts`/`shifts_vs_distance` +
+`plotting.plot_core_level_shifts` are the actual deliverable, the same way
+`nmr.py` is built around `nmr_shifts` rather than raw `sigma_iso`. See
+`xps.py`'s module docstring (parts 1, 4 and 5) for the full reasoning and
+for what this module explicitly does *not* attempt to reproduce
+(photoionisation cross-sections, Shirley background, spin-orbit
+splitting — no simulated XPS lineshape is claimed).
 
 ## Licence
 
@@ -78,7 +95,11 @@ doped-spectroscopy's own licence — it stays MIT.
 5. **NMR** — ¹¹³Cd/¹²⁵Te shielding shifts vs distance-to-defect for the host
    lattice; ³⁵Cl EFG (Cq, eta) for the CdTe:Cl A-center (V_Cd-Cl_Te) once
    that defect exists in this project.
-6. Charged defects (jellium caveats), configurational averaging, and a
+6. **XPS** — Cd 3d / Te 3d,4d core-level shifts vs distance-to-defect
+   around v_Cd, cheap initial-state (`ICORELEVEL=1`) first, final-state
+   (`ICORELEVEL=2`, reusing `xas.py`'s core-hole machinery) where
+   screening/relaxation turns out to matter.
+7. Charged defects (jellium caveats), configurational averaging, and a
    `doped` `DefectEntry`-native API once the file-level API is stable.
 
 ## Dev quickstart

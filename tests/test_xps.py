@@ -1,0 +1,493 @@
+"""Round-trip tests of the XPS setup/parse layer (generate_xps_calculation /
+parse_xps_calculation / xps_manifest.yaml), mirroring tests/test_nmr.py's
+synthetic-OUTCAR strategy and tests/test_xas.py's POTCAR-splitting checks.
+
+Builds a minimal but format-correct fake POTCAR (same helper as
+tests/test_xas.py) and a fake "the core state eigenenergies are" OUTCAR
+block, verified against pymatgen.io.vasp.outputs.Outcar.
+read_core_state_eigen's own parsing logic while writing this file, not
+guessed.
+
+TODO(first real 6.6.0 output): pin the "the core state eigenenergies are"
+block format (both ICORELEVEL=1 and ICORELEVEL=2) against a real VASP
+6.6.0 OUTCAR (add it under tests/data/, mirroring the vasprun.xml/OUTCAR
+TODOs in ir.py/raman.py/nmr.py/xas.py). See test_pin_against_real_outcar
+below.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from pymatgen.core import Lattice, Structure
+
+yaml = pytest.importorskip("yaml")
+
+import doped_spectroscopy.xps as xps_module  # noqa: E402
+from doped_spectroscopy.inputs import xps_initial_state_incar  # noqa: E402
+from doped_spectroscopy.xps import (  # noqa: E402
+    XPSResult,
+    XPSSiteResult,
+    core_level_shifts,
+    generate_xps_calculation,
+    parse_xps_calculation,
+    shifts_vs_distance,
+    xps_stick_spectrum,
+)
+
+# ---------------------------------------------------------------------------
+# Synthetic POTCAR / OUTCAR builders
+# ---------------------------------------------------------------------------
+
+_MINIMAL_OUTCAR_HEADER = """ vasp.6.4.0 complex
+
+ executed on             LinuxIFC date 2024.01.01  00:00:00
+
+ number of bands    NBANDS=     64
+
+ total plane-waves  NPLWV =     100000
+
+ IBRION =     -1
+"""
+
+
+def _fake_potcar_block(element: str, zval: float) -> str:
+    return (
+        f" PAW_PBE {element} 06Sep2000\n"
+        f"   {zval:.10f}\n"
+        " parameters from PSCTR are:\n"
+        f"   VRHFIN ={element}: fake\n"
+        f"   POMASS =  100.000; ZVAL   =   {zval:.3f}    mass and valenz\n"
+        " End of Dataset\n"
+    )
+
+
+def _fake_potcar(zvals: dict[str, float]) -> str:
+    return "".join(_fake_potcar_block(el, z) for el, z in zvals.items())
+
+
+def _fake_core_state_outcar(natoms: int, eigenvalues: list[dict[str, float]]) -> str:
+    """``eigenvalues``: one dict per atom, ``{AO_label: eigenvalue}``."""
+    header = (
+        _MINIMAL_OUTCAR_HEADER
+        + f"\n   number of dos      NEDOS =    301   number of ions     NIONS ="
+        f"      {natoms}\n"
+    )
+    lines = [" the core state eigenenergies are"]
+    for i, levels in enumerate(eigenvalues, start=1):
+        parts = " ".join(f"{ao}   {val:.4f}" for ao, val in levels.items())
+        lines.append(f"      {i}- {parts}")
+    lines.append(" E-fermi :   0.1302     XC(G=0):  -7.9677    alpha+bet : -5.0607")
+    return header + "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cdte():
+    return Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+
+
+@pytest.fixture
+def fake_potcar_path(tmp_path):
+    path = tmp_path / "POTCAR"
+    path.write_text(_fake_potcar({"Cd": 12.0, "Te": 6.0}))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Setup layer: initial_state
+# ---------------------------------------------------------------------------
+
+
+def test_generate_xps_initial_state_layout(cdte, tmp_path):
+    info = generate_xps_calculation(cdte, tmp_path / "xps", method="initial_state")
+
+    for name in ("POSCAR", "INCAR", "KPOINTS"):
+        assert (tmp_path / "xps" / name).exists()
+    incar_text = (tmp_path / "xps" / "INCAR").read_text()
+    assert "ICORELEVEL = 1" in incar_text
+    assert "CLNT" not in incar_text  # ICORELEVEL=1 needs none of the CLNT/CLN/CLL/CLZ tags
+
+    # CdTe pristine: one inequivalent Cd site + one inequivalent Te site.
+    assert {e["species"] for e in info["entries"]} == {"Cd", "Te"}
+    assert all(e["dir"] == "." for e in info["entries"])
+    assert all(e["multiplicity"] == 4 for e in info["entries"])
+
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    assert manifest["schema_version"] == 1
+    assert manifest["provenance"]["method"] == "initial_state"
+    assert isinstance(manifest["provenance"]["poscar_sha256"], str)
+
+
+def test_generate_xps_initial_state_species_filter(cdte, tmp_path):
+    info = generate_xps_calculation(
+        cdte, tmp_path / "xps", method="initial_state", species=["Cd"]
+    )
+    assert {e["species"] for e in info["entries"]} == {"Cd"}
+
+
+def test_generate_xps_calculation_invalid_method(cdte, tmp_path):
+    with pytest.raises(ValueError, match="method"):
+        generate_xps_calculation(cdte, tmp_path / "xps", method="something_else")
+
+
+def test_xps_initial_state_incar():
+    incar = xps_initial_state_incar()
+    assert incar["ICORELEVEL"] == 1
+    assert "CLNT" not in incar
+    assert "CLN" not in incar
+
+
+# ---------------------------------------------------------------------------
+# Setup layer: final_state -- code reuse (item 6: must fail if duplicated)
+# ---------------------------------------------------------------------------
+
+
+def test_generate_xps_final_state_requires_args(cdte, tmp_path):
+    with pytest.raises(ValueError, match="absorber_species"):
+        generate_xps_calculation(cdte, tmp_path / "xps", method="final_state")
+
+
+def test_generate_xps_final_state_unknown_level(cdte, fake_potcar_path, tmp_path):
+    with pytest.raises(ValueError, match="level"):
+        generate_xps_calculation(
+            cdte, tmp_path / "xps", method="final_state",
+            absorber_species="Te", level="5g", potcar_path=fake_potcar_path,
+        )
+
+
+def test_generate_xps_final_state_actually_calls_xas_generate_xas_calculation(
+    cdte, fake_potcar_path, tmp_path, monkeypatch
+):
+    """The critical reuse check (item 6): generate_xps_calculation's
+    final_state path must call xas.generate_xas_calculation itself, not a
+    reimplementation of the same site-enumeration/POSCAR-POTCAR-splitting
+    logic. Verified two ways: (a) the real xas function is actually
+    invoked (proven by wrapping it and recording the call -- fails if
+    xps.py stops importing/calling it), and (b) xps.py's own module
+    namespace has no site-splitting helpers of its own (fails if someone
+    "reuses" by copy-pasting xas.py's private helpers into xps.py instead
+    of importing them).
+    """
+    calls = []
+    real = xps_module.generate_xas_calculation
+
+    def _wrapped(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(xps_module, "generate_xas_calculation", _wrapped)
+
+    generate_xps_calculation(
+        cdte, tmp_path / "xps", method="final_state",
+        absorber_species="Te", level="3d", potcar_path=fake_potcar_path,
+    )
+
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[0] is cdte  # the actual structure was forwarded, not a copy/reimplementation
+    assert kwargs["edge"] == "M45"  # 3d -> M45 translation actually happened
+    assert kwargs["method"] == "xch"  # default core_hole_method forwarded as xas's `method`
+
+    # No private absorber-splitting helpers reimplemented in xps.py itself.
+    for helper in ("_species_blocks", "_split_potcar_blocks", "write_absorber_poscar", "write_absorber_potcar"):
+        assert not hasattr(xps_module, helper) or getattr(xps_module, helper) is getattr(
+            __import__("doped_spectroscopy.xas", fromlist=["x"]), helper, object()
+        ), f"xps.py appears to define its own {helper} instead of reusing xas.py's"
+
+
+def test_generate_xps_final_state_layout_and_incar(cdte, fake_potcar_path, tmp_path):
+    info = generate_xps_calculation(
+        cdte, tmp_path / "xps", method="final_state",
+        absorber_species="Te", level="3d", potcar_path=fake_potcar_path, cl_z=1.0,
+    )
+    assert len(info["entries"]) == 1
+    entry = info["entries"][0]
+    assert entry["level"] == "3d"
+    assert entry["species"] == "Te"
+
+    d = tmp_path / "xps" / entry["dir"]
+    for name in ("POSCAR", "POTCAR", "INCAR", "KPOINTS"):
+        assert (d / name).exists()
+
+    incar_text = (d / "INCAR").read_text()
+    assert "ICORELEVEL = 2" in incar_text
+    assert "CLN = 3" in incar_text  # n=3 for 3d
+    assert "CLL = 2" in incar_text  # l=2 for 3d
+
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    assert manifest["provenance"]["method"] == "final_state"
+    assert manifest["provenance"]["level"] == "3d"
+    assert manifest["provenance"]["edge"] == "M45"
+    assert (tmp_path / "xps" / "xas_manifest.yaml").exists()  # the reused xas.py output
+
+
+def test_generate_xps_final_state_truncates_far_sites(fake_potcar_path, tmp_path):
+    defective = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    defective.make_supercell([2, 2, 2])
+    defective.remove_sites([0])
+
+    info = generate_xps_calculation(
+        defective, tmp_path / "xps", method="final_state",
+        absorber_species="Te", level="3d", potcar_path=fake_potcar_path,
+        defect_frac_coords=[0.0, 0.0, 0.0], max_radius=6.0,
+    )
+    dirs_written = {e["dir"] for e in info["entries"] if e["is_representative"]}
+    assert len(dirs_written) < len(info["entries"])
+
+
+# ---------------------------------------------------------------------------
+# Parse layer
+# ---------------------------------------------------------------------------
+
+
+def test_round_trip_initial_state(cdte, tmp_path):
+    info = generate_xps_calculation(cdte, tmp_path / "xps", method="initial_state")
+    root = tmp_path / "xps"
+
+    eigenvalues = []
+    for i in range(len(cdte)):
+        base = -571.9 if i < 4 else -700.1
+        eigenvalues.append({"1s": base, "3d": base + 560.0})
+    (root / "OUTCAR").write_text(_fake_core_state_outcar(len(cdte), eigenvalues))
+
+    result = parse_xps_calculation(root, levels=["3d"], structure=cdte)
+    assert result.method == "initial_state"
+    assert len(result.sites) == 2  # one Cd site + one Te site (both inequivalent reps)
+
+    cd = next(s for s in result.sites if s.species == "Cd")
+    te = next(s for s in result.sites if s.species == "Te")
+    assert cd.level == "3d"
+    assert cd.binding_energy_eV == pytest.approx(-(-571.9 + 560.0))
+    assert te.binding_energy_eV == pytest.approx(-(-700.1 + 560.0))
+    assert cd.multiplicity == 4
+    assert te.multiplicity == 4
+
+
+def test_round_trip_initial_state_no_level_filter_gets_all_levels(cdte, tmp_path):
+    info = generate_xps_calculation(cdte, tmp_path / "xps", method="initial_state")
+    root = tmp_path / "xps"
+    eigenvalues = [{"1s": -571.9, "3d": -11.9} for _ in range(len(cdte))]
+    (root / "OUTCAR").write_text(_fake_core_state_outcar(len(cdte), eigenvalues))
+
+    result = parse_xps_calculation(root, structure=cdte)
+    levels_seen = {s.level for s in result.sites}
+    assert levels_seen == {"1s", "3d"}
+
+
+def test_round_trip_final_state(cdte, fake_potcar_path, tmp_path):
+    info = generate_xps_calculation(
+        cdte, tmp_path / "xps", method="final_state",
+        absorber_species="Te", level="3d", potcar_path=fake_potcar_path,
+    )
+    entry = info["entries"][0]
+    root = tmp_path / "xps"
+    d = root / entry["dir"]
+
+    # 8 atoms in the split-absorber structure's file order: 4 Cd, 3 Te
+    # (regular), 1 Te (absorber, always last -- see xas.write_absorber_poscar).
+    eigenvalues = [{"1s": -571.9, "3d": -11.9} for _ in range(4)]
+    eigenvalues += [{"1s": -700.1, "3d": -140.1} for _ in range(3)]
+    eigenvalues.append({"1s": -700.1, "3d": -145.1})  # absorber, final-state relaxed
+    (d / "OUTCAR").write_text(_fake_core_state_outcar(8, eigenvalues))
+
+    result = parse_xps_calculation(root)
+    assert result.method == "final_state"
+    assert len(result.sites) == 1
+    site = result.sites[0]
+    assert site.species == "Te"
+    assert site.level == "3d"
+    assert site.binding_energy_eV == pytest.approx(145.1)  # the absorber's (last atom's) value
+
+
+def test_parse_xps_calculation_missing_manifest_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        parse_xps_calculation(tmp_path / "does_not_exist")
+
+
+def test_parse_xps_calculation_bad_schema_version_raises(tmp_path):
+    root = tmp_path / "xps"
+    root.mkdir()
+    (root / "xps_manifest.yaml").write_text(
+        yaml.safe_dump({"schema_version": 999, "provenance": {"method": "initial_state"}, "entries": []})
+    )
+    with pytest.raises(ValueError, match="schema_version"):
+        parse_xps_calculation(root)
+
+
+def test_parse_xps_calculation_warns_on_structure_mismatch(cdte, tmp_path):
+    generate_xps_calculation(cdte, tmp_path / "xps", method="initial_state")
+    root = tmp_path / "xps"
+    eigenvalues = [{"3d": -571.9} for _ in range(len(cdte))]
+    (root / "OUTCAR").write_text(_fake_core_state_outcar(len(cdte), eigenvalues))
+
+    other_structure = Structure(Lattice.cubic(6.00), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]])
+    with pytest.warns(UserWarning, match="does not match"):
+        parse_xps_calculation(root, structure=other_structure)
+
+
+# ---------------------------------------------------------------------------
+# Referencing (item 6: reference site -> zero shift)
+# ---------------------------------------------------------------------------
+
+
+def test_core_level_shifts_absolute_reference_gives_zero_for_matching_value():
+    sites = [
+        XPSSiteResult(index=0, species="Cd", level="3d", binding_energy_eV=11.9, multiplicity=4),
+        XPSSiteResult(index=1, species="Te", level="3d", binding_energy_eV=140.1, multiplicity=4),
+    ]
+    result = XPSResult(method="initial_state", sites=sites)
+
+    shifts = core_level_shifts(result, reference=11.9, level="3d")
+    assert shifts[0] == pytest.approx(0.0)
+    assert shifts[1] == pytest.approx(140.1 - 11.9)
+
+
+def test_core_level_shifts_internal_bulk_reference_gives_zero_for_bulk_itself():
+    structure = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    structure.make_supercell([2, 2, 2])
+    n = len(structure)
+
+    bulk_sites = [
+        XPSSiteResult(index=i, species=structure[i].specie.symbol, level="3d", binding_energy_eV=100.0, multiplicity=1)
+        for i in range(n)
+    ]
+    bulk = XPSResult(method="initial_state", sites=bulk_sites, structure=structure)
+
+    # A "defect" result identical to bulk except one perturbed site.
+    defect_sites = [
+        XPSSiteResult(index=i, species=structure[i].specie.symbol, level="3d", binding_energy_eV=100.0, multiplicity=1)
+        for i in range(n)
+    ]
+    defect_sites[0].binding_energy_eV = 102.5
+    defect = XPSResult(method="initial_state", sites=defect_sites, structure=structure)
+
+    shifts = core_level_shifts(defect, bulk, level="3d")
+    assert shifts[0] == pytest.approx(2.5)
+    assert shifts[1] == pytest.approx(0.0)  # unperturbed site referenced against bulk -> zero
+
+
+def test_core_level_shifts_self_referencing_excludes_near_sites():
+    structure = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    structure.make_supercell([2, 2, 2])
+    n = len(structure)
+
+    sites = [
+        XPSSiteResult(index=i, species=structure[i].specie.symbol, level="3d", binding_energy_eV=100.0, multiplicity=1)
+        for i in range(n)
+    ]
+    sites[0].binding_energy_eV = 200.0  # the "defect" site itself
+    result = XPSResult(method="initial_state", sites=sites, structure=structure)
+    defect_frac = structure[0].frac_coords
+
+    shifts = core_level_shifts(
+        result, result, level="3d", reference_radius=0.5, defect_frac_coords=defect_frac
+    )
+    assert shifts[0] == pytest.approx(100.0)  # 200 - 100 (mean of all-but-site-0, all == 100)
+    assert shifts[1] == pytest.approx(0.0)
+
+
+def test_core_level_shifts_requires_defect_info_for_self_referencing():
+    sites = [XPSSiteResult(index=0, species="Cd", level="3d", binding_energy_eV=1.0, multiplicity=1)]
+    result = XPSResult(method="initial_state", sites=sites)
+    with pytest.raises(ValueError, match="defect_frac_coords"):
+        core_level_shifts(result, result, level="3d", reference_radius=3.0)
+
+
+def test_core_level_shifts_alignment_shift_applied():
+    sites = [XPSSiteResult(index=0, species="Cd", level="3d", binding_energy_eV=10.0, multiplicity=1)]
+    result = XPSResult(method="initial_state", sites=sites)
+    shifts = core_level_shifts(result, reference=10.0, level="3d", alignment_shift=1.5)
+    assert shifts[0] == pytest.approx(1.5)
+
+
+def test_core_level_shifts_unknown_level_raises():
+    sites = [XPSSiteResult(index=0, species="Cd", level="3d", binding_energy_eV=10.0, multiplicity=1)]
+    result = XPSResult(method="initial_state", sites=sites)
+    with pytest.raises(ValueError, match="4f"):
+        core_level_shifts(result, reference=0.0, level="4f")
+
+
+# ---------------------------------------------------------------------------
+# shifts_vs_distance / xps_stick_spectrum
+# ---------------------------------------------------------------------------
+
+
+def test_shifts_vs_distance_periodic_images_and_level_tag():
+    structure = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    structure.make_supercell([2, 2, 2])
+    n = len(structure)
+
+    sites = [
+        XPSSiteResult(index=i, species=structure[i].specie.symbol, level="3d", binding_energy_eV=100.0, multiplicity=1)
+        for i in range(n)
+    ]
+    result = XPSResult(method="initial_state", sites=sites, structure=structure)
+    defect_frac = np.array([0.0, 0.0, 0.0])
+
+    rows = shifts_vs_distance(result, structure, defect_frac, level="3d", reference_radius=1.0)
+    assert len(rows) == n
+    assert all(r["level"] == "3d" for r in rows)
+    distances = [r["distance_ang"] for r in rows]
+    assert distances == sorted(distances)
+    for row in rows:
+        site = structure[row["site_index"]]
+        expected, _ = structure.lattice.get_distance_and_image(defect_frac, site.frac_coords)
+        assert row["distance_ang"] == pytest.approx(expected)
+
+
+def test_xps_stick_spectrum():
+    sites = [
+        XPSSiteResult(index=0, species="Cd", level="3d", binding_energy_eV=11.9, multiplicity=4),
+        XPSSiteResult(index=1, species="Te", level="3d", binding_energy_eV=140.1, multiplicity=4),
+        XPSSiteResult(index=1, species="Te", level="4d", binding_energy_eV=40.7, multiplicity=4),
+    ]
+    result = XPSResult(method="initial_state", sites=sites)
+
+    spec = xps_stick_spectrum(result, level="3d")
+    assert spec.kind == "xps"
+    assert spec.units == "eV"
+    assert len(spec.positions) == 2
+    np.testing.assert_allclose(sorted(spec.positions), [11.9, 140.1])
+    np.testing.assert_allclose(spec.intensities, [4.0, 4.0])
+
+    spec_all = xps_stick_spectrum(result, level=None)
+    assert len(spec_all.positions) == 3
+
+
+def test_xps_stick_spectrum_no_matching_level_raises():
+    sites = [XPSSiteResult(index=0, species="Cd", level="3d", binding_energy_eV=1.0, multiplicity=1)]
+    result = XPSResult(method="initial_state", sites=sites)
+    with pytest.raises(ValueError):
+        xps_stick_spectrum(result, level="4f")
+
+
+# ---------------------------------------------------------------------------
+# Explicit placeholder for the real-OUTCAR pin-down (see module + file TODOs)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skip(
+    reason=(
+        "TODO: pin the \"the core state eigenenergies are\" OUTCAR block "
+        "format (both ICORELEVEL=1 and ICORELEVEL=2) against a real VASP "
+        "6.6.0 OUTCAR. Add it under tests/data/ once available, matching "
+        "the vasprun.xml/OUTCAR TODOs in ir.py/raman.py/nmr.py/xas.py."
+    )
+)
+def test_pin_against_real_outcar():
+    raise NotImplementedError

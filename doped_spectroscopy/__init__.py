@@ -1,5 +1,6 @@
-"""doped-spectroscopy: simulated IR/Raman/NMR/XAS of doped solids (VASP 6.6+),
-built to interoperate with doped (https://github.com/SMTG-Bham/doped)."""
+"""doped-spectroscopy: simulated IR/Raman/NMR/XAS/XPS of doped solids
+(VASP 6.6+), built to interoperate with doped
+(https://github.com/SMTG-Bham/doped)."""
 
 __version__ = "0.0.1"
 

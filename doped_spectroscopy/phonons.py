@@ -1,33 +1,44 @@
-"""Generic Phonopy <-> pymatgen glue shared by every phonon-based technique.
+"""Generic pymatgen-flavoured glue shared across techniques -- originally
+just the Phonopy <-> pymatgen conversion (hence the module name), now also
+home to a couple of technique-agnostic defect-geometry helpers used well
+beyond the phonon-based techniques (``sites_within`` is used by
+``nmr.py``/``xas.py``/``xps.py``, none of which touch Phonopy at all).
 
-This module deliberately holds *no* workflow logic (displacement
-generation, force parsing, force constants, ...) — that lives in
-``ir.py`` and ``raman.py``, both of which reuse the same Gamma-point
-phonons/eigendisplacements rather than redoing the finite-displacement step
-per technique. What's here are the couple of things every phonon technique
-needs and that must stay identical across them:
+This module deliberately holds *no* per-technique workflow logic
+(displacement generation, force parsing, referencing, ...) -- what's here
+are the couple of things that need to stay byte-identical across every
+technique that needs them:
 
 - ``pmg_to_phonopy`` / ``phonopy_to_pmg``: structure conversion. Thin
   wrappers around ``pymatgen.io.phonopy`` rather than a hand-rolled
   ``PhonopyAtoms(...)`` construction, so site properties/oxidation states
   etc. are handled the same way pymatgen handles them everywhere else in
-  this package.
-- ``THZ_TO_CM1``: frequency unit conversion.
+  this package. Phonon-technique-specific (``ir.py``/``raman.py``).
+- ``THZ_TO_CM1``: frequency unit conversion. Phonon-technique-specific.
 - ``localization_ratio`` / ``participation_ratio`` / ``sites_within``: mode
   -selection metrics. A low-symmetry defect supercell can have hundreds of
   Gamma-point modes; ``raman.py``'s ``mode_filter`` hook is how callers cut
   that down to a tractable number of LEPSILON calculations, and these three
   are the building blocks for the standard "frequency window + defect
   localisation" cut (see ``raman.generate_raman_displacements``'s
-  docstring for a worked example).
+  docstring for a worked example). ``sites_within`` alone is also the
+  "which sites count as far-from-the-defect" building block for every
+  technique's internal/self-referencing mode (``nmr.nmr_shifts``,
+  ``xps.core_level_shifts``, ...), independently of phonons.
+- ``distance_table``: the shared core of every technique's "value vs.
+  distance-to-defect" table (``nmr.shifts_vs_distance``,
+  ``xps.shifts_vs_distance``, ...) -- geometry and table assembly only,
+  factored out so each technique supplies just its own referencing logic
+  (``nmr.nmr_shifts``, ``xps.core_level_shifts``) on top rather than
+  reimplementing the distance/sorting/NaN-dropping bookkeeping.
 
 pymatgen is a hard dependency of this package but Phonopy is only pulled
 in by the ``phonons`` extra, so (like ``ir.py``) the Phonopy side of the
 conversion is imported lazily, inside the function bodies — importing this
-module must not itself require Phonopy to be installed. The three
-mode-selection metrics below need neither Phonopy nor any other optional
-dependency: they're plain NumPy/pymatgen array/geometry maths over
-eigendisplacement arrays the caller already has in hand.
+module must not itself require Phonopy to be installed. Everything else
+here (mode-selection metrics, ``sites_within``, ``distance_table``) needs
+neither Phonopy nor any other optional dependency: plain NumPy/pymatgen
+array/geometry maths.
 """
 
 from __future__ import annotations
@@ -47,6 +58,7 @@ __all__ = [
     "localization_ratio",
     "participation_ratio",
     "sites_within",
+    "distance_table",
 ]
 
 # 1 THz -> cm^-1, i.e. 1e10 / c with c in cm/s (CODATA-2018 speed of light).
@@ -161,3 +173,74 @@ def sites_within(
     center_cart = structure.lattice.get_cartesian_coords(center_frac_coords)
     neighbors = structure.get_sites_in_sphere(center_cart, radius, include_index=True)
     return sorted({int(n.index) for n in neighbors})
+
+
+def distance_table(
+    structure: Structure,
+    center_frac_coords: Sequence[float],
+    site_indices: Sequence[int],
+    species: Sequence[str | None],
+    values: Sequence[float],
+    value_key: str = "value",
+) -> list[dict]:
+    """Generic per-site (distance-to-a-point, value) table -- the shared
+    geometry/assembly core of every technique's "value vs.
+    distance-to-defect" view (``nmr.shifts_vs_distance``,
+    ``xps.shifts_vs_distance``): each technique computes its own
+    referenced values (``nmr.nmr_shifts``, ``xps.core_level_shifts``, ...,
+    different physics, different units, different sign conventions) and
+    hands them to this function just for the distance lookup, NaN-dropping
+    and sorting, so that bookkeeping exists in exactly one place rather
+    than once per technique.
+
+    Distance is the minimum-image (periodic) distance from
+    ``center_frac_coords`` to each site (``Lattice.get_distance_and_image``
+    ), so a defect near a cell edge is handled correctly. Rows with a
+    non-finite ``value`` (NaN -- a site the technique couldn't compute a
+    value for) are dropped. Returned rows are sorted by distance.
+
+    Parameters
+    ----------
+    structure
+        Must be indexable consistently with ``site_indices`` (i.e.
+        ``structure[idx]`` is the right atom for each ``idx``).
+    center_frac_coords
+        Fractional coordinates of the reference point (usually a defect
+        site).
+    site_indices, species, values
+        Parallel sequences, one entry per site: ``structure`` index,
+        species label (may be ``None``), and the per-site scalar to report
+        (already referenced/shifted by the caller -- this function does no
+        physics, only geometry and bookkeeping).
+    value_key
+        Key name used for ``values`` in each returned row dict (e.g.
+        ``"shift_ppm"``, ``"shift_eV"``) -- lets each technique keep its
+        own, unit-bearing key name rather than a generic "value" every
+        caller has to remember to rename downstream.
+
+    Returns
+    -------
+    List of dicts: ``{"site_index", "species", "distance_ang", value_key}``.
+    """
+    if not (len(site_indices) == len(species) == len(values)):
+        raise ValueError(
+            f"site_indices ({len(site_indices)}), species ({len(species)}) "
+            f"and values ({len(values)}) must have the same length"
+        )
+    center = np.asarray(center_frac_coords, dtype=float)
+    rows = []
+    for idx, sp, val in zip(site_indices, species, values):
+        if not np.isfinite(val):
+            continue
+        site = structure[idx]
+        distance, _ = structure.lattice.get_distance_and_image(center, site.frac_coords)
+        rows.append(
+            {
+                "site_index": int(idx),
+                "species": sp,
+                "distance_ang": float(distance),
+                value_key: float(val),
+            }
+        )
+    rows.sort(key=lambda r: r["distance_ang"])
+    return rows

@@ -1,7 +1,8 @@
 """Tests of doped_spectroscopy.phonons's mode-selection metrics
-(participation_ratio, localization_ratio, sites_within) -- the building
-blocks for raman.py's mode_filter. Deliberately does not need Phonopy (only
-NumPy/pymatgen), unlike the rest of tests/test_phonons.py.
+(participation_ratio, localization_ratio, sites_within) and the generic
+distance_table helper (nmr.py/xps.py's shifts_vs_distance both delegate to
+it) -- deliberately does not need Phonopy (only NumPy/pymatgen), unlike the
+rest of tests/test_phonons.py.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import pytest
 from pymatgen.core import Lattice, Structure
 
 from doped_spectroscopy.phonons import (
+    distance_table,
     localization_ratio,
     participation_ratio,
     sites_within,
@@ -121,3 +123,48 @@ def test_sites_within_deduplicates_multiple_images():
 
     indices = sites_within(structure, [0.0, 0.0, 0.0], radius=4.0)
     assert indices == [0]
+
+
+def test_distance_table_basic(cdte):
+    indices = list(range(len(cdte)))
+    species = [s.specie.symbol for s in cdte]
+    values = [float(i) for i in indices]  # arbitrary distinguishable values
+
+    rows = distance_table(cdte, [0.0, 0.0, 0.0], indices, species, values, value_key="shift_xyz")
+    assert len(rows) == len(cdte)
+    assert all("shift_xyz" in r for r in rows)
+    distances = [r["distance_ang"] for r in rows]
+    assert distances == sorted(distances)
+    # Cross-check against the lattice's own minimum-image distance directly.
+    for row in rows:
+        site = cdte[row["site_index"]]
+        expected, _ = cdte.lattice.get_distance_and_image(np.array([0.0, 0.0, 0.0]), site.frac_coords)
+        assert row["distance_ang"] == pytest.approx(expected)
+
+
+def test_distance_table_drops_non_finite_values(cdte):
+    indices = list(range(len(cdte)))
+    species = [s.specie.symbol for s in cdte]
+    values = [float("nan")] + [1.0] * (len(cdte) - 1)
+
+    rows = distance_table(cdte, [0.0, 0.0, 0.0], indices, species, values)
+    assert len(rows) == len(cdte) - 1
+    assert 0 not in [r["site_index"] for r in rows]
+
+
+def test_distance_table_mismatched_lengths_raises(cdte):
+    with pytest.raises(ValueError, match="length"):
+        distance_table(cdte, [0.0, 0.0, 0.0], [0, 1], ["Cd"], [1.0, 2.0])
+
+
+def test_distance_table_periodic_images():
+    # Same setup as test_sites_within_handles_periodic_images: an atom near
+    # the opposite face of the cell that's actually close through the
+    # periodic boundary must report the short (wrapped) distance.
+    lattice = Lattice.cubic(5.0)
+    structure = Structure(lattice, ["H", "H"], [[0.02, 0.5, 0.5], [0.5, 0.5, 0.5]])
+
+    rows = distance_table(structure, [0.98, 0.5, 0.5], [0, 1], ["H", "H"], [1.0, 1.0])
+    by_index = {r["site_index"]: r["distance_ang"] for r in rows}
+    assert by_index[0] == pytest.approx(0.04 * 5.0)
+    assert by_index[1] == pytest.approx(min(0.48, 0.52) * 5.0)

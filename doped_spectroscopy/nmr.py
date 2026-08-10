@@ -97,7 +97,7 @@ from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
 from .core import Spectrum
 from .inputs import nmr_efg_incar, nmr_shielding_incar
-from .phonons import sites_within
+from .phonons import distance_table, sites_within
 
 __all__ = [
     "QUAD_EFG_MOMENTS",
@@ -774,24 +774,11 @@ def shifts_vs_distance(
         reference = result
     deltas = nmr_shifts(result, reference, reference_radius, defect_frac_coords)
 
-    rows = []
-    for site_result, delta in zip(result.sites, deltas):
-        if not np.isfinite(delta):
-            continue
-        site = structure[site_result.index]
-        distance, _ = structure.lattice.get_distance_and_image(
-            np.asarray(defect_frac_coords, dtype=float), site.frac_coords
-        )
-        rows.append(
-            {
-                "site_index": site_result.index,
-                "species": site_result.species,
-                "distance_ang": float(distance),
-                "shift_ppm": float(delta),
-            }
-        )
-    rows.sort(key=lambda r: r["distance_ang"])
-    return rows
+    indices = [s.index for s in result.sites]
+    species = [s.species for s in result.sites]
+    return distance_table(
+        structure, defect_frac_coords, indices, species, deltas, value_key="shift_ppm"
+    )
 
 
 def nmr_stick_spectrum(

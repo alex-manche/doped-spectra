@@ -24,6 +24,7 @@ __all__ = [
     "nmr_shielding_incar",
     "nmr_efg_incar",
     "xas_sch_incar",
+    "xps_initial_state_incar",
 ]
 
 # Tight electronic convergence common to all finite-difference/response calcs.
@@ -278,7 +279,17 @@ def xas_sch_incar(
         selecting the *first* block, an isolated single Mg). Get this from
         ``xas.write_absorber_poscar``'s return value, not by hand.
     edge
-        Absorption edge: "K" -> (n=1, l=0); "L1" -> (2, 0); "L23" -> (2, 1).
+        Absorption edge/core level, standard X-ray (Siegbahn) notation --
+        (n, l): "K"=1s (1,0), "L1"=2s (2,0), "L23"=2p (2,1), "M1"=3s (3,0),
+        "M23"=3p (3,1), "M45"=3d (3,2), "N1"=4s (4,0), "N23"=4p (4,1),
+        "N45"=4d (4,2). VASP doesn't split spin-orbit sublevels (L2/L3,
+        M4/M5, ...) for this tag, hence the combined labels. The M45/N45
+        (3d/4d) entries are here for ``xps.py``'s final-state route (Cd
+        3d, Te 3d/4d), which calls this function directly rather than
+        duplicating an edge/level table -- this mapping is standard atomic
+        /X-ray physics notation, not VASP-specific, so it wasn't
+        separately re-verified against the wiki the way the K/L1/L23
+        entries originally used by ``xas.py`` were.
     cl_z
         Core-hole charge (1.0 = full core hole; 0.5 = Slater transition
         state).
@@ -325,7 +336,17 @@ def xas_sch_incar(
       states this is a required or even recommended scaling, so it is not
       reproduced here as a default.
     """
-    edges = {"K": (1, 0), "L1": (2, 0), "L23": (2, 1)}
+    edges = {
+        "K": (1, 0),
+        "L1": (2, 0),
+        "L23": (2, 1),
+        "M1": (3, 0),
+        "M23": (3, 1),
+        "M45": (3, 2),
+        "N1": (4, 0),
+        "N23": (4, 1),
+        "N45": (4, 2),
+    }
     if edge not in edges:
         raise ValueError(f"Unknown edge {edge!r}; choose from {list(edges)}")
     n, ell = edges[edge]
@@ -368,4 +389,23 @@ def xas_sch_incar(
             "unset."
         )
 
+    return _merge(_BASE, extra, user_incar_settings)
+
+
+def xps_initial_state_incar(user_incar_settings: dict | None = None) -> Incar:
+    """Core-level eigenvalues for every atom/level in one calculation
+    (``ICORELEVEL=1``, initial-state approximation).
+
+    VASP wiki, ICORELEVEL: "The initial-state approximation is used. This
+    just involves recalculating the KS eigenvalues of the core states
+    after a self-consistent calculation of the valence charge density" --
+    i.e. a normal ground-state SCF plus one extra step, no core hole, no
+    per-site/per-level setup: unlike ``xas_sch_incar``'s ``ICORELEVEL=2``,
+    there is no ``CLNT``/``CLN``/``CLL``/``CLZ`` here (those are
+    specific to the final-state route) and no absorber-isolated POSCAR/
+    POTCAR is needed -- every atom's core levels come out of the same
+    single OUTCAR (``Outcar.read_core_state_eigen``, see ``xps.py``).
+    This is the cheap, default route in ``xps.generate_xps_calculation``.
+    """
+    extra = {"IBRION": -1, "NSW": 0, "ICORELEVEL": 1}
     return _merge(_BASE, extra, user_incar_settings)
