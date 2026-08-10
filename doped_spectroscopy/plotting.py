@@ -7,7 +7,12 @@ import numpy as np
 
 from .core import Spectrum
 
-__all__ = ["plot_comparison", "plot_shifts_vs_distance"]
+__all__ = [
+    "plot_comparison",
+    "plot_shifts_vs_distance",
+    "plot_xas_comparison",
+    "plot_xas_vs_distance",
+]
 
 _XLABELS = {
     "ir": r"Wavenumber (cm$^{-1}$)",
@@ -136,3 +141,128 @@ def plot_shifts_vs_distance(
 
     axes[0].set_ylabel(r"$\delta$ (ppm)")
     return axes
+
+
+def plot_xas_comparison(
+    spectra: dict[str, Spectrum],
+    normalise: bool = True,
+    ax: plt.Axes | None = None,
+) -> plt.Axes:
+    """Overlay of XAS spectra (e.g. bulk vs defect, one per absorber/edge),
+    e.g. ``{"CdTe bulk (Te K)": total_bulk, "v_Cd (Te K)": total_defect}``
+    from ``xas.parse_xas_calculation``'s ``"total"`` (or an individual
+    site's ``Spectrum``).
+
+    Unlike ``plot_comparison``, this does **not** call ``Spectrum.
+    broadened`` -- an ICORELEVEL=2 spectrum from ``xas.py`` is already a
+    dense, CH_SIGMA-broadened curve (see ``xas.py``'s module docstring),
+    not a stick spectrum; broadening it again would double-smear it and,
+    with ``CH_NEDOS`` ~1000 points treated as that many individual sticks,
+    be needlessly slow.
+
+    Refuses to plot silently if any input spectrum has no recorded energy
+    alignment (``xas.align_spectra`` sets ``metadata["aligned"]`` -- see
+    ``xas.py``'s module docstring for why comparing raw positions is not a
+    smaller version of the right answer, it's a different question):
+    ``warnings.warn``s rather than raising, so the plot can still be made
+    for a quick look, but the warning is impossible to miss.
+    """
+    if not spectra:
+        raise ValueError("No spectra given")
+
+    from .xas import _require_aligned
+
+    _require_aligned(spectra, "plot_xas_comparison")
+
+    if ax is None:
+        _, ax = plt.subplots(figsize=(7, 4))
+
+    for label, s in spectra.items():
+        y = s.intensities / s.intensities.max() if normalise and s.intensities.max() > 0 else s.intensities
+        ax.plot(s.positions, y, label=label, lw=1.3)
+
+    ax.set_xlabel(_XLABELS.get("xas", "Energy (eV)"))
+    ax.set_ylabel("Absorption (arb. units)" if normalise else "Im($\\varepsilon$), isotropic")
+    ax.legend(frameon=False, fontsize=9)
+    return ax
+
+
+def plot_xas_vs_distance(
+    site_spectra: dict[int, Spectrum],
+    bulk: Spectrum | None = None,
+    normalise: bool = True,
+    cmap: str = "viridis",
+    ax: plt.Axes | None = None,
+) -> plt.Axes:
+    """Per-absorber-site XAS spectra, coloured by distance-to-defect, with
+    an optional bulk reference overlaid -- **the** supercell-size
+    convergence check for this method, front and centre rather than a
+    footnote: far-from-defect sites' curves should visibly collapse onto
+    the bulk curve (or onto each other) if the supercell is large enough
+    to isolate the defect from its own periodic images; if they don't,
+    that's a sign the supercell needs to be bigger before the near-defect
+    sites' spectra can be trusted either.
+
+    Parameters
+    ----------
+    site_spectra
+        ``{site_index: Spectrum}``, e.g. ``xas.parse_xas_calculation``'s
+        ``"sites"`` after ``xas.align_spectra`` -- each ``Spectrum.
+        metadata`` must have ``"distance_to_defect"`` (set by
+        ``parse_xas_calculation`` when the manifest was written with
+        ``defect_frac_coords``) and ``"aligned"`` (see ``xas.py``'s module
+        docstring; enforced the same way as ``plot_xas_comparison``).
+    bulk
+        Optional bulk-reference ``Spectrum`` (also alignment-checked),
+        drawn as a thick dashed black line for the near/far sites to be
+        compared against directly.
+    cmap
+        Matplotlib colormap name; sites are coloured by
+        ``distance_to_defect`` (darkest = nearest).
+    """
+    if not site_spectra:
+        raise ValueError("No site spectra given")
+
+    missing_distance = [
+        idx for idx, s in site_spectra.items() if s.metadata.get("distance_to_defect") is None
+    ]
+    if missing_distance:
+        raise ValueError(
+            f"No distance_to_defect in metadata for site(s) {missing_distance} -- "
+            "was this parsed from a manifest written with defect_frac_coords?"
+        )
+
+    from .xas import _require_aligned
+
+    to_check = dict(site_spectra)
+    if bulk is not None:
+        to_check["__bulk__"] = bulk
+    _require_aligned(to_check, "plot_xas_vs_distance")
+
+    if ax is None:
+        _, ax = plt.subplots(figsize=(7, 4))
+
+    distances = [s.metadata["distance_to_defect"] for s in site_spectra.values()]
+    dmin, dmax = min(distances), max(distances)
+    span = (dmax - dmin) or 1.0
+    colormap = plt.get_cmap(cmap)
+
+    for idx in sorted(site_spectra, key=lambda i: site_spectra[i].metadata["distance_to_defect"]):
+        s = site_spectra[idx]
+        d = s.metadata["distance_to_defect"]
+        y = s.intensities / s.intensities.max() if normalise and s.intensities.max() > 0 else s.intensities
+        color = colormap((d - dmin) / span)
+        ax.plot(s.positions, y, color=color, lw=1.0, alpha=0.85, zorder=2)
+
+    if bulk is not None:
+        y = bulk.intensities / bulk.intensities.max() if normalise and bulk.intensities.max() > 0 else bulk.intensities
+        ax.plot(bulk.positions, y, color="k", lw=2.0, ls="--", label="bulk", zorder=3)
+        ax.legend(frameon=False, fontsize=9)
+
+    sm = plt.cm.ScalarMappable(cmap=colormap, norm=plt.Normalize(dmin, dmax))
+    cbar = plt.colorbar(sm, ax=ax)
+    cbar.set_label(r"Distance to defect ($\mathrm{\AA}$)")
+
+    ax.set_xlabel(_XLABELS.get("xas", "Energy (eV)"))
+    ax.set_ylabel("Absorption (arb. units)" if normalise else "Im($\\varepsilon$), isotropic")
+    return ax

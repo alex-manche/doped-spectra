@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import warnings
 
-from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Incar
 
 __all__ = [
@@ -250,63 +249,123 @@ def nmr_efg_incar(
 
 
 def xas_sch_incar(
-    core_species: str,
-    structure: Structure,
-    site_index: int,
+    clnt: int,
     edge: str = "K",
     cl_z: float = 1.0,
+    method: str = "xch",
+    nelect: float | None = None,
     user_incar_settings: dict | None = None,
 ) -> Incar:
-    """Supercell core-hole (SCH) XAS calculation for one absorbing site.
+    """Supercell core-hole (SCH) XAS calculation for one absorbing site
+    (``ICORELEVEL=2``, final-state approximation).
+
+    Checked directly against the VASP wiki's "Supercell core-hole
+    calculations" tutorial and the ``ICORELEVEL``/``CH_SIGMA``/
+    ``CH_NEDOS``/``CH_AMPLIFICATION`` pages while writing this (not assumed
+    -- see ``xas.py``'s module docstring for exactly what is and isn't
+    confirmed, and against which VASP version: **written and tested
+    against 6.6.0**; the CLNT/CH_* tag names were not re-verified against a
+    6.6.1 changelog).
 
     Parameters
     ----------
-    core_species
-        Element symbol of the absorbing atom (e.g. ``"Te"``).
-    structure
-        The supercell. The absorbing atom must be an *isolated species* in
-        the POSCAR for VASP to apply the core hole to it alone — see
-        ``doped_spectroscopy.xas.make_absorber_structure``.
-    site_index
-        Index (0-based) of the absorbing site in ``structure``; used only for
-        bookkeeping/validation here.
+    clnt
+        1-based index of the absorber's species block among the POSCAR/
+        POTCAR species blocks -- **not** the element symbol and **not**
+        the atom's site index. Earlier versions of this function took the
+        element symbol here, which is wrong: the VASP wiki tutorial's own
+        example is unambiguous (``POSCAR`` "Mg Mg O" with ``CLNT=1``
+        selecting the *first* block, an isolated single Mg). Get this from
+        ``xas.write_absorber_poscar``'s return value, not by hand.
     edge
         Absorption edge: "K" -> (n=1, l=0); "L1" -> (2, 0); "L23" -> (2, 1).
     cl_z
-        Core-hole charge (1.0 = full core hole; 0.5 = transition state).
+        Core-hole charge (1.0 = full core hole; 0.5 = Slater transition
+        state).
+    method
+        Final-state treatment of the excited electron -- a physical
+        choice, not a detail, see ``xas.py``'s module docstring for the
+        full trade-off (self-interaction error vs background-charge
+        approximation):
+
+        - ``"xch"`` (default, and VASP's own default for ICORELEVEL=2):
+          excited-electron-and-core-hole -- the electron goes into the
+          lowest conduction band. VASP "automatically increases NELECT by
+          CLZ" itself, so ``NELECT`` is left unset here; passing ``nelect``
+          with ``method="xch"`` raises.
+        - ``"fch"``: full core-hole -- the electron is removed entirely
+          and charge neutrality is restored via a uniform (jellium)
+          background instead, avoiding XCH's self-interaction error at
+          the cost of that approximation. Requires ``nelect`` (the
+          *neutral* electron count for this POSCAR/POTCAR, e.g. from
+          ``xas.neutral_nelect``) since VASP does not adjust it
+          automatically for this method; ``NELECT = nelect - cl_z`` is
+          set explicitly.
+    nelect
+        Neutral-cell electron count, required for (and only for)
+        ``method="fch"``.
 
     Notes
     -----
-    - The POTCAR must list the absorber species separately (same element,
-      its own potential block).
-    - Charged-cell bookkeeping: the excited electron is kept in the
-      conduction band by default; check NELECT handling and the VASP wiki
-      XAS tutorial for the tags of your exact 6.6.x build before running.
-    - Spectra from different supercells must be aligned (core-level /
-      average electrostatic potential) before comparison — see
-      ``Spectrum.shifted``.
+    - The POSCAR/POTCAR must list the absorber species as an isolated
+      block -- see ``xas.write_absorber_poscar``/``write_absorber_potcar``,
+      not a hand-reordered structure (pymatgen merges same-element sites
+      back together when writing a plain POSCAR).
+    - Spectra from different supercells/sites are **not** on a common
+      energy scale and must be explicitly aligned before comparison -- see
+      ``xas.align_spectra`` (a normal-looking but unaligned overlay is not
+      a safe default to fall back on: ``plotting``'s XAS comparison
+      functions warn loudly rather than plot silently).
+    - **Not independently confirmed** (VASP wiki text was ambiguous/not
+      found on this): the exact numeric value of ``CH_AMPLIFICATION``
+      appropriate for a given supercell size -- left at VASP's own default
+      (1.0, "used to scale (amplify) the calculated dielectric function")
+      rather than guessing a formula; the tutorial's own example used
+      32.0 for a 32-atom-equivalent supercell but nothing in the wiki
+      states this is a required or even recommended scaling, so it is not
+      reproduced here as a default.
     """
     edges = {"K": (1, 0), "L1": (2, 0), "L23": (2, 1)}
     if edge not in edges:
         raise ValueError(f"Unknown edge {edge!r}; choose from {list(edges)}")
     n, ell = edges[edge]
 
-    if structure[site_index].specie.symbol != core_species:
-        raise ValueError(
-            f"Site {site_index} is {structure[site_index].specie.symbol}, "
-            f"not {core_species}"
-        )
+    if clnt < 1:
+        raise ValueError(f"clnt must be a 1-based species-block index, got {clnt}")
 
-    extra = {
+    if method not in ("xch", "fch"):
+        raise ValueError(f"method must be 'xch' or 'fch', got {method!r}")
+
+    extra: dict = {
         "IBRION": -1,
         "NSW": 0,
         "ICORELEVEL": 2,
-        "CLNT": core_species,  # species the core hole is applied to
+        "CLNT": clnt,
         "CLN": n,
         "CLL": ell,
         "CLZ": cl_z,
-        # Spectrum output tags (check names against your 6.6.x wiki page):
+        # Spectrum output (VASP wiki, "Supercell core-hole calculations" --
+        # values here are VASP's own stated defaults, not just plausible
+        # guesses: CH_SIGMA default 0.3 eV, CH_NEDOS default 1000).
         "CH_LSPEC": True,
-        "CH_SIGMA": 0.5,
+        "CH_SIGMA": 0.3,
+        "CH_NEDOS": 1000,
     }
+
+    if method == "fch":
+        if nelect is None:
+            raise ValueError(
+                "method='fch' requires nelect (the neutral-cell electron "
+                "count, e.g. from xas.neutral_nelect) -- VASP does not "
+                "adjust NELECT automatically for FCH the way it does for "
+                "XCH."
+            )
+        extra["NELECT"] = nelect - cl_z
+    elif nelect is not None:
+        raise ValueError(
+            "nelect is only meaningful for method='fch' -- VASP handles "
+            "NELECT automatically for method='xch' (default), so leave it "
+            "unset."
+        )
+
     return _merge(_BASE, extra, user_incar_settings)

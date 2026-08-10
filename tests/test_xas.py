@@ -1,29 +1,149 @@
+"""Round-trip tests of the XAS setup/parse layer (generate_xas_calculation /
+parse_xas_calculation / xas_manifest.yaml / align_spectra), mirroring
+tests/test_ir.py's phonopy_disp.yaml round trip and tests/test_nmr.py's
+synthetic-OUTCAR strategy.
+
+Builds a minimal but format-correct fake POTCAR (checked against
+xas._split_potcar_blocks, not pymatgen's PotcarSingle -- see xas.py's
+_split_potcar_blocks docstring for why) and fake OUTCAR "frequency
+dependent IMAGINARY DIELECTRIC FUNCTION" / "average (electrostatic)
+potential at core" blocks, verified line-by-line against
+pymatgen.io.vasp.outputs.Outcar's own parsing (read_freq_dielectric,
+read_avg_core_poten) while writing this file, not guessed.
+
+TODO(first real 6.6.0 output): pin the isotropic-averaging convention
+((xx+yy+zz)/3) and the exact table formatting in xas.py's module docstring
+against a real VASP 6.6.0 ICORELEVEL=2 OUTCAR (add it under tests/data/,
+mirroring the vasprun.xml/OUTCAR TODOs in ir.py/raman.py/nmr.py). See
+test_pin_against_real_outcar below.
+"""
+
+from __future__ import annotations
+
+import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
 
-from doped_spectroscopy.inputs import xas_sch_incar
-from doped_spectroscopy.xas import (
+yaml = pytest.importorskip("yaml")
+
+from doped_spectroscopy.inputs import xas_sch_incar  # noqa: E402
+from doped_spectroscopy.xas import (  # noqa: E402
+    _require_aligned,
+    _split_potcar_blocks,
+    align_spectra,
+    core_level_shift_from_outcar,
+    generate_xas_calculation,
     inequivalent_absorber_sites,
     make_absorber_structure,
+    neutral_nelect,
+    parse_xas_calculation,
+    write_absorber_poscar,
+    write_absorber_potcar,
 )
+
+# ---------------------------------------------------------------------------
+# Synthetic POTCAR / OUTCAR builders (validated against the real pymatgen
+# parsers during development)
+# ---------------------------------------------------------------------------
+
+_MINIMAL_OUTCAR_HEADER = """ vasp.6.4.0 complex
+
+ executed on             LinuxIFC date 2024.01.01  00:00:00
+
+ number of bands    NBANDS=     64
+
+ total plane-waves  NPLWV =     100000
+
+ IBRION =     -1
+"""
+
+
+def _fake_potcar_block(element: str, zval: float) -> str:
+    return (
+        f" PAW_PBE {element} 06Sep2000\n"
+        f"   {zval:.10f}\n"
+        " parameters from PSCTR are:\n"
+        f"   VRHFIN ={element}: fake\n"
+        f"   POMASS =  100.000; ZVAL   =   {zval:.3f}    mass and valenz\n"
+        " End of Dataset\n"
+    )
+
+
+def _fake_potcar(zvals: dict[str, float]) -> str:
+    return "".join(_fake_potcar_block(el, z) for el, z in zvals.items())
+
+
+def _fake_dielectric_outcar(energies: np.ndarray, imag_xyz) -> str:
+    """``imag_xyz``: (nE, 3) array-like of (xx, yy, zz) imaginary
+    components (xy/yz/zx fixed at 0 for simplicity)."""
+    lines = [
+        " frequency dependent      IMAGINARY DIELECTRIC FUNCTION (independent particle, no local field effects)",
+        "------------------------------------------------------",
+        "    E(ev)      X         Y         Z         XY        YZ        ZX",
+    ]
+    for e, (xx, yy, zz) in zip(energies, imag_xyz):
+        lines.append(f"  {e:.4f}   {xx:.4f}   {yy:.4f}   {zz:.4f}   0.0000   0.0000   0.0000")
+    lines.append("------------------------------------------------------")
+    lines.append(" frequency dependent      REAL DIELECTRIC FUNCTION (independent particle, no local field effects)")
+    lines.append("    E(ev)      X         Y         Z         XY        YZ        ZX")
+    for e in energies:
+        lines.append(f"  {e:.4f}   1.0000   1.0000   1.0000   0.0000   0.0000   0.0000")
+    lines.append("------------------------------------------------------")
+    return _MINIMAL_OUTCAR_HEADER + "\n".join(lines) + "\n"
+
+
+def _fmt_pot_line(entries: list[tuple[int, float]]) -> str:
+    return "".join(f"{idx:8d}{val:9.4f}" for idx, val in entries)
+
+
+def _fake_core_potential_outcar(potentials: list[float]) -> str:
+    lines = ["   the norm of the test charge is    0.00000"]
+    entries = list(enumerate(potentials, start=1))
+    for i in range(0, len(entries), 5):
+        lines.append(_fmt_pot_line(entries[i : i + 5]))
+    lines.append(" E-fermi :   1.2345     XC(G=0): ...")
+    return _MINIMAL_OUTCAR_HEADER + "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
 def cdte():
-    # Zinc-blende CdTe conventional cell
     return Structure.from_spacegroup(
-        "F-43m",
-        Lattice.cubic(6.48),
-        ["Cd", "Te"],
-        [[0, 0, 0], [0.25, 0.25, 0.25]],
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
     )
+
+
+@pytest.fixture
+def fake_potcar_path(tmp_path):
+    path = tmp_path / "POTCAR"
+    path.write_text(_fake_potcar({"Cd": 12.0, "Te": 6.0}))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Site enumeration (item 7: pristine + v_Cd multiplicities)
+# ---------------------------------------------------------------------------
 
 
 def test_inequivalent_sites_pristine(cdte):
     sites = inequivalent_absorber_sites(cdte, "Te")
-    # All Te equivalent in pristine zinc-blende
-    assert len(sites) == 1
+    assert len(sites) == 1  # all Te equivalent in pristine zinc-blende
     assert sites[0][1] == 4
+
+
+def test_inequivalent_sites_around_v_cd(cdte):
+    defective = cdte.copy()
+    defective.make_supercell([2, 2, 2])
+    defective.remove_sites([0])  # v_Cd
+    sites = inequivalent_absorber_sites(defective, "Te")
+    # Removing a Cd breaks the symmetry that made every Te equivalent in the
+    # pristine cell -- several distance-from-defect classes should appear.
+    assert len(sites) > 1
+    assert sum(mult for _, mult in sites) == defective.composition["Te"]
 
 
 def test_make_absorber_structure(cdte):
@@ -33,6 +153,359 @@ def test_make_absorber_structure(cdte):
     assert len(reordered) == len(cdte)
 
 
-def test_xas_incar_edge_validation(cdte):
-    with pytest.raises(ValueError):
-        xas_sch_incar("Te", cdte, site_index=4, edge="M5")
+# ---------------------------------------------------------------------------
+# INCAR (item 0: CLNT fix, CH_SIGMA/CH_NEDOS, xch/fch)
+# ---------------------------------------------------------------------------
+
+
+def test_xas_incar_edge_validation():
+    with pytest.raises(ValueError, match="edge"):
+        xas_sch_incar(clnt=1, edge="M5")
+
+
+def test_xas_incar_clnt_must_be_positive():
+    with pytest.raises(ValueError, match="clnt"):
+        xas_sch_incar(clnt=0)
+
+
+def test_xas_incar_defaults():
+    incar = xas_sch_incar(clnt=2)
+    assert incar["CLNT"] == 2
+    assert incar["CH_SIGMA"] == 0.3
+    assert incar["CH_NEDOS"] == 1000
+    assert incar["ICORELEVEL"] == 2
+    assert "NELECT" not in incar  # xch: VASP handles it automatically
+
+
+def test_xas_incar_fch_requires_nelect():
+    with pytest.raises(ValueError, match="nelect"):
+        xas_sch_incar(clnt=1, method="fch")
+    incar = xas_sch_incar(clnt=1, method="fch", nelect=72.0, cl_z=1.0)
+    assert incar["NELECT"] == 71.0
+
+
+def test_xas_incar_nelect_only_for_fch():
+    with pytest.raises(ValueError, match="nelect"):
+        xas_sch_incar(clnt=1, method="xch", nelect=72.0)
+
+
+def test_xas_incar_unknown_method():
+    with pytest.raises(ValueError, match="method"):
+        xas_sch_incar(clnt=1, method="bse")
+
+
+# ---------------------------------------------------------------------------
+# POSCAR/POTCAR correspondence (item 1: the hard part)
+# ---------------------------------------------------------------------------
+
+
+def test_write_absorber_poscar_splits_species_block(cdte, tmp_path):
+    idx, _ = inequivalent_absorber_sites(cdte, "Te")[0]
+    reordered, absorber_idx = make_absorber_structure(cdte, idx)
+    info = write_absorber_poscar(reordered, absorber_idx, tmp_path / "POSCAR")
+
+    assert info["blocks"] == [("Cd", 4), ("Te", 3), ("Te", 1)]
+    assert info["clnt"] == 3
+
+    lines = (tmp_path / "POSCAR").read_text().splitlines()
+    # Line 6/7 (1-indexed) are the species/count lines in a standard POSCAR.
+    assert lines[5].split() == ["Cd", "Te", "Te"]
+    assert lines[6].split() == ["4", "3", "1"]
+    n_coord_lines = len(lines) - 8  # header, scale, 3x lattice, species, counts, "Direct"
+    assert n_coord_lines == len(cdte)
+
+
+def test_write_absorber_potcar_matches_poscar_blocks(cdte, fake_potcar_path, tmp_path):
+    idx, _ = inequivalent_absorber_sites(cdte, "Te")[0]
+    reordered, absorber_idx = make_absorber_structure(cdte, idx)
+    info = write_absorber_poscar(reordered, absorber_idx, tmp_path / "POSCAR")
+    write_absorber_potcar(fake_potcar_path, info["blocks"], tmp_path / "POTCAR")
+
+    potcar_blocks = _split_potcar_blocks((tmp_path / "POTCAR").read_text())
+    assert [el for el, _ in potcar_blocks] == [sym for sym, _ in info["blocks"]]
+    assert len(potcar_blocks) == 3  # Cd, Te, Te -- the absorber's element duplicated
+    # The duplicated Te block must be byte-identical to the original.
+    assert potcar_blocks[1][1] == potcar_blocks[2][1]
+
+
+def test_write_absorber_potcar_missing_species_raises(cdte, tmp_path):
+    idx, _ = inequivalent_absorber_sites(cdte, "Te")[0]
+    reordered, absorber_idx = make_absorber_structure(cdte, idx)
+    info = write_absorber_poscar(reordered, absorber_idx, tmp_path / "POSCAR")
+
+    potcar_path = tmp_path / "POTCAR_incomplete"
+    potcar_path.write_text(_fake_potcar({"Cd": 12.0}))  # no Te block
+    with pytest.raises(ValueError, match="Te"):
+        write_absorber_potcar(potcar_path, info["blocks"], tmp_path / "POTCAR")
+
+
+def test_neutral_nelect(cdte, fake_potcar_path):
+    assert neutral_nelect(cdte, fake_potcar_path) == pytest.approx(4 * 12.0 + 4 * 6.0)
+
+
+# ---------------------------------------------------------------------------
+# Setup layer: generate_xas_calculation (item 2: manifest, truncation)
+# ---------------------------------------------------------------------------
+
+
+def test_generate_xas_calculation_layout_pristine(cdte, fake_potcar_path, tmp_path):
+    info = generate_xas_calculation(cdte, fake_potcar_path, "Te", tmp_path / "xas", edge="K")
+
+    assert len(info["entries"]) == 1  # all Te equivalent
+    entry = info["entries"][0]
+    assert entry["multiplicity"] == 4
+    assert entry["is_representative"] is True
+    for name in ("POSCAR", "POTCAR", "INCAR", "KPOINTS"):
+        assert (tmp_path / "xas" / entry["dir"] / name).exists()
+
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    assert manifest["schema_version"] == 1
+    assert manifest["provenance"]["absorber_species"] == "Te"
+    assert manifest["provenance"]["edge"] == "K"
+    assert manifest["provenance"]["method"] == "xch"
+    assert isinstance(manifest["provenance"]["poscar_sha256"], str)
+
+
+def test_generate_xas_calculation_truncates_far_sites(fake_potcar_path, tmp_path):
+    defective = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    defective.make_supercell([2, 2, 2])
+    defective.remove_sites([0])
+
+    defect_frac = [0.0, 0.0, 0.0]
+    info = generate_xas_calculation(
+        defective, fake_potcar_path, "Te", tmp_path / "xas",
+        defect_frac_coords=defect_frac, max_radius=6.0,
+    )
+
+    dirs_written = {e["dir"] for e in info["entries"] if e["is_representative"]}
+    all_dirs_referenced = {e["dir"] for e in info["entries"]}
+    assert all_dirs_referenced == dirs_written  # shared entries point at a written dir
+    assert len(dirs_written) < len(info["entries"])  # truncation actually reduced calc count
+
+    shared = [e for e in info["entries"] if not e["is_representative"]]
+    assert shared  # at least one site shares a directory
+    for e in shared:
+        assert e["distance_to_defect"] > 6.0
+        assert e["shares_dir_with"] is not None
+
+
+def test_generate_xas_calculation_no_truncation_without_radius(cdte, fake_potcar_path, tmp_path):
+    info = generate_xas_calculation(cdte, fake_potcar_path, "Te", tmp_path / "xas")
+    assert all(e["is_representative"] for e in info["entries"])
+    assert all(e["distance_to_defect"] is None for e in info["entries"])
+
+
+def test_generate_xas_calculation_requires_both_distance_args(cdte, fake_potcar_path, tmp_path):
+    with pytest.raises(ValueError, match="defect_frac_coords"):
+        generate_xas_calculation(
+            cdte, fake_potcar_path, "Te", tmp_path / "xas", max_radius=5.0
+        )
+
+
+def test_generate_xas_calculation_fch_sets_nelect(cdte, fake_potcar_path, tmp_path):
+    info = generate_xas_calculation(
+        cdte, fake_potcar_path, "Te", tmp_path / "xas", method="fch", cl_z=1.0
+    )
+    incar_text = (tmp_path / "xas" / info["entries"][0]["dir"] / "INCAR").read_text()
+    assert "NELECT = 71.0" in incar_text  # 4*12 + 4*6 - 1.0
+
+
+# ---------------------------------------------------------------------------
+# Parse layer (item 4)
+# ---------------------------------------------------------------------------
+
+
+def test_round_trip_parse_pristine(cdte, fake_potcar_path, tmp_path):
+    info = generate_xas_calculation(cdte, fake_potcar_path, "Te", tmp_path / "xas", edge="K")
+    entry = info["entries"][0]
+
+    energies = np.linspace(31800.0, 31820.0, 25)
+    imag = np.stack([1.0 + 0.5 * np.sin((energies - 31800) / 3.0)] * 3, axis=1)
+    (tmp_path / "xas" / entry["dir"] / "OUTCAR").write_text(
+        _fake_dielectric_outcar(energies, imag)
+    )
+
+    result = parse_xas_calculation(tmp_path / "xas")
+    assert set(result["sites"]) == {entry["site_index"]}
+    site_spectrum = result["sites"][entry["site_index"]]
+    assert site_spectrum.kind == "xas"
+    assert site_spectrum.units == "eV"
+    np.testing.assert_allclose(site_spectrum.positions, energies)
+    # atol only: the fake OUTCAR round-trips through "%.4f" text, same
+    # precision VASP itself writes, so bit-exact equality isn't expected.
+    np.testing.assert_allclose(site_spectrum.intensities, imag[:, 0], atol=1e-4)  # isotropic, all equal here
+    assert site_spectrum.metadata["multiplicity"] == 4
+    assert site_spectrum.metadata["aligned"] is False
+
+    total = result["total"]
+    # Single-site case: total must equal that site's spectrum exactly.
+    np.testing.assert_allclose(total.positions, energies)
+    np.testing.assert_allclose(total.intensities, imag[:, 0], atol=1e-4)
+    assert total.metadata["total_multiplicity"] == 4
+
+
+def test_round_trip_parse_weights_by_multiplicity(fake_potcar_path, tmp_path):
+    defective = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    defective.make_supercell([2, 2, 2])
+    defective.remove_sites([0])
+
+    info = generate_xas_calculation(defective, fake_potcar_path, "Te", tmp_path / "xas")
+    energies = np.linspace(31800.0, 31820.0, 10)
+
+    expected_num = np.zeros_like(energies)
+    expected_denom = 0
+    for entry in info["entries"]:
+        outcar_path = tmp_path / "xas" / entry["dir"] / "OUTCAR"
+        if not outcar_path.exists():
+            level = 1.0 + 0.1 * entry["site_index"]
+            imag = np.stack([np.full_like(energies, level)] * 3, axis=1)
+            outcar_path.write_text(_fake_dielectric_outcar(energies, imag))
+        level = 1.0 + 0.1 * entry["site_index"]
+        expected_num += entry["multiplicity"] * level
+        expected_denom += entry["multiplicity"]
+
+    result = parse_xas_calculation(tmp_path / "xas")
+    np.testing.assert_allclose(
+        result["total"].intensities, expected_num / expected_denom, atol=1e-4
+    )
+
+
+def test_parse_xas_calculation_missing_manifest_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        parse_xas_calculation(tmp_path / "does_not_exist")
+
+
+def test_parse_xas_calculation_bad_schema_version_raises(tmp_path):
+    root = tmp_path / "xas"
+    root.mkdir()
+    (root / "xas_manifest.yaml").write_text(
+        yaml.safe_dump({"schema_version": 999, "provenance": {}, "entries": []})
+    )
+    with pytest.raises(ValueError, match="schema_version"):
+        parse_xas_calculation(root)
+
+
+# ---------------------------------------------------------------------------
+# Periodic distances (reused sites_within/get_distance_and_image machinery,
+# cross-checked here the same way tests/test_nmr.py does)
+# ---------------------------------------------------------------------------
+
+
+def test_distance_to_defect_uses_periodic_images(fake_potcar_path, tmp_path):
+    defective = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    defective.make_supercell([2, 2, 2])
+    defective.remove_sites([0])
+
+    defect_frac = np.array([0.0, 0.0, 0.0])
+    info = generate_xas_calculation(
+        defective, fake_potcar_path, "Te", tmp_path / "xas",
+        defect_frac_coords=defect_frac, max_radius=100.0,  # no truncation, just annotate
+    )
+    for entry in info["entries"]:
+        site = defective[entry["site_index"]]
+        expected, _ = defective.lattice.get_distance_and_image(defect_frac, site.frac_coords)
+        assert entry["distance_to_defect"] == pytest.approx(expected)
+        # Sanity: minimum-image distance must never exceed a naive Cartesian
+        # distance computed without wraparound.
+        naive = np.linalg.norm(defective.lattice.get_cartesian_coords(site.frac_coords))
+        assert entry["distance_to_defect"] <= naive + 1e-8
+
+
+# ---------------------------------------------------------------------------
+# Alignment (item 5: the critical part)
+# ---------------------------------------------------------------------------
+
+
+def test_core_level_shift_from_outcar(tmp_path):
+    outcar_path = tmp_path / "OUTCAR"
+    outcar_path.write_text(_fake_core_potential_outcar([-857.5, -857.5, -394.7, -394.7]))
+    shift = core_level_shift_from_outcar(outcar_path, reference_site_index=2)
+    assert shift == pytest.approx(-394.7)
+
+
+def test_core_level_shift_from_outcar_out_of_range(tmp_path):
+    outcar_path = tmp_path / "OUTCAR"
+    outcar_path.write_text(_fake_core_potential_outcar([-857.5]))
+    with pytest.raises(IndexError):
+        core_level_shift_from_outcar(outcar_path, reference_site_index=5)
+
+
+def test_align_spectra_stamps_metadata_and_shifts(cdte, fake_potcar_path, tmp_path):
+    from doped_spectroscopy.core import Spectrum
+
+    e = np.linspace(0.0, 10.0, 5)
+    s_bulk = Spectrum(e, np.ones_like(e), kind="xas", units="eV")
+    s_defect = Spectrum(e, np.ones_like(e), kind="xas", units="eV")
+
+    aligned = align_spectra(
+        {"bulk": s_bulk, "defect": s_defect},
+        shifts={"bulk": 0.0, "defect": -2.5},
+        note="reference site 12, both far from defect/absorber",
+    )
+    assert aligned["bulk"].metadata["aligned"] is True
+    assert aligned["defect"].metadata["aligned"] is True
+    assert aligned["defect"].metadata["alignment_method"] == "mean_electrostatic_potential"
+    assert aligned["defect"].metadata["alignment_note"].startswith("reference site")
+    np.testing.assert_allclose(aligned["defect"].positions, e - 2.5)
+    # Original (unaligned) spectra must be untouched (shifted() copies).
+    np.testing.assert_allclose(s_defect.positions, e)
+
+
+def test_align_spectra_missing_shift_raises():
+    from doped_spectroscopy.core import Spectrum
+
+    s = Spectrum(np.array([1.0]), np.array([1.0]), kind="xas", units="eV")
+    with pytest.raises(ValueError, match="a"):
+        align_spectra({"a": s, "b": s}, shifts={"a": 0.0})
+
+
+def test_require_aligned_warns_on_unaligned_and_silent_when_aligned():
+    from doped_spectroscopy.core import Spectrum
+
+    s_unaligned = Spectrum(np.array([1.0]), np.array([1.0]), kind="xas", units="eV")
+    with pytest.warns(UserWarning, match="not on a common energy scale|alignment"):
+        _require_aligned({"a": s_unaligned}, "some_caller")
+
+    s_aligned = Spectrum(
+        np.array([1.0]), np.array([1.0]), kind="xas", units="eV", metadata={"aligned": True}
+    )
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _require_aligned({"a": s_aligned}, "some_caller")  # must not raise/warn
+
+
+def test_plot_xas_comparison_refuses_silent_unaligned_comparison():
+    from doped_spectroscopy.core import Spectrum
+    from doped_spectroscopy.plotting import plot_xas_comparison
+
+    e = np.linspace(0, 10, 5)
+    s_unaligned = Spectrum(e, np.ones_like(e), kind="xas", units="eV")
+    with pytest.warns(UserWarning):
+        plot_xas_comparison({"a": s_unaligned, "b": s_unaligned})
+
+
+# ---------------------------------------------------------------------------
+# Explicit placeholder for the real-output pin-down (see module + file TODOs)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skip(
+    reason=(
+        "TODO: pin xas.py's module docstring conventions -- isotropic "
+        "averaging (xx+yy+zz)/3 of the imaginary dielectric tensor, exact "
+        "OUTCAR table formatting, CLNT/CH_* tag behaviour -- against a "
+        "real VASP 6.6.0 ICORELEVEL=2 OUTCAR. Add it under tests/data/ "
+        "once available, matching the vasprun.xml/OUTCAR TODOs in "
+        "ir.py/raman.py/nmr.py."
+    )
+)
+def test_pin_against_real_outcar():
+    raise NotImplementedError
