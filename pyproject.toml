@@ -21,13 +21,16 @@ dependencies = [
     "matplotlib",
     "pymatgen>=2024.1.1",
     "doped>=3.0",
+    # YAML manifests (raman_manifest.yaml, nmr_manifest.yaml) are a
+    # package-wide persistence pattern now, used by techniques (NMR) that
+    # have nothing to do with phonons -- a core dependency, not gated
+    # behind the "phonons" extra (phonopy also depends on it transitively,
+    # which is a happy coincidence, not why it's listed here).
+    "pyyaml",
 ]
 
 [project.optional-dependencies]
-# pyyaml: phonopy already depends on it transitively (phonopy_disp.yaml,
-# band.yaml, ...); listed explicitly too since raman.py's
-# raman_manifest.yaml now depends on it directly, not just through phonopy.
-phonons = ["phonopy>=2.20", "pyyaml"]
+phonons = ["phonopy>=2.20"]
 tests = ["pytest", "pytest-cov"]
 
 [tool.setuptools.packages.find]

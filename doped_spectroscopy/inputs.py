@@ -13,6 +13,8 @@ the user (or a later atomate2/jobflow layer).
 
 from __future__ import annotations
 
+import warnings
+
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Incar
 
@@ -87,10 +89,127 @@ def raman_dielectric_incar(user_incar_settings: dict | None = None) -> Incar:
 def nmr_shielding_incar(user_incar_settings: dict | None = None) -> Incar:
     """Chemical shielding tensors via linear response (LCHIMAG).
 
-    Caveats: insulators only, no hybrids, needs well-converged k-mesh; use
-    GIPAW-suitable PAW potentials. Convert isotropic shielding to shifts with
-    a reference compound calculated at identical settings.
+    Caveats: insulators only, no hybrids, needs a well-converged k-mesh
+    (increase 1x1x1 -> 2x2x2 -> ... until shifts are converged to
+    0.1 ppm, per the VASP tutorial below); any standard POTCAR works (GIPAW
+    reconstructs the response from the PAW projectors already there, no
+    special potentials needed). Convert isotropic shielding to shifts with
+    a reference compound computed at identical settings (see
+    ``nmr.nmr_shifts``).
+
+    Hard constraints below are sourced directly from the VASP wiki (LCHIMAG,
+    NLSPLINE, LNMR_SYM_RED, and the "Calculating the chemical shieldings"
+    tutorial), checked against VASP 6.6.x rather than assumed by analogy
+    with other linear-response tags (LEPSILON etc.) -- see each comment/
+    ``raise``/``warn`` below for what's actually enforced and why, and what
+    was checked but found to have no documented hard constraint:
+
+    - **Metals**: LCHIMAG "only works for non-metallic systems... Smearing
+      schemes intended for metals can generate nonsense" -- an ``ISMEAR``
+      of 1 or higher (Methfessel-Paxton, a metallic smearing scheme) is
+      rejected outright (not just warned about): the failure mode is
+      silently wrong numbers, not a crash, so there's nothing a warning
+      would let the user safely proceed past.
+    - **Hybrids**: ``LHFCALC=.TRUE.`` is rejected. Not stated on the
+      LCHIMAG page itself, but stated for the sibling linear-response tag
+      LEPSILON ("does not support HF or hybrid functionals") and
+      consistent with GIPAW linear-response theory generally not covering
+      exact exchange -- flagged as a caveat rather than a certainty, since
+      the LCHIMAG-specific statement isn't in the docs.
+    - **NLSPLINE vs LREAL**: the NLSPLINE wiki page states projectors
+      should use spline interpolation "if and only if ... LREAL=.FALSE.
+      and LCHIMAG=.TRUE." -- so this is derived automatically from the
+      effective ``LREAL`` (default ``False``, see ``_BASE``) rather than
+      left to the user: ``NLSPLINE`` is forced to ``True`` when
+      ``LREAL=False`` and to ``False`` otherwise, warning if the user's
+      explicit request disagreed.
+    - **LNMR_SYM_RED**: wiki default is ``.FALSE.``, but "In case of any
+      doubt, set LNMR_SYM_RED=.TRUE." -- and it only matters "if the use
+      of symmetry is switched on, i.e. ISYM > 0" (the VASP default, since
+      nothing here sets ISYM). An explicit ``LNMR_SYM_RED=False`` is forced
+      back to ``True`` with a warning *unless* the user has also passed
+      ``ISYM<=0``, where the wiki says the flag is a no-op anyway.
+    - **NPAR**: not documented as broken for LCHIMAG specifically, but a
+      VASP-forum-reported DFPT bug on the closely related LOPTICS
+      band-parallelisation path only reproduces when ``NPAR`` is set, and
+      modern VASP recommends ``NCORE`` over ``NPAR`` generally -- an
+      explicit ``NPAR`` is dropped with a warning suggesting ``NCORE``
+      instead, rather than risking the same class of bug here.
+    - **NCORE / KPAR**: checked the LCHIMAG, ICHIBARE and LNMR_SYM_RED wiki
+      pages -- no documented hard incompatibility found, so both are left
+      untouched (normal HPC tuning, same as everywhere else in this file).
     """
+    user = dict(user_incar_settings or {})
+
+    if user.get("LHFCALC"):
+        raise ValueError(
+            "LCHIMAG does not support hybrid functionals (LHFCALC=.TRUE.): "
+            "not supported for the sibling linear-response tag LEPSILON "
+            "either (VASP wiki: 'does not support HF or hybrid "
+            "functionals'), and GIPAW linear-response theory generally "
+            "doesn't cover exact exchange. Use a semi-local (PBE(+U)) "
+            "functional for the shielding calculation."
+        )
+
+    ismear = user.get("ISMEAR")
+    if ismear is not None and ismear >= 1:
+        raise ValueError(
+            f"ISMEAR={ismear} is a metallic smearing scheme; LCHIMAG "
+            "'only works for non-metallic systems ... Smearing schemes "
+            "intended for metals can generate nonsense' (VASP wiki, "
+            "LCHIMAG). Use ISMEAR=0 (Gaussian, the default here) or a "
+            "negative (tetrahedron) scheme instead."
+        )
+
+    if "NPAR" in user:
+        warnings.warn(
+            "Dropping NPAR for a LCHIMAG calculation: not documented as "
+            "broken for LCHIMAG specifically, but a VASP-forum-reported "
+            "DFPT bug on the related LOPTICS band-parallelisation path "
+            "only reproduces when NPAR is set, and modern VASP recommends "
+            "NCORE over NPAR generally -- set NCORE instead if you need to "
+            "control parallelisation.",
+            stacklevel=2,
+        )
+        user = {k: v for k, v in user.items() if k != "NPAR"}
+
+    isym = user.get("ISYM")
+    symmetry_on = isym is None or isym > 0
+    if user.get("LNMR_SYM_RED") is False and symmetry_on:
+        warnings.warn(
+            "Forcing LNMR_SYM_RED=True: the VASP wiki recommends 'in case "
+            "of any doubt, set LNMR_SYM_RED=.TRUE.' whenever symmetry is "
+            "on (ISYM > 0, the default here since ISYM isn't set) -- pass "
+            "ISYM<=0 explicitly if you really want LNMR_SYM_RED=False "
+            "(where the wiki says it becomes a no-op anyway).",
+            stacklevel=2,
+        )
+        user.pop("LNMR_SYM_RED", None)
+
+    lreal = user.get("LREAL", _BASE["LREAL"])
+    reciprocal_space_projectors = lreal is False
+    requested_nlspline = user.pop("NLSPLINE", None)
+    if reciprocal_space_projectors:
+        if requested_nlspline is False:
+            warnings.warn(
+                "Forcing NLSPLINE=True: the VASP wiki advises it "
+                "'if and only if PAW projectors are applied in reciprocal "
+                "space and chemical shifts are calculated, i.e. if and "
+                "only if LREAL=.FALSE. and LCHIMAG=.TRUE.' (NLSPLINE "
+                "wiki), which is the case here.",
+                stacklevel=2,
+            )
+        nlspline = True
+    else:
+        if requested_nlspline:
+            warnings.warn(
+                "Forcing NLSPLINE=False: only advised when LREAL=.FALSE. "
+                "(NLSPLINE wiki, 'if and only if ... LREAL=.FALSE.'), but "
+                f"LREAL={lreal!r} here.",
+                stacklevel=2,
+            )
+        nlspline = False
+
     extra = {
         "IBRION": -1,
         "NSW": 0,
@@ -98,8 +217,9 @@ def nmr_shielding_incar(user_incar_settings: dict | None = None) -> Incar:
         "DQ": 0.001,
         "ICHIBARE": 1,
         "LNMR_SYM_RED": True,
+        "NLSPLINE": nlspline,
     }
-    return _merge(_BASE, extra, user_incar_settings)
+    return _merge(_BASE, extra, user)
 
 
 def nmr_efg_incar(
@@ -108,9 +228,20 @@ def nmr_efg_incar(
 ) -> Incar:
     """Electric-field-gradient tensors (quadrupolar NMR) via LEFG.
 
-    ``quad_efg``: nuclear quadrupole moments (in mb) per species, in POSCAR
-    order — e.g. for CdTe with a quadrupolar dopant, look up values from the
-    IAEA table and pass them here.
+    ``quad_efg``: nuclear quadrupole moments in mb (millibarn), **one value
+    per atomic species** (not per atom) in POTCAR order -- i.e. the same
+    order as ``pymatgen.io.vasp.inputs.Poscar(structure).site_symbols``, not
+    ``natoms`` values (VASP wiki, QUAD_EFG: "specifies the nuclear
+    quadrupole moment ... for each atomic species, in the same order as in
+    the POTCAR file"). Species with no quadrupolar isotope of interest
+    (spin <= 1/2) get 0.0 -- see ``nmr.QUAD_EFG_MOMENTS``/``nmr.
+    quad_efg_for`` for a lookup table and ordering helper covering CdTe's
+    own species plus common dopants (Cl, Ga, As, ...).
+
+    Unlike ``nmr_shielding_incar``/LCHIMAG, LEFG is a single ground-state
+    calculation (no k-derivative linear response), and the LEFG wiki page
+    documents no ISYM/LREAL/hybrid/NPAR constraints -- checked directly,
+    nothing enforced here beyond the shared ``_BASE`` defaults.
     """
     extra: dict = {"IBRION": -1, "NSW": 0, "LEFG": True}
     if quad_efg is not None:
