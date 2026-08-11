@@ -1,6 +1,6 @@
 # doped-spectroscopy
 
-Simulated spectroscopy (IR, Raman, NMR, XAS, XPS) of doped/defective solids from
+Simulated spectroscopy (IR, Raman, NMR, XAS, XPS, UV-Vis/EELS) of doped/defective solids from
 VASP (≥ 6.6.1), designed to interoperate with
 [doped](https://github.com/SMTG-Bham/doped): take the relaxed defect
 supercells that doped produces, generate the spectroscopy inputs, parse the
@@ -26,6 +26,7 @@ plotting.py   ->  pristine-vs-doped stacked/overlaid comparisons
 | NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; needs pinning against real VASP 6.6.x LCHIMAG/LEFG `OUTCAR`s (same status as IR/Raman's `vasprun.xml`) |
 | XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0** specifically (see `xas.py`'s module docstring for what was and wasn't independently confirmed against the wiki, and pin against a real 6.6.0 `OUTCAR` before trusting it — let alone 6.6.1) |
 | XPS | Core-level eigenvalues: `ICORELEVEL=1` (initial-state, one cheap calc) or `ICORELEVEL=2` (final-state, core-hole per site) | `xps.py` | setup (`generate_xps_calculation`) + parse (`parse_xps_calculation` -> `XPSResult`) wired for both routes; the `final_state` route *calls* `xas.generate_xas_calculation` directly rather than re-implementing the supercell-core-hole machinery (site enumeration, split-absorber `POSCAR`/`POTCAR`, distance truncation) a second time. Built around **core-level shifts**, not absolute binding energies (`core_level_shifts`/`shifts_vs_distance` + `plotting.plot_core_level_shifts`) — see the note below and `xps.py`'s module docstring part 1; also **written and tested against VASP 6.6.0** |
+| UV-Vis / EELS | Frequency-dependent dielectric function (`LOPTICS`) | `optical.py` | setup (`generate_optical_calculation`, `NBANDS`/k-mesh treated as convergence parameters, not cosmetic defaults — see the note below) + parse (`parse_optical_calculation` -> `DielectricFunction`) wired; absorption coefficient/reflectivity/EELS loss function (`absorption_coefficient`/`reflectivity`/`energy_loss_function`) all derived from the same parsed tensor via `dielectric.py` (shared with `xas.py`'s SCH intensities, not duplicated); the deliverable is **sub-gap absorption** from defect in-gap states (`subgap_absorption` + `plotting.plot_subgap_absorption`) — independent-particle approximation only, no excitons (BSE not implemented, see `optical.py`'s module docstring part 6); **written and tested against VASP 6.6.0** |
 
 NMR has two first-rank routes, not a primary/secondary split — which one
 applies depends on the nucleus, not on maturity: **CdTe** itself (¹¹³Cd,
@@ -64,6 +65,25 @@ for what this module explicitly does *not* attempt to reproduce
 (photoionisation cross-sections, Shirley background, spin-orbit
 splitting — no simulated XPS lineshape is claimed).
 
+**UV-Vis/EELS needs a real k-mesh and a lot of empty bands, unlike every
+other module here.** `optical.py`'s `generate_optical_calculation`
+deliberately breaks from this package's usual Gamma-only/occupied-bands
+defaults: optical absorption converges far more slowly with k-point
+density than a total-energy calculation, and `LOPTICS` needs "roughly
+doubled or tripled" `NBANDS` (VASP wiki) since unoccupied conduction
+states carry the whole spectrum — `kpoints` is a required argument (no
+silent Gamma-only fallback) and `nbands` is either computed generously
+from the POTCAR's electron count or checked against a too-low floor with
+a warning, never silently accepted as-is. The scientific payoff is
+**sub-gap absorption**: a defect state inside the (PBE-underestimated, see
+`optical.py`'s module docstring part 5) gap shows up as parasitic
+below-gap absorption, directly relevant to CdTe as a photovoltaic
+absorber (`subgap_absorption`/`plotting.plot_subgap_absorption`).
+Independent-particle/RPA only (`LOPTICS`) — no excitons, no local-field
+effects; VASP's `ALGO=BSE`/`ALGO=TDHF` would add those but are
+deliberately not implemented, only documented as future work (`optical.py`
+part 6).
+
 ## Licence
 
 This package is MIT throughout, to stay compatible with a possible upstream
@@ -99,7 +119,10 @@ doped-spectroscopy's own licence — it stays MIT.
    around v_Cd, cheap initial-state (`ICORELEVEL=1`) first, final-state
    (`ICORELEVEL=2`, reusing `xas.py`'s core-hole machinery) where
    screening/relaxation turns out to matter.
-7. Charged defects (jellium caveats), configurational averaging, and a
+7. **UV-Vis/EELS** — bulk CdTe absorption edge as a sanity check
+   (converge `NBANDS`/k-mesh first), then v_Cd sub-gap absorption from the
+   defect's in-gap states (`optical.py`).
+8. Charged defects (jellium caveats), configurational averaging, and a
    `doped` `DefectEntry`-native API once the file-level API is stable.
 
 ## Dev quickstart

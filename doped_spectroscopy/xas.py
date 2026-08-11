@@ -109,10 +109,13 @@ POSCAR/POTCAR-splitting workflow (``write_absorber_poscar``/
 (manual ``NELECT = neutral - CLZ``, uniform background) semantics; the
 dielectric-function OUTCAR block used by ``parse_xas_calculation``
 ("frequency dependent IMAGINARY DIELECTRIC FUNCTION (independent particle,
-no local field effects)", parsed via ``pymatgen.io.vasp.outputs.Outcar.
-read_freq_dielectric`` -- reused rather than a hand-rolled parser since
-this is the *general* LOPTICS dielectric-function block, and the wiki's
-own tutorial confirms ICORELEVEL=2 writes exactly this block to OUTCAR).
+no local field effects)", parsed via ``dielectric.
+read_frequency_dependent_dielectric_function`` -- itself a thin wrapper
+around ``pymatgen.io.vasp.outputs.Outcar.read_freq_dielectric`` rather than
+a hand-rolled parser, and shared with ``optical.py`` rather than
+duplicated, since this is the *general* LOPTICS dielectric-function block
+and the wiki's own tutorial confirms ICORELEVEL=2 writes exactly this
+block to OUTCAR).
 
 **Not confirmed / TODO(first real 6.6.0 output)**: the exact absorption
 lineshape convention beyond "sum the imaginary dielectric tensor" (this
@@ -145,6 +148,7 @@ from pymatgen.io.vasp.inputs import Kpoints, Poscar
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from .core import Spectrum
+from .dielectric import isotropic_average, read_frequency_dependent_dielectric_function
 from .inputs import xas_sch_incar
 from .phonons import sites_within
 
@@ -616,20 +620,14 @@ def _isotropic_imaginary_spectrum(outcar_path: str | Path) -> tuple[np.ndarray, 
     average of the diagonal, ``(xx+yy+zz)/3`` -- see the module docstring
     for the one thing about this convention that isn't independently
     confirmed.
-    """
-    from pymatgen.io.vasp.outputs import Outcar
 
-    outcar = Outcar(outcar_path)
-    outcar.read_freq_dielectric()
-    energies = np.asarray(outcar.dielectric_energies, dtype=float)
-    imag = outcar.dielectric_tensor_function.imag  # (nE, 3, 3)
-    if energies.size == 0:
-        raise ValueError(
-            f"No dielectric-function block found in {outcar_path} -- was "
-            "this an ICORELEVEL=2/CH_LSPEC=.TRUE. calculation?"
-        )
-    intensity = np.trace(imag, axis1=1, axis2=2) / 3.0
-    return energies, intensity
+    The actual OUTCAR parsing (``Outcar.read_freq_dielectric``) lives in
+    ``dielectric.py``, shared with ``optical.py`` -- not duplicated here,
+    see ``tests/test_optical.py``'s non-duplication check.
+    """
+    data = read_frequency_dependent_dielectric_function(outcar_path)
+    intensity = isotropic_average(data.eps).imag
+    return data.energies_eV, intensity
 
 
 def parse_xas_calculation(

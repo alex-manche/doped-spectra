@@ -25,6 +25,7 @@ __all__ = [
     "nmr_efg_incar",
     "xas_sch_incar",
     "xps_initial_state_incar",
+    "optical_incar",
 ]
 
 # Tight electronic convergence common to all finite-difference/response calcs.
@@ -408,4 +409,60 @@ def xps_initial_state_incar(user_incar_settings: dict | None = None) -> Incar:
     This is the cheap, default route in ``xps.generate_xps_calculation``.
     """
     extra = {"IBRION": -1, "NSW": 0, "ICORELEVEL": 1}
+    return _merge(_BASE, extra, user_incar_settings)
+
+
+def optical_incar(
+    nbands: int,
+    nedos: int = 3000,
+    cshift: float = 0.1,
+    user_incar_settings: dict | None = None,
+) -> Incar:
+    """Frequency-dependent dielectric function (``LOPTICS``), the basis
+    for every derived quantity in ``optical.py`` (UV-Vis absorption,
+    normal-incidence reflectivity, EELS loss function).
+
+    Two convergence parameters matter far more here than almost anywhere
+    else in this package -- treated as physics, not cosmetic defaults, per
+    the VASP wiki (LOPTICS page, checked directly while writing this):
+
+    - **NBANDS** (required here, no silent default -- see
+      ``optical.generate_optical_calculation``, which computes and
+      sanity-checks it against the structure/POTCAR this function itself
+      has no access to). VASP wiki, LOPTICS: "The method ... requires an
+      appreciable number of empty conduction band states. Reasonable
+      results are usually only obtained[,] if the parameter NBANDS is
+      roughly doubled or tripled in the INCAR file with respect to the
+      VASP default" -- the classic mistake this package's other INCAR
+      builders don't have to warn about (a plain SCF/relaxation only needs
+      occupied bands) but this one must.
+    - **k-mesh** -- not an INCAR tag (see ``KPOINTS``, written separately
+      by ``generate_optical_calculation``), flagged here anyway because it
+      matters just as much: optical absorption converges far more slowly
+      with k-point density than a total-energy calculation does, so this
+      package's Gamma-only default everywhere else (``ir.py``/``nmr.py``/
+      ``xas.py``) is **not** appropriate here --
+      ``generate_optical_calculation`` requires an explicit ``KPOINTS``
+      mesh instead of silently defaulting to Gamma-only.
+
+    ``nedos``: VASP wiki, LOPTICS: "Values around NEDOS=2000 are strongly
+    recommended" -- default here is 3000, denser than that floor.
+    ``cshift``: Lorentzian broadening (eV) of the Kramers-Kronig transform;
+    VASP wiki, CSHIFT: default 0.1, "perfectly acceptable for most
+    calculations", though "reducing it may improve accuracy when the band
+    gap is very small, provided the frequency grid is simultaneously
+    increased via NEDOS" -- both are exposed here for exactly that
+    trade-off, not fixed.
+    """
+    if nbands < 1:
+        raise ValueError(f"nbands must be positive, got {nbands}")
+
+    extra = {
+        "IBRION": -1,
+        "NSW": 0,
+        "LOPTICS": True,
+        "NBANDS": nbands,
+        "NEDOS": nedos,
+        "CSHIFT": cshift,
+    }
     return _merge(_BASE, extra, user_incar_settings)

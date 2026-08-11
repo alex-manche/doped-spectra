@@ -13,6 +13,7 @@ __all__ = [
     "plot_xas_comparison",
     "plot_xas_vs_distance",
     "plot_core_level_shifts",
+    "plot_subgap_absorption",
 ]
 
 _XLABELS = {
@@ -335,3 +336,37 @@ def plot_core_level_shifts(
 
     axes[0].set_ylabel("Core-level shift (eV)")
     return axes
+
+
+def plot_subgap_absorption(
+    defect_spectrum: Spectrum,
+    bulk_spectrum: Spectrum,
+    gap_energy: float,
+    ax: plt.Axes | None = None,
+) -> plt.Axes:
+    """Bulk vs. defect absorption coefficient, with the sub-gap window
+    (E < ``gap_energy``) highlighted -- the main defect-optical plot (see
+    ``optical.subgap_absorption``, which computes the excess absorption
+    this just visualises).
+
+    Parameters
+    ----------
+    defect_spectrum, bulk_spectrum
+        ``optical.absorption_coefficient(...)``-style ``Spectrum``s
+        (positions = energy in eV, intensities = alpha in cm^-1).
+    gap_energy
+        The bulk gap (eV) -- shown as a vertical line, with the region
+        below it shaded to mark the sub-gap window.
+    """
+    if ax is None:
+        _, ax = plt.subplots(figsize=(7, 4))
+
+    ax.axvspan(defect_spectrum.positions.min(), gap_energy, color="0.85", zorder=0, label="sub-gap")
+    ax.axvline(gap_energy, color="0.4", lw=1.0, ls="--", zorder=1)
+    ax.plot(bulk_spectrum.positions, bulk_spectrum.intensities, label="bulk", color="k", lw=1.5, zorder=3)
+    ax.plot(defect_spectrum.positions, defect_spectrum.intensities, label="defect", lw=1.5, zorder=3)
+
+    ax.set_xlabel("Energy (eV)")
+    ax.set_ylabel(r"$\alpha$ (cm$^{-1}$)")
+    ax.legend(frameon=False, fontsize=9)
+    return ax
