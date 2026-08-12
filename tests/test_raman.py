@@ -18,6 +18,7 @@ from pymatgen.core import Lattice, Structure
 phonopy = pytest.importorskip("phonopy")
 
 from doped_spectroscopy.raman import (  # noqa: E402
+    character_filter,
     collect_dielectric_tensors,
     generate_raman_displacements,
     raman_spectrum,
@@ -83,6 +84,109 @@ def test_generate_raman_displacements_mode_filter(cdte):
 
     assert set(result) == {j for j, f in enumerate(freqs) if 100.0 <= f <= 200.0}
     assert len(result) > 0
+
+
+# ---------------------------------------------------------------------------
+# character_filter -- the natural mode_filter for this module (see the
+# module docstring's real v_Cd Te-Te dimer motivation)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def dimer_cell():
+    # A 3-atom cell mimicking "a dimer plus one bystander atom" -- Te-Te
+    # 2.0 Ang apart along x, Cd elsewhere. Not a physically relaxed defect
+    # cell, just enough geometry for stretch/bend to be well-defined.
+    lattice = Lattice.cubic(10.0)
+    return Structure(
+        lattice, ["Te", "Te", "Cd"],
+        [[0.4, 0.5, 0.5], [0.6, 0.5, 0.5], [0.0, 0.0, 0.0]],
+    )
+
+
+def test_character_filter_selects_by_weight(dimer_cell):
+    natoms = len(dimer_cell)
+    on_pair = np.zeros((natoms, 3))
+    on_pair[0] = [1.0, 0.0, 0.0]  # entirely on atom 0 (in the pair)
+    off_pair = np.zeros((natoms, 3))
+    off_pair[2] = [1.0, 0.0, 0.0]  # entirely on atom 2 (not in the pair)
+    eigendisplacements = np.stack([off_pair, on_pair])
+    freqs = np.array([100.0, 100.0])
+
+    mode_filter = character_filter(eigendisplacements, dimer_cell, [0, 1], min_weight=0.5)
+    assert mode_filter(0, freqs[0]) is False
+    assert mode_filter(1, freqs[1]) is True
+
+
+def test_character_filter_selects_by_stretch(dimer_cell):
+    natoms = len(dimer_cell)
+    stretch = np.zeros((natoms, 3))
+    stretch[0] = [1.0, 0.0, 0.0]
+    stretch[1] = [-1.0, 0.0, 0.0]
+    bend = np.zeros((natoms, 3))
+    bend[0] = [0.0, 1.0, 0.0]
+    bend[1] = [0.0, -1.0, 0.0]
+    eigendisplacements = np.stack([bend, stretch])
+
+    mode_filter = character_filter(eigendisplacements, dimer_cell, [0, 1], min_stretch=0.9)
+    assert mode_filter(0, 100.0) is False  # pure bend
+    assert mode_filter(1, 100.0) is True  # pure stretch
+
+
+def test_character_filter_drops_non_positive_frequency(dimer_cell):
+    natoms = len(dimer_cell)
+    stretch = np.zeros((natoms, 3))
+    stretch[0] = [1.0, 0.0, 0.0]
+    stretch[1] = [-1.0, 0.0, 0.0]
+    eigendisplacements = np.stack([stretch])
+
+    mode_filter = character_filter(eigendisplacements, dimer_cell, [0, 1])
+    assert mode_filter(0, -5.0) is False  # would otherwise pass (weight/stretch both high)
+    assert mode_filter(0, 5.0) is True
+
+
+def test_character_filter_freq_range(dimer_cell):
+    natoms = len(dimer_cell)
+    stretch = np.zeros((natoms, 3))
+    stretch[0] = [1.0, 0.0, 0.0]
+    stretch[1] = [-1.0, 0.0, 0.0]
+    eigendisplacements = np.stack([stretch])
+
+    mode_filter = character_filter(eigendisplacements, dimer_cell, [0, 1], freq_range=(50.0, 200.0))
+    assert mode_filter(0, 30.0) is False  # below the window
+    assert mode_filter(0, 100.0) is True  # inside the window
+    assert mode_filter(0, 300.0) is False  # above the window
+
+
+def test_character_filter_min_stretch_requires_pair(dimer_cell):
+    eigendisplacements = np.zeros((1, len(dimer_cell), 3))
+    with pytest.raises(ValueError, match="pair"):
+        character_filter(eigendisplacements, dimer_cell, [0], min_stretch=0.5)
+
+
+def test_character_filter_integrates_with_generate_raman_displacements(dimer_cell):
+    natoms = len(dimer_cell)
+    stretch = np.zeros((natoms, 3))
+    stretch[0] = [1.0, 0.0, 0.0]
+    stretch[1] = [-1.0, 0.0, 0.0]
+    bend = np.zeros((natoms, 3))
+    bend[0] = [0.0, 1.0, 0.0]
+    bend[1] = [0.0, -1.0, 0.0]
+    translation = np.full((natoms, 3), 0.3)
+    eigendisplacements = np.stack([stretch, bend, translation])
+    freqs = np.array([150.0, 160.0, 0.5])  # translation deliberately near-acoustic but positive
+
+    mode_filter = character_filter(
+        eigendisplacements, dimer_cell, [0, 1], min_weight=0.3, min_stretch=0.9,
+    )
+    result = generate_raman_displacements(
+        dimer_cell, freqs, eigendisplacements, mode_filter=mode_filter
+    )
+    # Only the pure-stretch mode passes: bend fails min_stretch (stretch=0),
+    # translation also fails min_stretch (stretch=0 in the degenerate
+    # no-relative-motion case -- see mode_character's docstring -- even
+    # though its weight alone would pass min_weight).
+    assert set(result) == {0}
 
 
 def test_collect_dielectric_tensors_finite_difference(cdte, tmp_path):

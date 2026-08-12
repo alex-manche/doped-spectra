@@ -65,6 +65,17 @@ docstring for a worked example. There's no built-in default beyond
 dropping non-positive (acoustic/imaginary) frequencies -- the localisation
 cutoff and frequency window are physically/system-specific choices for the
 caller to make (and, via ``mode_filter_description``, to record).
+
+Frequency alone is not a reliable proxy for "this mode carries the
+defect", though: on neutral v_Cd in CdTe, the Te-Te dimer's stretch mode
+sits at 153.6 cm^-1 (89% of its weight on the two dimer atoms), while the
+*highest*-frequency modes nearby (173.5, 167.3 cm^-1) turn out to be
+carried by Cd atoms 5.4 Angstrom from the defect -- ranking by frequency
+picks exactly the wrong modes. ``character_filter`` builds a ``mode_filter``
+from ``doped_spectroscopy.phonons.mode_character`` instead, so a defect
+motif (typically a bonded pair, e.g. via ``phonons.find_shortest_pair``)
+can be targeted directly rather than hoping frequency correlates with it;
+see ``character_filter``'s docstring for a worked example.
 """
 
 from __future__ import annotations
@@ -73,7 +84,7 @@ import hashlib
 import shutil
 import warnings
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import numpy as np
 from pymatgen.core import Structure
@@ -83,6 +94,7 @@ from ._vendored.spectroscopy import raman as _raman
 from .core import Spectrum
 from .inputs import raman_dielectric_incar
 from .ir import phonopy_available
+from .phonons import mode_character
 from .vasp_binary import vasp_binary_for
 
 __all__ = [
@@ -91,6 +103,7 @@ __all__ = [
     "raman_spectrum",
     "generate_raman_calculation",
     "parse_raman_calculation",
+    "character_filter",
 ]
 
 # Recorded verbatim in raman_manifest.yaml's provenance, and referenced from
@@ -157,6 +170,95 @@ def _select_mode(
     included = freq_cm1 > 0.0
     reason = "default filter: freq_cm1 > 0.0" if included else "default filter: freq_cm1 <= 0.0"
     return included, reason
+
+
+def character_filter(
+    eigendisplacements: np.ndarray,
+    structure: Structure,
+    atom_indices: Sequence[int],
+    min_weight: float = 0.0,
+    freq_range: tuple[float, float] | None = None,
+    min_stretch: float | None = None,
+    min_bend: float | None = None,
+) -> Callable[[int, float], bool]:
+    """Build a ``mode_filter`` (the ``callable(mode_index, frequency_cm1)
+    -> bool`` that ``generate_raman_displacements``/``generate_raman_
+    calculation`` expect) from ``doped_spectroscopy.phonons.
+    mode_character`` -- the natural filter for this module, and the answer
+    to "frequency alone doesn't tell you which modes carry the defect" (see
+    the module docstring): this targets a chosen atomic motif (typically a
+    bonded pair, e.g. a dimer from ``phonons.find_shortest_pair``) directly.
+
+    Also always drops non-positive (acoustic/imaginary) frequencies, same
+    as the default filter used when ``mode_filter=None``.
+
+    Parameters
+    ----------
+    eigendisplacements
+        (nmodes, natoms, 3) -- same array ``generate_raman_displacements``
+        is being called with (this function indexes into it by mode index,
+        the same way the worked example in ``generate_raman_displacements``'s
+        docstring closes over it directly).
+    structure, atom_indices
+        Forwarded to ``phonons.mode_character`` for every mode checked.
+    min_weight
+        Minimum ``mode_character(...)["weight"]`` to pass (default ``0.0``
+        -- no cut). This *is* ``localization_ratio``, reused via
+        ``mode_character``.
+    freq_range
+        Optional ``(min_cm1, max_cm1)`` inclusive window; ``None`` (default)
+        applies no window beyond the acoustic/imaginary floor above.
+    min_stretch, min_bend
+        Optional minimum ``mode_character(...)["stretch"]``/``["bend"]`` to
+        pass. Require ``atom_indices`` to be a pair (``len == 2``) --
+        raises immediately (not lazily, on first call) otherwise, since
+        that's a caller error independent of which mode gets checked.
+
+    Returns
+    -------
+    ``callable(mode_index, frequency_cm1) -> bool``, usable directly as
+    ``mode_filter``.
+
+    Examples
+    --------
+    Isolate the Te-Te dimer stretch mode of a relaxed v_Cd supercell,
+    rather than picking the top few modes by frequency (which, for this
+    real system, would pick the *wrong* ones -- see the module docstring)::
+
+        from doped_spectroscopy.phonons import find_shortest_pair
+
+        dimer_i, dimer_j, _ = find_shortest_pair(structure, species="Te")
+
+        mode_filter = character_filter(
+            eigendisplacements, structure, [dimer_i, dimer_j],
+            min_weight=0.5, min_stretch=0.7, freq_range=(50.0, 600.0),
+        )
+        displacement_sets = generate_raman_displacements(
+            structure, freqs_cm1, eigendisplacements, mode_filter=mode_filter,
+        )
+    """
+    indices = list(atom_indices)
+    if (min_stretch is not None or min_bend is not None) and len(indices) != 2:
+        raise ValueError(
+            "min_stretch/min_bend require atom_indices to be a pair "
+            f"(len == 2), got {len(indices)}"
+        )
+
+    def _filter(index: int, freq_cm1: float) -> bool:
+        if freq_cm1 <= 0.0:
+            return False
+        if freq_range is not None and not (freq_range[0] <= freq_cm1 <= freq_range[1]):
+            return False
+        character = mode_character(eigendisplacements[index], structure, indices)
+        if character["weight"] < min_weight:
+            return False
+        if min_stretch is not None and character["stretch"] < min_stretch:
+            return False
+        if min_bend is not None and character["bend"] < min_bend:
+            return False
+        return True
+
+    return _filter
 
 
 def generate_raman_displacements(

@@ -22,7 +22,7 @@ plotting.py   ->  pristine-vs-doped stacked/overlaid comparisons
 | Technique | VASP route | Module | Status |
 |-----------|------------|--------|--------|
 | IR | Phonopy phonons + LEPSILON Born charges | `ir.py` | setup (`generate_ir_calculation`, now also writing `ir_manifest.yaml` for `vasp_binary` provenance) + parse (`parse_force_sets`/`parse_born_charges`/`gamma_point_ir_spectrum`) wired; **pinned against a real VASP 6.6.0 calculation** (`tests/data/CdTe_bulk_IR/`, CdTe bulk 64 atoms) — Z*(Cd) = +2.335 (isotropic), eps_inf = 8.72, exactly one triply-degenerate IR-active mode (139.3 cm⁻¹, intensity 2.92) with the other 186 modes exactly IR-silent (zinc-blende T2 selection rule); `parse_born_charges` gained an `OUTCAR` fallback (`pymatgen.io.vasp.outputs.Outcar.read_lepsilon()`) alongside its original `vasprun.xml` path, since the real fixture ships an `OUTCAR` for the Born-charges step |
-| Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`sites_within`; needs pinning against a real VASP 6.6.x `vasprun.xml` (same status IR was in before the fixture above) |
+| Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`sites_within`, plus **mode-character analysis** (`phonons.mode_character`/`rank_modes_by_character`/`find_shortest_pair`, `raman.character_filter`) — see the note below for why frequency/localisation alone aren't enough; needs pinning against a real VASP 6.6.x `vasprun.xml` (same status IR was in before the fixture above) |
 | NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; **shielding (LCHIMAG) parsing is pinned against a real VASP 6.6.0 `OUTCAR`** (`tests/data/CdTe_bulk_LCHIMAG_OUTCAR`, CdTe bulk 64 atoms) via a hand-rolled parser of VASP's own "CSA tensor" block — this replaced pymatgen's `Outcar.read_chemical_shielding()`, which crashes (`IndexError`) against real output; EFG (LEFG) still goes through pymatgen and is **still unverified against real output** (no real LEFG `OUTCAR` available yet — see `nmr.py`'s module docstring) |
 | XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0**, and a real `ICORELEVEL=2` `OUTCAR` (`tests/data/CdTe_bulk_XAS_TeK_OUTCAR`) confirmed the parser reads real output cleanly but also surfaced a real bug: left at VASP's ground-state-default `NBANDS`, the spectrum was 998/1000 exactly zero (too few empty conduction-band states) — `generate_xas_calculation` now defaults `NBANDS` generously via `resolve_nbands` (shared with `optical.py`, not duplicated) and warns on a Gamma-only k-mesh too, both documented in the module docstring; see `tests/data/README.md` for the fixture's full story and what's still *not* pinned (real spectrum values, since this specific fixture's spectrum isn't physically meaningful) |
 | XPS | Core-level eigenvalues: `ICORELEVEL=1` (initial-state, one cheap calc) or `ICORELEVEL=2` (final-state, core-hole per site) | `xps.py` | setup (`generate_xps_calculation`) + parse (`parse_xps_calculation` -> `XPSResult`) wired for both routes; the `final_state` route *calls* `xas.generate_xas_calculation` directly rather than re-implementing the supercell-core-hole machinery (site enumeration, split-absorber `POSCAR`/`POTCAR`, distance truncation) a second time. Built around **core-level shifts**, not absolute binding energies (`core_level_shifts`/`shifts_vs_distance` + `plotting.plot_core_level_shifts`) — see the note below and `xps.py`'s module docstring part 1; also **written and tested against VASP 6.6.0**, and `ICORELEVEL=1` (initial-state) is now **pinned against a real OUTCAR** (`tests/data/CdTe_bulk_ICORELEVEL1_OUTCAR`: identical core levels across every site of a species, Cd 3d = 387.5652 eV, Te 3d = 551.7828 eV) — `ICORELEVEL=2` (final-state) is not yet separately pinned |
@@ -93,6 +93,29 @@ everywhere and paying the `vasp_gam` penalty on every Gamma-only
 calculation, which is most of them in this package. Only the binary
 *name* is returned — no install path is assumed, since that varies by HPC
 site.
+
+**Sorting Raman-candidate modes by frequency is not enough — you have to
+project onto the atomic motif you actually care about.** Motivated by a
+real result on neutral v_Cd in CdTe: the Te-Te dimer's stretch mode sits at
+153.6 cm⁻¹ with 89% of the mode's weight on the two dimer atoms, while the
+*highest*-frequency modes nearby (173.5, 167.3 cm⁻¹) turn out to be carried
+by Cd atoms 5.4 Å from the defect — picking the top few modes by frequency
+would pick exactly the wrong ones. `phonons.mode_character(eigendisplacement,
+structure, atom_indices)` decomposes a chosen pair's *relative* motion
+(`u_b - u_a`) into components parallel (`stretch`) and perpendicular
+(`bend`) to the equilibrium bond axis, each a genuine fraction in `[0, 1]`
+of the pair's own relative-motion norm (`stretch + bend == 1` whenever
+there's any relative motion at all; both `0` for a rigid translation, where
+there's none to decompose) — `weight` is `phonons.localization_ratio`,
+reused, not reimplemented. `phonons.rank_modes_by_character` sweeps *every*
+mode (not just a frequency-sorted top-N) and sorts by whichever character
+component matters; `phonons.find_shortest_pair` auto-detects a candidate
+dimer (`find_shortest_pair(structure, species="Te")`) instead of requiring
+its site indices by hand. `raman.character_filter` turns this into a
+ready-made `mode_filter` for `raman.generate_raman_displacements`/
+`generate_raman_calculation` — the thing that actually makes Raman
+tractable on a low-symmetry defect cell: out of 186+ modes, target the ones
+that carry the defect rather than trying (or guessing which) to do them all.
 
 **XPS reports shifts, not absolute binding energies, on purpose.** A
 periodic-cell calculation has no vacuum level, and PAW core-level

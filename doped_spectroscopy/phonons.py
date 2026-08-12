@@ -25,6 +25,20 @@ technique that needs them:
   "which sites count as far-from-the-defect" building block for every
   technique's internal/self-referencing mode (``nmr.nmr_shifts``,
   ``xps.core_level_shifts``, ...), independently of phonons.
+- ``mode_character`` / ``rank_modes_by_character`` / ``find_shortest_pair``:
+  *what kind* of motion a mode is, not just how localised it is --
+  motivated by a real result on neutral v_Cd in CdTe, where the Te-Te dimer
+  stretch mode sits at 153.6 cm^-1 (89% of the mode's weight on the two
+  dimer atoms) while the *highest*-frequency modes in the same window
+  (173.5, 167.3 cm^-1) turn out to be carried by Cd atoms 5.4 Angstrom from
+  the defect -- sorting by frequency alone would pick exactly the wrong
+  modes. ``mode_character`` projects the relative motion of a chosen atom
+  pair onto (stretch, bend) components; ``rank_modes_by_character`` sweeps
+  every mode (not just the top few by frequency) and sorts by whichever
+  character component matters; ``find_shortest_pair`` locates a candidate
+  dimer automatically rather than requiring its site indices by hand.
+  ``raman.character_filter`` turns this into a ready-made ``mode_filter``
+  for ``raman.generate_raman_displacements``/``generate_raman_calculation``.
 - ``distance_table``: the shared core of every technique's "value vs.
   distance-to-defect" table (``nmr.shifts_vs_distance``,
   ``xps.shifts_vs_distance``, ...) -- geometry and table assembly only,
@@ -57,6 +71,9 @@ __all__ = [
     "THZ_TO_CM1",
     "localization_ratio",
     "participation_ratio",
+    "mode_character",
+    "rank_modes_by_character",
+    "find_shortest_pair",
     "sites_within",
     "distance_table",
 ]
@@ -148,6 +165,241 @@ def localization_ratio(
             f"{sorted(set(int(i) for i in indices if i < 0 or i >= len(weights)))}"
         )
     return float(weights[indices].sum() / total)
+
+
+# Below this magnitude^2, a pair's relative eigendisplacement (u_b - u_a) is
+# treated as exactly zero for stretch/bend purposes -- e.g. a rigid
+# translation of the whole structure, where every atom (including the pair)
+# carries the *same* eigendisplacement, so there is no internal bond
+# deformation of any kind to decompose. Chosen well below the ~1e-8 scale of
+# genuine floating-point noise in an eigensolver's output while still being
+# comfortably above true machine epsilon.
+_ZERO_RELATIVE_MOTION_SQ = 1e-16
+
+
+def mode_character(
+    eigendisplacement: np.ndarray, structure: Structure, atom_indices: Sequence[int]
+) -> dict:
+    """How a mode moves a chosen set of atoms -- not just how much
+    (``localization_ratio``'s job), but *what kind* of motion.
+
+    Motivated by a real result: on neutral v_Cd in CdTe, the Te-Te dimer's
+    stretch mode is at 153.6 cm^-1 with 89% of the mode's weight on the two
+    dimer atoms, while the *highest*-frequency modes in the same window
+    (173.5, 167.3 cm^-1) turn out to be carried by Cd atoms 5.4 Angstrom
+    from the defect -- sorting by frequency alone picks the wrong modes.
+    This function is the projection step that lets you sort by *character*
+    instead (see ``rank_modes_by_character``).
+
+    Parameters
+    ----------
+    eigendisplacement
+        (natoms, 3) real-valued (already mass-weighted or not -- this
+        function only cares about relative/fractional quantities, so any
+        consistent convention works) eigendisplacement of one mode, e.g.
+        one entry of ``ir.gamma_point_ir_spectrum``'s eigendisplacements.
+    structure
+        Needed for the pair case, to get the equilibrium bond axis
+        (minimum-image, periodic-image-aware -- see ``find_shortest_pair``)
+        between the two atoms.
+    atom_indices
+        The atoms to characterise. Any length for ``weight``; exactly 2
+        (a bonded/interacting pair, e.g. a dimer) for ``stretch``/``bend``.
+
+    Returns
+    -------
+    dict with:
+
+    - ``weight``: fraction of the mode's total squared eigendisplacement
+      norm carried by ``atom_indices`` -- exactly ``localization_ratio``
+      (reused, not reimplemented), in ``[0, 1]``.
+    - ``stretch``, ``bend`` (only when ``len(atom_indices) == 2``): the
+      pair's *relative* motion ``delta_u = u_b - u_a`` decomposed along
+      (stretch) and perpendicular to (bend) the equilibrium bond axis
+      ``a -> b``, each normalised by ``|delta_u|^2`` -- i.e. true fractions
+      of the pair's relative motion, each in ``[0, 1]``, with
+      ``stretch + bend == 1`` whenever the pair has any relative motion at
+      all (bond-length-preserving motion is impossible for a 2-atom
+      system: any deviation from pure stretch is by construction pure
+      bend). Invariant to the order of ``atom_indices`` (swapping a and b
+      flips the sign of both ``delta_u`` and the bond axis, which cancels
+      in the squared projection). In the degenerate case of *no* relative
+      motion at all (``delta_u`` ~= 0 -- e.g. a rigid translation of the
+      whole structure, where the pair moves together with identical
+      eigendisplacements) both are reported as exactly ``0.0`` rather than
+      the ``0/0`` the formula would otherwise give -- there is no bond
+      deformation of either kind to attribute, not "all bend".
+
+      This is a genuinely normalised fraction of the pair's own relative
+      motion, unlike naively dividing a projection by the *global*
+      eigendisplacement norm (which mixes in every other atom's motion and
+      does not bound the result to ``[0, 1]`` -- e.g. 1.325 for a mode
+      where the pair's motion dominates the whole mode).
+    """
+    weight = localization_ratio(eigendisplacement, atom_indices)
+    result: dict = {"weight": weight}
+
+    indices = list(atom_indices)
+    if len(indices) != 2:
+        return result
+
+    eigendisplacement = np.asarray(eigendisplacement, dtype=float)
+    a, b = int(indices[0]), int(indices[1])
+    delta_u = eigendisplacement[b] - eigendisplacement[a]
+    delta_norm_sq = float(np.dot(delta_u, delta_u))
+
+    frac_a, frac_b = structure[a].frac_coords, structure[b].frac_coords
+    _, jimage = structure.lattice.get_distance_and_image(frac_a, frac_b)
+    axis_vec = structure.lattice.get_cartesian_coords(jimage + frac_b - frac_a)
+    axis_norm = np.linalg.norm(axis_vec)
+    if axis_norm <= 0.0:
+        raise ValueError(f"atoms {a} and {b} are coincident (zero bond length)")
+    axis_hat = axis_vec / axis_norm
+
+    if delta_norm_sq <= _ZERO_RELATIVE_MOTION_SQ:
+        stretch, bend = 0.0, 0.0
+    else:
+        parallel = np.dot(delta_u, axis_hat)
+        stretch = float(np.clip(parallel**2 / delta_norm_sq, 0.0, 1.0))
+        bend = 1.0 - stretch
+
+    result["stretch"] = stretch
+    result["bend"] = bend
+    return result
+
+
+def rank_modes_by_character(
+    frequencies: np.ndarray,
+    eigendisplacements: np.ndarray,
+    structure: Structure,
+    atom_indices: Sequence[int],
+    by: str = "weight",
+) -> list[dict]:
+    """Per-mode character table across *every* mode, sorted by ``by`` --
+    the point being to sweep all of them rather than only the top few by
+    frequency, since (see ``mode_character``'s docstring) the mode that
+    actually carries a defect's local motion is not necessarily among the
+    highest-frequency ones.
+
+    Parameters
+    ----------
+    frequencies
+        (nmodes,) frequencies (any consistent unit, e.g. cm^-1 from
+        ``ir.gamma_point_ir_spectrum``) -- reported as-is, not used for
+        selection here (see ``raman.character_filter`` for combining this
+        with a frequency window).
+    eigendisplacements
+        (nmodes, natoms, 3), same mode ordering as ``frequencies``.
+    structure, atom_indices
+        Forwarded to ``mode_character`` for every mode.
+    by
+        Which column to sort descending by: ``"weight"`` (default),
+        ``"stretch"`` or ``"bend"`` -- the latter two require
+        ``atom_indices`` to be a pair (``len(atom_indices) == 2``).
+
+    Returns
+    -------
+    List of dicts (one per mode, sorted by ``by`` descending):
+    ``{"mode_index", "frequency_cm1", "weight", "stretch", "bend",
+    "participation_ratio"}`` -- ``"stretch"``/``"bend"`` are ``None`` when
+    ``atom_indices`` isn't a pair (``mode_character`` doesn't compute them
+    then either). ``"frequency_cm1"`` is named for the common case but
+    holds whatever unit ``frequencies`` was given in.
+    """
+    if by not in ("weight", "stretch", "bend"):
+        raise ValueError(f"by must be 'weight', 'stretch' or 'bend', got {by!r}")
+
+    frequencies = np.asarray(frequencies, dtype=float)
+    nmodes = len(frequencies)
+    if len(eigendisplacements) != nmodes:
+        raise ValueError(
+            f"frequencies has {nmodes} modes but eigendisplacements has "
+            f"{len(eigendisplacements)}"
+        )
+    if by in ("stretch", "bend") and len(list(atom_indices)) != 2:
+        raise ValueError(f"by={by!r} requires atom_indices to be a pair (len == 2)")
+
+    rows = []
+    for idx in range(nmodes):
+        character = mode_character(eigendisplacements[idx], structure, atom_indices)
+        rows.append(
+            {
+                "mode_index": idx,
+                "frequency_cm1": float(frequencies[idx]),
+                "weight": character["weight"],
+                "stretch": character.get("stretch"),
+                "bend": character.get("bend"),
+                "participation_ratio": participation_ratio(eigendisplacements[idx]),
+            }
+        )
+    rows.sort(key=lambda r: r[by], reverse=True)
+    return rows
+
+
+def find_shortest_pair(
+    structure: Structure, species: str | Sequence[str] | None = None
+) -> tuple[int, int, float]:
+    """Closest pair of sites in ``structure`` -- periodic images included
+    (minimum-image distance, ``Lattice.get_distance_and_image``) -- e.g. to
+    auto-detect a defect dimer (``find_shortest_pair(structure,
+    species="Te")`` for a Te-Te dimer) instead of having to identify its
+    site indices by hand/by eye first.
+
+    Parameters
+    ----------
+    structure
+        Typically the *relaxed* (defect) supercell -- the dimer bond only
+        shows up as an anomalously short distance after relaxation, not in
+        an unrelaxed/ideal-lattice structure.
+    species
+        - ``None`` (default): any two distinct sites, regardless of
+          species.
+        - A single element symbol (e.g. ``"Te"``): both sites must be that
+          species -- the same-species-dimer case this was written for.
+        - A 2-sequence of element symbols (e.g. ``("Cd", "Cl")``): one site
+          of each species, order-independent.
+
+    Returns
+    -------
+    ``(i, j, distance)`` -- ``i < j``, ``distance`` in Angstrom.
+
+    Notes
+    -----
+    O(N^2) over ``structure``'s sites -- fine for the supercell sizes this
+    package targets (tens to low hundreds of atoms), not intended for much
+    larger structures.
+    """
+    n = len(structure)
+    if n < 2:
+        raise ValueError(f"structure has fewer than 2 sites ({n})")
+
+    required: list[str] | None = None
+    if isinstance(species, str):
+        required = sorted([species, species])
+    elif species is not None:
+        species = list(species)
+        if len(species) != 2:
+            raise ValueError(
+                f"species must be None, a single symbol, or a 2-sequence, got {species!r}"
+            )
+        required = sorted(species)
+
+    best: tuple[int, int, float] | None = None
+    for i in range(n):
+        sym_i = structure[i].specie.symbol
+        for j in range(i + 1, n):
+            sym_j = structure[j].specie.symbol
+            if required is not None and sorted([sym_i, sym_j]) != required:
+                continue
+            d, _ = structure.lattice.get_distance_and_image(
+                structure[i].frac_coords, structure[j].frac_coords
+            )
+            if best is None or d < best[2]:
+                best = (i, j, float(d))
+
+    if best is None:
+        raise ValueError(f"No pair of sites found matching species={species!r}")
+    return best
 
 
 def sites_within(
