@@ -1,0 +1,19 @@
+schema_version: 1
+provenance:
+  generated_by: doped_spectroscopy.xas.generate_xas_calculation
+  absorber_species: Te
+  edge: K
+  cl_z: 1.0
+  method: xch
+  nelect_neutral: null
+  poscar_sha256: 72a0cf3698dfc8a8907abf83189c9274aeece9636488c4827e0191d333a22117
+  max_radius: null
+  defect_frac_coords: null
+entries:
+- site_index: 32
+  species: Te
+  multiplicity: 32
+  distance_to_defect: null
+  dir: site-032
+  is_representative: true
+  shares_dir_with: null
