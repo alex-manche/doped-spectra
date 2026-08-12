@@ -8,14 +8,17 @@ block, verified against pymatgen.io.vasp.outputs.Outcar.
 read_core_state_eigen's own parsing logic while writing this file, not
 guessed.
 
-TODO(first real 6.6.0 output): pin the "the core state eigenenergies are"
-block format (both ICORELEVEL=1 and ICORELEVEL=2) against a real VASP
-6.6.0 OUTCAR (add it under tests/data/, mirroring the vasprun.xml/OUTCAR
-TODOs in ir.py/raman.py/nmr.py/xas.py). See test_pin_against_real_outcar
-below.
+The ICORELEVEL=1 (initial-state) half of that block format is separately
+pinned against a real VASP 6.6.0 CdTe bulk (64 atoms) OUTCAR under
+``tests/data/CdTe_bulk_ICORELEVEL1_OUTCAR`` -- see
+``test_pin_against_real_outcar_initial_state`` below and
+``tests/data/README.md`` for provenance. ICORELEVEL=2 (final-state) is
+still unpinned -- see ``test_pin_against_real_outcar_final_state``.
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -34,6 +37,8 @@ from doped_spectroscopy.xps import (  # noqa: E402
     shifts_vs_distance,
     xps_stick_spectrum,
 )
+
+_REAL_ICORELEVEL1_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_ICORELEVEL1_OUTCAR"
 
 # ---------------------------------------------------------------------------
 # Synthetic POTCAR / OUTCAR builders
@@ -123,6 +128,8 @@ def test_generate_xps_initial_state_layout(cdte, tmp_path):
     assert manifest["schema_version"] == 1
     assert manifest["provenance"]["method"] == "initial_state"
     assert isinstance(manifest["provenance"]["poscar_sha256"], str)
+    # Default kpoints is Gamma-only 1x1x1 -> vasp_gam (see vasp_binary.py).
+    assert manifest["provenance"]["vasp_binary"] == "vasp_gam"
 
 
 def test_generate_xps_initial_state_species_filter(cdte, tmp_path):
@@ -226,6 +233,9 @@ def test_generate_xps_final_state_layout_and_incar(cdte, fake_potcar_path, tmp_p
     assert manifest["provenance"]["level"] == "3d"
     assert manifest["provenance"]["edge"] == "M45"
     assert (tmp_path / "xps" / "xas_manifest.yaml").exists()  # the reused xas.py output
+    # vasp_binary is computed by (and read back from) the reused
+    # xas.generate_xas_calculation call, not re-derived here.
+    assert manifest["provenance"]["vasp_binary"] == "vasp_gam"
 
 
 def test_generate_xps_final_state_truncates_far_sites(fake_potcar_path, tmp_path):
@@ -477,17 +487,62 @@ def test_xps_stick_spectrum_no_matching_level_raises():
 
 
 # ---------------------------------------------------------------------------
-# Explicit placeholder for the real-OUTCAR pin-down (see module + file TODOs)
+# Real-output pin-down: VASP 6.6.0, CdTe bulk, 64 atoms -- see
+# tests/data/README.md for full provenance.
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not _REAL_ICORELEVEL1_OUTCAR.exists(), reason=f"{_REAL_ICORELEVEL1_OUTCAR} not present"
+)
+def test_pin_against_real_outcar_initial_state(tmp_path):
+    """Non-regression check, ICORELEVEL=1: every Cd site reports the same
+    3d binding energy, every Te site reports the same (different) 3d
+    binding energy, matching the real OUTCAR exactly."""
+    structure = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    structure.make_supercell([2, 2, 2])  # 32 Cd (0-31) + 32 Te (32-63)
+
+    # Direct check against every atom (not just generate_xps_calculation's
+    # one-representative-per-symmetry-class manifest, see below): all 32 Cd
+    # identical, all 32 Te identical, matching each other but not the other
+    # species.
+    from pymatgen.io.vasp.outputs import Outcar
+
+    eigs = Outcar(_REAL_ICORELEVEL1_OUTCAR).read_core_state_eigen()
+    assert len(eigs) == 64
+    cd_3d = {round(-float(atom["3d"][-1]), 4) for atom in eigs[:32]}
+    te_3d = {round(-float(atom["3d"][-1]), 4) for atom in eigs[32:]}
+    assert cd_3d == {387.5652}
+    assert te_3d == {551.7828}
+
+    # End-to-end through generate_xps_calculation/parse_xps_calculation
+    # (bulk CdTe: one inequivalent Cd site + one inequivalent Te site).
+    root = tmp_path / "xps"
+    generate_xps_calculation(structure, root, method="initial_state")
+    (root / "OUTCAR").write_text(_REAL_ICORELEVEL1_OUTCAR.read_text())
+
+    result = parse_xps_calculation(root, levels=["3d"])
+    assert result.method == "initial_state"
+    assert len(result.sites) == 2  # one Cd site, one Te site
+
+    by_species = {s.species: s.binding_energy_eV for s in result.sites}
+    assert by_species["Cd"] == pytest.approx(387.5652)
+    assert by_species["Te"] == pytest.approx(551.7828)
 
 
 @pytest.mark.skip(
     reason=(
-        "TODO: pin the \"the core state eigenenergies are\" OUTCAR block "
-        "format (both ICORELEVEL=1 and ICORELEVEL=2) against a real VASP "
-        "6.6.0 OUTCAR. Add it under tests/data/ once available, matching "
-        "the vasprun.xml/OUTCAR TODOs in ir.py/raman.py/nmr.py/xas.py."
+        "TODO: no real ICORELEVEL=2 (final-state) XPS OUTCAR is pinned "
+        "yet. tests/data/CdTe_bulk_XAS_TeK_OUTCAR is itself an "
+        "ICORELEVEL=2 OUTCAR (xps.py's final_state route reuses xas.py's "
+        "machinery verbatim) and its \"the core state eigenenergies are\" "
+        "block is unaffected by the empty-spectrum NBANDS bug documented "
+        "there (core-level eigenvalues don't depend on unoccupied bands) "
+        "-- reusing it here is a real option for whoever picks this up, "
+        "rather than requiring a dedicated new fixture."
     )
 )
-def test_pin_against_real_outcar():
+def test_pin_against_real_outcar_final_state():
     raise NotImplementedError

@@ -182,6 +182,7 @@ from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 from .core import Spectrum
 from .inputs import nmr_efg_incar, nmr_shielding_incar
 from .phonons import distance_table, sites_within
+from .vasp_binary import vasp_binary_for
 
 __all__ = [
     "QUAD_EFG_MOMENTS",
@@ -466,6 +467,7 @@ def generate_nmr_calculation(
             "calc_type": calc_type,
             "poscar_sha256": _poscar_sha256(structure),
             "quad_efg": list(quad_efg) if quad_efg is not None else None,
+            "vasp_binary": vasp_binary_for(kpts, incar),
         },
     }
     manifest_path = output_dir / "nmr_manifest.yaml"

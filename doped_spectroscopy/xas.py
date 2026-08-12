@@ -151,6 +151,7 @@ from .core import Spectrum
 from .dielectric import isotropic_average, read_frequency_dependent_dielectric_function
 from .inputs import xas_sch_incar
 from .phonons import sites_within
+from .vasp_binary import is_single_gamma_kpoint, vasp_binary_for
 
 __all__ = [
     "inequivalent_absorber_sites",
@@ -158,6 +159,9 @@ __all__ = [
     "write_absorber_poscar",
     "write_absorber_potcar",
     "neutral_nelect",
+    "NBANDS_MULTIPLIER",
+    "NBANDS_WARN_MULTIPLIER",
+    "resolve_nbands",
     "generate_xas_calculation",
     "parse_xas_calculation",
     "core_level_shift_from_outcar",
@@ -430,6 +434,102 @@ def neutral_nelect(structure: Structure, potcar_path: str | Path) -> float:
     return sum(zvals[site.specie.symbol] for site in structure)
 
 
+# "roughly doubled or tripled" (VASP wiki, LOPTICS) -- the top of that
+# range, deliberately: an under-converged NBANDS truncates the high-energy
+# part of the spectrum silently, so erring generous is the safer default.
+# Shared with optical.py (imported from here, not duplicated): LOPTICS and
+# ICORELEVEL=2 XAS/XPS-final-state both need "an appreciable number of
+# empty conduction band states" for the same underlying reason -- an X-ray
+# absorption spectrum literally *is* the matrix element into those same
+# empty final states, so leaving NBANDS at VASP's ground-state default
+# silently truncates it exactly the same way LOPTICS does (this is what
+# was actually observed: a real ICORELEVEL=2 run at the ground-state
+# default NBANDS=346 for NELECT=577 -- only ~57 unoccupied bands -- gives a
+# spectrum that is 998/1000 zero, the other 2 points ~1e-9 numerical noise;
+# see tests/data/CdTe_bulk_XAS_TeK_OUTCAR and tests/test_xas.py).
+NBANDS_MULTIPLIER = 3.0
+# The "doubled" floor from the same wiki sentence -- what an explicit,
+# user-supplied nbands is checked against for the too-low warning.
+NBANDS_WARN_MULTIPLIER = 2.0
+
+
+def resolve_nbands(
+    structure: Structure,
+    potcar_path: str | Path | None,
+    nbands: int | None,
+    multiplier: float = NBANDS_MULTIPLIER,
+    warn_multiplier: float = NBANDS_WARN_MULTIPLIER,
+    technique: str = "this calculation",
+) -> tuple[int, int | None]:
+    """Shared NBANDS default/sanity-check logic for any technique whose
+    spectrum comes from transitions into empty conduction-band states --
+    ``optical.generate_optical_calculation`` (LOPTICS) and this module's
+    own ``generate_xas_calculation`` (ICORELEVEL=2) both call this rather
+    than each computing/duplicating the same "doubled or tripled NELECT/2"
+    logic (VASP LOPTICS wiki) -- see ``NBANDS_MULTIPLIER``'s comment for
+    why the same physics applies to both.
+
+    Parameters
+    ----------
+    structure, potcar_path
+        Used to estimate the occupied-band count via ``neutral_nelect``
+        (``potcar_path`` may be ``None`` if the caller has no POTCAR
+        available -- then no recommendation/check is possible, and
+        ``nbands`` must be given explicitly).
+    nbands
+        Caller-supplied value, or ``None`` to use the computed
+        recommendation. If given *and* ``potcar_path`` is available, it is
+        checked against ``warn_multiplier * occupied_bands`` and a warning
+        (not an error -- a deliberately narrow/cheap calculation is a
+        legitimate if unusual choice) fires if it looks too low.
+    technique
+        Free-text label used in the warning/error messages (e.g. ``"a
+        LOPTICS calculation"``, ``"an ICORELEVEL=2 XAS/XPS-final-state
+        calculation"``) so the caller's message is specific about which
+        technique is affected.
+
+    Returns
+    -------
+    ``(nbands_to_use, recommended_nbands)`` -- ``recommended_nbands`` is
+    ``None`` if ``potcar_path`` wasn't given.
+
+    Raises
+    ------
+    ValueError
+        If both ``nbands`` and ``potcar_path`` are ``None`` (nothing to
+        return and no way to compute a default).
+    """
+    recommended: int | None = None
+    if potcar_path is not None:
+        nelect = neutral_nelect(structure, potcar_path)
+        occupied_bands = nelect / 2.0  # spin-unpolarised, doubly occupied
+        recommended = int(np.ceil(multiplier * occupied_bands))
+
+        if nbands is not None and nbands < warn_multiplier * occupied_bands:
+            warnings.warn(
+                f"nbands={nbands} is less than {warn_multiplier:g}x the "
+                f"estimated occupied-band count ({occupied_bands:.1f}) for "
+                f"{technique} -- the VASP wiki's own LOPTICS guidance "
+                "(which applies equally here, see xas.py's NBANDS_"
+                "MULTIPLIER comment) is to roughly double or triple NBANDS "
+                "relative to the ground-state default; an under-converged "
+                "NBANDS truncates the high-energy part of the spectrum "
+                f"silently, not with an error. Consider nbands={recommended} "
+                "(the default this function would have used).",
+                stacklevel=3,
+            )
+
+    if nbands is None:
+        if recommended is None:
+            raise ValueError(
+                f"nbands must be given explicitly when potcar_path isn't "
+                "(there's no way to estimate the occupied-band count "
+                f"without the POTCAR's ZVAL) for {technique}."
+            )
+        nbands = recommended
+    return nbands, recommended
+
+
 # ---------------------------------------------------------------------------
 # Setup: relaxed (bulk/defect) supercell -> per-site SCH inputs + manifest
 # ---------------------------------------------------------------------------
@@ -453,6 +553,7 @@ def generate_xas_calculation(
     defect_frac_coords: Sequence[float] | None = None,
     max_radius: float | None = None,
     symprec: float = 0.01,
+    nbands: int | None = None,
     incar_settings: dict | None = None,
     kpoints: Kpoints | None = None,
 ) -> dict:
@@ -475,7 +576,8 @@ def generate_xas_calculation(
     potcar_path
         A normal POTCAR (one block per element of ``structure``, *not*
         pre-split) to build each site's split-absorber POTCAR from -- see
-        ``write_absorber_potcar``.
+        ``write_absorber_potcar``. Also used to estimate ``nbands`` (below)
+        via ``neutral_nelect``.
     absorber_species
         Element symbol to enumerate absorber sites for (e.g. ``"Te"``).
     edge, cl_z, method
@@ -489,15 +591,38 @@ def generate_xas_calculation(
         anything (pass neither for a bulk reference calculation).
     symprec
         Forwarded to ``inequivalent_absorber_sites``.
+    nbands
+        Number of bands. If omitted, computed via ``resolve_nbands`` as
+        ``ceil(NBANDS_MULTIPLIER * NELECT / 2)`` -- **not** VASP's own
+        ground-state default, which is *not* generous enough for an XAS
+        spectrum: a real ICORELEVEL=2 run left at VASP's default NBANDS
+        (346 for NELECT=577, i.e. only ~57 unoccupied bands) produced a
+        spectrum that was 998/1000 zero, the other 2 points pure numerical
+        noise (~1e-9) -- an absorption spectrum literally *is* the matrix
+        element into empty conduction-band states, so too few of them
+        means too little spectrum, exactly as for ``optical.py``'s LOPTICS
+        (see ``xas.NBANDS_MULTIPLIER``'s comment). If given explicitly, is
+        checked against the doubled-occupied floor and a warning (not an
+        error) fires if it looks too low.
     incar_settings, kpoints
         Forwarded to ``inputs.xas_sch_incar``/written verbatim -- default
-        Gamma-only KPOINTS, as ``ir.generate_ir_calculation``.
+        Gamma-only KPOINTS, as ``ir.generate_ir_calculation``. **A single
+        Gamma k-point limits the number of available transitions the same
+        way an under-converged NBANDS does** -- unlike ``optical.
+        generate_optical_calculation`` (which *requires* an explicit
+        k-mesh), the Gamma-only default is kept here for backwards
+        compatibility with every other ``generate_*_calculation`` in this
+        package, but a warning fires whenever the k-mesh actually used
+        (default or explicitly given) resolves to a single Gamma point --
+        converge it (denser ``kpoints``) the same way NBANDS needs
+        converging, don't just silence the warning.
 
     Returns
     -------
     dict with keys ``manifest_path``, ``entries`` (the flat list also
     written to the manifest, one dict per *site* -- including truncated-out
-    ones, which point at their representative's directory).
+    ones, which point at their representative's directory), ``nbands``
+    (the value actually used).
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -529,7 +654,25 @@ def generate_xas_calculation(
     if method == "fch":
         nelect = neutral_nelect(structure, potcar_path)
 
+    nbands, recommended_nbands_val = resolve_nbands(
+        structure, potcar_path, nbands,
+        technique="an ICORELEVEL=2 XAS/XPS-final-state calculation",
+    )
+
     kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
+    if is_single_gamma_kpoint(kpts):
+        warnings.warn(
+            "generate_xas_calculation: kpoints is a single Gamma point "
+            f"({kpts.kpts[0]}) -- as with NBANDS (see the nbands parameter), "
+            "the Brillouin-zone sampling directly limits how many "
+            "transitions are available to build the spectrum from. This is "
+            "the (backwards-compatible) default, not a requirement -- "
+            "converge against a denser k-mesh, especially if the spectrum "
+            "looks suspiciously sparse/near-zero the way NBANDS-starved "
+            "spectra do (see the nbands parameter's docstring).",
+            stacklevel=2,
+        )
+    vasp_binary = vasp_binary_for(kpts)
     width = max(3, len(str(len(sites) - 1)))
 
     entries = []
@@ -544,7 +687,7 @@ def generate_xas_calculation(
         write_absorber_potcar(potcar_path, info["blocks"], d / "POTCAR")
         incar = xas_sch_incar(
             clnt=info["clnt"], edge=edge, cl_z=cl_z, method=method, nelect=nelect,
-            user_incar_settings=incar_settings,
+            nbands=nbands, user_incar_settings=incar_settings,
         )
         incar.write_file(d / "INCAR")
         kpts.write_file(d / "KPOINTS")
@@ -589,11 +732,14 @@ def generate_xas_calculation(
             "cl_z": cl_z,
             "method": method,
             "nelect_neutral": nelect,
+            "nbands": nbands,
+            "nbands_recommended": recommended_nbands_val,
             "poscar_sha256": _poscar_sha256(structure),
             "max_radius": max_radius,
             "defect_frac_coords": (
                 [float(c) for c in defect_frac_coords] if defect_frac_coords is not None else None
             ),
+            "vasp_binary": vasp_binary,
         },
         "entries": entries,
     }
@@ -603,7 +749,7 @@ def generate_xas_calculation(
     with open(manifest_path, "w") as f:
         yaml.safe_dump(manifest, f, sort_keys=False)
 
-    return {"manifest_path": manifest_path, "entries": entries}
+    return {"manifest_path": manifest_path, "entries": entries, "nbands": nbands}
 
 
 # ---------------------------------------------------------------------------

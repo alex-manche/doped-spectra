@@ -161,6 +161,8 @@ def test_generate_optical_calculation_layout(cdte, fake_potcar_path, dense_kpoin
     assert manifest["provenance"]["nbands"] == 108
     assert manifest["provenance"]["nbands_recommended"] == 108
     assert isinstance(manifest["provenance"]["poscar_sha256"], str)
+    # dense_kpoints is a real 4x4x4 mesh, not a single Gamma point -> vasp_std.
+    assert manifest["provenance"]["vasp_binary"] == "vasp_std"
 
 
 def test_generate_optical_calculation_kpoints_required(cdte, fake_potcar_path, tmp_path):

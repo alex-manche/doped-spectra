@@ -161,6 +161,7 @@ from pymatgen.io.vasp.inputs import Kpoints, Poscar
 from .core import Spectrum
 from .inputs import xps_initial_state_incar
 from .phonons import distance_table, sites_within
+from .vasp_binary import vasp_binary_for
 from .xas import (
     core_level_shift_from_outcar,
     generate_xas_calculation,
@@ -301,6 +302,7 @@ def _generate_initial_state(
             "defect_frac_coords": (
                 [float(c) for c in defect_frac_coords] if defect_frac_coords is not None else None
             ),
+            "vasp_binary": vasp_binary_for(kpts, incar),
         },
         "entries": entries,
     }
@@ -358,6 +360,17 @@ def _generate_final_state(
 
     entries = [{**entry, "level": level} for entry in xas_info["entries"]]
 
+    # vasp_binary is computed once, inside generate_xas_calculation (from
+    # the KPOINTS/INCAR it actually wrote) -- read back from its own
+    # manifest rather than re-deriving it here, since this function never
+    # sees the resolved Incar/Kpoints objects directly (xas.py builds them
+    # internally, per the module docstring's part 2 reuse-not-reimplement
+    # policy).
+    import yaml
+
+    xas_manifest = yaml.safe_load(Path(xas_info["manifest_path"]).read_text())
+    vasp_binary = xas_manifest["provenance"].get("vasp_binary")
+
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
@@ -373,6 +386,7 @@ def _generate_final_state(
             "defect_frac_coords": (
                 [float(c) for c in defect_frac_coords] if defect_frac_coords is not None else None
             ),
+            "vasp_binary": vasp_binary,
         },
         "entries": entries,
     }

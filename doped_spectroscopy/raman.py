@@ -83,6 +83,7 @@ from ._vendored.spectroscopy import raman as _raman
 from .core import Spectrum
 from .inputs import raman_dielectric_incar
 from .ir import phonopy_available
+from .vasp_binary import vasp_binary_for
 
 __all__ = [
     "generate_raman_displacements",
@@ -555,6 +556,7 @@ def generate_raman_calculation(
             "step_type": step_type,
             "normal_coordinate_convention": _NORMAL_COORDINATE_CONVENTION,
             "mode_filter_description": mode_filter_description,
+            "vasp_binary": vasp_binary_for(kpts, incar),
         },
         "mode_selection": mode_selection,
         "entries": entries,

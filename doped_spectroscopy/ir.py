@@ -48,6 +48,7 @@ from pymatgen.io.vasp.inputs import Kpoints
 from .core import Spectrum
 from .inputs import born_charges_incar, phonon_incar
 from .phonons import THZ_TO_CM1, pmg_to_phonopy
+from .vasp_binary import vasp_binary_for
 
 if TYPE_CHECKING:
     from phonopy import Phonopy
@@ -65,6 +66,8 @@ __all__ = [
 # Phonopy treats the (defect) supercell as its own unit cell: no further
 # periodic replication, no primitive-cell reduction, only Gamma matters.
 _IDENTITY = np.eye(3, dtype=int)
+
+_MANIFEST_SCHEMA_VERSION = 1
 
 
 def phonopy_available() -> bool:
@@ -177,10 +180,24 @@ def generate_ir_calculation(
     Layout written under ``output_dir``::
 
         phonopy_disp.yaml              # dataset, reloaded by parse_force_sets
+        ir_manifest.yaml               # vasp_binary provenance (see below)
         phonon_displacements/
             disp-001/{POSCAR,INCAR,KPOINTS}
             disp-002/...
         born_charges/{POSCAR,INCAR,KPOINTS}   # undisplaced cell, LEPSILON
+
+    Unlike ``nmr.py``/``raman.py``/``xas.py``/``xps.py``/``optical.py``,
+    the *dataset* manifest here is Phonopy's own ``phonopy_disp.yaml`` (an
+    opaque, Phonopy-owned format ``parse_force_sets`` reloads via
+    ``phonopy.load()`` -- not something to add arbitrary custom fields
+    into). ``ir_manifest.yaml`` is a small, separate, doped-spectroscopy-
+    owned file that exists purely to carry this package's own provenance
+    (currently just ``vasp_binary`` for each of the two INCAR/KPOINTS
+    combinations actually written -- displacements and born_charges share
+    the same ``kpoints`` here but could in principle use different INCAR
+    overrides, hence one value each rather than a single shared one), the
+    same role ``*_manifest.yaml`` plays for every other technique in this
+    package.
 
     Parameters
     ----------
@@ -207,7 +224,8 @@ def generate_ir_calculation(
     -------
     dict with keys ``phonon`` (the ``Phonopy`` object, dataset populated but
     *not* force constants — that needs ``parse_force_sets``),
-    ``phonopy_yaml``, ``displacement_dirs``, ``born_charges_dir``.
+    ``phonopy_yaml``, ``manifest_path`` (``ir_manifest.yaml``),
+    ``displacement_dirs``, ``born_charges_dir``.
     """
     _require_phonopy()
     from phonopy.interface.vasp import write_vasp
@@ -221,6 +239,7 @@ def generate_ir_calculation(
 
     kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
     incar = phonon_incar(phonon_incar_settings)
+    born_incar = born_charges_incar(born_incar_settings)
 
     disp_root = output_dir / "phonon_displacements"
     disp_root.mkdir(exist_ok=True)
@@ -248,14 +267,29 @@ def generate_ir_calculation(
     born_dir = output_dir / "born_charges"
     born_dir.mkdir(exist_ok=True)
     write_vasp(born_dir / "POSCAR", phonon.supercell)  # undisplaced cell
-    born_charges_incar(born_incar_settings).write_file(born_dir / "INCAR")
+    born_incar.write_file(born_dir / "INCAR")
     kpts.write_file(born_dir / "KPOINTS")
     if potcar_path is not None:
         shutil.copy(potcar_path, born_dir / "POTCAR")
 
+    manifest = {
+        "schema_version": _MANIFEST_SCHEMA_VERSION,
+        "provenance": {
+            "generated_by": "doped_spectroscopy.ir.generate_ir_calculation",
+            "displacements_vasp_binary": vasp_binary_for(kpts, incar),
+            "born_charges_vasp_binary": vasp_binary_for(kpts, born_incar),
+        },
+    }
+    manifest_path = output_dir / "ir_manifest.yaml"
+    import yaml
+
+    with open(manifest_path, "w") as f:
+        yaml.safe_dump(manifest, f, sort_keys=False)
+
     return {
         "phonon": phonon,
         "phonopy_yaml": yaml_path,
+        "manifest_path": manifest_path,
         "displacement_dirs": disp_dirs,
         "born_charges_dir": born_dir,
     }
@@ -362,10 +396,24 @@ def parse_force_sets(
 def parse_born_charges(
     output_dir: str | Path,
     vasprun_name: str = "vasprun.xml",
+    outcar_name: str = "OUTCAR",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Parse the per-atom Born effective-charge tensors and the electronic
-    dielectric tensor from the LEPSILON ``vasprun.xml`` written to
+    dielectric tensor from the LEPSILON output written to
     ``output_dir/born_charges/`` by ``generate_ir_calculation``.
+
+    Tries ``vasprun_name`` (default ``vasprun.xml``, via Phonopy's own
+    ``VasprunxmlExpat`` parser) first; if that file isn't present, falls
+    back to ``outcar_name`` (default ``OUTCAR``, via ``pymatgen.io.vasp.
+    outputs.Outcar.read_lepsilon()``, which parses both the "BORN EFFECTIVE
+    CHARGES" and "MACROSCOPIC STATIC DIELECTRIC TENSOR" blocks from the
+    same LEPSILON run). Real VASP writes both files for the same
+    calculation, but only one may actually be kept around depending on the
+    workflow -- e.g. this package's own real-output test fixture
+    (``tests/data/CdTe_bulk_IR/born_charges/``) ships only an ``OUTCAR``.
+    Both give the same physical quantities; ``vasprun.xml`` is tried first
+    only because that path was implemented and tested here first, not
+    because it's more authoritative.
 
     Returns ``(born_charges, epsilon)``: ``born_charges`` has shape
     ``(natoms, 3, 3)`` in POSCAR order, *unreduced* by symmetry — this is
@@ -374,25 +422,45 @@ def parse_born_charges(
     non-analytic corrections), which keeps only symmetry-independent atoms.
     ``epsilon`` has shape ``(3, 3)`` (electronic/high-frequency part).
     """
-    _require_phonopy()
-    from phonopy.interface.vasp import VasprunxmlExpat, get_io_module_to_decompress
+    born_dir = Path(output_dir) / "born_charges"
+    vasprun_path = born_dir / vasprun_name
 
-    vasprun_path = Path(output_dir) / "born_charges" / vasprun_name
-    if not vasprun_path.exists():
-        raise FileNotFoundError(vasprun_path)
+    if vasprun_path.exists():
+        _require_phonopy()
+        from phonopy.interface.vasp import VasprunxmlExpat, get_io_module_to_decompress
 
-    myio = get_io_module_to_decompress(vasprun_path)
-    with myio.open(vasprun_path, "rb") as f:
-        vasprun = VasprunxmlExpat(f)
-        vasprun.parse()
+        myio = get_io_module_to_decompress(vasprun_path)
+        with myio.open(vasprun_path, "rb") as f:
+            vasprun = VasprunxmlExpat(f)
+            vasprun.parse()
 
-    born = vasprun.born
+        born = vasprun.born
+        if born.size == 0:
+            raise ValueError(
+                f"No Born effective charges found in {vasprun_path} — was "
+                "this a LEPSILON=.TRUE. calculation?"
+            )
+        return born, vasprun.epsilon
+
+    outcar_path = born_dir / outcar_name
+    if not outcar_path.exists():
+        raise FileNotFoundError(
+            f"Neither {vasprun_path} nor {outcar_path} found — run "
+            "generate_ir_calculation first, or check outcar_name/"
+            "vasprun_name if the LEPSILON output was renamed"
+        )
+
+    from pymatgen.io.vasp.outputs import Outcar
+
+    outcar = Outcar(outcar_path)
+    outcar.read_lepsilon()
+    born = np.asarray(outcar.born)
     if born.size == 0:
         raise ValueError(
-            f"No Born effective charges found in {vasprun_path} — was this "
+            f"No Born effective charges found in {outcar_path} — was this "
             "a LEPSILON=.TRUE. calculation?"
         )
-    return born, vasprun.epsilon
+    return born, np.asarray(outcar.dielectric_tensor)
 
 
 def gamma_point_ir_spectrum(

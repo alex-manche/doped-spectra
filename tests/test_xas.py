@@ -11,20 +11,34 @@ potential at core" blocks, verified line-by-line against
 pymatgen.io.vasp.outputs.Outcar's own parsing (read_freq_dielectric,
 read_avg_core_poten) while writing this file, not guessed.
 
-TODO(first real 6.6.0 output): pin the isotropic-averaging convention
-((xx+yy+zz)/3) and the exact table formatting in xas.py's module docstring
-against a real VASP 6.6.0 ICORELEVEL=2 OUTCAR (add it under tests/data/,
-mirroring the vasprun.xml/OUTCAR TODOs in ir.py/raman.py/nmr.py). See
-test_pin_against_real_outcar below.
+A real VASP 6.6.0 ICORELEVEL=2 OUTCAR is available under
+``tests/data/CdTe_bulk_XAS_TeK_OUTCAR`` (Te K edge, CdTe bulk, 64 atoms --
+see ``tests/data/README.md`` for full provenance) and exercised by
+``test_parse_real_outcar_smoke`` below -- but its spectrum itself is
+essentially empty (998/1000 zero, the rest ~1e-9 numerical noise): it was
+run at VASP's ground-state-default NBANDS (346 for NELECT=577, ~57
+unoccupied bands), the exact under-converged-NBANDS bug ``xas.
+resolve_nbands``/``generate_xas_calculation`` now defaults against (see
+xas.py's ``NBANDS_MULTIPLIER`` comment) -- so this fixture is **not**
+suitable for pinning real spectrum *values* (isotropic-averaging
+convention, exact table formatting beyond "parses without error", ...),
+only for confirming the parser doesn't choke on real output. See
+``test_pin_against_real_outcar_spectrum_values`` below for the still-open
+TODO once a properly NBANDS/k-mesh-converged real OUTCAR exists.
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
 
 yaml = pytest.importorskip("yaml")
+
+_REAL_XAS_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_XAS_TeK_OUTCAR"
+_REAL_XAS_MANIFEST = Path(__file__).parent / "data" / "CdTe_bulk_XAS_manifest.yaml"
 
 from doped_spectroscopy.inputs import xas_sch_incar  # noqa: E402
 from doped_spectroscopy.xas import (  # noqa: E402
@@ -37,6 +51,7 @@ from doped_spectroscopy.xas import (  # noqa: E402
     make_absorber_structure,
     neutral_nelect,
     parse_xas_calculation,
+    resolve_nbands,
     write_absorber_poscar,
     write_absorber_potcar,
 )
@@ -243,6 +258,36 @@ def test_neutral_nelect(cdte, fake_potcar_path):
     assert neutral_nelect(cdte, fake_potcar_path) == pytest.approx(4 * 12.0 + 4 * 6.0)
 
 
+def test_resolve_nbands_computes_generous_default(cdte, fake_potcar_path):
+    nbands, recommended = resolve_nbands(cdte, fake_potcar_path, nbands=None)
+    assert nbands == 108  # ceil(3 * 72 / 2)
+    assert recommended == 108
+
+
+def test_resolve_nbands_respects_explicit_value_no_warning(cdte, fake_potcar_path, recwarn):
+    nbands, recommended = resolve_nbands(cdte, fake_potcar_path, nbands=200)
+    assert nbands == 200
+    assert recommended == 108
+    assert len(recwarn) == 0
+
+
+def test_resolve_nbands_warns_on_low_explicit_value(cdte, fake_potcar_path):
+    with pytest.warns(UserWarning, match="nbands"):
+        nbands, _ = resolve_nbands(cdte, fake_potcar_path, nbands=10)
+    assert nbands == 10
+
+
+def test_resolve_nbands_raises_without_nbands_or_potcar(cdte):
+    with pytest.raises(ValueError, match="nbands"):
+        resolve_nbands(cdte, None, nbands=None)
+
+
+def test_resolve_nbands_no_potcar_but_explicit_nbands_ok(cdte):
+    nbands, recommended = resolve_nbands(cdte, None, nbands=50)
+    assert nbands == 50
+    assert recommended is None
+
+
 # ---------------------------------------------------------------------------
 # Setup layer: generate_xas_calculation (item 2: manifest, truncation)
 # ---------------------------------------------------------------------------
@@ -264,6 +309,100 @@ def test_generate_xas_calculation_layout_pristine(cdte, fake_potcar_path, tmp_pa
     assert manifest["provenance"]["edge"] == "K"
     assert manifest["provenance"]["method"] == "xch"
     assert isinstance(manifest["provenance"]["poscar_sha256"], str)
+
+
+# ---------------------------------------------------------------------------
+# NBANDS: a real ICORELEVEL=2 run left at VASP's ground-state default
+# (NBANDS=346 for NELECT=577) produced a spectrum that was 998/1000 zero
+# (tests/data/CdTe_bulk_XAS_TeK_OUTCAR) -- generate_xas_calculation must
+# compute a generous default via the same logic optical.py uses
+# (xas.resolve_nbands, not duplicated).
+# ---------------------------------------------------------------------------
+
+
+def test_generate_xas_calculation_computes_generous_nbands_default(cdte, fake_potcar_path, tmp_path):
+    # 4 Cd (ZVAL=12) + 4 Te (ZVAL=6) -> NELECT=72, occupied=36, nbands=3*36=108
+    # -- same fixture/arithmetic as test_optical.py's equivalent check, since
+    # this is the exact same resolve_nbands logic, not a separate copy.
+    info = generate_xas_calculation(cdte, fake_potcar_path, "Te", tmp_path / "xas")
+    assert info["nbands"] == 108
+
+    entry = info["entries"][0]
+    incar_text = (tmp_path / "xas" / entry["dir"] / "INCAR").read_text()
+    assert "NBANDS = 108" in incar_text
+
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    assert manifest["provenance"]["nbands"] == 108
+    assert manifest["provenance"]["nbands_recommended"] == 108
+
+
+def test_generate_xas_calculation_warns_on_low_nbands(cdte, fake_potcar_path, tmp_path):
+    with pytest.warns(UserWarning, match="nbands"):
+        info = generate_xas_calculation(
+            cdte, fake_potcar_path, "Te", tmp_path / "xas", nbands=10
+        )
+    assert info["nbands"] == 10  # the user's explicit choice is still respected
+
+
+def test_generate_xas_calculation_no_warning_for_generous_explicit_nbands(
+    cdte, fake_potcar_path, tmp_path, recwarn
+):
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    # Dense kpoints too, so only the nbands-too-low warning is even in play
+    # (a Gamma-only kpoints would also warn, for an unrelated reason, and
+    # its message happens to mention "nbands" in passing too).
+    generate_xas_calculation(
+        cdte, fake_potcar_path, "Te", tmp_path / "xas", nbands=200,
+        kpoints=Kpoints.gamma_automatic((2, 2, 2)),
+    )
+    nbands_warnings = [w for w in recwarn if "is less than" in str(w.message)]
+    assert not nbands_warnings
+
+
+# ---------------------------------------------------------------------------
+# Gamma-only k-mesh warning + vasp_binary manifest field
+# ---------------------------------------------------------------------------
+
+
+def test_generate_xas_calculation_warns_on_gamma_only_kmesh(cdte, fake_potcar_path, tmp_path):
+    with pytest.warns(UserWarning, match="Gamma"):
+        generate_xas_calculation(cdte, fake_potcar_path, "Te", tmp_path / "xas")
+
+
+def test_generate_xas_calculation_no_gamma_warning_for_dense_kmesh(
+    cdte, fake_potcar_path, tmp_path, recwarn
+):
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    generate_xas_calculation(
+        cdte, fake_potcar_path, "Te", tmp_path / "xas",
+        kpoints=Kpoints.gamma_automatic((2, 2, 2)),
+    )
+    gamma_warnings = [w for w in recwarn if "Gamma" in str(w.message)]
+    assert not gamma_warnings
+
+
+def test_generate_xas_calculation_manifest_records_vasp_binary_gam_by_default(
+    cdte, fake_potcar_path, tmp_path
+):
+    with pytest.warns(UserWarning, match="Gamma"):
+        info = generate_xas_calculation(cdte, fake_potcar_path, "Te", tmp_path / "xas")
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    assert manifest["provenance"]["vasp_binary"] == "vasp_gam"
+
+
+def test_generate_xas_calculation_manifest_records_vasp_std_for_dense_kmesh(
+    cdte, fake_potcar_path, tmp_path
+):
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    info = generate_xas_calculation(
+        cdte, fake_potcar_path, "Te", tmp_path / "xas",
+        kpoints=Kpoints.gamma_automatic((2, 2, 2)),
+    )
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    assert manifest["provenance"]["vasp_binary"] == "vasp_std"
 
 
 def test_generate_xas_calculation_truncates_far_sites(fake_potcar_path, tmp_path):
@@ -493,19 +632,62 @@ def test_plot_xas_comparison_refuses_silent_unaligned_comparison():
 
 
 # ---------------------------------------------------------------------------
-# Explicit placeholder for the real-output pin-down (see module + file TODOs)
+# Real-output: VASP 6.6.0, CdTe bulk, 64 atoms, Te K edge -- see
+# tests/data/README.md for full provenance. Deliberately NOT a value
+# regression test on the spectrum itself (see module docstring): this
+# fixture's spectrum is essentially empty (998/1000 zero, the rest ~1e-9
+# noise), a direct real-world illustration of the under-converged-NBANDS
+# bug this task's xas.resolve_nbands/generate_xas_calculation fix targets.
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not (_REAL_XAS_OUTCAR.exists() and _REAL_XAS_MANIFEST.exists()),
+    reason=f"{_REAL_XAS_OUTCAR} / {_REAL_XAS_MANIFEST} not present",
+)
+def test_parse_real_outcar_smoke(tmp_path):
+    """The parser must read this real OUTCAR without error and produce a
+    well-formed (if physically uninformative) Spectrum -- see the module
+    docstring for why no value assertions are made on the spectrum itself.
+    """
+    root = tmp_path / "xas"
+    root.mkdir()
+    (root / "xas_manifest.yaml").write_text(_REAL_XAS_MANIFEST.read_text())
+    site_dir = root / "site-032"
+    site_dir.mkdir()
+    (site_dir / "OUTCAR").write_text(_REAL_XAS_OUTCAR.read_text())
+
+    result = parse_xas_calculation(root)
+
+    assert set(result["sites"]) == {32}
+    site_spectrum = result["sites"][32]
+    assert site_spectrum.kind == "xas"
+    assert site_spectrum.units == "eV"
+    assert len(site_spectrum.positions) == 1000
+    assert np.all(np.isfinite(site_spectrum.positions))
+    assert np.all(np.isfinite(site_spectrum.intensities))
+    # Te K edge (~31.6 keV, per the manifest's edge="K"/absorber_species="Te").
+    assert site_spectrum.positions.min() > 25000.0
+    assert 31000.0 < site_spectrum.positions.max() < 33000.0
+    assert site_spectrum.metadata["multiplicity"] == 32
+
+    total = result["total"]
+    np.testing.assert_allclose(total.positions, site_spectrum.positions)
+    np.testing.assert_allclose(total.intensities, site_spectrum.intensities)
 
 
 @pytest.mark.skip(
     reason=(
-        "TODO: pin xas.py's module docstring conventions -- isotropic "
-        "averaging (xx+yy+zz)/3 of the imaginary dielectric tensor, exact "
-        "OUTCAR table formatting, CLNT/CH_* tag behaviour -- against a "
-        "real VASP 6.6.0 ICORELEVEL=2 OUTCAR. Add it under tests/data/ "
-        "once available, matching the vasprun.xml/OUTCAR TODOs in "
-        "ir.py/raman.py/nmr.py."
+        "TODO: pin real spectrum *values* (isotropic-averaging convention "
+        "(xx+yy+zz)/3, exact table formatting beyond 'parses without "
+        "error', CLNT/CH_* tag behaviour) against a real VASP 6.6.0 "
+        "ICORELEVEL=2 OUTCAR that actually has a non-trivial spectrum -- "
+        "tests/data/CdTe_bulk_XAS_TeK_OUTCAR (test_parse_real_outcar_smoke "
+        "above) does not qualify, its spectrum is essentially empty (see "
+        "module docstring): re-run with a converged NBANDS (xas."
+        "resolve_nbands, now the default) and a denser-than-Gamma-only "
+        "k-mesh first."
     )
 )
-def test_pin_against_real_outcar():
+def test_pin_against_real_outcar_spectrum_values():
     raise NotImplementedError

@@ -21,11 +21,11 @@ plotting.py   ->  pristine-vs-doped stacked/overlaid comparisons
 
 | Technique | VASP route | Module | Status |
 |-----------|------------|--------|--------|
-| IR | Phonopy phonons + LEPSILON Born charges | `ir.py` | setup (`generate_ir_calculation`) + parse (`parse_force_sets`/`parse_born_charges`/`gamma_point_ir_spectrum`) wired; needs pinning against a real VASP 6.6.x `vasprun.xml` |
-| Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`sites_within`; needs pinning against a real VASP 6.6.x `vasprun.xml` (same status as IR) |
+| IR | Phonopy phonons + LEPSILON Born charges | `ir.py` | setup (`generate_ir_calculation`, now also writing `ir_manifest.yaml` for `vasp_binary` provenance) + parse (`parse_force_sets`/`parse_born_charges`/`gamma_point_ir_spectrum`) wired; **pinned against a real VASP 6.6.0 calculation** (`tests/data/CdTe_bulk_IR/`, CdTe bulk 64 atoms) — Z*(Cd) = +2.335 (isotropic), eps_inf = 8.72, exactly one triply-degenerate IR-active mode (139.3 cm⁻¹, intensity 2.92) with the other 186 modes exactly IR-silent (zinc-blende T2 selection rule); `parse_born_charges` gained an `OUTCAR` fallback (`pymatgen.io.vasp.outputs.Outcar.read_lepsilon()`) alongside its original `vasprun.xml` path, since the real fixture ships an `OUTCAR` for the Born-charges step |
+| Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`sites_within`; needs pinning against a real VASP 6.6.x `vasprun.xml` (same status IR was in before the fixture above) |
 | NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; **shielding (LCHIMAG) parsing is pinned against a real VASP 6.6.0 `OUTCAR`** (`tests/data/CdTe_bulk_LCHIMAG_OUTCAR`, CdTe bulk 64 atoms) via a hand-rolled parser of VASP's own "CSA tensor" block — this replaced pymatgen's `Outcar.read_chemical_shielding()`, which crashes (`IndexError`) against real output; EFG (LEFG) still goes through pymatgen and is **still unverified against real output** (no real LEFG `OUTCAR` available yet — see `nmr.py`'s module docstring) |
-| XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0** specifically (see `xas.py`'s module docstring for what was and wasn't independently confirmed against the wiki, and pin against a real 6.6.0 `OUTCAR` before trusting it — let alone 6.6.1) |
-| XPS | Core-level eigenvalues: `ICORELEVEL=1` (initial-state, one cheap calc) or `ICORELEVEL=2` (final-state, core-hole per site) | `xps.py` | setup (`generate_xps_calculation`) + parse (`parse_xps_calculation` -> `XPSResult`) wired for both routes; the `final_state` route *calls* `xas.generate_xas_calculation` directly rather than re-implementing the supercell-core-hole machinery (site enumeration, split-absorber `POSCAR`/`POTCAR`, distance truncation) a second time. Built around **core-level shifts**, not absolute binding energies (`core_level_shifts`/`shifts_vs_distance` + `plotting.plot_core_level_shifts`) — see the note below and `xps.py`'s module docstring part 1; also **written and tested against VASP 6.6.0** |
+| XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0**, and a real `ICORELEVEL=2` `OUTCAR` (`tests/data/CdTe_bulk_XAS_TeK_OUTCAR`) confirmed the parser reads real output cleanly but also surfaced a real bug: left at VASP's ground-state-default `NBANDS`, the spectrum was 998/1000 exactly zero (too few empty conduction-band states) — `generate_xas_calculation` now defaults `NBANDS` generously via `resolve_nbands` (shared with `optical.py`, not duplicated) and warns on a Gamma-only k-mesh too, both documented in the module docstring; see `tests/data/README.md` for the fixture's full story and what's still *not* pinned (real spectrum values, since this specific fixture's spectrum isn't physically meaningful) |
+| XPS | Core-level eigenvalues: `ICORELEVEL=1` (initial-state, one cheap calc) or `ICORELEVEL=2` (final-state, core-hole per site) | `xps.py` | setup (`generate_xps_calculation`) + parse (`parse_xps_calculation` -> `XPSResult`) wired for both routes; the `final_state` route *calls* `xas.generate_xas_calculation` directly rather than re-implementing the supercell-core-hole machinery (site enumeration, split-absorber `POSCAR`/`POTCAR`, distance truncation) a second time. Built around **core-level shifts**, not absolute binding energies (`core_level_shifts`/`shifts_vs_distance` + `plotting.plot_core_level_shifts`) — see the note below and `xps.py`'s module docstring part 1; also **written and tested against VASP 6.6.0**, and `ICORELEVEL=1` (initial-state) is now **pinned against a real OUTCAR** (`tests/data/CdTe_bulk_ICORELEVEL1_OUTCAR`: identical core levels across every site of a species, Cd 3d = 387.5652 eV, Te 3d = 551.7828 eV) — `ICORELEVEL=2` (final-state) is not yet separately pinned |
 | UV-Vis / EELS | Frequency-dependent dielectric function (`LOPTICS`) | `optical.py` | setup (`generate_optical_calculation`, `NBANDS`/k-mesh treated as convergence parameters, not cosmetic defaults — see the note below) + parse (`parse_optical_calculation` -> `DielectricFunction`) wired; absorption coefficient/reflectivity/EELS loss function (`absorption_coefficient`/`reflectivity`/`energy_loss_function`) all derived from the same parsed tensor via `dielectric.py` (shared with `xas.py`'s SCH intensities, not duplicated); the deliverable is **sub-gap absorption** from defect in-gap states (`subgap_absorption` + `plotting.plot_subgap_absorption`) — independent-particle approximation only, no excitons (BSE not implemented, see `optical.py`'s module docstring part 6); **written and tested against VASP 6.6.0** |
 
 NMR has two first-rank routes, not a primary/secondary split — which one
@@ -67,6 +67,32 @@ believed correct for **6.6.0**, which `xas.py` was written and tested
 against; they were *not* separately re-checked against a 6.6.1 changelog,
 so treat 6.6.1 (or later) as unverified until someone runs it and checks
 back against `xas.py`'s module docstring ("What's confirmed vs not").
+
+**XAS needs a generous NBANDS and a real k-mesh, for the same reason
+UV-Vis/EELS does.** An X-ray absorption spectrum is the matrix element into
+*empty* conduction-band states — leaving `NBANDS` at VASP's ground-state
+default silently starves it exactly the way `LOPTICS` does (see the
+UV-Vis/EELS note below), which is what a real `ICORELEVEL=2` `OUTCAR`
+(`tests/data/CdTe_bulk_XAS_TeK_OUTCAR`) demonstrated directly: left at the
+default (`NBANDS=346` for `NELECT=577`, only ~57 unoccupied bands), the
+spectrum came back 998/1000 exactly zero. `xas.resolve_nbands` (shared with
+`optical.generate_optical_calculation`, not duplicated) now computes a
+generous default the same way for both, and `generate_xas_calculation`
+warns if the k-mesh in use resolves to a single Gamma point too — see
+`tests/data/README.md` for the full fixture story.
+
+**Which VASP binary a calculation needs is now derivable, not guessed.**
+`vasp_binary.vasp_binary_for(kpoints, incar)` returns `"vasp_gam"` for a
+single Gamma-centered k-point (~2x faster, ~half the memory of `vasp_std`
+at that same point — real-valued vs. complex wavefunctions), `"vasp_ncl"`
+if `LSORBIT`/`LNONCOLLINEAR` is set, else `"vasp_std"`; every technique's
+`generate_*_calculation` records the result as `vasp_binary` in its own
+manifest (`ir_manifest.yaml`'s two steps get one each) so a submission
+script can read it straight out rather than defaulting to `vasp_std`
+everywhere and paying the `vasp_gam` penalty on every Gamma-only
+calculation, which is most of them in this package. Only the binary
+*name* is returned — no install path is assumed, since that varies by HPC
+site.
 
 **XPS reports shifts, not absolute binding energies, on purpose.** A
 periodic-cell calculation has no vacuum level, and PAW core-level

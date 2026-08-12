@@ -279,6 +279,7 @@ def xas_sch_incar(
     cl_z: float = 1.0,
     method: str = "xch",
     nelect: float | None = None,
+    nbands: int | None = None,
     user_incar_settings: dict | None = None,
 ) -> Incar:
     """Supercell core-hole (SCH) XAS calculation for one absorbing site
@@ -339,6 +340,25 @@ def xas_sch_incar(
     nelect
         Neutral-cell electron count, required for (and only for)
         ``method="fch"``.
+    nbands
+        Number of bands. **Should be set generously, not left at VASP's
+        ground-state default**: an ICORELEVEL=2 spectrum is the matrix
+        element into empty conduction-band states, exactly the same
+        underlying need ``optical_incar``'s LOPTICS has ("requires an
+        appreciable number of empty conduction band states ... roughly
+        doubled or tripled", VASP wiki) -- a real run left at VASP's
+        default (NBANDS=346 for NELECT=577, ~57 unoccupied bands) produced
+        a spectrum that was 998/1000 zero, the rest pure numerical noise
+        (see ``tests/data/CdTe_bulk_XAS_TeK_OUTCAR``). Left optional here
+        (unlike ``optical_incar``'s *required* ``nbands``) only because
+        this function has no access to ``structure``/``potcar_path`` to
+        compute a default from -- ``xas.generate_xas_calculation`` always
+        computes and passes one explicitly via ``xas.resolve_nbands``
+        (shared with ``optical.generate_optical_calculation``, not
+        duplicated); if omitted here and not set via
+        ``user_incar_settings`` either, ``NBANDS`` is simply left unset
+        (VASP's own ground-state default -- the bug this parameter exists
+        to let callers avoid).
 
     Notes
     -----
@@ -396,6 +416,8 @@ def xas_sch_incar(
         "CH_SIGMA": 0.3,
         "CH_NEDOS": 1000,
     }
+    if nbands is not None:
+        extra["NBANDS"] = nbands
 
     if method == "fch":
         if nelect is None:

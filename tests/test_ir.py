@@ -1,19 +1,30 @@
 """Round-trip test of the setup_ir.py / parse_ir.py Phonopy plumbing.
 
 Builds minimal but format-correct fake ``vasprun.xml`` files (forces-only /
-LEPSILON) by hand, since we have no real VASP output to pin against yet —
-this at least locks down directory layout, ordering between
+LEPSILON) by hand -- this locks down directory layout, ordering between
 generate_ir_calculation and parse_force_sets, and the array shapes/units fed
-into ir_spectrum_from_arrays.
+into ir_spectrum_from_arrays, independent of any real output.
+
+The Born-charges/spectrum *values* are separately pinned against a real
+VASP 6.6.0 CdTe bulk (64 atoms) IR calculation under
+``tests/data/CdTe_bulk_IR/`` (Phonopy displacements + LEPSILON) -- see
+``test_pin_against_real_outcar`` below and ``tests/data/README.md`` for
+provenance. That real fixture is also what drove ``parse_born_charges``
+gaining an OUTCAR fallback (``pymatgen.io.vasp.outputs.Outcar.
+read_lepsilon()``): the fixture ships only an ``OUTCAR`` for the
+born_charges step, not a ``vasprun.xml``.
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
 
 phonopy = pytest.importorskip("phonopy")
+yaml = pytest.importorskip("yaml")
 
 from doped_spectroscopy.ir import (  # noqa: E402
     gamma_point_ir_spectrum,
@@ -21,6 +32,8 @@ from doped_spectroscopy.ir import (  # noqa: E402
     parse_born_charges,
     parse_force_sets,
 )
+
+_REAL_IR_DIR = Path(__file__).parent / "data" / "CdTe_bulk_IR"
 
 
 def _fake_forces_vasprun(forces: np.ndarray, positions: np.ndarray, version="6.4.0") -> str:
@@ -83,6 +96,14 @@ def test_generate_ir_calculation_layout(cdte, tmp_path):
     assert "IBRION = -1" in incar_text
     born_incar_text = (info["born_charges_dir"] / "INCAR").read_text()
     assert "LEPSILON" in born_incar_text
+
+    assert info["manifest_path"].exists()
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    assert manifest["schema_version"] == 1
+    # Default kpoints is Gamma-only 1x1x1 -> vasp_gam for both steps (see
+    # vasp_binary.py).
+    assert manifest["provenance"]["displacements_vasp_binary"] == "vasp_gam"
+    assert manifest["provenance"]["born_charges_vasp_binary"] == "vasp_gam"
 
 
 def test_parse_force_sets_missing_dirs_raises(cdte, tmp_path):
@@ -190,3 +211,66 @@ def test_nac_matches_no_nac_at_bare_gamma(cdte, tmp_path):
     np.testing.assert_allclose(spec_no_nac.positions, spec_nac.positions, atol=1e-3)
     assert spec_no_nac.metadata["nac"] is False
     assert spec_nac.metadata["nac"] is True
+
+
+# ---------------------------------------------------------------------------
+# Real-output pin-down: VASP 6.6.0, CdTe bulk, 64 atoms (2x2x2 of the
+# 8-atom conventional cubic cell) -- see tests/data/README.md for full
+# provenance (INCAR tags, VASP version, date).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _REAL_IR_DIR.exists(), reason=f"{_REAL_IR_DIR} not present")
+def test_pin_against_real_outcar(tmp_path):
+    """Force constants from 2 real displacement ``vasprun.xml``s + Born
+    charges/dielectric tensor from a real ``born_charges/OUTCAR`` (no
+    ``vasprun.xml`` for that step -- exercises ``parse_born_charges``'s
+    OUTCAR fallback, see the module docstring), reproducing:
+
+    - Z*(Cd) = +2.335 (diagonal, isotropic) -- and, by charge neutrality
+      in this binary compound, Z*(Te) = -2.335 (not separately asserted by
+      the user's spec, but checked here since it's free and a useful
+      consistency check).
+    - eps_inf = 8.72 (diagonal, isotropic).
+    - Exactly one triply-degenerate IR-active mode at 139.3 cm^-1
+      (intensity 2.92) -- the zinc-blende T2 selection rule: every other
+      Gamma-point mode of this 2x2x2-folded 64-atom supercell (zone-
+      boundary phonons of the primitive 2-atom cell, folded back to
+      Gamma) stays exactly IR-silent, since band-folding alone does not
+      by itself break the selection rule that keeps them dark.
+    - 189 modes total in the reported spectrum (3*64=192 total Gamma
+      modes, minus 3 acoustic ones below the default 5 cm^-1 cutoff).
+
+    Parses off a *copy* of the fixture (``parse_force_sets`` writes a
+    ``FORCE_SETS`` file into whatever directory it's given) so the shared
+    ``tests/data/`` fixture itself is never mutated by running this test.
+    """
+    import shutil
+
+    real_ir_copy = tmp_path / "CdTe_bulk_IR"
+    shutil.copytree(_REAL_IR_DIR, real_ir_copy)
+
+    phonon = parse_force_sets(real_ir_copy)
+    assert len(phonon.supercell.masses) == 64
+
+    born, epsilon = parse_born_charges(real_ir_copy)
+    assert born.shape == (64, 3, 3)
+
+    cd_born = born[:32]  # POSCAR order: 32 Cd then 32 Te (see tests/data/README.md)
+    te_born = born[32:]
+    np.testing.assert_allclose(cd_born, np.broadcast_to(np.eye(3) * 2.3352, (32, 3, 3)), atol=1e-3)
+    np.testing.assert_allclose(te_born, np.broadcast_to(np.eye(3) * -2.3352, (32, 3, 3)), atol=1e-3)
+
+    np.testing.assert_allclose(epsilon, np.eye(3) * 8.721671, atol=1e-3)
+
+    spectrum = gamma_point_ir_spectrum(real_ir_copy)
+    assert len(spectrum.positions) == 189
+
+    active = spectrum.intensities > 1e-6
+    assert active.sum() == 3  # one triply-degenerate T2 mode
+    np.testing.assert_allclose(spectrum.positions[active], 139.2863, atol=1e-2)
+    np.testing.assert_allclose(spectrum.intensities[active], 2.9199, atol=1e-2)
+
+    silent = ~active
+    assert silent.sum() == 186
+    np.testing.assert_allclose(spectrum.intensities[silent], 0.0, atol=1e-6)

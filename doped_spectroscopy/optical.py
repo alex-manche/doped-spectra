@@ -196,7 +196,8 @@ from .dielectric import (
     read_frequency_dependent_dielectric_function,
 )
 from .inputs import optical_incar
-from .xas import neutral_nelect
+from .vasp_binary import vasp_binary_for
+from .xas import resolve_nbands
 
 __all__ = [
     "DielectricFunction",
@@ -210,13 +211,12 @@ __all__ = [
 
 _MANIFEST_SCHEMA_VERSION = 1
 
-# "roughly doubled or tripled" (VASP wiki, LOPTICS) -- the top of that
-# range, deliberately: an under-converged NBANDS truncates the high-energy
-# part of the spectrum silently, so erring generous is the safer default.
-_NBANDS_MULTIPLIER = 3.0
-# The "doubled" floor from the same wiki sentence -- what an explicit,
-# user-supplied nbands is checked against for the too-low warning.
-_NBANDS_WARN_MULTIPLIER = 2.0
+# NBANDS multiplier/warn-floor constants ("roughly doubled or tripled",
+# VASP wiki LOPTICS) now live in xas.py (NBANDS_MULTIPLIER/
+# NBANDS_WARN_MULTIPLIER) and are applied here via xas.resolve_nbands --
+# not duplicated, since ICORELEVEL=2 XAS needs exactly the same generous
+# empty-conduction-band NBANDS this module's LOPTICS does (see xas.py's
+# NBANDS_MULTIPLIER comment for why).
 
 # hc in eV*cm: h (CODATA-2018, eV*s) * c (exact, SI-2019, m/s) * 1e2 cm/m.
 # h = 6.62607015e-34 J*s / 1.602176634e-19 J/eV = 4.135667696e-15 eV*s.
@@ -291,16 +291,18 @@ def generate_optical_calculation(
         part 2 for why this technique specifically needs a real k-mesh.
     nbands
         Number of bands. If omitted, computed from ``potcar_path`` (then
-        required) as ``ceil(3 * NELECT / 2)`` -- see part 2. If given
-        explicitly and ``potcar_path`` is also available, checked against
-        the doubled-occupied floor and a warning fires (not raised) if it
-        looks too low.
+        required) via ``xas.resolve_nbands`` (shared with ``xas.
+        generate_xas_calculation``, not duplicated here -- see part 2) as
+        ``ceil(3 * NELECT / 2)``. If given explicitly and ``potcar_path``
+        is also available, checked against the doubled-occupied floor and
+        a warning fires (not raised) if it looks too low.
     potcar_path
         A normal POTCAR for ``structure`` -- used only to estimate the
-        occupied-band count (``xas.neutral_nelect``) for the ``nbands``
-        default/sanity-check above; also copied verbatim into
-        ``output_dir`` if given (no absorber-splitting is needed here,
-        unlike ``xas.py``/``xps.py``'s final-state route).
+        occupied-band count (``xas.neutral_nelect``, via ``xas.
+        resolve_nbands``) for the ``nbands`` default/sanity-check above;
+        also copied verbatim into ``output_dir`` if given (no
+        absorber-splitting is needed here, unlike ``xas.py``/``xps.py``'s
+        final-state route).
     nedos, cshift
         Forwarded to ``inputs.optical_incar`` -- see there for the wiki
         citations behind the defaults.
@@ -315,35 +317,9 @@ def generate_optical_calculation(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    recommended_nbands = None
-    if potcar_path is not None:
-        nelect = neutral_nelect(structure, potcar_path)
-        occupied_bands = nelect / 2.0  # spin-unpolarised, doubly occupied
-        recommended_nbands = int(np.ceil(_NBANDS_MULTIPLIER * occupied_bands))
-
-        if nbands is not None and nbands < _NBANDS_WARN_MULTIPLIER * occupied_bands:
-            warnings.warn(
-                f"nbands={nbands} is less than {_NBANDS_WARN_MULTIPLIER:g}x "
-                f"the estimated occupied-band count ({occupied_bands:.1f}) "
-                "-- the VASP wiki's own LOPTICS guidance is to roughly "
-                "double or triple NBANDS relative to the ground-state "
-                "default, and an under-converged NBANDS truncates the "
-                "high-energy part of the spectrum silently, not with an "
-                "error. Consider nbands="
-                f"{recommended_nbands} (the default this function would "
-                "have used).",
-                stacklevel=2,
-            )
-
-    if nbands is None:
-        if recommended_nbands is None:
-            raise ValueError(
-                "nbands must be given explicitly when potcar_path isn't "
-                "(there's no way to estimate the occupied-band count "
-                "without the POTCAR's ZVAL) -- see this function's "
-                "docstring for why a generous NBANDS matters for LOPTICS."
-            )
-        nbands = recommended_nbands
+    nbands, recommended_nbands = resolve_nbands(
+        structure, potcar_path, nbands, technique="a LOPTICS calculation"
+    )
 
     incar = optical_incar(nbands=nbands, nedos=nedos, cshift=cshift, user_incar_settings=incar_settings)
 
@@ -364,6 +340,7 @@ def generate_optical_calculation(
             "nbands_recommended": recommended_nbands,
             "nedos": nedos,
             "cshift": cshift,
+            "vasp_binary": vasp_binary_for(kpoints, incar),
         },
     }
     manifest_path = output_dir / "optical_manifest.yaml"

@@ -186,6 +186,8 @@ def test_generate_nmr_calculation_shielding_layout(cdte_2atom, tmp_path):
     assert isinstance(manifest["provenance"]["poscar_sha256"], str)
     assert len(manifest["provenance"]["poscar_sha256"]) == 64
     assert manifest["provenance"]["quad_efg"] is None
+    # Default kpoints is Gamma-only 1x1x1 -> vasp_gam (see vasp_binary.py).
+    assert manifest["provenance"]["vasp_binary"] == "vasp_gam"
 
 
 def test_generate_nmr_calculation_efg_layout(cdte_2atom, tmp_path):
