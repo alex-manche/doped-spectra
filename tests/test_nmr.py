@@ -3,23 +3,27 @@ parse_nmr_calculation / nmr_manifest.yaml), mirroring tests/test_ir.py's
 phonopy_disp.yaml round trip and tests/test_raman_persistence.py's manifest
 tests.
 
-Builds minimal but format-correct fake OUTCAR blocks by hand (chemical
-shielding "CSA tensor" table + raw "Absolute Chemical Shift tensors", EFG
-raw tensor + "NMR quadrupolar parameters"), verified line-by-line against
-pymatgen.io.vasp.outputs.Outcar's own parsing regexes (source-read, not
-guessed) while writing this file -- every literal string/whitespace pattern
-below matters to Outcar's regexes (MULTILINE|DOTALL, several `\\s+$` that
-require trailing whitespace on specific lines) and was checked against a
-real Outcar() run, not just eyeballed.
-
-TODO(first real OUTCARs): all of this -- the sign/ordering conventions
-documented in nmr.py's module docstring, and these synthetic blocks
-themselves -- needs pinning against real VASP 6.6.0 LCHIMAG and LEFG
-OUTCARs (add them under tests/data/, mirroring the vasprun.xml TODO for
-ir.py/raman.py). See test_pin_against_real_outcar below.
+Shielding (LCHIMAG) parsing is pinned against a REAL VASP 6.6.0 OUTCAR
+(``tests/data/CdTe_bulk_LCHIMAG_OUTCAR``, CdTe bulk, 64 atoms, LCHIMAG=T
+ICHIBARE=1 DQ=0.001 NLSPLINE=T) -- not synthetic/regex-matched fixtures,
+which is what previously hid the fact that pymatgen's
+``Outcar.read_chemical_shielding()`` doesn't match real output (see
+``nmr.py``'s module docstring). Only ONE minimal hand-built OUTCAR fixture
+remains for shielding, used purely to exercise error-handling paths in
+``nmr._parse_csa_block`` (missing/truncated block) that the real file
+never triggers; a small format-correct (real-layout) builder is also kept
+for a few structural/plumbing tests (manifest schema version, calc_type
+inference without a manifest, structure-hash mismatch warning) that don't
+care about specific shielding values. EFG (LEFG) still goes through
+pymatgen and is still synthetic-only here -- see
+``test_pin_against_real_lefg_outcar`` below and ``nmr.py``'s module
+docstring, "EFG (LEFG) -- pymatgen backend kept, risk documented,
+unverified", for why.
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -39,9 +43,10 @@ from doped_spectroscopy.nmr import (  # noqa: E402
     shifts_vs_distance,
 )
 
+_REAL_LCHIMAG_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_LCHIMAG_OUTCAR"
+
 # ---------------------------------------------------------------------------
-# Synthetic OUTCAR block builders (validated against the real
-# pymatgen.io.vasp.outputs.Outcar parser during development)
+# Synthetic OUTCAR block builders
 # ---------------------------------------------------------------------------
 
 _MINIMAL_HEADER = """ vasp.6.4.0 complex
@@ -56,53 +61,43 @@ _MINIMAL_HEADER = """ vasp.6.4.0 complex
 """
 
 
-def _csa_block(rows: list[tuple[float, float, float]]) -> str:
-    """One "CSA tensor" table. Each row is (iso_shift, span, skew) --
-    written identically into both the EXCLUDING and INCLUDING G=0 columns
-    (only the latter is parsed by pymatgen) and both the valence-only and
-    valence-and-core sub-tables (only the latter is used by nmr.py)."""
+def _csa_block_v2(rows: list[tuple[float, float, float, float, float, float]]) -> str:
+    """One "CSA tensor (J. Mason...)" block in the REAL layout (confirmed
+    against tests/data/CdTe_bulk_LCHIMAG_OUTCAR, see nmr.py's module
+    docstring): a header, then per-ion 3 BDIR rows + a parenthesised
+    (iso_shield span skew) summary line for each of the EXCLUDING/
+    INCLUDING G=0 columns. Rows are (iso_excl, span_excl, skew_excl,
+    iso_incl, span_incl, skew_incl); tensors are written isotropic
+    (diagonal, span=skew=0 in the tensor rows themselves -- only the
+    summary line's span/skew are exercised by these plumbing tests)."""
     lines = [
+        " --------------------------------------------------------------------------",
         "  CSA tensor (J. Mason, Solid State Nucl. Magn. Reson. 2, 285 (1993))",
-        "  --------------------------------------------------",
-        "   EXCLUDING G=0 CONTRIBUTION   INCLUDING G=0 CONTRIBUTION",
-        "  --------------------   --------------------",
-        "   ATOM   ISO_SHIFT   SPAN   SKEW   ISO_SHIFT   SPAN   SKEW",
-        "--------------------------------------------------",
-        "  (absolute, valence only)  ",
+        "  for chemical shielding  (including the isotropic core contribution)",
+        " --------------------------------------------------------------------------",
+        "                EXCLUDING G=0 CONTRIBUTION              INCLUDING G=0 CONTRIBUTION        ",
+        " --------------------------------------------------------------------------",
+        " ion  BDIR            X           Y           Z                X           Y           Z",
+        "         (   iso_shield        span        skew ) (   iso_shield        span        skew )",
+        " --------------------------------------------------------------------------",
     ]
-    for i, (iso, span, skew) in enumerate(rows, start=1):
-        lines.append(f"    {i}     {iso:.4f}   {span:.4f}   {skew:.4f}    {iso:.4f}   {span:.4f}   {skew:.4f}")
-    lines.append("--------------------------------------------------")
-    lines.append("  (absolute, valence and core)  ")
-    for i, (iso, span, skew) in enumerate(rows, start=1):
-        lines.append(f"    {i}     {iso:.4f}   {span:.4f}   {skew:.4f}    {iso:.4f}   {span:.4f}   {skew:.4f}")
-    lines.append("--------------------------------------------------")
+    for i, (ie, se, ke, ii, si, ki) in enumerate(rows, start=1):
+        lines.append(
+            f"   {i}     1    {ie:.4f}      0.0000      0.0000        {ii:.4f}      0.0000      0.0000"
+        )
+        lines.append(f"         2       0.0000   {ie:.4f}      0.0000          0.0000   {ii:.4f}      0.0000")
+        lines.append(f"         3       0.0000      0.0000   {ie:.4f}           0.0000      0.0000   {ii:.4f}")
+        lines.append(f"         (    {ie:.4f}      {se:.4f}      {ke:.4f} ) (    {ii:.4f}      {si:.4f}      {ki:.4f} )")
+        lines.append("")
+    lines.append(" --------------------------------------------------------------------------")
+    lines.append(" IF SPAN.EQ.0, THEN SKEW IS ILL-DEFINED")
+    lines.append(" --------------------------------------------------------------------------")
     return "\n".join(lines) + "\n"
 
 
-def _raw_cs_tensor_block(tensors: list[np.ndarray]) -> str:
-    """"Absolute Chemical Shift tensors" -> "UNSYMMETRIZED TENSORS" (the
-    only sub-block pymatgen's read_cs_raw_symmetrized_tensors parses) ->
-    "SYMMETRIZED TENSORS" footer (content after this point is not parsed
-    by pymatgen, but VASP prints it too -- included for realism)."""
-    lines = [
-        "  --------------------------------------------------",
-        "   Absolute Chemical Shift tensors",
-        "  --------------------------------------------------",
-        "   UNSYMMETRIZED TENSORS  ",
-        "",
-    ]
-    for i, t in enumerate(tensors, start=1):
-        lines.append(f"  ion    {i}")
-        for row in t:
-            lines.append("      " + "      ".join(f"{v:.4f}" for v in row))
-    lines.append("")
-    lines.append("  SYMMETRIZED TENSORS  ")
-    for i, t in enumerate(tensors, start=1):
-        lines.append(f"  ion    {i}")
-        for row in t:
-            lines.append("      " + "      ".join(f"{v:.4f}" for v in row))
-    return "\n".join(lines) + "\n"
+def _write_shielding_outcar_v2(path, rows) -> None:
+    text = _MINIMAL_HEADER + " LCHIMAG   =      T\n" + _csa_block_v2(rows)
+    path.write_text(text)
 
 
 def _efg_tensor_block(tensors: list[np.ndarray]) -> str:
@@ -140,24 +135,6 @@ def _efg_quad_block(rows: list[tuple[float, float, float]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _write_shielding_outcar(path, rows, raw_tensors=None):
-    # A real VASP LCHIMAG OUTCAR always prints the "Absolute Chemical Shift
-    # tensors" block (pymatgen's Outcar.__init__ calls
-    # read_cs_raw_symmetrized_tensors() unconditionally whenever LCHIMAG=T
-    # is detected, and that method *raises* if the block is missing) -- so
-    # a trivial diagonal placeholder is used here whenever the caller
-    # doesn't care about the raw tensor's actual values.
-    if raw_tensors is None:
-        raw_tensors = [np.eye(3) * iso for iso, _, _ in rows]
-    text = (
-        _MINIMAL_HEADER
-        + " LCHIMAG   =      T\n"
-        + _csa_block(rows)
-        + _raw_cs_tensor_block(raw_tensors)
-    )
-    path.write_text(text)
-
-
 def _write_efg_outcar(path, tensors, quad_rows=None):
     text = _MINIMAL_HEADER + _efg_tensor_block(tensors)
     if quad_rows is not None:
@@ -177,6 +154,9 @@ def cdte_2atom():
 
 @pytest.fixture
 def cdte_supercell():
+    # 32 Cd (indices 0-31) then 32 Te (indices 32-63) -- verified to match
+    # tests/data/CdTe_bulk_LCHIMAG_OUTCAR's ion ordering (ions 1-32 Cd,
+    # 33-64 Te; POTCAR block order Cd then Te).
     s = Structure.from_spacegroup(
         "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
     )
@@ -235,93 +215,188 @@ def test_generate_nmr_calculation_quad_efg_only_for_efg(cdte_2atom, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Parse layer: shielding
+# Parse layer: shielding -- pinned against the real VASP 6.6.0 OUTCAR
 # ---------------------------------------------------------------------------
 
 
-def test_round_trip_shielding(cdte_2atom, tmp_path):
+@pytest.mark.skipif(not _REAL_LCHIMAG_OUTCAR.exists(), reason=f"{_REAL_LCHIMAG_OUTCAR} not present")
+def test_parse_real_lchimag_outcar_shielding(cdte_supercell, tmp_path):
+    import shutil
+
+    root = tmp_path / "nmr"
+    root.mkdir()
+    shutil.copy(_REAL_LCHIMAG_OUTCAR, root / "OUTCAR")
+
+    result = parse_nmr_calculation(root, structure=cdte_supercell)
+
+    assert result.calc_type == "shielding"
+    assert len(result.sites) == 64
+    # Default/primary convention is INCLUDING G=0 (see module docstring).
+    assert result.g0_convention == "including"
+
+    cd_sites = [s for s in result.sites if s.species == "Cd"]
+    te_sites = [s for s in result.sites if s.species == "Te"]
+    assert len(cd_sites) == 32
+    assert len(te_sites) == 32
+
+    # Every Cd atom: sigma_iso = 2691.8453 ppm excluding G=0, 3513.6763
+    # including -- exactly the values in the real OUTCAR's CSA table.
+    for s in cd_sites:
+        assert s.sigma_iso_ppm_excl_g0 == pytest.approx(2691.8453)
+        assert s.sigma_iso_ppm == pytest.approx(3513.6763)
+        assert s.span_ppm == 0.0
+        assert s.skew == 0.0
+        assert s.span_ppm_excl_g0 == 0.0
+        assert s.skew_excl_g0 == 0.0
+    # All Cd atoms identical to each other.
+    assert {round(s.sigma_iso_ppm, 4) for s in cd_sites} == {3513.6763}
+    assert {round(s.sigma_iso_ppm_excl_g0, 4) for s in cd_sites} == {2691.8453}
+
+    # Every Te atom identical to every other Te atom (same real-file
+    # provenance, different numeric value from Cd).
+    for s in te_sites:
+        assert s.span_ppm == 0.0
+        assert s.skew == 0.0
+    te_incl = {round(s.sigma_iso_ppm, 4) for s in te_sites}
+    te_excl = {round(s.sigma_iso_ppm_excl_g0, 4) for s in te_sites}
+    assert len(te_incl) == 1
+    assert len(te_excl) == 1
+
+    # Isotropic tensor: diagonal, all three entries equal sigma_iso.
+    for s in result.sites:
+        np.testing.assert_allclose(np.diag(s.cs_tensor_ppm), s.sigma_iso_ppm, atol=1e-4)
+        assert s.cs_tensor_ppm[0, 1] == pytest.approx(0.0, abs=1e-4)
+
+
+@pytest.mark.skipif(not _REAL_LCHIMAG_OUTCAR.exists(), reason=f"{_REAL_LCHIMAG_OUTCAR} not present")
+def test_parse_real_lchimag_outcar_g0_diagnostics(cdte_supercell, tmp_path):
+    """The global G=0 tensor and the per-species core-shielding table are
+    parsed as diagnostics (module docstring). Confirmed against this real
+    file: every site's including-minus-excluding difference is the SAME
+    single global constant (821.831 ppm) regardless of species -- the
+    "global additive constant" physics claim -- but that constant does
+    *not* exactly equal ``g0_tensor_ppm``'s diagonal (817.143237 ppm):
+    VASP's own "G=0 CONTRIBUTION TO CHEMICAL SHIELDING" block is labelled
+    "using pGv susceptibility, EXCLUDING core contribution", and this real
+    OUTCAR's CSA table shows the true including-minus-excluding gap is
+    ~4.69 ppm larger than that -- i.e. there is a further small
+    core-related G=0 correction folded into the CSA table that VASP
+    doesn't print as its own separate block. ``g0_tensor_ppm`` is
+    therefore documented as a partial diagnostic (module docstring), not
+    asserted to equal incl-excl exactly."""
+    import shutil
+
+    root = tmp_path / "nmr"
+    root.mkdir()
+    shutil.copy(_REAL_LCHIMAG_OUTCAR, root / "OUTCAR")
+
+    result = parse_nmr_calculation(root, structure=cdte_supercell)
+
+    assert result.g0_tensor_ppm is not None
+    np.testing.assert_allclose(np.diag(result.g0_tensor_ppm), 817.143237, atol=1e-4)
+
+    # The actual per-site G=0 gap (incl - excl) is a single global
+    # constant -- identical for every site, Cd and Te alike.
+    diffs = {round(s.sigma_iso_ppm - s.sigma_iso_ppm_excl_g0, 4) for s in result.sites}
+    assert len(diffs) == 1
+    assert diffs.pop() == pytest.approx(821.831, abs=1e-3)
+
+    assert result.metadata["core_shielding_ppm"]["Cd"] == pytest.approx(4807.8450013)
+    assert result.metadata["core_shielding_ppm"]["Te"] == pytest.approx(5565.0004592)
+
+
+# ---------------------------------------------------------------------------
+# Parse layer: shielding -- minimal synthetic fixture, error-handling paths
+# only (the real file above never exercises a malformed/missing block)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_shielding_missing_or_malformed_csa_block_raises(cdte_2atom, tmp_path):
     generate_nmr_calculation(cdte_2atom, tmp_path / "nmr", calc_type="shielding")
     root = tmp_path / "nmr"
 
-    # (iso_shift, span, skew) as VASP would print them (ISO_SHIFT sign
-    # convention, see nmr.py's module docstring) -- these are NOT sigma_iso.
-    rows = [(2500.0, 55.0, 0.6), (3200.0, 45.0, -0.1)]
-    _write_shielding_outcar(root / "OUTCAR", rows)
+    # No CSA block at all -- calc_type is still known (from the manifest),
+    # so this must fail inside the shielding parser itself, not from
+    # calc_type inference.
+    (root / "OUTCAR").write_text(_MINIMAL_HEADER + " LCHIMAG   =      T\n")
+    with pytest.raises(ValueError, match="CSA tensor"):
+        parse_nmr_calculation(root, structure=cdte_2atom)
+
+    # CSA header present but the file is truncated right after it (no
+    # per-ion rows at all).
+    (root / "OUTCAR").write_text(
+        _MINIMAL_HEADER
+        + " LCHIMAG   =      T\n"
+        + "  CSA tensor (J. Mason, Solid State Nucl. Magn. Reson. 2, 285 (1993))\n"
+    )
+    with pytest.raises(ValueError, match="CSA tensor"):
+        parse_nmr_calculation(root, structure=cdte_2atom)
+
+    # CSA header + one ion's first BDIR row, then truncated mid-ion (no
+    # BDIR=2/3 rows or summary line).
+    (root / "OUTCAR").write_text(
+        _MINIMAL_HEADER
+        + " LCHIMAG   =      T\n"
+        + "  CSA tensor (J. Mason, Solid State Nucl. Magn. Reson. 2, 285 (1993))\n"
+        + "   1     1    2500.0000      0.0000      0.0000        2500.0000      0.0000      0.0000\n"
+    )
+    with pytest.raises(ValueError, match="Truncated"):
+        parse_nmr_calculation(root, structure=cdte_2atom)
+
+
+# ---------------------------------------------------------------------------
+# Parse layer: shielding -- structural/plumbing tests (manifest schema
+# version, calc_type inference, POSCAR-hash mismatch warning). These use
+# the minimal real-layout builder since parsing continues past the point
+# under test in at least one of them; the specific shielding values aren't
+# what's being checked here (see the real-OUTCAR tests above for those).
+# ---------------------------------------------------------------------------
+
+
+def test_parse_nmr_calculation_infers_calc_type_without_manifest(cdte_2atom, tmp_path):
+    root = tmp_path / "bare_nmr"
+    root.mkdir()
+    rows = [(2500.0, 0.0, 0.0, 2600.0, 0.0, 0.0), (3200.0, 0.0, 0.0, 3300.0, 0.0, 0.0)]
+    _write_shielding_outcar_v2(root / "OUTCAR", rows)
 
     result = parse_nmr_calculation(root, structure=cdte_2atom)
     assert result.calc_type == "shielding"
-    assert len(result.sites) == 2
-
-    cd, te = result.sites
-    assert cd.species == "Cd"
-    assert te.species == "Te"
-
-    # Sign flip: sigma_iso = -ISO_SHIFT.
-    assert cd.sigma_iso_ppm == pytest.approx(-2500.0)
-    assert te.sigma_iso_ppm == pytest.approx(-3200.0)
-    # Span unchanged, skew flips sign (see _mason_to_principal derivation).
-    assert cd.span_ppm == pytest.approx(55.0)
-    assert cd.skew == pytest.approx(-0.6)
-
-    # Principal values recovered from (sigma_iso, span, skew) must
-    # themselves satisfy the defining Mason equations -- re-derived
-    # directly here (independent of nmr.py's own internals) as a
-    # cross-check that span/skew/iso are mutually consistent.
-    from doped_spectroscopy.nmr import _mason_to_principal
-
-    for iso, span, skew in rows:
-        sigma_iso = -iso
-        skew_signed = -skew
-        principal = _mason_to_principal(sigma_iso, span, skew_signed)
-        assert np.mean(principal) == pytest.approx(sigma_iso, abs=1e-9)
-        assert principal[2] - principal[0] == pytest.approx(span, abs=1e-9)
-        assert 3 * (sigma_iso - principal[1]) / span == pytest.approx(skew_signed, abs=1e-9)
+    assert result.metadata["nmr_manifest_path"] is None
 
 
-def test_shielding_anisotropy_matches_manual_haeberlen(cdte_2atom, tmp_path):
+def test_parse_nmr_calculation_missing_outcar_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        parse_nmr_calculation(tmp_path / "does_not_exist")
+
+
+def test_parse_nmr_calculation_bad_schema_version_raises(tmp_path):
+    root = tmp_path / "nmr"
+    root.mkdir()
+    (root / "nmr_manifest.yaml").write_text(
+        yaml.safe_dump({"schema_version": 999, "provenance": {"calc_type": "shielding"}})
+    )
+    # Content is irrelevant -- the schema_version check raises before the
+    # OUTCAR is ever read.
+    (root / "OUTCAR").write_text("placeholder\n")
+    with pytest.raises(ValueError, match="schema_version"):
+        parse_nmr_calculation(root)
+
+
+def test_parse_nmr_calculation_warns_on_structure_mismatch(cdte_2atom, tmp_path):
     generate_nmr_calculation(cdte_2atom, tmp_path / "nmr", calc_type="shielding")
     root = tmp_path / "nmr"
-    rows = [(2500.0, 55.0, 0.6), (3200.0, 45.0, -0.1)]
-    _write_shielding_outcar(root / "OUTCAR", rows)
+    rows = [(2500.0, 0.0, 0.0, 2600.0, 0.0, 0.0), (3200.0, 0.0, 0.0, 3300.0, 0.0, 0.0)]
+    _write_shielding_outcar_v2(root / "OUTCAR", rows)
 
-    result = parse_nmr_calculation(root, structure=cdte_2atom)
-    cd = result.sites[0]
-
-    # Manual Haeberlen relabelling from the Mason principal values.
-    from doped_spectroscopy.nmr import _haeberlen_from_principal, _mason_to_principal
-
-    principal = _mason_to_principal(cd.sigma_iso_ppm, cd.span_ppm, cd.skew)
-    aniso, asym = _haeberlen_from_principal(cd.sigma_iso_ppm, principal)
-    assert cd.anisotropy_ppm == pytest.approx(aniso)
-    assert cd.asymmetry_cs == pytest.approx(asym)
-
-
-def test_round_trip_shielding_with_raw_tensor(cdte_2atom, tmp_path):
-    generate_nmr_calculation(cdte_2atom, tmp_path / "nmr", calc_type="shielding")
-    root = tmp_path / "nmr"
-    rows = [(2500.0, 55.0, 0.6), (3200.0, 45.0, -0.1)]
-    # Deliberately written in the OPPOSITE (positive) sign to sigma_iso, to
-    # exercise the empirical sign self-calibration in _parse_shielding_sites.
-    raw = [
-        np.array([[2495.0, 1.0, 2.0], [1.0, 2498.0, 3.0], [2.0, 3.0, 2502.0]]),
-        np.array([[3195.0, 0.5, 0.5], [0.5, 3198.0, 0.5], [0.5, 0.5, 3202.0]]),
-    ]
-    _write_shielding_outcar(root / "OUTCAR", rows, raw_tensors=raw)
-
-    result = parse_nmr_calculation(root, structure=cdte_2atom)
-    cd = result.sites[0]
-    assert cd.cs_tensor_ppm is not None
-    # Self-calibration must have flipped the sign to match sigma_iso (the
-    # raw tensor's 2495/2498/2502 and sigma_iso=-2500 are independently
-    # made-up fake numbers, not perfectly mutually consistent, hence the
-    # 2 ppm tolerance -- the point of this assertion is the *sign* flip).
-    assert np.trace(cd.cs_tensor_ppm) / 3.0 == pytest.approx(cd.sigma_iso_ppm, abs=2.0)
-    assert cd.cs_tensor_ppm[0, 0] < 0  # flipped from the +2495.0 written above
-    np.testing.assert_allclose(cd.cs_tensor_ppm, cd.cs_tensor_ppm.T)  # symmetric
+    other_structure = Structure(Lattice.cubic(6.00), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]])
+    with pytest.warns(UserWarning, match="does not match"):
+        parse_nmr_calculation(root, structure=other_structure)
 
 
 # ---------------------------------------------------------------------------
-# Parse layer: EFG
+# Parse layer: EFG (unchanged -- pymatgen backend, synthetic only; see
+# nmr.py's module docstring, "EFG (LEFG) -- pymatgen backend kept, risk
+# documented, unverified")
 # ---------------------------------------------------------------------------
 
 
@@ -381,43 +456,6 @@ def test_efg_user_quad_moment_overrides_and_matches_formula(tmp_path):
     from doped_spectroscopy.nmr import _cq_from_vzz
 
     assert cl.c_q_mhz == pytest.approx(_cq_from_vzz(cl.v_zz, -81.7))
-
-
-def test_parse_nmr_calculation_infers_calc_type_without_manifest(cdte_2atom, tmp_path):
-    root = tmp_path / "bare_nmr"
-    root.mkdir()
-    rows = [(2500.0, 55.0, 0.6), (3200.0, 45.0, -0.1)]
-    _write_shielding_outcar(root / "OUTCAR", rows)
-
-    result = parse_nmr_calculation(root, structure=cdte_2atom)
-    assert result.calc_type == "shielding"
-    assert result.metadata["nmr_manifest_path"] is None
-
-
-def test_parse_nmr_calculation_missing_outcar_raises(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        parse_nmr_calculation(tmp_path / "does_not_exist")
-
-
-def test_parse_nmr_calculation_bad_schema_version_raises(tmp_path):
-    root = tmp_path / "nmr"
-    root.mkdir()
-    (root / "nmr_manifest.yaml").write_text(
-        yaml.safe_dump({"schema_version": 999, "provenance": {"calc_type": "shielding"}})
-    )
-    _write_shielding_outcar(root / "OUTCAR", [(2500.0, 55.0, 0.6)])
-    with pytest.raises(ValueError, match="schema_version"):
-        parse_nmr_calculation(root)
-
-
-def test_parse_nmr_calculation_warns_on_structure_mismatch(cdte_2atom, tmp_path):
-    generate_nmr_calculation(cdte_2atom, tmp_path / "nmr", calc_type="shielding")
-    root = tmp_path / "nmr"
-    _write_shielding_outcar(root / "OUTCAR", [(2500.0, 55.0, 0.6), (3200.0, 45.0, -0.1)])
-
-    other_structure = Structure(Lattice.cubic(6.00), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]])
-    with pytest.warns(UserWarning, match="does not match"):
-        parse_nmr_calculation(root, structure=other_structure)
 
 
 # ---------------------------------------------------------------------------
@@ -488,6 +526,43 @@ def test_nmr_shifts_requires_defect_info_for_self_referencing(cdte_supercell):
     result = NMRResult(calc_type="shielding", sites=sites, structure=cdte_supercell)
     with pytest.raises(ValueError, match="defect_frac_coords"):
         nmr_shifts(result, result, reference_radius=3.0)
+
+
+def test_nmr_shifts_refuses_mixed_g0_conventions(cdte_supercell):
+    n = len(cdte_supercell)
+    sites_a = [
+        NMRSiteResult(index=i, species=cdte_supercell[i].specie.symbol, sigma_iso_ppm=2500.0)
+        for i in range(n)
+    ]
+    result = NMRResult(
+        calc_type="shielding", sites=sites_a, structure=cdte_supercell, g0_convention="including"
+    )
+    sites_b = [
+        NMRSiteResult(index=i, species=cdte_supercell[i].specie.symbol, sigma_iso_ppm=2600.0)
+        for i in range(n)
+    ]
+    reference = NMRResult(
+        calc_type="shielding", sites=sites_b, structure=cdte_supercell, g0_convention="excluding"
+    )
+    with pytest.raises(ValueError, match="G=0"):
+        nmr_shifts(result, reference)
+
+
+def test_nmr_shifts_allows_same_or_unset_g0_conventions(cdte_supercell):
+    n = len(cdte_supercell)
+    sites = [
+        NMRSiteResult(index=i, species=cdte_supercell[i].specie.symbol, sigma_iso_ppm=2500.0)
+        for i in range(n)
+    ]
+    # Same convention on both sides -> fine.
+    a = NMRResult(calc_type="shielding", sites=sites, structure=cdte_supercell, g0_convention="including")
+    b = NMRResult(calc_type="shielding", sites=sites, structure=cdte_supercell, g0_convention="including")
+    nmr_shifts(a, b)  # must not raise
+
+    # g0_convention unset (None) on one/both sides -> not checked, no raise.
+    c = NMRResult(calc_type="shielding", sites=sites, structure=cdte_supercell)
+    nmr_shifts(a, c)
+    nmr_shifts(c, a)
 
 
 def test_shifts_vs_distance_periodic_images(cdte_supercell):
@@ -573,20 +648,22 @@ def test_quad_efg_for_isotope_override():
 
 
 # ---------------------------------------------------------------------------
-# Explicit placeholder for the real-OUTCAR pin-down (see module + file TODOs)
+# Explicit placeholder for the real-LEFG-OUTCAR pin-down (see module + file
+# TODOs). Shielding's equivalent placeholder is gone -- it's pinned above.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.skip(
     reason=(
-        "TODO: pin the sign/ordering conventions in nmr.py's module "
-        "docstring (ISO_SHIFT sign flip, SPAN/SKEW under that flip, EFG "
-        "descending-|V| convention) against a real VASP 6.6.0 LCHIMAG "
-        "OUTCAR and a real LEFG OUTCAR (with QUAD_EFG set, to cross-check "
-        "_cq_from_vzz against VASP's own printed Cq). Add both under "
-        "tests/data/ once available, matching the vasprun.xml TODO in "
-        "ir.py/raman.py."
+        "TODO: no real LEFG OUTCAR is available yet (only "
+        "CdTe_bulk_LCHIMAG_OUTCAR, used by test_parse_real_lchimag_outcar_* "
+        "above). Once one exists (ideally with QUAD_EFG set), check "
+        "pymatgen's read_nmr_efg/read_nmr_efg_tensor against it the way "
+        "the shielding parser now has been, and pin the EFG "
+        "descending-|V| ordering convention documented in nmr.py's module "
+        "docstring -- see 'EFG (LEFG) -- pymatgen backend kept, risk "
+        "documented, unverified' there."
     )
 )
-def test_pin_against_real_outcar():
+def test_pin_against_real_lefg_outcar():
     raise NotImplementedError

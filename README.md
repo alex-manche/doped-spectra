@@ -23,7 +23,7 @@ plotting.py   ->  pristine-vs-doped stacked/overlaid comparisons
 |-----------|------------|--------|--------|
 | IR | Phonopy phonons + LEPSILON Born charges | `ir.py` | setup (`generate_ir_calculation`) + parse (`parse_force_sets`/`parse_born_charges`/`gamma_point_ir_spectrum`) wired; needs pinning against a real VASP 6.6.x `vasprun.xml` |
 | Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`sites_within`; needs pinning against a real VASP 6.6.x `vasprun.xml` (same status as IR) |
-| NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; needs pinning against real VASP 6.6.x LCHIMAG/LEFG `OUTCAR`s (same status as IR/Raman's `vasprun.xml`) |
+| NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; **shielding (LCHIMAG) parsing is pinned against a real VASP 6.6.0 `OUTCAR`** (`tests/data/CdTe_bulk_LCHIMAG_OUTCAR`, CdTe bulk 64 atoms) via a hand-rolled parser of VASP's own "CSA tensor" block — this replaced pymatgen's `Outcar.read_chemical_shielding()`, which crashes (`IndexError`) against real output; EFG (LEFG) still goes through pymatgen and is **still unverified against real output** (no real LEFG `OUTCAR` available yet — see `nmr.py`'s module docstring) |
 | XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0** specifically (see `xas.py`'s module docstring for what was and wasn't independently confirmed against the wiki, and pin against a real 6.6.0 `OUTCAR` before trusting it — let alone 6.6.1) |
 | XPS | Core-level eigenvalues: `ICORELEVEL=1` (initial-state, one cheap calc) or `ICORELEVEL=2` (final-state, core-hole per site) | `xps.py` | setup (`generate_xps_calculation`) + parse (`parse_xps_calculation` -> `XPSResult`) wired for both routes; the `final_state` route *calls* `xas.generate_xas_calculation` directly rather than re-implementing the supercell-core-hole machinery (site enumeration, split-absorber `POSCAR`/`POTCAR`, distance truncation) a second time. Built around **core-level shifts**, not absolute binding energies (`core_level_shifts`/`shifts_vs_distance` + `plotting.plot_core_level_shifts`) — see the note below and `xps.py`'s module docstring part 1; also **written and tested against VASP 6.6.0** |
 | UV-Vis / EELS | Frequency-dependent dielectric function (`LOPTICS`) | `optical.py` | setup (`generate_optical_calculation`, `NBANDS`/k-mesh treated as convergence parameters, not cosmetic defaults — see the note below) + parse (`parse_optical_calculation` -> `DielectricFunction`) wired; absorption coefficient/reflectivity/EELS loss function (`absorption_coefficient`/`reflectivity`/`energy_loss_function`) all derived from the same parsed tensor via `dielectric.py` (shared with `xas.py`'s SCH intensities, not duplicated); the deliverable is **sub-gap absorption** from defect in-gap states (`subgap_absorption` + `plotting.plot_subgap_absorption`) — independent-particle approximation only, no excitons (BSE not implemented, see `optical.py`'s module docstring part 6); **written and tested against VASP 6.6.0** |
@@ -41,6 +41,25 @@ vacancy into the compensated "A-center", V_Cd-Cl_Te) breaks that symmetry.
 See `nmr.py`'s module docstring for the full picture, and
 `nmr.QUAD_EFG_MOMENTS`/`nmr.quad_efg_for` for the quadrupole-moment lookup
 (Cl plus a couple of common III-V-adjacent dopants) the EFG route needs.
+
+**NMR shielding parsing is now pinned against real VASP 6.6.0 output, not
+just synthetic/regex-matched fixtures.** A real LCHIMAG `OUTCAR`
+(`tests/data/CdTe_bulk_LCHIMAG_OUTCAR`) showed that pymatgen's
+`Outcar.read_chemical_shielding()` doesn't match actual VASP output at all
+— it expects a "valence only" sub-table that isn't there, and
+`Outcar.__init__` calls it unconditionally the moment it sees `LCHIMAG=T`,
+so even constructing `Outcar()` on a real shielding OUTCAR used to crash.
+`nmr.py` now parses VASP's own "CSA tensor (J. Mason...)" block directly as
+text instead. Two things worth knowing if you use this: (1) VASP reports
+**both** an EXCLUDING-G=0 and an INCLUDING-G=0 convention side by side for
+every site — `NMRResult`/`NMRSiteResult` expose both explicitly (default:
+including G=0), and `nmr_shifts` refuses to reference two results that used
+different conventions, since the G=0 term is a sample-shape-dependent
+additive constant that only cancels when both sides agree; (2) EFG (LEFG)
+parsing still goes through pymatgen and is *not* similarly verified — no
+real LEFG `OUTCAR` was available to check whether `read_nmr_efg` has the
+same class of bug, so treat it as unverified until one is added under
+`tests/data/`. See `nmr.py`'s module docstring for the full story.
 
 XAS's `ICORELEVEL=2` tags (`CLNT`/`CLN`/`CLL`/`CLZ`, `CH_LSPEC`/`CH_SIGMA`/
 `CH_NEDOS`/`CH_AMPLIFICATION`) were checked against the VASP wiki and are

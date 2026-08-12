@@ -40,52 +40,136 @@ gamma_point_ir_spectrum split)
 
 Parsing backend and VASP-6 sign/convention notes
 --------------------------------------------------
-``pymatgen.io.vasp.outputs.Outcar`` already has ``read_chemical_shielding``,
-``read_cs_raw_symmetrized_tensors`` and ``read_nmr_efg``/
-``read_nmr_efg_tensor`` (checked directly against pymatgen's source, not
-assumed) -- robust enough regex-table parsers to use as the backend rather
-than hand-rolling one. ``Outcar.__init__`` auto-calls the shielding ones
-whenever it sees ``LCHIMAG=T``, and ``read_nmr_efg`` whenever it sees a
-``NMR quadrupolar parameters`` table (i.e. only when ``QUAD_EFG`` was set)
--- but *not* ``read_nmr_efg_tensor`` in that case, even though VASP itself
-prints the raw EFG tensor unconditionally for any LEFG run, so
-``parse_nmr_calculation`` calls it explicitly when needed (see the comment
-there) rather than assuming ``outcar.data`` is already complete. Two
-VASP-specific conventions this module gets right (checked against the VASP
-wiki, not assumed by analogy with other codes -- see the LCHIMAG page and
-the "CSA tensor" section there for the primary source):
+**Shielding (LCHIMAG) -- hand-rolled parser, not pymatgen.** A real VASP
+6.6.0 LCHIMAG OUTCAR (``tests/data/CdTe_bulk_LCHIMAG_OUTCAR``, CdTe bulk, 64
+atoms) made it clear that ``pymatgen.io.vasp.outputs.Outcar.
+read_chemical_shielding()`` does not match real output: it looks for a
+"valence only" sub-table structure that this OUTCAR doesn't have, and
+raises ``IndexError: list index out of range`` -- worse, ``Outcar.
+__init__`` calls it *unconditionally* the moment it sees ``LCHIMAG=T``, so
+merely constructing ``Outcar(outcar_path)`` on a real shielding OUTCAR
+crashes before any other field can be recovered either. Rather than
+adjusting the INCAR to dodge whatever table shape pymatgen expects, this
+module now parses VASP's own
 
-- **Sign**: VASP's own ISO_SHIFT column is *the negative of* the isotropic
-  shielding ("The isotropic chemical shift ... (ISO_SHIFT) is the negative
-  of the isotropic shielding. To make it a real shift one should add the
-  reference shielding." -- LCHIMAG wiki). This module works in shielding
-  (``sigma_iso``) throughout, matching the sign ``nmr_shifts``'s
-  ``delta = sigma_ref - sigma_iso`` formula expects, so ISO_SHIFT is
-  negated on the way in. SPAN is invariant and SKEW flips sign under this
-  same elementwise negation (both derived here algebraically from the
-  Mason definitions on the VASP page, sigma_iso'=(s1'+s2'+s3')/3 etc. with
-  s_i'=-s_i -- see ``_mason_to_principal``/the comment there for the
-  derivation -- *not* independently confirmed against a real OUTCAR, see
-  the module TODO).
-- **EFG ordering**: principal values relabelled by *descending magnitude*
-  (|V_zz| >= |V_yy| >= |V_xx|, eta=(V_xx-V_yy)/V_zz), the standard
-  NMR-literature (Haeberlen-style) convention also used by the Pyykkoe
-  quadrupole-moment compilation this module's ``QUAD_EFG_MOMENTS`` cites --
-  the VASP wiki text for this specific ordering was inconsistent between
-  two fetches during development (plausibly a summarisation artefact, not
-  a real discrepancy), so this is flagged for the same real-OUTCAR pin-down
-  as the CSA sign above.
+  ``CSA tensor (J. Mason, Solid State Nucl. Magn. Reson. 2, 285 (1993))``
 
-TODO(first real OUTCARs): pin both notes above against actual VASP 6.6.x
-LCHIMAG and LEFG OUTCARs (add them under tests/data/, mirroring the
-vasprun.xml TODO in ir.py) -- everything above is derived from the VASP
-wiki text and pymatgen's parser source, not cross-checked against real
-output yet.
+block directly as text (``_parse_csa_block``), which every LCHIMAG=T OUTCAR
+prints unconditionally. Its real layout (confirmed against the file above,
+not assumed from the wiki):
+
+- A header, then two side-by-side column groups, ``EXCLUDING G=0
+  CONTRIBUTION`` and ``INCLUDING G=0 CONTRIBUTION`` (see "G=0 handling"
+  below).
+- Per ion: three rows (``BDIR`` = 1, 2, 3 -- the applied-field direction)
+  each giving the induced-field tensor's X/Y/Z row for *both* columns side
+  by side, followed by one parenthesised summary line ``( iso_shield  span
+  skew )`` per column, e.g. (ion 1, Cd, real file)::
+
+      1     1    2691.8453  0.0000  0.0000   3513.6763  0.0000  0.0000
+            2       0.0000  2691.8453 0.0000    -0.0000  3513.6763 0.0000
+            3      -0.0000    -0.0000 2691.8453  0.0000  0.0000  3513.6763
+            (   2691.8453  0.0000  0.0000 ) (   3513.6763  0.0000  0.0000 )
+
+  The label is **``iso_shield``**, not ``ISO_SHIFT`` -- i.e. this column is
+  directly the isotropic *shielding*, matching the sign
+  ``nmr_shifts``'s ``delta = sigma_ref - sigma_iso`` formula expects with
+  **no negation needed**. (This corrects an earlier, wiki-derived,
+  never-independently-confirmed assumption in this module that VASP prints
+  ``ISO_SHIFT = -sigma_iso`` requiring a sign flip on the way in --
+  possibly true of some other pymatgen-parsed table/VASP version, but not
+  of the CSA block this module now reads.)
+- Per its own header, the CSA block is computed "including the isotropic
+  core contribution" -- i.e. it already sums the valence (orbital,
+  diamagnetic+paramagnetic) and core shielding, so it is the single
+  authoritative per-site source and the *only* shielding block this module
+  parses. Two other blocks were inspected and deliberately **not** parsed:
+  the "Absolute Chemical Shielding Tensors / VALENCE ONLY" block (valence
+  only, no core, no G=0 split -- strictly redundant once the CSA block is
+  available) and "ORBITAL MAGNETIC SUSCEPTIBILITY" (a whole-cell magnetic
+  susceptibility tensor, not a per-site NMR quantity at all -- out of
+  scope). Two more *are* parsed, but only as auxiliary/diagnostic data, not
+  per-site results: "Core NMR properties" / ``typ El Core shielding (ppm)``
+  (a per-*species*, not per-ion, isotropic core-shielding constant --
+  captured into ``NMRResult.metadata["core_shielding_ppm"]`` for
+  cross-checking, since it's already baked into every site's CSA value) and
+  "G=0 CONTRIBUTION TO CHEMICAL SHIELDING" (see next section).
+
+**G=0 handling.** VASP reports a single, whole-cell (not per-ion) 3x3
+tensor -- "G=0 CONTRIBUTION TO CHEMICAL SHIELDING (field along BDIR),
+using pGv susceptibility" -- that is added to every site's shielding to
+produce the "INCLUDING G=0" column from the "EXCLUDING G=0" one. Physically
+this G=0 term is the macroscopic (long-wavelength-limit) demagnetising
+field response, which depends on the **shape of the macroscopic sample**
+(a modelling choice/convention, not a property of any individual atom) --
+that's why it's one global additive tensor, not per-ion. Consequence for
+defect work: in an internal (defect-vs-bulk, or defect-vs-far-site)
+referencing scheme (``nmr_shifts``), this shape-dependent constant
+**cancels exactly**, *provided both sides used the same convention* --
+mixing "including" one one side with "excluding" on the other silently
+reintroduces a spurious, shape-dependent offset into every reported shift.
+So both conventions are captured explicitly, never silently collapsed into
+one:
+
+- ``NMRSiteResult.sigma_iso_ppm``/``span_ppm``/``skew``/``cs_tensor_ppm``
+  (the plain-named fields) are the **primary/default convention, INCLUDING
+  G=0** -- this is what ``nmr_shifts``/``shifts_vs_distance``/
+  ``nmr_stick_spectrum`` consume, and it's the more physically complete
+  quantity (nothing dropped).
+- ``NMRSiteResult.sigma_iso_ppm_excl_g0``/``span_ppm_excl_g0``/
+  ``skew_excl_g0``/``cs_tensor_ppm_excl_g0`` are the parallel EXCLUDING-G=0
+  values, always populated alongside the primary ones for a real LCHIMAG
+  OUTCAR (VASP prints both columns unconditionally).
+- ``NMRResult.g0_convention`` records which convention the *primary*
+  fields use (``"including"`` for anything parsed by this module's
+  shielding backend; ``None`` for EFG results or hand-built/synthetic
+  ``NMRResult``s where it doesn't apply). ``nmr_shifts`` checks this on
+  both sides whenever the reference is itself an ``NMRResult`` and
+  **raises** if they disagree -- see its docstring.
+- ``NMRResult.g0_tensor_ppm`` is VASP's own global G=0 tensor, parsed
+  verbatim (``_parse_g0_contribution_tensor``) for reference/diagnostics --
+  not consumed by any other function here. **Confirmed against the real
+  file to be a *partial* diagnostic, not an exact match**: for every ion,
+  ``sigma_iso_ppm - sigma_iso_ppm_excl_g0`` is indeed a single global
+  constant (821.831 ppm in ``tests/data/CdTe_bulk_LCHIMAG_OUTCAR``,
+  identical for all 32 Cd and 32 Te sites -- the "additive constant"
+  physics claim above holds exactly), but that constant is *not* equal to
+  ``g0_tensor_ppm``'s diagonal (817.143237 ppm there): VASP labels that
+  block "using pGv susceptibility, EXCLUDING core contribution", and the
+  ~4.69 ppm gap between the two indicates a further small core-related
+  G=0 correction folded into the CSA table's INCLUDING column that VASP
+  does not print as its own separate block. Use ``g0_tensor_ppm`` as a
+  rough/partial cross-check only, not as the exact incl-excl difference.
+
+**EFG (LEFG) -- pymatgen backend kept, risk documented, unverified.**
+``read_nmr_efg``/``read_nmr_efg_tensor`` are still used as-is (see
+``_parse_efg_sites``): unlike the shielding path, there is no real LEFG
+OUTCAR available in this project (``tests/data/`` only has the LCHIMAG
+one), so whether ``read_nmr_efg`` suffers from the same class of
+real-vs-assumed-table-layout bug that ``read_chemical_shielding`` did
+**could not be checked** and is *not* assumed fixed just because the
+shielding bug is. Treat EFG parsing as unverified against real output until
+a real LEFG OUTCAR (ideally with ``QUAD_EFG`` set, to also cross-check
+``_cq_from_vzz`` against VASP's own printed Cq) is added under
+``tests/data/`` and this note is revisited -- see the TODO below and
+``test_pin_against_real_lefg_outcar`` in ``tests/test_nmr.py``.
+
+The EFG principal-value ordering convention documented here (descending
+magnitude, |V_zz| >= |V_yy| >= |V_xx|, eta=(V_xx-V_yy)/V_zz -- the standard
+NMR-literature Haeberlen-style convention also used by the Pyykkoe
+quadrupole-moment compilation ``QUAD_EFG_MOMENTS`` cites) is likewise still
+only wiki-sourced, not independently confirmed against real output.
+
+TODO(first real LEFG OUTCAR): add one under tests/data/ (mirroring
+CdTe_bulk_LCHIMAG_OUTCAR) and use it to (a) check read_nmr_efg/
+read_nmr_efg_tensor against real output the way the shielding parser now
+is, (b) pin the EFG ordering convention above.
 """
 
 from __future__ import annotations
 
 import hashlib
+import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -232,15 +316,23 @@ class NMRSiteResult:
     index: int
     species: str | None = None
 
-    # Shielding (LCHIMAG), all in ppm, "shielding" sign convention (see
-    # module docstring) -- sigma_iso is what nmr_shifts/nmr_stick_spectrum
-    # consume.
+    # Shielding (LCHIMAG), all in ppm. Primary/default convention:
+    # INCLUDING G=0 (see module docstring, "G=0 handling") -- this is what
+    # nmr_shifts/nmr_stick_spectrum consume.
     sigma_iso_ppm: float | None = None
     span_ppm: float | None = None  # Mason/Herzfeld-Berger Omega
     skew: float | None = None  # Mason/Herzfeld-Berger kappa
     anisotropy_ppm: float | None = None  # Haeberlen Delta-sigma
     asymmetry_cs: float | None = None  # Haeberlen eta
-    cs_tensor_ppm: np.ndarray | None = None  # raw (symmetrized) tensor, if present
+    cs_tensor_ppm: np.ndarray | None = None  # raw CSA tensor (including G=0)
+
+    # The parallel EXCLUDING-G=0 values -- always populated alongside the
+    # above for a real LCHIMAG OUTCAR (VASP prints both columns
+    # unconditionally). Never silently dropped; see module docstring.
+    sigma_iso_ppm_excl_g0: float | None = None
+    span_ppm_excl_g0: float | None = None
+    skew_excl_g0: float | None = None
+    cs_tensor_ppm_excl_g0: np.ndarray | None = None
 
     # EFG (LEFG). v_zz in V/Angstrom^2 (VASP's native unit); efg_tensor is
     # the raw (symmetrized) V_ij, same unit.
@@ -260,6 +352,17 @@ class NMRResult:
     sites: list[NMRSiteResult]
     structure: Structure | None = None
     metadata: dict = field(default_factory=dict)
+
+    # Which G=0 convention the sites' primary (plain-named) shielding
+    # fields use -- "including" for anything parsed by this module's
+    # shielding backend, None where it doesn't apply (EFG results,
+    # hand-built/synthetic NMRResults). See module docstring, "G=0
+    # handling". nmr_shifts refuses to mix two non-None, differing values.
+    g0_convention: str | None = None
+    # VASP's own whole-cell "G=0 CONTRIBUTION TO CHEMICAL SHIELDING" tensor
+    # (ppm), i.e. INCLUDING - EXCLUDING for every site -- diagnostic only,
+    # not consumed elsewhere in this module. None if not parsed/available.
+    g0_tensor_ppm: np.ndarray | None = None
 
     def sigma_iso_ppm(self) -> np.ndarray:
         """(natoms,) sigma_iso per site, NaN where unavailable."""
@@ -411,39 +514,164 @@ def _haeberlen_from_principal(
     return float(aniso), float(asym)
 
 
-def _parse_shielding_sites(outcar, species: list[str] | None) -> list[NMRSiteResult]:
-    table = outcar.data.get("chemical_shielding", {}).get("valence_and_core", [])
-    if not table:
+# ---------------------------------------------------------------------------
+# Hand-rolled "CSA tensor (J. Mason...)" block parser (see module docstring,
+# "Shielding (LCHIMAG) -- hand-rolled parser, not pymatgen").
+# ---------------------------------------------------------------------------
+
+_FLOAT_RE = r"[-+]?\d+\.\d+"
+_CSA_HEADER_RE = re.compile(
+    r"CSA tensor \(J\. Mason, Solid State Nucl\. Magn\. Reson\. 2, 285 \(1993\)\)"
+)
+_CSA_ROW1_RE = re.compile(
+    rf"^\s*(\d+)\s+1\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s+({_FLOAT_RE})"
+    rf"\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s*$"
+)
+_CSA_ROW23_RE = re.compile(
+    rf"^\s*[23]\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s+({_FLOAT_RE})"
+    rf"\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s*$"
+)
+_CSA_SUMMARY_RE = re.compile(
+    rf"^\s*\(\s*({_FLOAT_RE})\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s*\)"
+    rf"\s*\(\s*({_FLOAT_RE})\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s*\)\s*$"
+)
+
+
+def _parse_csa_block(outcar_text: str) -> list[dict]:
+    """Parse VASP's "CSA tensor (J. Mason...)" OUTCAR block into one dict
+    per ion (0-based ``index``, both G=0 conventions' 3x3 tensor and
+    (iso_shield, span, skew) summary) -- see module docstring for the
+    confirmed real-file layout this is written against.
+    """
+    lines = outcar_text.splitlines()
+    header_idx = next((i for i, line in enumerate(lines) if _CSA_HEADER_RE.search(line)), None)
+    if header_idx is None:
         raise ValueError(
-            "No chemical-shielding table found in the OUTCAR -- was this a "
-            "LCHIMAG=.TRUE. calculation?"
+            "No 'CSA tensor (J. Mason...)' block found in the OUTCAR -- was "
+            "this a LCHIMAG=.TRUE. calculation? (VASP prints this block "
+            "unconditionally for LCHIMAG=T.)"
         )
-    natoms = len(table)
-    raw_tensors = outcar.data.get("unsym_cs_tensor")
+
+    sites: list[dict] = []
+    i = header_idx
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if "IF SPAN.EQ.0" in line:
+            break
+        m1 = _CSA_ROW1_RE.match(line)
+        if m1 is None:
+            i += 1
+            continue
+        ion = int(m1.group(1))
+        if i + 3 >= n:
+            raise ValueError(
+                f"Truncated CSA tensor block for ion {ion} (around line "
+                f"{i + 1}) -- OUTCAR may be from an interrupted VASP job."
+            )
+        m2 = _CSA_ROW23_RE.match(lines[i + 1])
+        m3 = _CSA_ROW23_RE.match(lines[i + 2])
+        msum = _CSA_SUMMARY_RE.match(lines[i + 3])
+        if m2 is None or m3 is None or msum is None:
+            raise ValueError(
+                f"Malformed CSA tensor block for ion {ion} in the OUTCAR "
+                f"(around line {i + 1}) -- expected 3 BDIR rows + a "
+                "parenthesised (iso_shield span skew) summary line for "
+                "each of the EXCLUDING/INCLUDING G=0 columns."
+            )
+        row1_excl = [float(m1.group(k)) for k in (2, 3, 4)]
+        row1_incl = [float(m1.group(k)) for k in (5, 6, 7)]
+        row2_excl = [float(m2.group(k)) for k in (1, 2, 3)]
+        row2_incl = [float(m2.group(k)) for k in (4, 5, 6)]
+        row3_excl = [float(m3.group(k)) for k in (1, 2, 3)]
+        row3_incl = [float(m3.group(k)) for k in (4, 5, 6)]
+
+        sites.append(
+            {
+                "index": ion - 1,
+                "tensor_excl_g0": np.array([row1_excl, row2_excl, row3_excl]),
+                "tensor_incl_g0": np.array([row1_incl, row2_incl, row3_incl]),
+                "sigma_iso_excl_g0": float(msum.group(1)),
+                "span_excl_g0": float(msum.group(2)),
+                "skew_excl_g0": float(msum.group(3)),
+                "sigma_iso_incl_g0": float(msum.group(4)),
+                "span_incl_g0": float(msum.group(5)),
+                "skew_incl_g0": float(msum.group(6)),
+            }
+        )
+        i += 4
+
+    if not sites:
+        raise ValueError(
+            "Found the 'CSA tensor' header but no per-ion rows after it -- "
+            "OUTCAR may be truncated (e.g. an interrupted VASP job)."
+        )
+    return sites
+
+
+_G0_HEADER_RE = re.compile(r"G=0 CONTRIBUTION TO CHEMICAL SHIELDING")
+_G0_ROW_RE = re.compile(rf"^\s*[123]\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s*$")
+
+
+def _parse_g0_contribution_tensor(outcar_text: str) -> np.ndarray | None:
+    """VASP's single, whole-cell "G=0 CONTRIBUTION TO CHEMICAL SHIELDING
+    (field along BDIR)" tensor -- diagnostic only, see module docstring.
+    Returns None if the block isn't present (rather than raising: this is
+    auxiliary data, not required for NMRSiteResult)."""
+    lines = outcar_text.splitlines()
+    header_idx = next((i for i, line in enumerate(lines) if _G0_HEADER_RE.search(line)), None)
+    if header_idx is None:
+        return None
+    rows = []
+    for line in lines[header_idx : header_idx + 15]:
+        m = _G0_ROW_RE.match(line)
+        if m:
+            rows.append([float(m.group(k)) for k in (1, 2, 3)])
+        if len(rows) == 3:
+            break
+    if len(rows) != 3:
+        return None
+    return np.array(rows)
+
+
+_CORE_SHIELDING_HEADER_RE = re.compile(r"Core NMR properties")
+_CORE_SHIELDING_ROW_RE = re.compile(rf"^\s*\d+\s+(\S+)\s+({_FLOAT_RE})\s*$")
+
+
+def _parse_core_shielding_table(outcar_text: str) -> dict[str, float] | None:
+    """Per-*species* (not per-ion) isotropic core-shielding constant from
+    "Core NMR properties" / "typ El Core shielding (ppm)" -- diagnostic
+    only (see module docstring): already baked into every site's CSA
+    value, captured here purely so it can be cross-checked."""
+    lines = outcar_text.splitlines()
+    header_idx = next(
+        (i for i, line in enumerate(lines) if _CORE_SHIELDING_HEADER_RE.search(line)), None
+    )
+    if header_idx is None:
+        return None
+    table: dict[str, float] = {}
+    for line in lines[header_idx : header_idx + 20]:
+        m = _CORE_SHIELDING_ROW_RE.match(line)
+        if m:
+            table[m.group(1)] = float(m.group(2))
+    return table or None
+
+
+def _parse_shielding_sites(outcar_text: str, species: list[str] | None) -> list[NMRSiteResult]:
+    """Hand-rolled parser for the "CSA tensor" OUTCAR block -- see module
+    docstring for why this replaced pymatgen's ``Outcar.
+    read_chemical_shielding()``."""
+    raw_sites = _parse_csa_block(outcar_text)
 
     sites = []
-    for i in range(natoms):
-        iso_shift, span, skew = (float(x) for x in table[i])
-        # Sign convention: see module docstring.
-        sigma_iso = -iso_shift
-        span_ppm = span
-        skew_signed = -skew
+    for raw in raw_sites:
+        i = raw["index"]
+        sigma_iso = raw["sigma_iso_incl_g0"]
+        span_ppm = raw["span_incl_g0"]
+        skew = raw["skew_incl_g0"]
 
-        principal = _mason_to_principal(sigma_iso, span_ppm, skew_signed)
+        principal = _mason_to_principal(sigma_iso, span_ppm, skew)
         aniso, asym = _haeberlen_from_principal(sigma_iso, principal)
-
-        cs_tensor = None
-        if raw_tensors is not None and i < len(raw_tensors):
-            t = np.asarray(raw_tensors[i], dtype=float)
-            t_sym = (t + t.T) / 2.0
-            # Empirical sign self-calibration: the raw block's sign
-            # convention relative to sigma_iso isn't independently
-            # sourced (see module docstring), so pick whichever sign
-            # makes trace/3 agree with the already-sourced sigma_iso.
-            trace_third = float(np.trace(t_sym)) / 3.0
-            if abs(trace_third - sigma_iso) > abs(trace_third + sigma_iso):
-                t_sym = -t_sym
-            cs_tensor = t_sym
 
         sites.append(
             NMRSiteResult(
@@ -451,10 +679,14 @@ def _parse_shielding_sites(outcar, species: list[str] | None) -> list[NMRSiteRes
                 species=species[i] if species else None,
                 sigma_iso_ppm=sigma_iso,
                 span_ppm=span_ppm,
-                skew=skew_signed,
+                skew=skew,
                 anisotropy_ppm=aniso,
                 asymmetry_cs=asym,
-                cs_tensor_ppm=cs_tensor,
+                cs_tensor_ppm=raw["tensor_incl_g0"],
+                sigma_iso_ppm_excl_g0=raw["sigma_iso_excl_g0"],
+                span_ppm_excl_g0=raw["span_excl_g0"],
+                skew_excl_g0=raw["skew_excl_g0"],
+                cs_tensor_ppm_excl_g0=raw["tensor_excl_g0"],
             )
         )
     return sites
@@ -530,10 +762,10 @@ def parse_nmr_calculation(
 
     Reloads ``nmr_manifest.yaml`` (written by ``generate_nmr_calculation``)
     if present, for ``calc_type`` and a best-effort POSCAR-hash integrity
-    check; falls back to inferring ``calc_type`` directly from the OUTCAR's
-    own ``nmr_cs``/``nmr_efg`` flags if there's no manifest (e.g. a
-    directory set up by hand rather than through ``generate_nmr_
-    calculation``).
+    check; falls back to inferring ``calc_type`` directly from the raw
+    OUTCAR text (presence of the "CSA tensor" block vs. an EFG table) if
+    there's no manifest (e.g. a directory set up by hand rather than
+    through ``generate_nmr_calculation``).
 
     Parameters
     ----------
@@ -599,45 +831,55 @@ def parse_nmr_calculation(
                     stacklevel=2,
                 )
 
-    from pymatgen.io.vasp.outputs import Outcar
-
-    try:
-        outcar = Outcar(outcar_path)
-    except ValueError as exc:
-        # pymatgen's Outcar.__init__ unconditionally calls
-        # read_cs_raw_symmetrized_tensors() the moment it sees LCHIMAG=T in
-        # the file, and that method *raises* (rather than degrading
-        # gracefully) if the "Absolute Chemical Shift tensors" block isn't
-        # there -- which real VASP always prints for LCHIMAG=T, so this
-        # should only happen for a genuinely malformed/truncated OUTCAR.
-        # Re-raised with a clearer message rather than silently retried:
-        # _parse_shielding_sites *could* work from sigma_iso/span/skew
-        # alone without the raw tensor, but pymatgen never gets far enough
-        # to hand back the rest of the parsed OUTCAR (nbands, the CSA
-        # table, ...) for us to use either.
-        raise ValueError(
-            f"pymatgen could not parse {outcar_path} ({exc}) -- if this is "
-            "a genuine LCHIMAG=.TRUE. OUTCAR, check it isn't truncated "
-            "(e.g. an interrupted/still-running VASP job)."
-        ) from exc
+    # Read the raw text once and use it both for calc_type inference and
+    # (for shielding) the hand-rolled parser -- deliberately *not*
+    # constructing pymatgen's Outcar() before calc_type is known: its
+    # __init__ auto-calls read_chemical_shielding() the instant it sees
+    # LCHIMAG=T, which crashes (IndexError) against a real OUTCAR (see
+    # module docstring) before calc_type could even be determined.
+    outcar_text = outcar_path.read_text()
 
     calc_type = manifest["provenance"]["calc_type"] if manifest else None
     if calc_type is None:
-        if outcar.nmr_cs:
+        if _CSA_HEADER_RE.search(outcar_text):
             calc_type = "shielding"
-        elif outcar.nmr_efg:
+        elif "NMR quadrupolar parameters" in outcar_text or "Electric field gradients" in outcar_text:
             calc_type = "efg"
         else:
             raise ValueError(
-                f"{outcar_path} has neither LCHIMAG nor LEFG output "
-                "(Outcar.nmr_cs and .nmr_efg both False)"
+                f"{outcar_path} has neither LCHIMAG nor LEFG output (no "
+                "'CSA tensor' block and no EFG table found)"
             )
 
     species = [site.specie.symbol for site in structure] if structure is not None else None
 
     if calc_type == "shielding":
-        sites = _parse_shielding_sites(outcar, species)
+        # Hand-rolled parser (see module docstring) -- pymatgen is not
+        # used at all on this path.
+        sites = _parse_shielding_sites(outcar_text, species)
+        g0_convention = "including"
+        g0_tensor = _parse_g0_contribution_tensor(outcar_text)
+        core_shielding = _parse_core_shielding_table(outcar_text)
+        extra_md = {"core_shielding_ppm": core_shielding} if core_shielding else {}
     elif calc_type == "efg":
+        # EFG still goes through pymatgen's Outcar -- kept as-is, risk of
+        # the same class of bug documented but unverified (module
+        # docstring, "EFG (LEFG) -- pymatgen backend kept, risk documented,
+        # unverified").
+        from pymatgen.io.vasp.outputs import Outcar
+
+        try:
+            outcar = Outcar(outcar_path)
+        except ValueError as exc:
+            raise ValueError(
+                f"pymatgen could not parse {outcar_path} ({exc}) -- if this "
+                "is a genuine LEFG=.TRUE. OUTCAR, check it isn't truncated "
+                "(e.g. an interrupted/still-running VASP job). Note: "
+                "pymatgen's EFG parser has not been independently checked "
+                "against real LEFG output the way the shielding parser now "
+                "has been -- see module docstring."
+            ) from exc
+
         if not outcar.data.get("unsym_efg_tensor"):
             # Outcar.__init__ only auto-calls read_nmr_efg_tensor() when it
             # also finds a "NMR quadrupolar parameters" table -- i.e. only
@@ -648,15 +890,26 @@ def parse_nmr_calculation(
             # depending on that unrelated flag.
             outcar.read_nmr_efg_tensor()
         sites = _parse_efg_sites(outcar, species, quad_efg_moments)
+        g0_convention = None
+        g0_tensor = None
+        extra_md = {}
     else:
         raise ValueError(f"Unknown calc_type {calc_type!r} in {manifest_path}")
 
     md = {
         "technique": "NMR",
         "nmr_manifest_path": str(manifest_path) if manifest is not None else None,
+        **extra_md,
         **(metadata or {}),
     }
-    return NMRResult(calc_type=calc_type, sites=sites, structure=structure, metadata=md)
+    return NMRResult(
+        calc_type=calc_type,
+        sites=sites,
+        structure=structure,
+        metadata=md,
+        g0_convention=g0_convention,
+        g0_tensor_ppm=g0_tensor,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -705,8 +958,35 @@ def nmr_shifts(
         just not for isolating what the defect itself is doing.
     (b) **Absolute** -- ``reference`` is a scalar ``sigma_ref`` (ppm), e.g.
         from a literature/experimental reference compound.
+
+    G=0 convention guard
+    ---------------------
+    When ``reference`` is an ``NMRResult``, ``result.g0_convention`` and
+    ``reference.g0_convention`` must agree (both ``None`` -- not checked --
+    or both equal). The G=0 term is a sample-shape-dependent additive
+    constant (see module docstring, "G=0 handling") that cancels in this
+    subtraction only when the *same* convention was used on both sides;
+    mixing them would silently reintroduce it as a spurious offset. To
+    reference against the EXCLUDING-G=0 convention instead of the default
+    (INCLUDING), build a variant ``NMRResult`` with ``sigma_iso_ppm``/
+    ``span_ppm``/``skew`` copied from each site's ``*_excl_g0`` fields and
+    ``g0_convention="excluding"``.
     """
     if isinstance(reference, NMRResult):
+        if (
+            result.g0_convention is not None
+            and reference.g0_convention is not None
+            and result.g0_convention != reference.g0_convention
+        ):
+            raise ValueError(
+                "Cannot reference NMRResults that used different G=0 "
+                f"conventions (result: {result.g0_convention!r}, "
+                f"reference: {reference.g0_convention!r}) -- the G=0 term "
+                "is a sample-shape-dependent additive constant that only "
+                "cancels in defect-vs-bulk referencing when both sides use "
+                "the same convention. See nmr_shifts'/the module's "
+                "docstring, 'G=0 handling'."
+            )
         if reference_radius is not None:
             if defect_frac_coords is None or result.structure is None:
                 raise ValueError(

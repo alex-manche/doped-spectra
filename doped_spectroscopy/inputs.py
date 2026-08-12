@@ -70,9 +70,29 @@ def born_charges_incar(user_incar_settings: dict | None = None) -> Incar:
     - For *charged* defect supercells DFPT with a jellium background is
       delicate — a pragmatic first approach is to compute Born charges on the
       pristine cell and/or neutral defect, and document the approximation.
+    - **NCORE**: this calculation sets ``LPEAD=True`` (needed for
+      ``LEPSILON``), and VASP's own runtime message is explicit that "The
+      PEAD routines do not work for NCORE /= 1" -- so ``NCORE`` is forced
+      to 1 here unconditionally, with a warning only when the user's
+      ``user_incar_settings`` explicitly requested something else (an
+      unset ``NCORE`` is silently set to 1, same as any other default).
+      Also applies to ``raman_dielectric_incar``, which delegates here.
     """
+    user = dict(user_incar_settings or {})
+    ncore = user.get("NCORE")
+    if ncore is not None and ncore != 1:
+        warnings.warn(
+            f"Forcing NCORE=1 (was {ncore!r}): this calculation uses "
+            "LPEAD=True (needed for LEPSILON), and VASP's own runtime "
+            "message states 'The PEAD routines do not work for NCORE "
+            "/= 1' -- drop NCORE from user_incar_settings or set it to 1 "
+            "explicitly to silence this warning.",
+            stacklevel=2,
+        )
+    user["NCORE"] = 1
+
     extra = {"IBRION": -1, "NSW": 0, "LEPSILON": True, "LPEAD": True}
-    return _merge(_BASE, extra, user_incar_settings)
+    return _merge(_BASE, extra, user)
 
 
 def raman_dielectric_incar(user_incar_settings: dict | None = None) -> Incar:
@@ -81,6 +101,9 @@ def raman_dielectric_incar(user_incar_settings: dict | None = None) -> Incar:
 
     Displaced POSCARs should be generated with the Phonopy-Spectroscopy
     ``raman_disp`` machinery (see ``doped_spectroscopy.raman``).
+
+    Inherits ``born_charges_incar``'s ``NCORE=1`` PEAD constraint (see its
+    docstring) since this just calls that function.
     """
     # Same physics as born_charges_incar; kept separate so defaults can
     # diverge later (e.g. LCALCEPS for hybrids only here).
