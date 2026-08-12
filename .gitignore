@@ -17,3 +17,6 @@ PROCAR
 vasprun.xml
 OUTCAR
 *.zip
+
+# Real VASP outputs kept as test fixtures
+!tests/data/**
