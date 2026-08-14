@@ -45,6 +45,16 @@ from doped_spectroscopy.nmr import (  # noqa: E402
 
 _REAL_LCHIMAG_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_LCHIMAG_OUTCAR"
 
+# Real VASP 6.6.0 CdTe bulk isotropic shieldings (including G=0), pinned
+# directly against _REAL_LCHIMAG_OUTCAR by
+# test_parse_real_lchimag_outcar_shielding above -- reused here (not
+# re-derived) as the ground truth for the nmr_shifts/shifts_vs_distance
+# species-referencing regression tests below, since they need real
+# numbers where Cd and Te sit ~38900 ppm apart for reasons that have
+# nothing to do with any defect.
+_REAL_CD_SIGMA_ISO_PPM = 3513.6763
+_REAL_TE_SIGMA_ISO_PPM = -35384.8817
+
 # ---------------------------------------------------------------------------
 # Synthetic OUTCAR block builders
 # ---------------------------------------------------------------------------
@@ -565,6 +575,129 @@ def test_nmr_shifts_allows_same_or_unset_g0_conventions(cdte_supercell):
     c = NMRResult(calc_type="shielding", sites=sites, structure=cdte_supercell)
     nmr_shifts(a, c)
     nmr_shifts(c, a)
+
+
+# ---------------------------------------------------------------------------
+# Real-data regression: species must never be averaged together (same
+# referencing bug found in xps.core_level_shifts, same template -- see
+# tests/test_xps.py's mirror-image tests).
+# ---------------------------------------------------------------------------
+
+
+def test_nmr_shifts_never_mixes_species_real_data(cdte_supercell):
+    """A Cd/Te-mixed NMRResult referenced against a real bulk NMRResult
+    must give shifts of at most a few ppm-per-defect-strength, never the
+    ~38900 ppm that separates Cd's and Te's raw isotropic shieldings. If
+    species get averaged into one reference mean (the historical bug,
+    also present in xps.core_level_shifts before its fix), every Cd site
+    comes out enormously offset in one direction and every Te site in the
+    other, identical regardless of distance to the defect.
+    """
+    n = len(cdte_supercell)
+
+    def _sigma(i: int) -> float:
+        return _REAL_CD_SIGMA_ISO_PPM if cdte_supercell[i].specie.symbol == "Cd" else _REAL_TE_SIGMA_ISO_PPM
+
+    bulk_sites = [
+        NMRSiteResult(index=i, species=cdte_supercell[i].specie.symbol, sigma_iso_ppm=_sigma(i))
+        for i in range(n)
+    ]
+    bulk = NMRResult(calc_type="shielding", sites=bulk_sites, structure=cdte_supercell)
+
+    # A "defect" result: real bulk values, with a couple of sites (one Cd,
+    # one Te) perturbed by a physically plausible defect-induced shift
+    # (a few ppm -- not tens of thousands).
+    defect_sites = [
+        NMRSiteResult(index=s.index, species=s.species, sigma_iso_ppm=s.sigma_iso_ppm) for s in bulk_sites
+    ]
+    defect_sites[0].sigma_iso_ppm += -5.0  # a Cd site (index 0)
+    defect_sites[32].sigma_iso_ppm += 7.0  # a Te site (index 32)
+    defect = NMRResult(calc_type="shielding", sites=defect_sites, structure=cdte_supercell)
+
+    deltas = nmr_shifts(defect, bulk)
+    assert len(deltas) == n
+    for idx, delta in enumerate(deltas):
+        assert abs(delta) < 50.0, (
+            f"site {idx} ({defect_sites[idx].species}) shift {delta} ppm is "
+            "not physically plausible -- looks like species got averaged "
+            "together instead of referenced within species"
+        )
+    assert deltas[0] == pytest.approx(5.0)  # sigma_ref - sigma_iso, NMR sign convention
+    assert deltas[32] == pytest.approx(-7.0)
+    assert deltas[1] == pytest.approx(0.0)  # unperturbed Cd site
+    assert deltas[33] == pytest.approx(0.0)  # unperturbed Te site
+
+
+def test_shifts_vs_distance_never_mixes_species_real_data(cdte_supercell):
+    """Same check as above, through the public shifts_vs_distance
+    deliverable (self-referencing)."""
+    n = len(cdte_supercell)
+    defect_frac = cdte_supercell[0].frac_coords
+
+    def _sigma(i: int) -> float:
+        return _REAL_CD_SIGMA_ISO_PPM if cdte_supercell[i].specie.symbol == "Cd" else _REAL_TE_SIGMA_ISO_PPM
+
+    sites = [
+        NMRSiteResult(index=i, species=cdte_supercell[i].specie.symbol, sigma_iso_ppm=_sigma(i))
+        for i in range(n)
+    ]
+    sites[0].sigma_iso_ppm += -5.0  # the "defect" Cd site itself
+    result = NMRResult(calc_type="shielding", sites=sites, structure=cdte_supercell)
+
+    rows = shifts_vs_distance(result, cdte_supercell, defect_frac, reference_radius=4.0)
+    assert len(rows) == n
+    for row in rows:
+        assert abs(row["shift_ppm"]) < 50.0, (
+            f"site {row['site_index']} ({row['species']}) shift "
+            f"{row['shift_ppm']} ppm is not physically plausible"
+        )
+
+
+def test_shifts_vs_distance_external_reference_differs_from_self_referencing(cdte_supercell):
+    """reference=<external bulk NMRResult> and reference=None (self-
+    referencing) must give DIFFERENT numbers -- the historical bug ignored
+    whatever ``reference`` was passed whenever ``reference_radius`` was
+    also in effect (shifts_vs_distance's default), so both modes silently
+    fell back to self-referencing and returned identical shifts either
+    way. A test that only checks self-referencing (or only checks that an
+    external reference gives a sane zero-shift-for-bulk answer, as the
+    pre-existing tests did) would not have caught this.
+    """
+    n = len(cdte_supercell)
+    defect_frac = cdte_supercell[0].frac_coords
+
+    def _sigma(i: int) -> float:
+        return _REAL_CD_SIGMA_ISO_PPM if cdte_supercell[i].specie.symbol == "Cd" else _REAL_TE_SIGMA_ISO_PPM
+
+    bulk_sites = [
+        NMRSiteResult(index=i, species=cdte_supercell[i].specie.symbol, sigma_iso_ppm=_sigma(i))
+        for i in range(n)
+    ]
+    bulk = NMRResult(calc_type="shielding", sites=bulk_sites, structure=cdte_supercell)
+
+    # "Defect" result: every site uniformly offset by +3 ppm relative to
+    # the separate bulk calculation -- self-referencing (mean over the
+    # defect result's own far sites, itself offset by +3) must land near
+    # 0.0, external referencing (mean over the separate, unperturbed bulk)
+    # must land near -3 (delta = sigma_ref - sigma_iso).
+    defect_sites = [
+        NMRSiteResult(index=s.index, species=s.species, sigma_iso_ppm=s.sigma_iso_ppm + 3.0)
+        for s in bulk_sites
+    ]
+    defect = NMRResult(calc_type="shielding", sites=defect_sites, structure=cdte_supercell)
+
+    rows_self = shifts_vs_distance(defect, cdte_supercell, defect_frac, reference_radius=4.0)
+    rows_external = shifts_vs_distance(
+        defect, cdte_supercell, defect_frac, reference=bulk, reference_radius=4.0
+    )
+
+    self_by_index = {r["site_index"]: r["shift_ppm"] for r in rows_self}
+    external_by_index = {r["site_index"]: r["shift_ppm"] for r in rows_external}
+
+    assert self_by_index != external_by_index
+    for idx in self_by_index:
+        assert self_by_index[idx] == pytest.approx(0.0, abs=1e-9)
+        assert external_by_index[idx] == pytest.approx(-3.0)
 
 
 def test_shifts_vs_distance_periodic_images(cdte_supercell):

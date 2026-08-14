@@ -973,6 +973,15 @@ def nmr_shifts(
     (INCLUDING), build a variant ``NMRResult`` with ``sigma_iso_ppm``/
     ``span_ppm``/``skew`` copied from each site's ``*_excl_g0`` fields and
     ``g0_convention="excluding"``.
+
+    **Referenced per species.** A chemical shift only means anything
+    between atoms of the *same* nucleus -- Cd and Te isotropic shieldings
+    sit at completely different absolute ppm scales for reasons that have
+    nothing to do with any defect, so a Cd site must never be referenced
+    against a mean that also includes Te sites (or vice versa). Every
+    reference mean below is therefore computed **within each species
+    separately** (``NMRSiteResult.species``), and a site is only ever
+    compared to reference sites of its own species.
     """
     if isinstance(reference, NMRResult):
         if (
@@ -989,26 +998,53 @@ def nmr_shifts(
                 "the same convention. See nmr_shifts'/the module's "
                 "docstring, 'G=0 handling'."
             )
-        if reference_radius is not None:
+        if reference is result:
+            if reference_radius is None:
+                raise ValueError(
+                    "self-referencing (reference is result) requires "
+                    "reference_radius"
+                )
             if defect_frac_coords is None or result.structure is None:
                 raise ValueError(
                     "defect_frac_coords and result.structure are required "
                     "when reference_radius is given (self-referencing mode)"
                 )
             near = set(sites_within(result.structure, defect_frac_coords, reference_radius))
-            ref_values = [
-                s.sigma_iso_ppm
+            ref_candidates = [
+                (s.species, s.sigma_iso_ppm)
                 for s in result.sites
                 if s.index not in near and s.sigma_iso_ppm is not None
             ]
         else:
-            ref_values = [s.sigma_iso_ppm for s in reference.sites if s.sigma_iso_ppm is not None]
-        if not ref_values:
+            ref_candidates = [
+                (s.species, s.sigma_iso_ppm) for s in reference.sites if s.sigma_iso_ppm is not None
+            ]
+        if not ref_candidates:
             raise ValueError("No reference sites with sigma_iso_ppm available")
-        sigma_ref = float(np.mean(ref_values))
-    else:
-        sigma_ref = float(reference)
 
+        sigma_ref_by_species: dict[str | None, float] = {}
+        for sp in {sp for sp, _ in ref_candidates}:
+            sigma_ref_by_species[sp] = float(np.mean([v for s, v in ref_candidates if s == sp]))
+
+        missing = {
+            s.species
+            for s in result.sites
+            if s.sigma_iso_ppm is not None and s.species not in sigma_ref_by_species
+        }
+        if missing:
+            raise ValueError(
+                f"No reference sites for species {sorted((str(m) for m in missing))}"
+            )
+        return np.array(
+            [
+                sigma_ref_by_species[s.species] - s.sigma_iso_ppm
+                if s.sigma_iso_ppm is not None
+                else np.nan
+                for s in result.sites
+            ]
+        )
+
+    sigma_ref = float(reference)
     return np.array(
         [sigma_ref - s.sigma_iso_ppm if s.sigma_iso_ppm is not None else np.nan for s in result.sites]
     )
@@ -1042,7 +1078,11 @@ def shifts_vs_distance(
         -- a reasonable starting point for a "far from the defect" shell in
         a several-hundred-atom supercell, but *not* a substitute for
         checking convergence with supercell size (see ``nmr_shifts``'s
-        docstring).
+        docstring). Each species is referenced against its own mean.
+        Passing an explicit external ``reference`` (e.g. a separate bulk
+        ``NMRResult``) uses that calculation's per-species means instead
+        and makes ``reference_radius`` a no-op for this call -- see
+        ``nmr_shifts``'s docstring.
 
     Returns
     -------

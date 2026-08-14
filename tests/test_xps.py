@@ -40,6 +40,25 @@ from doped_spectroscopy.xps import (  # noqa: E402
 
 _REAL_ICORELEVEL1_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_ICORELEVEL1_OUTCAR"
 
+# Real VASP 6.6.0 CdTe bulk 3d binding energies, pinned directly against
+# _REAL_ICORELEVEL1_OUTCAR by test_pin_against_real_outcar_initial_state
+# below -- reused here (not re-derived) as the ground truth for the
+# core_level_shifts/shifts_vs_distance species-referencing regression
+# tests, since they need real numbers where Cd and Te sit ~164 eV apart
+# for reasons that have nothing to do with any defect.
+_REAL_CD_3D_BE = 387.5652
+_REAL_TE_3D_BE = 551.7828
+
+
+def _cdte_supercell():
+    """32 Cd (indices 0-31) + 32 Te (indices 32-63), same cell as
+    test_pin_against_real_outcar_initial_state."""
+    structure = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    structure.make_supercell([2, 2, 2])
+    return structure
+
 # ---------------------------------------------------------------------------
 # Synthetic POTCAR / OUTCAR builders
 # ---------------------------------------------------------------------------
@@ -428,6 +447,139 @@ def test_core_level_shifts_unknown_level_raises():
     result = XPSResult(method="initial_state", sites=sites)
     with pytest.raises(ValueError, match="4f"):
         core_level_shifts(result, reference=0.0, level="4f")
+
+
+# ---------------------------------------------------------------------------
+# Real-data regression: species must never be averaged together (item 6:
+# the vCd0-vs-bulk validation run that surfaced this -- Cd and Te sites
+# both reporting "3d" got referenced against a single Cd+Te-mixed mean,
+# producing ~+98 eV/-66 eV "shifts" for every site regardless of distance).
+# ---------------------------------------------------------------------------
+
+
+def test_core_level_shifts_never_mixes_species_real_data():
+    """A Cd/Te-mixed XPSResult (both species report "3d", exactly as the
+    real ICORELEVEL=1 OUTCAR does -- see
+    test_pin_against_real_outcar_initial_state) referenced against a real
+    bulk XPSResult must give shifts of at most a few eV, never the ~164 eV
+    that separates Cd's and Te's raw 3d binding energies. The historical
+    bug averaged both species into one reference mean, so every Cd site
+    came out ~+98 eV and every Te site ~-66 eV, identical regardless of
+    distance to the defect.
+    """
+    structure = _cdte_supercell()
+    n = len(structure)
+
+    def _be(i: int) -> float:
+        return _REAL_CD_3D_BE if structure[i].specie.symbol == "Cd" else _REAL_TE_3D_BE
+
+    bulk_sites = [
+        XPSSiteResult(index=i, species=structure[i].specie.symbol, level="3d", binding_energy_eV=_be(i), multiplicity=1)
+        for i in range(n)
+    ]
+    bulk = XPSResult(method="initial_state", sites=bulk_sites, structure=structure)
+
+    # A "defect" result: real bulk values, with a couple of sites (one Cd,
+    # one Te) perturbed by a physically plausible defect-induced shift
+    # (order of tenths of eV -- not tens/hundreds).
+    defect_sites = [
+        XPSSiteResult(index=s.index, species=s.species, level=s.level, binding_energy_eV=s.binding_energy_eV, multiplicity=s.multiplicity)
+        for s in bulk_sites
+    ]
+    defect_sites[0].binding_energy_eV += -0.3  # a Cd site (index 0)
+    defect_sites[32].binding_energy_eV += 0.4  # a Te site (index 32)
+    defect = XPSResult(method="initial_state", sites=defect_sites, structure=structure)
+
+    shifts = core_level_shifts(defect, bulk, level="3d")
+    assert len(shifts) == n
+    for idx, shift in shifts.items():
+        assert abs(shift) < 5.0, (
+            f"site {idx} ({defect_sites[idx].species}) shift {shift} eV is "
+            "not physically plausible for a core-level shift -- looks like "
+            "species got averaged together instead of referenced within "
+            "species"
+        )
+    assert shifts[0] == pytest.approx(-0.3)
+    assert shifts[32] == pytest.approx(0.4)
+    assert shifts[1] == pytest.approx(0.0)  # unperturbed Cd site
+    assert shifts[33] == pytest.approx(0.0)  # unperturbed Te site
+
+
+def test_shifts_vs_distance_never_mixes_species_real_data():
+    """Same check as above, through the public shifts_vs_distance
+    deliverable (self-referencing): every row's shift must stay within a
+    few eV, and Cd rows/Te rows must not bleed into each other's
+    reference mean."""
+    structure = _cdte_supercell()
+    n = len(structure)
+    defect_frac = structure[0].frac_coords
+
+    def _be(i: int) -> float:
+        return _REAL_CD_3D_BE if structure[i].specie.symbol == "Cd" else _REAL_TE_3D_BE
+
+    sites = [
+        XPSSiteResult(index=i, species=structure[i].specie.symbol, level="3d", binding_energy_eV=_be(i), multiplicity=1)
+        for i in range(n)
+    ]
+    sites[0].binding_energy_eV += -0.3  # the "defect" Cd site itself
+    result = XPSResult(method="initial_state", sites=sites, structure=structure)
+
+    rows = shifts_vs_distance(result, structure, defect_frac, level="3d", reference_radius=4.0)
+    assert len(rows) == n
+    for row in rows:
+        assert abs(row["shift_eV"]) < 5.0, (
+            f"site {row['site_index']} ({row['species']}) shift "
+            f"{row['shift_eV']} eV is not physically plausible"
+        )
+
+
+def test_shifts_vs_distance_external_reference_differs_from_self_referencing():
+    """reference=<external bulk XPSResult> and reference=None (self-
+    referencing) must give DIFFERENT numbers -- the historical bug ignored
+    whatever ``reference`` was passed whenever ``reference_radius`` was
+    also in effect (shifts_vs_distance's default), so both modes silently
+    fell back to self-referencing and returned identical shifts either
+    way. A test that only checks self-referencing (or only checks that an
+    external reference gives a sane zero-shift-for-bulk answer, as the
+    pre-existing tests did) would not have caught this.
+    """
+    structure = _cdte_supercell()
+    n = len(structure)
+    defect_frac = structure[0].frac_coords
+
+    def _be(i: int) -> float:
+        return _REAL_CD_3D_BE if structure[i].specie.symbol == "Cd" else _REAL_TE_3D_BE
+
+    bulk_sites = [
+        XPSSiteResult(index=i, species=structure[i].specie.symbol, level="3d", binding_energy_eV=_be(i), multiplicity=1)
+        for i in range(n)
+    ]
+    bulk = XPSResult(method="initial_state", sites=bulk_sites, structure=structure)
+
+    # "Defect" result: every site uniformly offset by +0.2 eV relative to
+    # the separate bulk calculation (mimics the whole-cell energy-zero
+    # mismatch between two different supercells) -- self-referencing
+    # (mean over the defect result's own far sites, itself offset by
+    # +0.2) must land near 0.0, external referencing (mean over the
+    # separate, unperturbed bulk) must land near +0.2.
+    defect_sites = [
+        XPSSiteResult(index=s.index, species=s.species, level=s.level, binding_energy_eV=s.binding_energy_eV + 0.2, multiplicity=s.multiplicity)
+        for s in bulk_sites
+    ]
+    defect = XPSResult(method="initial_state", sites=defect_sites, structure=structure)
+
+    rows_self = shifts_vs_distance(defect, structure, defect_frac, level="3d", reference_radius=4.0)
+    rows_external = shifts_vs_distance(
+        defect, structure, defect_frac, level="3d", reference=bulk, reference_radius=4.0
+    )
+
+    self_by_index = {r["site_index"]: r["shift_eV"] for r in rows_self}
+    external_by_index = {r["site_index"]: r["shift_eV"] for r in rows_external}
+
+    assert self_by_index != external_by_index
+    for idx in self_by_index:
+        assert self_by_index[idx] == pytest.approx(0.0, abs=1e-9)
+        assert external_by_index[idx] == pytest.approx(0.2)
 
 
 # ---------------------------------------------------------------------------

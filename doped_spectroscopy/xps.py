@@ -656,15 +656,39 @@ def core_level_shifts(
     NMR community's own delta convention); don't assume the sign matches
     when using both modules together.
 
+    **Referenced per species.** A core-level shift only means anything
+    between atoms of the *same* species at the *same* level -- Cd's 3d and
+    Te's 3d sit ~165 eV apart in raw binding energy (frozen-core, different
+    element) for reasons that have nothing to do with any defect, so a Cd
+    site must never be referenced against a Te mean or vice versa. ``level``
+    alone does not disambiguate this (VASP's ICORELEVEL=1 block prints
+    every level for every atom, so e.g. ``level="3d"`` matches both Cd and
+    Te sites at once) -- every reference mean below is therefore computed
+    **within each species separately**, and a site is only ever compared
+    to reference sites of its own species.
+
     Two referencing modes, exactly mirroring ``nmr.nmr_shifts`` (see its
     docstring for why internal referencing is preferred for defect work):
 
-    (a) **Internal** -- ``reference`` is an ``XPSResult``: the mean
-        binding energy over its sites reporting ``level``, or (if
-        ``reference_radius``/``defect_frac_coords`` given) over
-        ``result``'s own sites of that level beyond that radius from the
-        defect (self-referencing).
-    (b) **Absolute** -- ``reference`` is a scalar binding energy (eV).
+    (a) **Internal** -- ``reference`` is an ``XPSResult``:
+
+        - if ``reference is result`` (the ``shifts_vs_distance`` default,
+          ``reference=None`` -> ``result``) and ``reference_radius``/
+          ``defect_frac_coords`` are given: self-referencing -- each
+          site's reference mean is taken over ``result``'s own sites of
+          the same species and ``level`` beyond that radius from the
+          defect.
+        - otherwise: each site's reference mean is taken over
+          ``reference``'s sites of the same species and ``level`` (the
+          whole of ``reference``, e.g. a separate bulk calculation --
+          ``reference_radius``/``defect_frac_coords`` are ignored in this
+          case, since self-referencing only makes sense against ``result``
+          itself).
+    (b) **Absolute** -- ``reference`` is a scalar binding energy (eV),
+        applied to every matching site regardless of species (the caller
+        is asserting this one number is the right reference for all of
+        them -- typically only sensible when ``result`` holds a single
+        species at ``level``).
 
     Parameters
     ----------
@@ -681,29 +705,48 @@ def core_level_shifts(
         calculation (``reference=result``, the default self-referencing
         case), which already share an energy zero.
     """
-    site_values = {
-        s.index: s.binding_energy_eV + alignment_shift for s in result.sites if s.level == level
-    }
-    if not site_values:
+    site_entries = [s for s in result.sites if s.level == level]
+    if not site_entries:
         raise ValueError(f"No sites with level {level!r} in result")
+    site_values = {s.index: s.binding_energy_eV + alignment_shift for s in site_entries}
+    site_species = {s.index: s.species for s in site_entries}
 
     if isinstance(reference, XPSResult):
-        if reference_radius is not None:
+        if reference is result:
+            if reference_radius is None:
+                raise ValueError(
+                    "self-referencing (reference is result) requires "
+                    "reference_radius"
+                )
             if defect_frac_coords is None or result.structure is None:
                 raise ValueError(
                     "defect_frac_coords and result.structure are required "
                     "when reference_radius is given (self-referencing mode)"
                 )
             near = set(sites_within(result.structure, defect_frac_coords, reference_radius))
-            ref_values = [v for idx, v in site_values.items() if idx not in near]
+            ref_candidates = [
+                (site_species[idx], v) for idx, v in site_values.items() if idx not in near
+            ]
         else:
-            ref_values = [s.binding_energy_eV for s in reference.sites if s.level == level]
-        if not ref_values:
+            ref_candidates = [
+                (s.species, s.binding_energy_eV) for s in reference.sites if s.level == level
+            ]
+        if not ref_candidates:
             raise ValueError(f"No reference sites with level {level!r} available")
-        be_ref = float(np.mean(ref_values))
-    else:
-        be_ref = float(reference)
 
+        be_ref_by_species: dict[str | None, float] = {}
+        for sp in {sp for sp, _ in ref_candidates}:
+            be_ref_by_species[sp] = float(np.mean([v for s, v in ref_candidates if s == sp]))
+
+        missing = {site_species[idx] for idx in site_values if site_species[idx] not in be_ref_by_species}
+        if missing:
+            raise ValueError(
+                f"No reference sites with level {level!r} for species "
+                f"{sorted((str(m) for m in missing))}"
+            )
+        return {idx: v - be_ref_by_species[site_species[idx]] for idx, v in site_values.items()}
+
+    be_ref = float(reference)
     return {idx: v - be_ref for idx, v in site_values.items()}
 
 
@@ -730,7 +773,12 @@ def shifts_vs_distance(
         the same site ordering).
     reference, reference_radius, alignment_shift
         Forwarded to ``core_level_shifts``. Default: internal/self-
-        referencing (``reference=None`` -> ``result`` itself).
+        referencing (``reference=None`` -> ``result`` itself), each
+        species referenced against its own far-from-defect mean. Passing
+        an explicit external ``reference`` (e.g. a separate bulk
+        ``XPSResult``) uses that calculation's per-species means instead
+        and makes ``reference_radius`` a no-op for this call -- see
+        ``core_level_shifts``'s docstring.
 
     Returns
     -------
