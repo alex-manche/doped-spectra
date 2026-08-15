@@ -169,7 +169,91 @@ def plot_comparison(
 
 # ---------------------------------------------------------------------------
 # Shift vs. distance-to-defect -- shared implementation for NMR and XPS
+#
+# Two calling conventions, identical between plot_shifts_vs_distance (NMR)
+# and plot_core_level_shifts (XPS) -- resolved by _resolve_nmr_rows/
+# _resolve_xps_rows below, one small technique-specific resolver each
+# (they call different underlying shifts_vs_distance functions with
+# different required arguments -- XPS needs a level, NMR doesn't), but
+# both following the exact same shape and error-message wording:
+#
+# (a) Pre-built rows -- result_or_rows is already the list[dict] produced
+#     by nmr.shifts_vs_distance/xps.shifts_vs_distance (the original
+#     interface, and what _plot_shift_vs_distance itself still consumes).
+# (b) Direct -- result_or_rows is an NMRResult/XPSResult, plus structure
+#     and defect_frac_coords (and, for XPS, level): the row table is built
+#     internally by calling the technique's own shifts_vs_distance, so the
+#     caller doesn't have to do that by hand first -- the natural way to
+#     call these, mirroring nmr.shifts_vs_distance/xps.shifts_vs_distance's
+#     own signatures.
+#
+# Both resolvers are used *before* _plot_shift_vs_distance ever sees the
+# data -- panel grouping (_key, keyed on species/(species, level)) always
+# operates on the same list[dict] shape regardless of which calling
+# convention was used, so "one panel per species" holds either way; it is
+# never grouped per row/site.
 # ---------------------------------------------------------------------------
+
+
+def _resolve_nmr_rows(
+    result_or_rows, structure, defect_frac_coords, reference, reference_radius
+) -> list[dict]:
+    if isinstance(result_or_rows, list):
+        return result_or_rows
+
+    from .nmr import NMRResult
+    from .nmr import shifts_vs_distance as _nmr_shifts_vs_distance
+
+    if not isinstance(result_or_rows, NMRResult):
+        raise TypeError(
+            "result_or_rows must be a list of rows (nmr.shifts_vs_distance's "
+            f"output) or an NMRResult, got {type(result_or_rows).__name__}"
+        )
+    if structure is None or defect_frac_coords is None:
+        raise ValueError(
+            "structure and defect_frac_coords are required when result_or_rows "
+            "is an NMRResult, not pre-built rows"
+        )
+    return _nmr_shifts_vs_distance(
+        result_or_rows, structure, defect_frac_coords,
+        reference=reference, reference_radius=reference_radius,
+    )
+
+
+def _resolve_xps_rows(
+    result_or_rows, structure, defect_frac_coords, level, reference, reference_radius, alignment_shift
+) -> list[dict]:
+    if isinstance(result_or_rows, list):
+        return result_or_rows
+
+    from .xps import XPSResult
+    from .xps import shifts_vs_distance as _xps_shifts_vs_distance
+
+    if not isinstance(result_or_rows, XPSResult):
+        raise TypeError(
+            "result_or_rows must be a list of rows (xps.shifts_vs_distance's "
+            f"output) or an XPSResult, got {type(result_or_rows).__name__}"
+        )
+    if structure is None or defect_frac_coords is None or level is None:
+        raise ValueError(
+            "structure, defect_frac_coords and level are required when "
+            "result_or_rows is an XPSResult, not pre-built rows"
+        )
+    # xps.shifts_vs_distance reports one level at a time (module docstring:
+    # "call it once per level of interest and concatenate the results") --
+    # level may be a single AO label or a sequence of them, concatenated
+    # here so the caller doesn't have to loop by hand either.
+    levels = [level] if isinstance(level, str) else list(level)
+    rows: list[dict] = []
+    for lvl in levels:
+        rows.extend(
+            _xps_shifts_vs_distance(
+                result_or_rows, structure, defect_frac_coords, lvl,
+                reference=reference, reference_radius=reference_radius,
+                alignment_shift=alignment_shift,
+            )
+        )
+    return rows
 
 
 @styled_plot(family="displacement")
@@ -235,30 +319,49 @@ def _plot_shift_vs_distance(
 
 
 def plot_shifts_vs_distance(
-    rows: list[dict],
+    result_or_rows,
+    structure=None,
+    defect_frac_coords=None,
     species: list[str] | None = None,
+    reference=None,
+    reference_radius: float = 6.0,
     sharey: bool = False,
     axes: np.ndarray | None = None,
     style_file: str | None = None,
     filename: str | None = None,
 ) -> np.ndarray:
     """Chemical shift vs. distance-to-defect, one panel per species -- the
-    main defect-NMR plot (see ``nmr.shifts_vs_distance``, which produces
-    ``rows``): for a low-symmetry defect supercell this shows which
-    coordination shells are perturbed and by how much, far more directly
-    than a broadened stick spectrum does (``plot_comparison`` on
+    main defect-NMR plot: for a low-symmetry defect supercell this shows
+    which coordination shells are perturbed and by how much, far more
+    directly than a broadened stick spectrum does (``plot_comparison`` on
     ``nmr.nmr_stick_spectrum``'s output), which collapses the spatial
     information away entirely. Shares its implementation with
     ``plot_core_level_shifts`` (XPS) -- see ``_plot_shift_vs_distance``.
 
+    Two calling conventions (see ``_resolve_nmr_rows``, and
+    ``plot_core_level_shifts`` for the identical XPS-side pattern):
+
+    (a) ``result_or_rows`` already the ``list[dict]`` table from
+        ``nmr.shifts_vs_distance`` (``structure``/``defect_frac_coords``
+        not needed then).
+    (b) ``result_or_rows`` an ``nmr.NMRResult`` -- ``structure`` and
+        ``defect_frac_coords`` are then required, and the table is built
+        internally via ``nmr.shifts_vs_distance(result_or_rows, structure,
+        defect_frac_coords, reference=reference, reference_radius=
+        reference_radius)`` -- the natural way to call this directly on a
+        parsed result, without building the table by hand first.
+
     Parameters
     ----------
-    rows
-        As returned by ``nmr.shifts_vs_distance``: dicts with at least
-        ``species``, ``distance_ang``, ``shift_ppm``.
+    result_or_rows
+        Either form above.
+    structure, defect_frac_coords, reference, reference_radius
+        Forwarded to ``nmr.shifts_vs_distance`` -- only used (and only
+        required) for calling convention (b).
     species
         Which species get their own panel, and in what order. Default: all
-        species present in ``rows``, in first-appearance order.
+        species present in the (resolved) rows, in first-appearance order.
+        Always grouped by species -- never one panel per site/row.
     sharey
         Share the y-axis (shift) range across panels -- useful to compare
         perturbation magnitude between species at a glance, at the cost of
@@ -273,6 +376,7 @@ def plot_shifts_vs_distance(
     -------
     The array of Axes used (one per species).
     """
+    rows = _resolve_nmr_rows(result_or_rows, structure, defect_frac_coords, reference, reference_radius)
     return _plot_shift_vs_distance(
         rows,
         value_key="shift_ppm",
@@ -287,32 +391,55 @@ def plot_shifts_vs_distance(
 
 
 def plot_core_level_shifts(
-    rows: list[dict],
+    result_or_rows,
+    structure=None,
+    defect_frac_coords=None,
+    level: str | Sequence[str] | None = None,
     panels: list[tuple[str, str]] | None = None,
+    reference=None,
+    reference_radius: float = 6.0,
+    alignment_shift: float = 0.0,
     sharey: bool = False,
     axes: np.ndarray | None = None,
     style_file: str | None = None,
     filename: str | None = None,
 ) -> np.ndarray:
     """Core-level shift vs. distance-to-defect, one panel per
-    (species, level) -- the main defect-XPS plot (see
-    ``xps.shifts_vs_distance``, which produces ``rows``; call it once per
-    level of interest and concatenate the results to get more than one
-    panel here). Structurally the same plot as ``plot_shifts_vs_distance``
-    (NMR's equivalent), just faceted by (species, level) instead of
-    species alone -- both share ``_plot_shift_vs_distance``'s
-    implementation, not two near-duplicate ones.
+    (species, level) -- the main defect-XPS plot. Structurally the same
+    plot as ``plot_shifts_vs_distance`` (NMR's equivalent), just faceted
+    by (species, level) instead of species alone -- both share
+    ``_plot_shift_vs_distance``'s implementation, not two near-duplicate
+    ones.
+
+    Two calling conventions (see ``_resolve_xps_rows``, and
+    ``plot_shifts_vs_distance`` for the identical NMR-side pattern):
+
+    (a) ``result_or_rows`` already the ``list[dict]`` table -- one or more
+        concatenated calls to ``xps.shifts_vs_distance`` (``structure``/
+        ``defect_frac_coords``/``level`` not needed then).
+    (b) ``result_or_rows`` an ``xps.XPSResult`` -- ``structure``,
+        ``defect_frac_coords`` and ``level`` are then required (``level``
+        may be a single AO label, e.g. ``"3d"``, or a sequence of them --
+        each is a separate ``xps.shifts_vs_distance`` call, concatenated,
+        mirroring "call it once per level of interest and concatenate the
+        results" from that function's own docstring), and the table is
+        built internally -- the natural way to call this directly on a
+        parsed result, without building the table by hand first.
 
     Parameters
     ----------
-    rows
-        As returned by (one or more concatenated calls to)
-        ``xps.shifts_vs_distance``: dicts with at least ``species``,
-        ``level``, ``distance_ang``, ``shift_eV``.
+    result_or_rows
+        Either form above.
+    structure, defect_frac_coords, level, reference, reference_radius,
+    alignment_shift
+        Forwarded to ``xps.shifts_vs_distance`` -- only used (and only
+        required, for ``structure``/``defect_frac_coords``/``level``) for
+        calling convention (b).
     panels
         Which ``(species, level)`` pairs get their own panel, and in what
-        order. Default: every pair present in ``rows``, in
-        first-appearance order.
+        order. Default: every pair present in the (resolved) rows, in
+        first-appearance order. Always grouped by (species, level) --
+        never one panel per site/row.
     sharey
         Share the y-axis (shift) range across panels.
     axes
@@ -325,6 +452,10 @@ def plot_core_level_shifts(
     -------
     The array of Axes used (one per panel).
     """
+    rows = _resolve_xps_rows(
+        result_or_rows, structure, defect_frac_coords, level,
+        reference, reference_radius, alignment_shift,
+    )
     return _plot_shift_vs_distance(
         rows,
         value_key="shift_eV",

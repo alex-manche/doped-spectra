@@ -8,11 +8,28 @@ Deliberately no pixel-level image comparison (fragile, see the task this
 was written for) -- only structural checks: return types, labels, number
 of artists, whether a file got written, whether the right colour/label was
 used.
+
+The synthetic ``shift_rows``/``core_level_rows`` fixtures below are
+deliberately small (a handful of sites) and exercise ``plot_shifts_vs_
+distance``/``plot_core_level_shifts`` only through their original
+pre-built-``rows`` calling convention -- which is exactly why an earlier
+version of this file did *not* catch two real bugs in the *other* calling
+convention (passing an ``NMRResult``/``XPSResult`` directly, the way a
+real user actually calls these): panel grouping collapsing to one panel
+per site instead of per species, and the NMR wrapper not building the row
+table at all before handing an ``NMRResult`` straight to the row-shaped
+implementation. See "Real-data regression: public wrappers on a full
+64-atom two-species result" below, which calls the public wrappers
+exactly as a user would, on real parsed data with 60+ sites of two
+species -- the shape that actually exposed both bugs.
 """
 
 from __future__ import annotations
 
 import builtins
+import shutil
+import tempfile
+from pathlib import Path
 
 import matplotlib
 
@@ -23,6 +40,7 @@ import numpy as np
 import pytest
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from pymatgen.core import Lattice, Structure
 
 from doped_spectroscopy._doped_style import (
     BULK_COLOR,
@@ -43,6 +61,9 @@ from doped_spectroscopy.plotting import (
     plot_xas_comparison,
     plot_xas_vs_distance,
 )
+
+_REAL_LCHIMAG_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_LCHIMAG_OUTCAR"
+_REAL_ICORELEVEL1_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_ICORELEVEL1_OUTCAR"
 
 
 @pytest.fixture
@@ -518,3 +539,137 @@ def test_style_file_override_changes_figure_size(character_table, tmp_path):
     ax = plot_mode_character(character_table, style_file=str(custom))
     np.testing.assert_allclose(ax.figure.get_size_inches(), [2.0, 2.0])
     plt.close(ax.figure)
+
+
+# ---------------------------------------------------------------------------
+# Real-data regression: public wrappers on a full 64-atom two-species
+# result -- exactly how a user calls these (Result + structure +
+# defect_frac_coords, not a hand-built rows table), which is the shape
+# that exposed both bugs (species-panel grouping collapsing to one panel
+# per site; the NMR wrapper handing an NMRResult straight to the
+# rows-shaped implementation instead of building the table first). See
+# tests/data/README.md for fixture provenance.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cdte_64():
+    # 32 Cd (indices 0-31) + 32 Te (indices 32-63) -- matches the real
+    # OUTCARs' ion ordering (see tests/data/README.md and tests/test_nmr.py/
+    # tests/test_xps.py, which pin the same fixtures against this exact
+    # structure).
+    s = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    s.make_supercell([2, 2, 2])
+    return s
+
+
+@pytest.mark.skipif(not _REAL_LCHIMAG_OUTCAR.exists(), reason=f"{_REAL_LCHIMAG_OUTCAR} not present")
+def test_plot_shifts_vs_distance_real_data_two_species_panels(cdte_64):
+    """The exact call shape from the bug report:
+    ``plot_shifts_vs_distance(nmr_result, structure, defect_frac_coords)``
+    on a real, fully-populated (64-site) NMRResult -- must give exactly
+    2 panels (Cd, Te), never 64 (one per site)."""
+    from doped_spectroscopy.nmr import parse_nmr_calculation
+
+    tmp = Path(tempfile.mkdtemp())
+    shutil.copy(_REAL_LCHIMAG_OUTCAR, tmp / "OUTCAR")
+    nmr_result = parse_nmr_calculation(tmp, structure=cdte_64)
+    assert len(nmr_result.sites) == 64  # sanity: genuinely per-atom, not symmetry-reduced
+
+    axes = plot_shifts_vs_distance(nmr_result, cdte_64, [0.5, 0.5, 0.5])
+
+    assert len(axes) == 2
+    assert {ax.get_title() for ax in axes} == {"Cd", "Te"}
+    plt.close(axes[0].figure)
+
+
+@pytest.mark.skipif(
+    not _REAL_ICORELEVEL1_OUTCAR.exists(), reason=f"{_REAL_ICORELEVEL1_OUTCAR} not present"
+)
+def test_plot_core_level_shifts_real_data_two_species_panels(cdte_64):
+    """The exact call shape from the bug report:
+    ``plot_core_level_shifts(xps_result, structure, defect_frac_coords,
+    level)`` on a real, fully-populated (64-site) XPSResult -- must give
+    exactly 2 panels (Cd 3d, Te 3d), never 63/64 (one per site)."""
+    from pymatgen.io.vasp.outputs import Outcar
+
+    from doped_spectroscopy.xps import XPSResult, XPSSiteResult
+
+    eigs = Outcar(_REAL_ICORELEVEL1_OUTCAR).read_core_state_eigen()
+    assert len(eigs) == 64
+    species = [site.specie.symbol for site in cdte_64]
+    sites = [
+        XPSSiteResult(
+            index=i, species=species[i], level="3d",
+            binding_energy_eV=-float(eigs[i]["3d"][-1]), multiplicity=1,
+        )
+        for i in range(len(cdte_64))
+    ]
+    xps_result = XPSResult(method="initial_state", sites=sites, structure=cdte_64)
+
+    # A tighter-than-default reference_radius: with only 64 sites arranged
+    # around an (arbitrary, non-physical-defect) centre, the default 6.0
+    # Ang can leave one species with zero "far" reference sites depending
+    # on geometry -- a real defect-cell workflow with an actual localised
+    # defect wouldn't hit this, but it's not what's under test here (see
+    # xps.core_level_shifts for that self-referencing logic).
+    axes = plot_core_level_shifts(
+        xps_result, cdte_64, [0.5, 0.5, 0.5], "3d", reference_radius=3.0
+    )
+
+    assert len(axes) == 2
+    assert {ax.get_title() for ax in axes} == {"Cd 3d", "Te 3d"}
+    plt.close(axes[0].figure)
+
+
+def test_plot_shifts_vs_distance_rejects_non_nmrresult():
+    with pytest.raises(TypeError, match="NMRResult"):
+        plot_shifts_vs_distance(object(), Structure(Lattice.cubic(5.0), ["H"], [[0, 0, 0]]), [0, 0, 0])
+
+
+def test_plot_shifts_vs_distance_result_requires_structure_and_defect_coords():
+    from doped_spectroscopy.nmr import NMRResult
+
+    with pytest.raises(ValueError, match="structure"):
+        plot_shifts_vs_distance(NMRResult(calc_type="shielding", sites=[]))
+
+
+def test_plot_core_level_shifts_rejects_non_xpsresult():
+    with pytest.raises(TypeError, match="XPSResult"):
+        plot_core_level_shifts(
+            object(), Structure(Lattice.cubic(5.0), ["H"], [[0, 0, 0]]), [0, 0, 0], "3d"
+        )
+
+
+def test_plot_core_level_shifts_result_requires_structure_defect_coords_and_level():
+    from doped_spectroscopy.xps import XPSResult
+
+    with pytest.raises(ValueError, match="level"):
+        plot_core_level_shifts(XPSResult(method="initial_state", sites=[]))
+
+
+def test_plot_core_level_shifts_accepts_multiple_levels(cdte_64):
+    from doped_spectroscopy.xps import XPSResult, XPSSiteResult
+
+    species = [site.specie.symbol for site in cdte_64]
+    sites = []
+    for i in range(len(cdte_64)):
+        sites.append(
+            XPSSiteResult(index=i, species=species[i], level="3d", binding_energy_eV=100.0 + i, multiplicity=1)
+        )
+        if species[i] == "Te":
+            sites.append(
+                XPSSiteResult(index=i, species=species[i], level="4d", binding_energy_eV=10.0 + i, multiplicity=1)
+            )
+    xps_result = XPSResult(method="initial_state", sites=sites, structure=cdte_64)
+
+    axes = plot_core_level_shifts(
+        xps_result, cdte_64, [0.5, 0.5, 0.5], ["3d", "4d"], reference_radius=3.0
+    )
+    # (Cd,3d), (Te,3d), (Te,4d) -- three panels, still grouped by
+    # (species, level), never by site.
+    assert len(axes) == 3
+    assert {ax.get_title() for ax in axes} == {"Cd 3d", "Te 3d", "Te 4d"}
+    plt.close(axes[0].figure)
