@@ -283,6 +283,53 @@ def test_plot_comparison_saves_file(ir_spectra, tmp_path):
     plt.close(ax.figure)
 
 
+def _assert_saved_figure_not_clipped(path):
+    """Regression check for the styled_plot savefig clipping bug: without
+    bbox_inches="tight", saving into doped.mplstyle's fixed 3.5x3.5in
+    canvas clips the x-label at the bottom/y-label at the left (non-white
+    pixels sit flush against the saved image's border). Not a pixel-level
+    image comparison (fragile, deliberately avoided elsewhere in this
+    file) -- just "nothing touches the edge", a cheap, robust structural
+    check for exactly this bug class."""
+    PIL_Image = pytest.importorskip("PIL.Image")
+    arr = np.array(PIL_Image.open(path).convert("RGB"))
+    assert not (arr[0] != 255).any(), "content clipped at top edge"
+    assert not (arr[-1] != 255).any(), "content clipped at bottom edge (x-label?)"
+    assert not (arr[:, 0] != 255).any(), "content clipped at left edge (y-label?)"
+    assert not (arr[:, -1] != 255).any(), "content clipped at right edge"
+
+
+def test_plot_comparison_saved_file_labels_not_clipped(ir_spectra, tmp_path):
+    path = tmp_path / "ir.png"
+    ax = plot_comparison(ir_spectra, bulk_label="CdTe (bulk)", filename=path)
+    _assert_saved_figure_not_clipped(path)
+    plt.close(ax.figure)
+
+
+def test_plot_mode_character_saved_file_labels_not_clipped(character_table, tmp_path):
+    path = tmp_path / "character.png"
+    ax = plot_mode_character(character_table, filename=path)
+    _assert_saved_figure_not_clipped(path)
+    plt.close(ax.figure)
+
+
+def test_plot_shifts_vs_distance_saved_file_labels_not_clipped(shift_rows, tmp_path):
+    path = tmp_path / "nmr.png"
+    axes = plot_shifts_vs_distance(shift_rows, filename=path)
+    _assert_saved_figure_not_clipped(path)
+    plt.close(axes[0].figure)
+
+
+def test_saved_figure_dimensions_unaffected_by_tight_bbox(character_table, tmp_path):
+    # bbox_inches="tight" only affects the saved *file*'s pixel dimensions
+    # -- the Figure object's own nominal size (doped.mplstyle's fixed
+    # 3.5x3.5in) must be untouched, so it never conflicts with the style.
+    path = tmp_path / "character.png"
+    ax = plot_mode_character(character_table, filename=path)
+    np.testing.assert_allclose(ax.figure.get_size_inches(), [3.5, 3.5])
+    plt.close(ax.figure)
+
+
 def test_plot_comparison_works_without_doped(no_doped, ir_spectra):
     ax = plot_comparison(ir_spectra, bulk_label="CdTe (bulk)")
     assert isinstance(ax, Axes)

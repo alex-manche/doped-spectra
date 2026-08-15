@@ -15,6 +15,16 @@ technique that needs them:
   etc. are handled the same way pymatgen handles them everywhere else in
   this package. Phonon-technique-specific (``ir.py``/``raman.py``).
 - ``THZ_TO_CM1``: frequency unit conversion. Phonon-technique-specific.
+- ``frequencies_and_eigenvectors_at_q``: frequencies + eigenvectors at a
+  single q-point (Gamma by default), via Phonopy's modern ``run_qpoints
+  (with_eigenvectors=True)`` API, falling back to the older (now
+  deprecated) ``get_frequencies_with_eigenvectors`` for a Phonopy install
+  too old to have ``run_qpoints`` at all -- the version-robust way to do
+  the thing ``ir.py``'s ``gamma_point_ir_spectrum`` needs (and calls this
+  for, rather than doing it inline), kept here rather than duplicated
+  wherever else this might be needed later (``raman.py``'s displacement
+  workflow currently takes frequencies/eigendisplacements in as arguments
+  rather than deriving them itself, so doesn't call this yet).
 - ``localization_ratio`` / ``participation_ratio`` / ``sites_within``: mode
   -selection metrics. A low-symmetry defect supercell can have hundreds of
   Gamma-point modes; ``raman.py``'s ``mode_filter`` hook is how callers cut
@@ -69,6 +79,7 @@ __all__ = [
     "pmg_to_phonopy",
     "phonopy_to_pmg",
     "THZ_TO_CM1",
+    "frequencies_and_eigenvectors_at_q",
     "localization_ratio",
     "participation_ratio",
     "mode_character",
@@ -99,6 +110,66 @@ def phonopy_to_pmg(atoms: "PhonopyAtoms") -> Structure:
     from pymatgen.io.phonopy import get_pmg_structure
 
     return get_pmg_structure(atoms)
+
+
+def frequencies_and_eigenvectors_at_q(
+    phonon, q: Sequence[float] = (0.0, 0.0, 0.0)
+) -> tuple[np.ndarray, np.ndarray]:
+    """Frequencies and eigenvectors at a single q-point (Gamma by
+    default), via Phonopy's modern ``run_qpoints`` API, with a fallback to
+    the older ``get_frequencies_with_eigenvectors`` for a Phonopy install
+    too old to have ``run_qpoints`` at all.
+
+    ``Phonopy.get_frequencies_with_eigenvectors(q)`` is deprecated as of
+    the Phonopy versions checked while writing this -- its own
+    deprecation warning (verified directly against the installed
+    version's source, not just described): *"get_frequencies_with_
+    eigenvectors() is deprecated. Use run_qpoints([q], with_eigenvectors
+    =True); the returned QpointsPhonon object provides frequencies[0] and
+    eigenvectors[0]."* -- so the modern path here is
+    ``phonon.run_qpoints([q], with_eigenvectors=True)`` followed by
+    reading ``phonon.qpoints.frequencies[0]``/``.eigenvectors[0]``, used
+    whenever ``run_qpoints`` exists at all (checked via ``hasattr``, not a
+    Phonopy version-string comparison -- robust to exactly which release
+    introduced/will remove either method). Only falls back to the
+    deprecated method for a ``Phonopy`` object old enough to lack
+    ``run_qpoints`` entirely, with a warning, so silently running on the
+    deprecated (and eventually removed) path doesn't go unnoticed.
+
+    Parameters
+    ----------
+    phonon
+        A ``phonopy.Phonopy`` object with force constants already set
+        (e.g. via ``ir.parse_force_sets``/``produce_force_constants``) --
+        not built or force-constant-derived here.
+    q
+        A single q-point, fractional reciprocal-lattice coordinates
+        (default: Gamma).
+
+    Returns
+    -------
+    ``(frequencies, eigenvectors)`` -- ``frequencies`` shape ``(nmodes,)``
+    in THz (Phonopy's native unit; imaginary modes as negative reals --
+    multiply by ``THZ_TO_CM1`` for cm^-1), ``eigenvectors`` shape
+    ``(3*natoms, nmodes)``, complex, Phonopy's mass-weighted convention --
+    exactly what ``run_qpoints``/``get_frequencies_with_eigenvectors``
+    each already return on their own, just presented uniformly regardless
+    of which one was actually called.
+    """
+    if hasattr(phonon, "run_qpoints"):
+        phonon.run_qpoints([q], with_eigenvectors=True)
+        qpoints = phonon.qpoints
+        return qpoints.frequencies[0], qpoints.eigenvectors[0]
+
+    import warnings
+
+    warnings.warn(
+        "Installed Phonopy has no run_qpoints() -- falling back to the "
+        "deprecated Phonopy.get_frequencies_with_eigenvectors(). Upgrade "
+        "Phonopy for the modern (and eventually only) API.",
+        stacklevel=2,
+    )
+    return phonon.get_frequencies_with_eigenvectors(list(q))
 
 
 def _per_atom_weights(eigendisplacement: np.ndarray) -> np.ndarray:

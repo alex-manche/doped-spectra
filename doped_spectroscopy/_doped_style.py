@@ -170,7 +170,21 @@ def styled_plot(family: str = "spectrum") -> Callable:
                 result = func(*args, **kwargs)
 
             if filename is not None:
-                _figure_of(result).savefig(filename)
+                # bbox_inches="tight": without it, savefig() clips exactly
+                # to the figure's nominal size (e.g. doped.mplstyle's fixed
+                # 3.5x3.5in) with no allowance for tick/axis labels that
+                # extend past the axes' allocated area -- verified this
+                # actually clips the x-label at the bottom and y-label at
+                # the left edge otherwise (non-white pixels flush against
+                # the saved image's border). "tight" instead re-measures
+                # the rendered bbox (including labels/ticks/legend) and
+                # pads the saved canvas to fit it -- this only affects the
+                # *saved file*'s pixel dimensions, not the Figure object's
+                # own .get_size_inches() (still exactly the style's
+                # figsize) or anything about the returned Axes/Figure, so
+                # it cannot conflict with doped.mplstyle's fixed 3.5x3.5in
+                # figure.figsize -- it just stops silently cropping into it.
+                _figure_of(result).savefig(filename, bbox_inches="tight")
             return result
 
         return wrapper

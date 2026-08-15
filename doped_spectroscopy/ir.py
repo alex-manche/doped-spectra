@@ -47,7 +47,7 @@ from pymatgen.io.vasp.inputs import Kpoints
 
 from .core import Spectrum
 from .inputs import born_charges_incar, phonon_incar
-from .phonons import THZ_TO_CM1, pmg_to_phonopy
+from .phonons import THZ_TO_CM1, frequencies_and_eigenvectors_at_q, pmg_to_phonopy
 from .vasp_binary import vasp_binary_for
 
 if TYPE_CHECKING:
@@ -514,10 +514,12 @@ def gamma_point_ir_spectrum(
         nac_factor = get_calculator_physical_units("vasp").nac_factor
         phonon.nac_params = {"born": born, "dielectric": epsilon, "factor": nac_factor}
 
-    phonon.run_qpoints([[0.0, 0.0, 0.0]], with_eigenvectors=True)
-    qpoints = phonon.qpoints
-    freqs_cm1 = qpoints.frequencies[0] * THZ_TO_CM1
-    evecs = qpoints.eigenvectors[0]  # (3*natoms, nmodes), mass-weighted
+    # frequencies_and_eigenvectors_at_q (phonons.py): run_qpoints under the
+    # hood, with a fallback to Phonopy's now-deprecated
+    # get_frequencies_with_eigenvectors for an install old enough to lack
+    # run_qpoints entirely -- see there for why this isn't just inlined.
+    freqs_thz, evecs = frequencies_and_eigenvectors_at_q(phonon, (0.0, 0.0, 0.0))
+    freqs_cm1 = freqs_thz * THZ_TO_CM1  # evecs: (3*natoms, nmodes), mass-weighted
 
     masses = phonon.supercell.masses
     natoms = len(masses)
