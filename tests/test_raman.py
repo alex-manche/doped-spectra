@@ -11,6 +11,8 @@ the array shapes/values fed through them.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
@@ -84,6 +86,45 @@ def test_generate_raman_displacements_mode_filter(cdte):
 
     assert set(result) == {j for j, f in enumerate(freqs) if 100.0 <= f <= 200.0}
     assert len(result) > 0
+
+
+# ---------------------------------------------------------------------------
+# THz-vs-cm^-1 unit sanity check (a real, observed failure mode: forgetting
+# to convert Phonopy's native THz to cm^-1 before calling
+# generate_raman_displacements/character_filter silently retains zero
+# modes, with no error -- see phonons._warn_if_looks_like_thz)
+# ---------------------------------------------------------------------------
+
+
+def test_generate_raman_displacements_warns_on_thz_like_frequencies(cdte):
+    natoms = len(cdte)
+    nmodes = 3 * natoms
+    rng = np.random.default_rng(0)
+    # Typical solid: Gamma-point frequencies span ~0-8 THz -- exactly what
+    # forgetting phonons.THZ_TO_CM1 looks like when mislabelled as cm^-1.
+    freqs_thz_mislabelled = rng.uniform(1.0, 8.0, nmodes)
+    eigendisplacements = rng.normal(size=(nmodes, natoms, 3))
+
+    with pytest.warns(UserWarning, match="THz"):
+        result = generate_raman_displacements(
+            cdte, freqs_thz_mislabelled, eigendisplacements,
+            mode_filter=lambda j, f: 50.0 <= f <= 600.0,
+        )
+    # The actual silent-failure symptom this warning exists to explain:
+    # every mode rejected, with no error.
+    assert len(result) == 0
+
+
+def test_generate_raman_displacements_no_thz_warning_for_real_cm1(cdte):
+    natoms = len(cdte)
+    nmodes = 3 * natoms
+    rng = np.random.default_rng(1)
+    freqs_cm1 = rng.uniform(50.0, 300.0, nmodes)  # genuine cm^-1 range
+    eigendisplacements = rng.normal(size=(nmodes, natoms, 3))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        generate_raman_displacements(cdte, freqs_cm1, eigendisplacements)  # must not warn/raise
 
 
 # ---------------------------------------------------------------------------

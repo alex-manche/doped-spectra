@@ -94,7 +94,7 @@ from ._vendored.spectroscopy import raman as _raman
 from .core import Spectrum
 from .inputs import raman_dielectric_incar
 from .ir import phonopy_available
-from .phonons import mode_character
+from .phonons import _warn_if_looks_like_thz, mode_character
 from .vasp_binary import vasp_binary_for
 
 __all__ = [
@@ -206,8 +206,19 @@ def character_filter(
         -- no cut). This *is* ``localization_ratio``, reused via
         ``mode_character``.
     freq_range
-        Optional ``(min_cm1, max_cm1)`` inclusive window; ``None`` (default)
-        applies no window beyond the acoustic/imaginary floor above.
+        Optional ``(min_cm1, max_cm1)`` inclusive window -- **cm^-1**, not
+        Phonopy's native THz; ``None`` (default) applies no window beyond
+        the acoustic/imaginary floor above. Getting this wrong silently
+        rejects every mode rather than erroring (a real, observed
+        failure mode) -- this function only ever sees one ``frequency_
+        cm1`` value per call (from whatever calls the ``mode_filter`` it
+        returns), not the whole frequency array, so it can't itself
+        sanity-check the unit the way ``generate_raman_displacements``
+        does (via ``phonons._warn_if_looks_like_thz`` on the full array
+        it's given); get ``eigendisplacements`` (this function's first
+        argument) and the frequencies fed to the returned filter from
+        ``phonons.gamma_eigendisplacements(phonon)`` together, which
+        already returns cm^-1, to avoid the mistake in the first place.
     min_stretch, min_bend
         Optional minimum ``mode_character(...)["stretch"]``/``["bend"]`` to
         pass. Require ``atom_indices`` to be a pair (``len == 2``) --
@@ -277,13 +288,28 @@ def generate_raman_displacements(
     structure
         The relaxed (defect) supercell the phonons were computed for.
     freqs_cm1
-        (nmodes,) Gamma-point frequencies in cm^-1 (imaginary as negative)
-        -- same convention as ``doped_spectroscopy.ir``.
+        (nmodes,) Gamma-point frequencies in **cm^-1**, not Phonopy's
+        native THz (imaginary as negative) -- same convention as
+        ``doped_spectroscopy.ir``. Getting this wrong is a real, silent
+        failure mode: ``mode_filter``'s default (and any frequency-window
+        ``mode_filter``, e.g. ``character_filter``'s ``freq_range``) tests
+        against ``freq_cm1``, so THz values (~33x smaller) silently retain
+        far fewer modes than intended, sometimes exactly zero, with no
+        error -- this is checked for (not just documented): a warning
+        fires if ``max(freqs_cm1)`` looks too small to plausibly be cm^-1
+        for a solid (see ``phonons._warn_if_looks_like_thz``). The
+        easiest way to avoid the mistake in the first place: get both
+        ``freqs_cm1`` and ``eigendisplacements`` from ``phonons.
+        gamma_eigendisplacements(phonon)``, which already returns cm^-1
+        and does the mass-weighting/reshaping below in one place, rather
+        than assembling them by hand.
     eigendisplacements
-        (nmodes, natoms, 3) *mass-weighted* eigendisplacements, e.g. from
-        ``doped_spectroscopy.ir.gamma_point_ir_spectrum`` (see the LO-TO
-        caveat in the module docstring for how those must be obtained if
-        LO components matter).
+        (nmodes, natoms, 3) *mass-weighted*, real eigendisplacements --
+        see ``phonons.gamma_eigendisplacements`` (the recommended source,
+        see ``freqs_cm1`` above) for the exact conversion from Phonopy's
+        raw ``(3*natoms, nmodes)`` complex eigenvectors this expects (see
+        the LO-TO caveat in the module docstring for how those must be
+        obtained if LO components matter).
     step
         Normal-mode-coordinate step size dQ for the +/-step displacements
         -- see ``_NORMAL_COORDINATE_CONVENTION``/the module docstring for
@@ -339,6 +365,8 @@ def generate_raman_displacements(
     itself has no way to know why an arbitrary callable returned what it
     did, only whether it did.
     """
+    _warn_if_looks_like_thz(freqs_cm1, "generate_raman_displacements(freqs_cm1=...)")
+
     vendored_structure = _structure_to_vendored(structure)
     lattice = structure.lattice.matrix
 

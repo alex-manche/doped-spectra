@@ -6,6 +6,8 @@ and was removed; see ir.py for that coverage).
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
@@ -15,6 +17,7 @@ phonopy = pytest.importorskip("phonopy")
 from doped_spectroscopy.phonons import (  # noqa: E402
     THZ_TO_CM1,
     frequencies_and_eigenvectors_at_q,
+    gamma_eigendisplacements,
     phonopy_to_pmg,
     pmg_to_phonopy,
 )
@@ -140,3 +143,87 @@ def test_frequencies_and_eigenvectors_at_q_default_q_is_gamma(phonon_with_force_
     freqs_default, _ = frequencies_and_eigenvectors_at_q(phonon_with_force_constants)
     freqs_explicit, _ = frequencies_and_eigenvectors_at_q(phonon_with_force_constants, (0.0, 0.0, 0.0))
     np.testing.assert_allclose(freqs_default, freqs_explicit)
+
+
+# ---------------------------------------------------------------------------
+# gamma_eigendisplacements: the cm^-1 + mass-weighted-real-eigendisplacement
+# conversion every downstream consumer (raman.py, mode_character/rank_
+# modes_by_character, ir.py) actually needs -- in one place, not hand-
+# rolled per caller.
+# ---------------------------------------------------------------------------
+
+
+def test_gamma_eigendisplacements_shape_and_units(phonon_with_force_constants, cdte):
+    natoms = len(cdte)
+    freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon_with_force_constants)
+
+    assert freqs_cm1.shape == (3 * natoms,)
+    assert eigendisplacements.shape == (3 * natoms, natoms, 3)
+    assert not np.iscomplexobj(eigendisplacements)  # real, not Phonopy's raw complex eigenvectors
+
+    # Matches frequencies_and_eigenvectors_at_q's THz output, scaled by
+    # THZ_TO_CM1 -- not an independent re-derivation.
+    freqs_thz, _ = frequencies_and_eigenvectors_at_q(phonon_with_force_constants)
+    np.testing.assert_allclose(freqs_cm1, freqs_thz * THZ_TO_CM1)
+
+
+def test_gamma_eigendisplacements_matches_manual_mass_weighting(phonon_with_force_constants, cdte):
+    # Cross-check against the same manual reshape/mass-weight/real-part
+    # steps ir.py used to do inline before this helper existed -- must
+    # agree exactly, this is a refactor, not a reimplementation.
+    freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon_with_force_constants)
+
+    freqs_thz, evecs = frequencies_and_eigenvectors_at_q(phonon_with_force_constants)
+    masses = phonon_with_force_constants.supercell.masses
+    natoms = len(masses)
+    nmodes = evecs.shape[1]
+    manual = np.empty((nmodes, natoms, 3))
+    for j in range(nmodes):
+        manual[j] = (evecs[:, j].reshape(natoms, 3) / np.sqrt(masses)[:, None]).real
+
+    np.testing.assert_allclose(eigendisplacements, manual)
+    np.testing.assert_allclose(freqs_cm1, freqs_thz * THZ_TO_CM1)
+
+
+def test_gamma_eigendisplacements_frequencies_are_cm1_scale_not_thz(phonon_with_force_constants):
+    # A sanity check on the unit itself, independent of the cross-checks
+    # above: at least one Gamma-point mode of a real (if noisy/synthetic-
+    # forces) CdTe force-constant matrix should land in a plausible cm^-1
+    # range once converted -- this is the exact conversion the module
+    # docstring's "real, observed failure mode" is about getting right.
+    freqs_cm1, _ = gamma_eigendisplacements(phonon_with_force_constants)
+    assert np.any(np.abs(freqs_cm1) > 10.0)
+
+
+def test_warn_if_looks_like_thz_fires_below_threshold():
+    from doped_spectroscopy.phonons import _warn_if_looks_like_thz
+
+    with pytest.warns(UserWarning, match="THz"):
+        _warn_if_looks_like_thz(np.array([1.0, 5.0, 8.0]), "test context")
+
+
+def test_warn_if_looks_like_thz_silent_above_threshold():
+    from doped_spectroscopy.phonons import _warn_if_looks_like_thz
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        _warn_if_looks_like_thz(np.array([1.0, 50.0, 150.0]), "test context")  # must not warn
+
+
+def test_warn_if_looks_like_thz_ignores_non_finite():
+    from doped_spectroscopy.phonons import _warn_if_looks_like_thz
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        _warn_if_looks_like_thz(np.array([np.nan, 50.0, np.inf]), "test context")  # must not warn
+
+
+def test_gamma_eigendisplacements_output_does_not_trip_thz_check(phonon_with_force_constants):
+    # gamma_eigendisplacements' own output must never itself trip
+    # phonons._warn_if_looks_like_thz -- it already returns cm^-1.
+    from doped_spectroscopy.phonons import _warn_if_looks_like_thz
+
+    freqs_cm1, _ = gamma_eigendisplacements(phonon_with_force_constants)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        _warn_if_looks_like_thz(freqs_cm1, "test")  # must not warn

@@ -67,6 +67,7 @@ array/geometry maths.
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
@@ -80,6 +81,7 @@ __all__ = [
     "phonopy_to_pmg",
     "THZ_TO_CM1",
     "frequencies_and_eigenvectors_at_q",
+    "gamma_eigendisplacements",
     "localization_ratio",
     "participation_ratio",
     "mode_character",
@@ -161,8 +163,6 @@ def frequencies_and_eigenvectors_at_q(
         qpoints = phonon.qpoints
         return qpoints.frequencies[0], qpoints.eigenvectors[0]
 
-    import warnings
-
     warnings.warn(
         "Installed Phonopy has no run_qpoints() -- falling back to the "
         "deprecated Phonopy.get_frequencies_with_eigenvectors(). Upgrade "
@@ -170,6 +170,97 @@ def frequencies_and_eigenvectors_at_q(
         stacklevel=2,
     )
     return phonon.get_frequencies_with_eigenvectors(list(q))
+
+
+# Below this maximum, a frequency array claimed to be cm^-1 is almost
+# certainly actually THz (Phonopy's native unit, e.g. straight out of
+# frequencies_and_eigenvectors_at_q without multiplying by THZ_TO_CM1) --
+# a real, observed failure mode: raman.character_filter's freq_range check
+# and generate_raman_displacements'/generate_raman_calculation's default
+# "freq_cm1 > 0" filter both silently retain zero modes if fed THz values,
+# since a genuine solid's highest Gamma-point (optical) phonon branch is
+# essentially always well above this in cm^-1 (typically tens to hundreds)
+# -- only an all-acoustic/no-optical-branch subset would legitimately sit
+# below it, hence a warning (not an error): see _warn_if_looks_like_thz.
+_LIKELY_THZ_MAX_CM1 = 10.0
+
+
+def _warn_if_looks_like_thz(frequencies: np.ndarray, context: str) -> None:
+    """Warn if ``frequencies`` (claimed to be cm^-1) looks like it's
+    actually still in THz -- see ``_LIKELY_THZ_MAX_CM1``'s comment for the
+    physics reasoning and the real failure mode this guards against.
+    """
+    freqs = np.asarray(frequencies, dtype=float)
+    freqs = freqs[np.isfinite(freqs)]
+    if freqs.size and freqs.max() < _LIKELY_THZ_MAX_CM1:
+        warnings.warn(
+            f"{context}: the largest frequency given is {freqs.max():.3g} "
+            "-- suspiciously low for a solid's highest Gamma-point "
+            "(optical) phonon branch if this is meant to be cm^-1 "
+            "(typically tens to hundreds of cm^-1). This is consistent "
+            "with accidentally passing THz values instead (Phonopy's "
+            "native unit -- frequencies_and_eigenvectors_at_q does NOT "
+            "convert to cm^-1; multiply by phonons.THZ_TO_CM1, or use "
+            "phonons.gamma_eigendisplacements, which already returns "
+            "cm^-1). Not raised as an error: a genuinely all-acoustic/"
+            "very-soft frequency subset would also trigger this.",
+            stacklevel=3,
+        )
+
+
+def gamma_eigendisplacements(phonon) -> tuple[np.ndarray, np.ndarray]:
+    """Gamma-point frequencies (cm^-1) and MASS-WEIGHTED, REAL
+    eigendisplacements ``(nmodes, natoms, 3)`` -- the exact unit/shape
+    every downstream consumer of Gamma-point phonons in this package
+    expects (``raman.character_filter``, ``raman.
+    generate_raman_displacements``/``generate_raman_calculation``,
+    ``mode_character``/``rank_modes_by_character`` above, ``ir.
+    ir_spectrum_from_arrays``) -- so this conversion (Phonopy's raw,
+    complex ``(3N, 3N)`` eigenvectors -> one real ``(natoms, 3)``
+    displacement block per mode, each atom's block divided by
+    ``sqrt(its mass)``; frequency THz -> cm^-1) lives in exactly one
+    place, not hand-rolled by every caller -- a real, observed failure
+    mode: skipping the THz->cm^-1 step silently zeroed out a
+    ``mode_filter``'s frequency window (see ``_warn_if_looks_like_thz``,
+    which ``rank_modes_by_character`` and ``raman.
+    generate_raman_displacements`` both call on whatever frequency array
+    they're actually given, precisely to catch this even when this
+    function isn't the one that produced it).
+
+    Built on ``frequencies_and_eigenvectors_at_q(phonon, (0, 0, 0))`` --
+    see there for the ``run_qpoints``/``get_frequencies_with_eigenvectors``
+    version fallback this inherits, and for the lower-level, any-q,
+    Phonopy-native-units/shape building block if that's what's actually
+    needed instead (a deliberately separate function rather than a
+    ``some_flag=True`` toggle on that one, so neither caller has to guess
+    which unit/shape a given call returns from the call site alone).
+
+    Parameters
+    ----------
+    phonon
+        A ``phonopy.Phonopy`` object with force constants already set
+        (e.g. via ``ir.parse_force_sets``/``produce_force_constants``).
+
+    Returns
+    -------
+    ``(freqs_cm1, eigendisplacements)`` -- ``freqs_cm1`` shape
+    ``(nmodes,)`` in cm^-1 (imaginary modes as negative reals);
+    ``eigendisplacements`` shape ``(nmodes, natoms, 3)``, real,
+    mass-weighted.
+    """
+    freqs_thz, evecs = frequencies_and_eigenvectors_at_q(phonon, (0.0, 0.0, 0.0))
+    freqs_cm1 = freqs_thz * THZ_TO_CM1
+
+    masses = phonon.supercell.masses
+    natoms = len(masses)
+    nmodes = evecs.shape[1]
+    eigendisplacements = np.empty((nmodes, natoms, 3))
+    for j in range(nmodes):
+        eigendisplacements[j] = (
+            evecs[:, j].reshape(natoms, 3) / np.sqrt(masses)[:, None]
+        ).real
+
+    return freqs_cm1, eigendisplacements
 
 
 def _per_atom_weights(eigendisplacement: np.ndarray) -> np.ndarray:

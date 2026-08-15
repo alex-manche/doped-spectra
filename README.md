@@ -117,6 +117,21 @@ ready-made `mode_filter` for `raman.generate_raman_displacements`/
 tractable on a low-symmetry defect cell: out of 186+ modes, target the ones
 that carry the defect rather than trying (or guessing which) to do them all.
 
+**Getting Gamma-point frequencies/eigendisplacements from a `Phonopy`
+object is one call, not a hand-rolled conversion.** `phonons.
+gamma_eigendisplacements(phonon)` returns `(freqs_cm1, eigendisplacements)`
+already in the units/shape every consumer above expects (cm⁻¹, `(nmodes,
+natoms, 3)` real mass-weighted) — built on `phonons.
+frequencies_and_eigenvectors_at_q` (Phonopy's modern `run_qpoints
+(with_eigenvectors=True)`, falling back to the now-deprecated
+`get_frequencies_with_eigenvectors` only for a Phonopy install too old to
+have `run_qpoints`). Skipping the THz→cm⁻¹ step by hand is a real, silent
+failure mode — `character_filter`'s `freq_range` and `generate_raman_
+displacements`/`generate_raman_calculation`'s default frequency filter all
+test against cm⁻¹, so THz values (~33x smaller) can silently retain zero
+modes with no error; a warning now fires whenever a frequency array's
+maximum looks implausibly low for a solid's Gamma-point optical branches.
+
 **XPS reports shifts, not absolute binding energies, on purpose.** A
 periodic-cell calculation has no vacuum level, and PAW core-level
 eigenvalues aren't the same kind of well-defined observable a measured
@@ -193,8 +208,17 @@ console table scan (`phonons.rank_modes_by_character`, which builds the
 table this plots):
 
 ```python
-from doped_spectroscopy.phonons import find_shortest_pair, rank_modes_by_character
+from doped_spectroscopy.phonons import find_shortest_pair, gamma_eigendisplacements, rank_modes_by_character
 from doped_spectroscopy.plotting import plot_mode_character
+
+# gamma_eigendisplacements does the Phonopy raw-eigenvector -> mass-weighted
+# real eigendisplacement conversion AND the THz -> cm^-1 unit conversion in
+# one place -- both used to be hand-rolled per caller, and a skipped
+# THz -> cm^-1 step is a real, silent failure mode (character_filter/
+# generate_raman_displacements/generate_raman_calculation's frequency-window
+# checks all silently retain zero modes if fed THz instead of cm^-1; a
+# warning now fires if a frequency array looks suspiciously THz-scale).
+freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
 
 dimer_i, dimer_j, _ = find_shortest_pair(structure, species="Te")
 table = rank_modes_by_character(freqs_cm1, eigendisplacements, structure, [dimer_i, dimer_j])

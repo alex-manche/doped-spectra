@@ -47,7 +47,7 @@ from pymatgen.io.vasp.inputs import Kpoints
 
 from .core import Spectrum
 from .inputs import born_charges_incar, phonon_incar
-from .phonons import THZ_TO_CM1, frequencies_and_eigenvectors_at_q, pmg_to_phonopy
+from .phonons import THZ_TO_CM1, gamma_eigendisplacements, pmg_to_phonopy
 from .vasp_binary import vasp_binary_for
 
 if TYPE_CHECKING:
@@ -514,21 +514,16 @@ def gamma_point_ir_spectrum(
         nac_factor = get_calculator_physical_units("vasp").nac_factor
         phonon.nac_params = {"born": born, "dielectric": epsilon, "factor": nac_factor}
 
-    # frequencies_and_eigenvectors_at_q (phonons.py): run_qpoints under the
-    # hood, with a fallback to Phonopy's now-deprecated
-    # get_frequencies_with_eigenvectors for an install old enough to lack
-    # run_qpoints entirely -- see there for why this isn't just inlined.
-    freqs_thz, evecs = frequencies_and_eigenvectors_at_q(phonon, (0.0, 0.0, 0.0))
-    freqs_cm1 = freqs_thz * THZ_TO_CM1  # evecs: (3*natoms, nmodes), mass-weighted
-
-    masses = phonon.supercell.masses
-    natoms = len(masses)
-    nmodes = evecs.shape[1]
-    eigendisplacements = np.empty((nmodes, natoms, 3))
-    for j in range(nmodes):
-        eigendisplacements[j] = (
-            evecs[:, j].reshape(natoms, 3) / np.sqrt(masses)[:, None]
-        ).real
+    # gamma_eigendisplacements (phonons.py): run_qpoints under the hood
+    # (with a fallback to Phonopy's now-deprecated get_frequencies_with_
+    # eigenvectors for an install old enough to lack run_qpoints
+    # entirely), THz->cm^-1, and the raw complex (3*natoms, nmodes)
+    # eigenvectors -> real, mass-weighted (nmodes, natoms, 3)
+    # eigendisplacements every downstream consumer (this function's own
+    # ir_spectrum_from_arrays call below, raman.py's whole Raman
+    # workflow, phonons.mode_character/rank_modes_by_character) expects
+    # -- see there for why this isn't just inlined.
+    freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
 
     md = {
         "n_displacement_calcs": len(phonon.dataset["first_atoms"]),
