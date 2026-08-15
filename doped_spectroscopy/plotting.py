@@ -1,19 +1,60 @@
-"""Comparison plots: pristine vs doped, and multi-defect overlays."""
+"""Comparison plots: pristine vs doped, multi-defect overlays, and the
+mode-character view -- styled to match ``doped``'s own figures (see
+``_doped_style.py`` for the style-application mechanism and the ``doped``
+colour/label utilities reused here) so a ``doped`` transition-level diagram
+and one of this package's spectra read as coming from the same package,
+not a third-party tool bolted on next to it.
+
+Contract every function here follows
+-------------------------------------
+- ``ax=`` (single-panel) / ``axes=`` (multi-panel, one per species/level/...)
+  to draw into an existing ``matplotlib`` layout -- e.g. composing several
+  of these into one multi-panel figure by hand. A new ``Figure``/``Axes``
+  is created only when not given.
+- Returns the ``Axes`` (or array of ``Axes``, for the multi-panel
+  functions) actually drawn into.
+- ``style_file=None``: path to an ``mplstyle`` file to use for the plot.
+  If ``None`` (default), uses the default ``doped`` style -- see
+  ``_doped_style.styled_plot``.
+- ``filename=None``: if given, the figure is saved there after plotting.
+- No default title (the caller sets one if wanted) -- these functions only
+  ever set axis labels (always with units) and, for multi-panel layouts, a
+  per-panel title naming what's in that panel (species, species+level,
+  ...), which is data identification, not a figure title.
+- The same bulk-vs-defect visual grammar everywhere a plot compares the
+  two: bulk in black/dashed (``_doped_style.BULK_COLOR``/
+  ``BULK_LINESTYLE``), defect(s) in colour from ``_doped_style.
+  get_colormap``/``bulk_defect_colors`` -- not a different ad hoc colour
+  choice per technique.
+"""
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.axes import Axes
 
+from ._doped_style import (
+    BULK_COLOR,
+    BULK_LINESTYLE,
+    bulk_defect_colors,
+    format_defect_name,
+    get_colormap,
+    get_legend_font_size,
+    styled_plot,
+)
 from .core import Spectrum
 
 __all__ = [
     "plot_comparison",
     "plot_shifts_vs_distance",
+    "plot_core_level_shifts",
     "plot_xas_comparison",
     "plot_xas_vs_distance",
-    "plot_core_level_shifts",
     "plot_subgap_absorption",
+    "plot_mode_character",
 ]
 
 _XLABELS = {
@@ -25,6 +66,20 @@ _XLABELS = {
 }
 
 
+def _label(raw: str | None) -> str | None:
+    """Best-effort ``doped``-style formatting for a legend label -- see
+    ``_doped_style.format_defect_name`` (falls back to ``raw`` unchanged
+    for labels that aren't in ``doped``'s ``<name>_<charge>`` convention,
+    which covers plain labels like ``"bulk"``/``"CdTe pristine"`` too)."""
+    return raw if raw is None else format_defect_name(raw)
+
+
+# ---------------------------------------------------------------------------
+# IR / Raman / NMR stick-spectrum comparison
+# ---------------------------------------------------------------------------
+
+
+@styled_plot(family="spectrum")
 def plot_comparison(
     spectra: dict[str, Spectrum],
     fwhm: float = 10.0,
@@ -32,13 +87,35 @@ def plot_comparison(
     normalise: bool = True,
     offset: float = 1.1,
     sticks: bool = True,
-    ax: plt.Axes | None = None,
-) -> plt.Axes:
-    """Stacked comparison of labelled spectra, e.g.
-    ``{"CdTe (pristine)": s0, "v_Cd^0": s1, "Te_Cd^0": s2}``.
+    bulk_label: str | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """Stacked (or overlaid, ``offset=0``) comparison of labelled spectra,
+    e.g. ``{"CdTe (pristine)": s0, "v_Cd^0": s1, "Te_Cd^0": s2}`` -- the
+    main IR/Raman (and NMR stick-spectrum) comparison plot.
 
     All spectra are broadened on a common x-grid; ``offset`` vertically
-    separates the traces (0 to overlay).
+    separates the traces (``0`` to overlay).
+
+    Parameters
+    ----------
+    spectra
+        ``{label: Spectrum}``, all the same ``kind``.
+    bulk_label
+        If given and present in ``spectra``, that trace is drawn in the
+        shared bulk colour/linestyle (``_doped_style.BULK_COLOR``/
+        ``BULK_LINESTYLE``) and every other trace in colour from
+        ``colormap`` (``_doped_style.get_colormap``) -- the same
+        bulk-vs-defect convention used across every technique's
+        comparison plot here. ``None`` (default): every trace coloured
+        from ``colormap`` in turn (matplotlib's own default cycling if
+        ``colormap`` is also ``None``).
+    colormap
+        Forwarded to ``_doped_style.get_colormap`` for the (non-bulk)
+        defect traces.
     """
     if not spectra:
         raise ValueError("No spectra given")
@@ -53,7 +130,14 @@ def plot_comparison(
     x = np.linspace(lo - pad, hi + pad, 3000)
 
     if ax is None:
-        _, ax = plt.subplots(figsize=(7, 1.5 + 1.5 * len(spectra)))
+        base_w, base_h = plt.rcParams["figure.figsize"]
+        _, ax = plt.subplots(figsize=(base_w * 2, base_h * (0.5 + 0.5 * len(spectra))))
+
+    defect_labels = [lbl for lbl in spectra if lbl != bulk_label]
+    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
+    color_by_label = dict(zip(defect_labels, defect_colors))
+    if bulk_label is not None and bulk_label in spectra:
+        color_by_label[bulk_label] = BULK_COLOR
 
     for i, (label, s) in enumerate(spectra.items()):
         s_ = s.normalised() if normalise else s
@@ -61,12 +145,15 @@ def plot_comparison(
         if normalise and y.max() > 0:
             y = y / y.max()
         base = i * offset
-        ax.plot(x, y + base, label=label, lw=1.2, zorder=3)
+        color = color_by_label[label]
+        ls = BULK_LINESTYLE if label == bulk_label else "-"
+        ax.plot(x, y + base, label=_label(label), color=color, ls=ls, zorder=3)
         if sticks:
             ax.vlines(
                 s_.positions,
                 base,
                 base + s_.intensities / (s_.intensities.max() or 1) * 0.9,
+                color=color,
                 alpha=0.25,
                 lw=0.8,
             )
@@ -76,8 +163,75 @@ def plot_comparison(
     ax.set_yticks([])
     if kind == "nmr":
         ax.invert_xaxis()  # NMR convention: delta decreases to the right
-    ax.legend(frameon=False, fontsize=9)
+    ax.legend(frameon=False, fontsize=get_legend_font_size())
     return ax
+
+
+# ---------------------------------------------------------------------------
+# Shift vs. distance-to-defect -- shared implementation for NMR and XPS
+# ---------------------------------------------------------------------------
+
+
+@styled_plot(family="displacement")
+def _plot_shift_vs_distance(
+    rows: list[dict],
+    value_key: str,
+    ylabel: str,
+    panel_fields: tuple[str, ...],
+    panels: list | None = None,
+    sharey: bool = False,
+    axes: np.ndarray | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> np.ndarray:
+    """Shared implementation behind ``plot_shifts_vs_distance`` (NMR) and
+    ``plot_core_level_shifts`` (XPS) -- structurally identical plots (a
+    scalar vs. distance-to-defect, one panel per grouping key), differing
+    only in which field carries the value/its label and what the panels
+    are keyed by (species alone for NMR; (species, level) for XPS, since
+    one ``XPSResult`` can carry several core levels per site) -- unified
+    here rather than kept as two near-duplicate implementations.
+    """
+    if not rows:
+        raise ValueError("No rows given")
+
+    def _key(row: dict):
+        if len(panel_fields) == 1:
+            return row[panel_fields[0]]
+        return tuple(row[f] for f in panel_fields)
+
+    def _title(key) -> str:
+        return key if len(panel_fields) == 1 else " ".join(str(k) for k in key)
+
+    if panels is None:
+        panels = list(dict.fromkeys(_key(r) for r in rows))
+    if not panels:
+        raise ValueError("No panels to plot")
+
+    if axes is None:
+        base_w, base_h = plt.rcParams["figure.figsize"]
+        _, axes = plt.subplots(
+            1, len(panels), figsize=(base_w * len(panels), base_h), sharey=sharey, squeeze=False
+        )
+        axes = axes[0]
+    elif len(axes) != len(panels):
+        raise ValueError(f"Got {len(axes)} axes for {len(panels)} panels")
+
+    for ax, key in zip(axes, panels):
+        panel_rows = [r for r in rows if _key(r) == key]
+        title = _title(key)
+        if not panel_rows:
+            ax.set_title(f"{title} (no sites)")
+            continue
+        x = [r["distance_ang"] for r in panel_rows]
+        y = [r[value_key] for r in panel_rows]
+        ax.axhline(0.0, color="0.7", lw=0.8, zorder=1)
+        ax.scatter(x, y, s=18, zorder=3)
+        ax.set_title(title)
+        ax.set_xlabel(r"Distance to defect ($\mathrm{\AA}$)")
+
+    axes[0].set_ylabel(ylabel)
+    return axes
 
 
 def plot_shifts_vs_distance(
@@ -85,14 +239,17 @@ def plot_shifts_vs_distance(
     species: list[str] | None = None,
     sharey: bool = False,
     axes: np.ndarray | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
 ) -> np.ndarray:
-    """Shift vs. distance-to-defect, one panel per species -- the main
-    defect-NMR plot (see ``nmr.shifts_vs_distance``, which produces
+    """Chemical shift vs. distance-to-defect, one panel per species -- the
+    main defect-NMR plot (see ``nmr.shifts_vs_distance``, which produces
     ``rows``): for a low-symmetry defect supercell this shows which
-    coordination shells are perturbed and by how much far more directly
+    coordination shells are perturbed and by how much, far more directly
     than a broadened stick spectrum does (``plot_comparison`` on
     ``nmr.nmr_stick_spectrum``'s output), which collapses the spatial
-    information away entirely.
+    information away entirely. Shares its implementation with
+    ``plot_core_level_shifts`` (XPS) -- see ``_plot_shift_vs_distance``.
 
     Parameters
     ----------
@@ -109,48 +266,93 @@ def plot_shifts_vs_distance(
     axes
         Existing array of Axes to plot into (one per species, matching
         ``species``/its default). A new figure is created if not given.
+    style_file, filename
+        See the module docstring.
 
     Returns
     -------
     The array of Axes used (one per species).
     """
-    if not rows:
-        raise ValueError("No rows given")
-
-    if species is None:
-        species = list(dict.fromkeys(r["species"] for r in rows))
-    if not species:
-        raise ValueError("No species to plot")
-
-    if axes is None:
-        _, axes = plt.subplots(
-            1, len(species), figsize=(3.2 * len(species), 3.2), sharey=sharey, squeeze=False
-        )
-        axes = axes[0]
-    elif len(axes) != len(species):
-        raise ValueError(f"Got {len(axes)} axes for {len(species)} species")
-
-    for ax, sp in zip(axes, species):
-        sp_rows = [r for r in rows if r["species"] == sp]
-        if not sp_rows:
-            ax.set_title(f"{sp} (no sites)")
-            continue
-        x = [r["distance_ang"] for r in sp_rows]
-        y = [r["shift_ppm"] for r in sp_rows]
-        ax.axhline(0.0, color="0.7", lw=0.8, zorder=1)
-        ax.scatter(x, y, s=18, zorder=3)
-        ax.set_title(sp)
-        ax.set_xlabel(r"Distance to defect ($\mathrm{\AA}$)")
-
-    axes[0].set_ylabel(r"$\delta$ (ppm)")
-    return axes
+    return _plot_shift_vs_distance(
+        rows,
+        value_key="shift_ppm",
+        ylabel=r"$\delta$ (ppm)",
+        panel_fields=("species",),
+        panels=species,
+        sharey=sharey,
+        axes=axes,
+        style_file=style_file,
+        filename=filename,
+    )
 
 
+def plot_core_level_shifts(
+    rows: list[dict],
+    panels: list[tuple[str, str]] | None = None,
+    sharey: bool = False,
+    axes: np.ndarray | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> np.ndarray:
+    """Core-level shift vs. distance-to-defect, one panel per
+    (species, level) -- the main defect-XPS plot (see
+    ``xps.shifts_vs_distance``, which produces ``rows``; call it once per
+    level of interest and concatenate the results to get more than one
+    panel here). Structurally the same plot as ``plot_shifts_vs_distance``
+    (NMR's equivalent), just faceted by (species, level) instead of
+    species alone -- both share ``_plot_shift_vs_distance``'s
+    implementation, not two near-duplicate ones.
+
+    Parameters
+    ----------
+    rows
+        As returned by (one or more concatenated calls to)
+        ``xps.shifts_vs_distance``: dicts with at least ``species``,
+        ``level``, ``distance_ang``, ``shift_eV``.
+    panels
+        Which ``(species, level)`` pairs get their own panel, and in what
+        order. Default: every pair present in ``rows``, in
+        first-appearance order.
+    sharey
+        Share the y-axis (shift) range across panels.
+    axes
+        Existing array of Axes to plot into (one per panel). A new figure
+        is created if not given.
+    style_file, filename
+        See the module docstring.
+
+    Returns
+    -------
+    The array of Axes used (one per panel).
+    """
+    return _plot_shift_vs_distance(
+        rows,
+        value_key="shift_eV",
+        ylabel="Core-level shift (eV)",
+        panel_fields=("species", "level"),
+        panels=panels,
+        sharey=sharey,
+        axes=axes,
+        style_file=style_file,
+        filename=filename,
+    )
+
+
+# ---------------------------------------------------------------------------
+# XAS
+# ---------------------------------------------------------------------------
+
+
+@styled_plot(family="spectrum")
 def plot_xas_comparison(
     spectra: dict[str, Spectrum],
     normalise: bool = True,
-    ax: plt.Axes | None = None,
-) -> plt.Axes:
+    bulk_label: str | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
     """Overlay of XAS spectra (e.g. bulk vs defect, one per absorber/edge),
     e.g. ``{"CdTe bulk (Te K)": total_bulk, "v_Cd (Te K)": total_defect}``
     from ``xas.parse_xas_calculation``'s ``"total"`` (or an individual
@@ -169,6 +371,9 @@ def plot_xas_comparison(
     smaller version of the right answer, it's a different question):
     ``warnings.warn``s rather than raising, so the plot can still be made
     for a quick look, but the warning is impossible to miss.
+
+    ``bulk_label``/``colormap``: same bulk-vs-defect colour convention as
+    ``plot_comparison`` -- see there.
     """
     if not spectra:
         raise ValueError("No spectra given")
@@ -178,25 +383,35 @@ def plot_xas_comparison(
     _require_aligned(spectra, "plot_xas_comparison")
 
     if ax is None:
-        _, ax = plt.subplots(figsize=(7, 4))
+        _, ax = plt.subplots()
+
+    defect_labels = [lbl for lbl in spectra if lbl != bulk_label]
+    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
+    color_by_label = dict(zip(defect_labels, defect_colors))
+    if bulk_label is not None and bulk_label in spectra:
+        color_by_label[bulk_label] = BULK_COLOR
 
     for label, s in spectra.items():
         y = s.intensities / s.intensities.max() if normalise and s.intensities.max() > 0 else s.intensities
-        ax.plot(s.positions, y, label=label, lw=1.3)
+        ls = BULK_LINESTYLE if label == bulk_label else "-"
+        ax.plot(s.positions, y, label=_label(label), color=color_by_label[label], ls=ls)
 
     ax.set_xlabel(_XLABELS.get("xas", "Energy (eV)"))
-    ax.set_ylabel("Absorption (arb. units)" if normalise else "Im($\\varepsilon$), isotropic")
-    ax.legend(frameon=False, fontsize=9)
+    ax.set_ylabel("Absorption (arb. units)" if normalise else r"Im($\varepsilon$), isotropic")
+    ax.legend(frameon=False, fontsize=get_legend_font_size())
     return ax
 
 
+@styled_plot(family="spectrum")
 def plot_xas_vs_distance(
     site_spectra: dict[int, Spectrum],
     bulk: Spectrum | None = None,
     normalise: bool = True,
-    cmap: str = "viridis",
-    ax: plt.Axes | None = None,
-) -> plt.Axes:
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
     """Per-absorber-site XAS spectra, coloured by distance-to-defect, with
     an optional bulk reference overlaid -- **the** supercell-size
     convergence check for this method, front and centre rather than a
@@ -217,11 +432,12 @@ def plot_xas_vs_distance(
         docstring; enforced the same way as ``plot_xas_comparison``).
     bulk
         Optional bulk-reference ``Spectrum`` (also alignment-checked),
-        drawn as a thick dashed black line for the near/far sites to be
+        drawn in the shared bulk colour/linestyle (``_doped_style.
+        BULK_COLOR``/``BULK_LINESTYLE``) for the near/far sites to be
         compared against directly.
-    cmap
-        Matplotlib colormap name; sites are coloured by
-        ``distance_to_defect`` (darkest = nearest).
+    colormap
+        Forwarded to ``_doped_style.get_colormap``; sites are coloured by
+        ``distance_to_defect`` (one end of the map = nearest).
     """
     if not site_spectra:
         raise ValueError("No site spectra given")
@@ -243,12 +459,12 @@ def plot_xas_vs_distance(
     _require_aligned(to_check, "plot_xas_vs_distance")
 
     if ax is None:
-        _, ax = plt.subplots(figsize=(7, 4))
+        _, ax = plt.subplots()
 
     distances = [s.metadata["distance_to_defect"] for s in site_spectra.values()]
     dmin, dmax = min(distances), max(distances)
     span = (dmax - dmin) or 1.0
-    colormap = plt.get_cmap(cmap)
+    colormap = get_colormap(colormap, default="viridis")
 
     for idx in sorted(site_spectra, key=lambda i: site_spectra[i].metadata["distance_to_defect"]):
         s = site_spectra[idx]
@@ -259,91 +475,36 @@ def plot_xas_vs_distance(
 
     if bulk is not None:
         y = bulk.intensities / bulk.intensities.max() if normalise and bulk.intensities.max() > 0 else bulk.intensities
-        ax.plot(bulk.positions, y, color="k", lw=2.0, ls="--", label="bulk", zorder=3)
-        ax.legend(frameon=False, fontsize=9)
+        ax.plot(
+            bulk.positions, y, color=BULK_COLOR, lw=2.0, ls=BULK_LINESTYLE, label=_label("bulk"), zorder=3
+        )
+        ax.legend(frameon=False, fontsize=get_legend_font_size())
 
     sm = plt.cm.ScalarMappable(cmap=colormap, norm=plt.Normalize(dmin, dmax))
     cbar = plt.colorbar(sm, ax=ax)
     cbar.set_label(r"Distance to defect ($\mathrm{\AA}$)")
 
     ax.set_xlabel(_XLABELS.get("xas", "Energy (eV)"))
-    ax.set_ylabel("Absorption (arb. units)" if normalise else "Im($\\varepsilon$), isotropic")
+    ax.set_ylabel("Absorption (arb. units)" if normalise else r"Im($\varepsilon$), isotropic")
     return ax
 
 
-def plot_core_level_shifts(
-    rows: list[dict],
-    panels: list[tuple[str, str]] | None = None,
-    sharey: bool = False,
-    axes: np.ndarray | None = None,
-) -> np.ndarray:
-    """Core-level shift vs. distance-to-defect, one panel per
-    (species, level) -- the main defect-XPS plot (see
-    ``xps.shifts_vs_distance``, which produces ``rows``; call it once per
-    level of interest and concatenate the results to get more than one
-    panel here). Structurally the same idea as ``plot_shifts_vs_distance``
-    (NMR's equivalent), just faceted by (species, level) instead of
-    species alone, since a single ``XPSResult`` can carry several core
-    levels per site.
-
-    Parameters
-    ----------
-    rows
-        As returned by (one or more concatenated calls to)
-        ``xps.shifts_vs_distance``: dicts with at least ``species``,
-        ``level``, ``distance_ang``, ``shift_eV``.
-    panels
-        Which ``(species, level)`` pairs get their own panel, and in what
-        order. Default: every pair present in ``rows``, in
-        first-appearance order.
-    sharey
-        Share the y-axis (shift) range across panels.
-    axes
-        Existing array of Axes to plot into (one per panel). A new figure
-        is created if not given.
-
-    Returns
-    -------
-    The array of Axes used (one per panel).
-    """
-    if not rows:
-        raise ValueError("No rows given")
-
-    if panels is None:
-        panels = list(dict.fromkeys((r["species"], r["level"]) for r in rows))
-    if not panels:
-        raise ValueError("No (species, level) panels to plot")
-
-    if axes is None:
-        _, axes = plt.subplots(
-            1, len(panels), figsize=(3.2 * len(panels), 3.2), sharey=sharey, squeeze=False
-        )
-        axes = axes[0]
-    elif len(axes) != len(panels):
-        raise ValueError(f"Got {len(axes)} axes for {len(panels)} panels")
-
-    for ax, (sp, level) in zip(axes, panels):
-        panel_rows = [r for r in rows if r["species"] == sp and r["level"] == level]
-        if not panel_rows:
-            ax.set_title(f"{sp} {level} (no sites)")
-            continue
-        x = [r["distance_ang"] for r in panel_rows]
-        y = [r["shift_eV"] for r in panel_rows]
-        ax.axhline(0.0, color="0.7", lw=0.8, zorder=1)
-        ax.scatter(x, y, s=18, zorder=3)
-        ax.set_title(f"{sp} {level}")
-        ax.set_xlabel(r"Distance to defect ($\mathrm{\AA}$)")
-
-    axes[0].set_ylabel("Core-level shift (eV)")
-    return axes
+# ---------------------------------------------------------------------------
+# Optical (sub-gap absorption)
+# ---------------------------------------------------------------------------
 
 
+@styled_plot(family="spectrum")
 def plot_subgap_absorption(
     defect_spectrum: Spectrum,
     bulk_spectrum: Spectrum,
     gap_energy: float,
-    ax: plt.Axes | None = None,
-) -> plt.Axes:
+    bulk_label: str = "bulk",
+    defect_label: str = "defect",
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
     """Bulk vs. defect absorption coefficient, with the sub-gap window
     (E < ``gap_energy``) highlighted -- the main defect-optical plot (see
     ``optical.subgap_absorption``, which computes the excess absorption
@@ -357,16 +518,133 @@ def plot_subgap_absorption(
     gap_energy
         The bulk gap (eV) -- shown as a vertical line, with the region
         below it shaded to mark the sub-gap window.
+    bulk_label, defect_label
+        Legend labels -- formatted through ``doped``'s ``format_defect_
+        name`` when they match its ``<name>_<charge>`` convention (e.g.
+        pass ``defect_label="v_Cd_0"``), left as-is otherwise (the
+        default plain ``"bulk"``/``"defect"`` text).
     """
     if ax is None:
-        _, ax = plt.subplots(figsize=(7, 4))
+        _, ax = plt.subplots()
+
+    _, (defect_color,) = bulk_defect_colors(1)
 
     ax.axvspan(defect_spectrum.positions.min(), gap_energy, color="0.85", zorder=0, label="sub-gap")
     ax.axvline(gap_energy, color="0.4", lw=1.0, ls="--", zorder=1)
-    ax.plot(bulk_spectrum.positions, bulk_spectrum.intensities, label="bulk", color="k", lw=1.5, zorder=3)
-    ax.plot(defect_spectrum.positions, defect_spectrum.intensities, label="defect", lw=1.5, zorder=3)
+    ax.plot(
+        bulk_spectrum.positions, bulk_spectrum.intensities,
+        label=_label(bulk_label), color=BULK_COLOR, ls=BULK_LINESTYLE, lw=1.5, zorder=3,
+    )
+    ax.plot(
+        defect_spectrum.positions, defect_spectrum.intensities,
+        label=_label(defect_label), color=defect_color, lw=1.5, zorder=3,
+    )
 
     ax.set_xlabel("Energy (eV)")
     ax.set_ylabel(r"$\alpha$ (cm$^{-1}$)")
-    ax.legend(frameon=False, fontsize=9)
+    ax.legend(frameon=False, fontsize=get_legend_font_size())
+    return ax
+
+
+# ---------------------------------------------------------------------------
+# Mode character -- the view that would have shown the Te-Te dimer stretch
+# mode directly (see phonons.mode_character/rank_modes_by_character)
+# ---------------------------------------------------------------------------
+
+
+@styled_plot(family="spectrum")
+def plot_mode_character(
+    table: list[dict],
+    ir_intensities: Sequence[float] | dict[int, float] | None = None,
+    by: str = "weight",
+    size_scale: float = 300.0,
+    min_size: float = 8.0,
+    color=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """Frequency (x) vs. character on the chosen atomic motif (y), point
+    size proportional to IR intensity -- the figure that would have
+    immediately shown the Te-Te dimer stretch mode of neutral v_Cd in
+    CdTe at 153.6 cm^-1 (89% weight on the dimer) among its ~186 other
+    Gamma-point modes, rather than requiring a console table scan
+    (``phonons.rank_modes_by_character``, which builds ``table``).
+
+    Parameters
+    ----------
+    table
+        ``phonons.rank_modes_by_character``'s return value: one dict per
+        mode with at least ``mode_index``, ``frequency_cm1`` and ``by``.
+    ir_intensities
+        Per-mode IR intensity, either an array-like indexed by
+        ``mode_index`` (i.e. covering *every* mode, not just the ones
+        ``ir.gamma_point_ir_spectrum`` keeps after its ``drop_below_cm1``
+        cut -- get this via ``ir.ir_spectrum_from_arrays(freqs_cm1,
+        eigendisplacements, born_charges, drop_below_cm1=-1e9).
+        intensities``, which retains every mode in order) or a ``{mode_
+        index: intensity}`` dict. ``None`` (default): every point drawn
+        at a fixed, modest size (no size encoding).
+    by
+        Which character component is on the y-axis: ``"weight"``
+        (default), ``"stretch"`` or ``"bend"`` -- the latter two require
+        every row in ``table`` to have that key set (i.e. ``table`` was
+        built with a pair ``atom_indices``, see ``rank_modes_by_
+        character``).
+    size_scale, min_size
+        Point area (``s=`` in ``Axes.scatter`` units) is
+        ``min_size + size_scale * (intensity / max(intensities))``.
+    color
+        A single colour for every point (default: the shared "defect"
+        colour from ``_doped_style.bulk_defect_colors``) -- this plot has
+        no bulk/defect split of its own, one mode set at a time.
+
+    Returns
+    -------
+    The ``Axes`` used, with the scatter's ``PathCollection`` accessible
+    via ``ax.collections[-1]`` for further customisation (e.g. adding a
+    colorbar keyed to a different quantity).
+    """
+    if not table:
+        raise ValueError("No rows given")
+    if by not in ("weight", "stretch", "bend"):
+        raise ValueError(f"by must be 'weight', 'stretch' or 'bend', got {by!r}")
+    missing = [row["mode_index"] for row in table if row.get(by) is None]
+    if missing:
+        raise ValueError(
+            f"table has no {by!r} value for mode(s) {missing} -- was it built with a "
+            "pair atom_indices (rank_modes_by_character(..., atom_indices=[i, j]))?"
+        )
+
+    freqs = np.array([row["frequency_cm1"] for row in table], dtype=float)
+    y = np.array([row[by] for row in table], dtype=float)
+    mode_indices = [row["mode_index"] for row in table]
+
+    if ir_intensities is None:
+        sizes = np.full(len(table), min_size + 0.1 * size_scale)
+    else:
+        if isinstance(ir_intensities, dict):
+            intens = np.array([ir_intensities.get(idx, 0.0) for idx in mode_indices], dtype=float)
+        else:
+            intens = np.asarray(ir_intensities, dtype=float)[mode_indices]
+        intens = np.clip(intens, 0.0, None)
+        norm = intens.max() or 1.0
+        sizes = min_size + size_scale * (intens / norm)
+
+    if ax is None:
+        _, ax = plt.subplots()
+
+    if color is None:
+        _, (color,) = bulk_defect_colors(1)
+
+    ax.scatter(freqs, y, s=sizes, color=color, alpha=0.8, edgecolors="k", linewidths=0.4, zorder=3)
+
+    ax.set_xlabel(r"Frequency (cm$^{-1}$)")
+    ylabels = {
+        "weight": "Weight on motif",
+        "stretch": "Stretch character",
+        "bend": "Bend character",
+    }
+    ax.set_ylabel(ylabels[by])
+    ax.set_ylim(-0.05, 1.05)
     return ax

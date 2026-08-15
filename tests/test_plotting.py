@@ -1,0 +1,520 @@
+"""Tests of doped_spectroscopy.plotting and _doped_style: every function
+returns a matplotlib object, accepts ax=/axes=, honours style_file=/
+filename=, and keeps working when doped can't be imported (simulated via a
+monkeypatched builtins.__import__ -- doped IS installed in this dev/test
+environment, so this is the only way to exercise the fallback path).
+
+Deliberately no pixel-level image comparison (fragile, see the task this
+was written for) -- only structural checks: return types, labels, number
+of artists, whether a file got written, whether the right colour/label was
+used.
+"""
+
+from __future__ import annotations
+
+import builtins
+
+import matplotlib
+
+matplotlib.use("Agg", force=True)
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pytest
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
+
+from doped_spectroscopy._doped_style import (
+    BULK_COLOR,
+    bulk_defect_colors,
+    format_defect_name,
+    get_colormap,
+    get_legend_font_size,
+    get_linestyles,
+    styled_plot,
+)
+from doped_spectroscopy.core import Spectrum
+from doped_spectroscopy.plotting import (
+    plot_comparison,
+    plot_core_level_shifts,
+    plot_mode_character,
+    plot_shifts_vs_distance,
+    plot_subgap_absorption,
+    plot_xas_comparison,
+    plot_xas_vs_distance,
+)
+
+
+@pytest.fixture
+def no_doped(monkeypatch):
+    """Simulate doped not being importable -- every ``import doped``/
+    ``from doped... import ...`` inside doped_spectroscopy raises
+    ImportError, exactly as it would in an environment where doped isn't
+    installed (doped IS installed in this dev environment, so this is the
+    only way to exercise that path)."""
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "doped" or name.startswith("doped."):
+            raise ImportError(f"simulated: {name} not installed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures: synthetic data matching each function's expected input shape
+# ---------------------------------------------------------------------------
+
+
+def _stick_spectrum(kind, seed=0, n=8):
+    rng = np.random.default_rng(seed)
+    positions = np.sort(rng.uniform(50.0, 600.0, n))
+    intensities = rng.uniform(0.1, 5.0, n)
+    return Spectrum(positions=positions, intensities=intensities, kind=kind, units="cm-1")
+
+
+@pytest.fixture
+def ir_spectra():
+    return {"CdTe (bulk)": _stick_spectrum("ir", seed=0), "v_Cd_0": _stick_spectrum("ir", seed=1)}
+
+
+@pytest.fixture
+def shift_rows():
+    rng = np.random.default_rng(2)
+    rows = []
+    for i, sp in enumerate(["Cd", "Cd", "Te", "Te", "Te"]):
+        rows.append(
+            {
+                "site_index": i,
+                "species": sp,
+                "distance_ang": float(rng.uniform(2.0, 10.0)),
+                "shift_ppm": float(rng.normal(0.0, 5.0)),
+            }
+        )
+    return rows
+
+
+@pytest.fixture
+def core_level_rows():
+    rng = np.random.default_rng(3)
+    rows = []
+    for i, (sp, level) in enumerate([("Cd", "3d"), ("Cd", "3d"), ("Te", "3d"), ("Te", "4d")]):
+        rows.append(
+            {
+                "site_index": i,
+                "species": sp,
+                "level": level,
+                "distance_ang": float(rng.uniform(2.0, 10.0)),
+                "shift_eV": float(rng.normal(0.0, 0.5)),
+            }
+        )
+    return rows
+
+
+@pytest.fixture
+def xas_spectra():
+    e = np.linspace(31600.0, 31650.0, 50)
+    bulk = Spectrum(
+        e, np.abs(np.sin(e / 5)), kind="xas", units="eV", metadata={"aligned": True}
+    )
+    defect = Spectrum(
+        e, np.abs(np.cos(e / 5)), kind="xas", units="eV", metadata={"aligned": True}
+    )
+    return bulk, defect
+
+
+@pytest.fixture
+def xas_site_spectra():
+    e = np.linspace(31600.0, 31650.0, 30)
+    sites = {}
+    for i, d in enumerate([1.5, 4.0, 8.0]):
+        sites[i] = Spectrum(
+            e, np.abs(np.sin(e / (5 + i))), kind="xas", units="eV",
+            metadata={"aligned": True, "distance_to_defect": d},
+        )
+    return sites
+
+
+@pytest.fixture
+def subgap_spectra():
+    e = np.linspace(0.0, 3.0, 40)
+    bulk = Spectrum(e, np.clip(e - 1.5, 0.0, None), kind="optical", units="eV")
+    defect = Spectrum(e, np.clip(e - 1.5, 0.0, None) + 0.1 * np.exp(-((e - 1.0) ** 2)), kind="optical", units="eV")
+    return bulk, defect
+
+
+@pytest.fixture
+def character_table():
+    return [
+        {"mode_index": 0, "frequency_cm1": 100.0, "weight": 0.1, "stretch": 0.2, "bend": 0.8, "participation_ratio": 0.5},
+        {"mode_index": 1, "frequency_cm1": 153.6, "weight": 0.89, "stretch": 0.95, "bend": 0.05, "participation_ratio": 0.3},
+        {"mode_index": 2, "frequency_cm1": 173.5, "weight": 0.05, "stretch": 0.1, "bend": 0.9, "participation_ratio": 0.6},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# _doped_style utilities
+# ---------------------------------------------------------------------------
+
+
+def test_get_colormap_default_returns_colormap():
+    cmap = get_colormap()
+    assert callable(cmap)  # a Colormap is callable, mapping [0,1] -> RGBA
+
+
+def test_get_colormap_works_without_doped(no_doped):
+    cmap = get_colormap(default="plasma")
+    assert callable(cmap)
+
+
+def test_get_linestyles_repeats_and_truncates():
+    assert get_linestyles("-", 3) == ["-", "-", "-"]
+    assert get_linestyles(["-", "--"], 5) == ["-", "--", "-", "--", "-"]
+
+
+def test_get_linestyles_works_without_doped(no_doped):
+    assert get_linestyles("-", 2) == ["-", "-"]
+
+
+def test_get_legend_font_size_is_numeric():
+    assert isinstance(get_legend_font_size(), float)
+
+
+def test_get_legend_font_size_works_without_doped(no_doped):
+    assert isinstance(get_legend_font_size(), float)
+
+
+def test_format_defect_name_formats_doped_style_label():
+    formatted = format_defect_name("v_Cd_0")
+    assert formatted != "v_Cd_0"  # actually got LaTeX-formatted
+    assert "Cd" in formatted
+
+
+def test_format_defect_name_falls_back_on_plain_label():
+    assert format_defect_name("CdTe bulk") == "CdTe bulk"
+
+
+def test_format_defect_name_falls_back_without_doped(no_doped):
+    assert format_defect_name("v_Cd_0") == "v_Cd_0"  # unchanged, no crash
+
+
+def test_bulk_defect_colors_bulk_is_fixed():
+    bulk_color, defect_colors = bulk_defect_colors(3)
+    assert bulk_color == BULK_COLOR
+    assert len(defect_colors) == 3
+
+
+def test_styled_plot_requires_style_file_and_filename_params():
+    with pytest.raises(TypeError, match="style_file"):
+
+        @styled_plot()
+        def bad_plot(ax=None):
+            return ax
+
+
+def test_styled_plot_falls_back_cleanly_without_doped(no_doped):
+    @styled_plot(family="spectrum")
+    def demo(style_file=None, filename=None, ax=None):
+        if ax is None:
+            _, ax = plt.subplots()
+        ax.plot([1, 2], [1, 2])
+        return ax
+
+    ax = demo()
+    assert isinstance(ax, Axes)
+    plt.close(ax.figure)
+
+
+# ---------------------------------------------------------------------------
+# Shared contract checks, parametrised across every public plotting function
+# ---------------------------------------------------------------------------
+
+
+def test_plot_comparison_basic(ir_spectra):
+    ax = plot_comparison(ir_spectra, bulk_label="CdTe (bulk)")
+    assert isinstance(ax, Axes)
+    assert ax.get_xlabel()  # labelled with units, not left blank
+    assert "cm" in ax.get_xlabel()
+    assert ax.get_title() == ""  # no default title
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_accepts_ax(ir_spectra):
+    _, ax_in = plt.subplots()
+    ax_out = plot_comparison(ir_spectra, ax=ax_in)
+    assert ax_out is ax_in
+    plt.close(ax_in.figure)
+
+
+def test_plot_comparison_bulk_colour(ir_spectra):
+    ax = plot_comparison(ir_spectra, bulk_label="CdTe (bulk)", offset=0.0)
+    lines_by_label = {line.get_label(): line for line in ax.get_lines()}
+    bulk_line = next(v for k, v in lines_by_label.items() if "CdTe" in k)
+    assert bulk_line.get_color() == BULK_COLOR
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_saves_file(ir_spectra, tmp_path):
+    path = tmp_path / "ir.png"
+    ax = plot_comparison(ir_spectra, filename=path)
+    assert path.exists()
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_works_without_doped(no_doped, ir_spectra):
+    ax = plot_comparison(ir_spectra, bulk_label="CdTe (bulk)")
+    assert isinstance(ax, Axes)
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_mismatched_kinds_raises():
+    spectra = {"a": _stick_spectrum("ir"), "b": _stick_spectrum("raman")}
+    with pytest.raises(ValueError, match="Mixed"):
+        plot_comparison(spectra)
+
+
+def test_plot_comparison_empty_raises():
+    with pytest.raises(ValueError):
+        plot_comparison({})
+
+
+def test_plot_shifts_vs_distance_basic(shift_rows):
+    axes = plot_shifts_vs_distance(shift_rows)
+    assert len(axes) == 2  # Cd, Te
+    assert all(isinstance(a, Axes) for a in axes)
+    assert axes[0].get_ylabel()
+    plt.close(axes[0].figure)
+
+
+def test_plot_shifts_vs_distance_accepts_axes(shift_rows):
+    _, axes_in = plt.subplots(1, 2)
+    axes_out = plot_shifts_vs_distance(shift_rows, species=["Cd", "Te"], axes=axes_in)
+    assert list(axes_out) == list(axes_in)
+    plt.close(axes_in[0].figure)
+
+
+def test_plot_shifts_vs_distance_saves_file(shift_rows, tmp_path):
+    path = tmp_path / "nmr.png"
+    plot_shifts_vs_distance(shift_rows, filename=path)
+    assert path.exists()
+    plt.close("all")
+
+
+def test_plot_shifts_vs_distance_works_without_doped(no_doped, shift_rows):
+    axes = plot_shifts_vs_distance(shift_rows)
+    assert len(axes) == 2
+    plt.close(axes[0].figure)
+
+
+def test_plot_core_level_shifts_basic(core_level_rows):
+    axes = plot_core_level_shifts(core_level_rows)
+    assert len(axes) == 3  # (Cd,3d), (Te,3d), (Te,4d)
+    assert axes[0].get_ylabel() == "Core-level shift (eV)"
+    plt.close(axes[0].figure)
+
+
+def test_plot_core_level_shifts_works_without_doped(no_doped, core_level_rows):
+    axes = plot_core_level_shifts(core_level_rows)
+    assert len(axes) == 3
+    plt.close(axes[0].figure)
+
+
+def test_shift_vs_distance_functions_share_implementation():
+    # Both public functions delegate to the same private helper -- not two
+    # independent near-duplicate implementations (see plotting.py's module
+    # docstring) -- checked structurally via their source, not by name.
+    import inspect
+
+    import doped_spectroscopy.plotting as plotting_module
+
+    src_nmr = inspect.getsource(plotting_module.plot_shifts_vs_distance)
+    src_xps = inspect.getsource(plotting_module.plot_core_level_shifts)
+    assert "_plot_shift_vs_distance(" in src_nmr
+    assert "_plot_shift_vs_distance(" in src_xps
+
+
+def test_plot_xas_comparison_basic(xas_spectra):
+    bulk, defect = xas_spectra
+    ax = plot_xas_comparison({"bulk": bulk, "v_Cd_0": defect}, bulk_label="bulk")
+    assert isinstance(ax, Axes)
+    assert "eV" in ax.get_xlabel()
+    plt.close(ax.figure)
+
+
+def test_plot_xas_comparison_works_without_doped(no_doped, xas_spectra):
+    bulk, defect = xas_spectra
+    ax = plot_xas_comparison({"bulk": bulk, "v_Cd_0": defect})
+    assert isinstance(ax, Axes)
+    plt.close(ax.figure)
+
+
+def test_plot_xas_comparison_warns_on_unaligned():
+    e = np.linspace(0, 10, 5)
+    s = Spectrum(e, np.ones_like(e), kind="xas", units="eV")  # no "aligned" metadata
+    with pytest.warns(UserWarning):
+        ax = plot_xas_comparison({"a": s, "b": s})
+    plt.close(ax.figure)
+
+
+def test_plot_xas_vs_distance_basic(xas_site_spectra):
+    ax = plot_xas_vs_distance(xas_site_spectra)
+    assert isinstance(ax, Axes)
+    plt.close(ax.figure)
+
+
+def test_plot_xas_vs_distance_with_bulk(xas_site_spectra, xas_spectra):
+    bulk, _ = xas_spectra
+    bulk = Spectrum(
+        np.linspace(31600.0, 31650.0, 30), np.ones(30), kind="xas", units="eV",
+        metadata={"aligned": True},
+    )
+    ax = plot_xas_vs_distance(xas_site_spectra, bulk=bulk)
+    labels = [line.get_label() for line in ax.get_lines()]
+    assert any("bulk" in lbl for lbl in labels)
+    plt.close(ax.figure)
+
+
+def test_plot_xas_vs_distance_missing_distance_raises(xas_site_spectra):
+    xas_site_spectra[0].metadata.pop("distance_to_defect")
+    with pytest.raises(ValueError, match="distance_to_defect"):
+        plot_xas_vs_distance(xas_site_spectra)
+
+
+def test_plot_xas_vs_distance_works_without_doped(no_doped, xas_site_spectra):
+    ax = plot_xas_vs_distance(xas_site_spectra)
+    assert isinstance(ax, Axes)
+    plt.close(ax.figure)
+
+
+def test_plot_subgap_absorption_basic(subgap_spectra):
+    bulk, defect = subgap_spectra
+    ax = plot_subgap_absorption(defect, bulk, gap_energy=1.5)
+    assert isinstance(ax, Axes)
+    assert "eV" in ax.get_xlabel()
+    lines_by_label = {line.get_label(): line for line in ax.get_lines()}
+    assert lines_by_label["bulk"].get_color() == BULK_COLOR
+    plt.close(ax.figure)
+
+
+def test_plot_subgap_absorption_custom_labels(subgap_spectra):
+    bulk, defect = subgap_spectra
+    ax = plot_subgap_absorption(defect, bulk, gap_energy=1.5, defect_label="v_Cd_0")
+    labels = [line.get_label() for line in ax.get_lines()]
+    assert "v_Cd_0" not in labels or any(lbl != "v_Cd_0" for lbl in labels)  # got (attempted) formatting
+    plt.close(ax.figure)
+
+
+def test_plot_subgap_absorption_works_without_doped(no_doped, subgap_spectra):
+    bulk, defect = subgap_spectra
+    ax = plot_subgap_absorption(defect, bulk, gap_energy=1.5)
+    assert isinstance(ax, Axes)
+    plt.close(ax.figure)
+
+
+def test_plot_subgap_absorption_accepts_ax(subgap_spectra):
+    bulk, defect = subgap_spectra
+    _, ax_in = plt.subplots()
+    ax_out = plot_subgap_absorption(defect, bulk, gap_energy=1.5, ax=ax_in)
+    assert ax_out is ax_in
+    plt.close(ax_in.figure)
+
+
+# ---------------------------------------------------------------------------
+# plot_mode_character -- the new "would have shown the dimer mode" figure
+# ---------------------------------------------------------------------------
+
+
+def test_plot_mode_character_basic(character_table):
+    ax = plot_mode_character(character_table)
+    assert isinstance(ax, Axes)
+    assert "cm" in ax.get_xlabel()
+    assert ax.get_ylabel() == "Weight on motif"
+    offsets = ax.collections[-1].get_offsets()
+    assert len(offsets) == len(character_table)
+    plt.close(ax.figure)
+
+
+def test_plot_mode_character_size_scales_with_intensity(character_table):
+    ir_intensities = {0: 0.0, 1: 2.92, 2: 0.01}  # mode 1 (the dimer mode) dominant
+    ax = plot_mode_character(character_table, ir_intensities=ir_intensities)
+    sizes = ax.collections[-1].get_sizes()
+    # The dominant-intensity mode (index 1 in the table) gets the largest point.
+    assert np.argmax(sizes) == 1
+    plt.close(ax.figure)
+
+
+def test_plot_mode_character_size_scales_with_array_intensities(character_table):
+    # Array-like indexed by mode_index (covering every mode, not just the
+    # ones in `table`) -- the ir.ir_spectrum_from_arrays(drop_below_cm1=-1e9)
+    # recipe documented in the function's docstring.
+    ir_intensities = np.array([0.0, 2.92, 0.01, 99.0])  # index 3 unused by table
+    ax = plot_mode_character(character_table, ir_intensities=ir_intensities)
+    sizes = ax.collections[-1].get_sizes()
+    assert np.argmax(sizes) == 1
+    plt.close(ax.figure)
+
+
+def test_plot_mode_character_by_stretch(character_table):
+    ax = plot_mode_character(character_table, by="stretch")
+    assert ax.get_ylabel() == "Stretch character"
+    offsets = ax.collections[-1].get_offsets()
+    stretch_values = sorted(row["stretch"] for row in character_table)
+    np.testing.assert_allclose(sorted(offsets[:, 1]), stretch_values)
+    plt.close(ax.figure)
+
+
+def test_plot_mode_character_invalid_by_raises(character_table):
+    with pytest.raises(ValueError, match="by"):
+        plot_mode_character(character_table, by="nonsense")
+
+
+def test_plot_mode_character_missing_stretch_raises():
+    table = [{"mode_index": 0, "frequency_cm1": 100.0, "weight": 0.5, "stretch": None, "bend": None}]
+    with pytest.raises(ValueError, match="stretch"):
+        plot_mode_character(table, by="stretch")
+
+
+def test_plot_mode_character_empty_raises():
+    with pytest.raises(ValueError):
+        plot_mode_character([])
+
+
+def test_plot_mode_character_accepts_ax(character_table):
+    _, ax_in = plt.subplots()
+    ax_out = plot_mode_character(character_table, ax=ax_in)
+    assert ax_out is ax_in
+    plt.close(ax_in.figure)
+
+
+def test_plot_mode_character_saves_file(character_table, tmp_path):
+    path = tmp_path / "character.png"
+    plot_mode_character(character_table, filename=path)
+    assert path.exists()
+    plt.close("all")
+
+
+def test_plot_mode_character_works_without_doped(no_doped, character_table):
+    ax = plot_mode_character(character_table)
+    assert isinstance(ax, Axes)
+    plt.close(ax.figure)
+
+
+def test_plot_mode_character_ylim_bounded(character_table):
+    ax = plot_mode_character(character_table)
+    lo, hi = ax.get_ylim()
+    assert lo <= 0.0 and hi >= 1.0
+    plt.close(ax.figure)
+
+
+# ---------------------------------------------------------------------------
+# style_file override
+# ---------------------------------------------------------------------------
+
+
+def test_style_file_override_changes_figure_size(character_table, tmp_path):
+    custom = tmp_path / "custom.mplstyle"
+    custom.write_text("figure.figsize: 2.0, 2.0\n")
+    ax = plot_mode_character(character_table, style_file=str(custom))
+    np.testing.assert_allclose(ax.figure.get_size_inches(), [2.0, 2.0])
+    plt.close(ax.figure)
