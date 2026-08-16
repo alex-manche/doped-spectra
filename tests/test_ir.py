@@ -106,6 +106,28 @@ def test_generate_ir_calculation_layout(cdte, tmp_path):
     assert manifest["provenance"]["born_charges_vasp_binary"] == "vasp_gam"
 
 
+def test_generate_ir_calculation_accepts_potcar_already_at_born_dir(cdte, tmp_path):
+    """Regression test: generate_ir_calculation copies potcar_path into
+    every displacement dir *and* born_charges_dir -- if the caller already
+    placed the POTCAR at born_charges/POTCAR (e.g. having prepared that
+    directory by hand before calling), potcar_path and that destination
+    resolve to the same file, which used to raise shutil.SameFileError on
+    the born_charges copy specifically (the displacement-dir copies were
+    always fine, different destinations) -- see doped_spectroscopy._files.
+    copy_potcar_if_needed, now used at both call sites in ir.py."""
+    out = tmp_path / "ir"
+    born_dir = out / "born_charges"
+    born_dir.mkdir(parents=True)
+    potcar_path = born_dir / "POTCAR"
+    potcar_path.write_text("fake potcar content")
+
+    info = generate_ir_calculation(cdte, out, distance=0.01, potcar_path=potcar_path)
+
+    assert (info["born_charges_dir"] / "POTCAR").read_text() == "fake potcar content"
+    for d in info["displacement_dirs"]:
+        assert (d / "POTCAR").read_text() == "fake potcar content"
+
+
 def test_parse_force_sets_missing_dirs_raises(cdte, tmp_path):
     generate_ir_calculation(cdte, tmp_path / "ir", distance=0.01)
     with pytest.raises(FileNotFoundError):

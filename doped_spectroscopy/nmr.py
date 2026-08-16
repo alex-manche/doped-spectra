@@ -179,6 +179,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
+from ._files import copy_potcar_if_needed
 from .core import Spectrum
 from .inputs import nmr_efg_incar, nmr_shielding_incar
 from .phonons import distance_table, sites_within
@@ -456,9 +457,7 @@ def generate_nmr_calculation(
     incar.write_file(output_dir / "INCAR")
     kpts.write_file(output_dir / "KPOINTS")
     if potcar_path is not None:
-        import shutil
-
-        shutil.copy(potcar_path, output_dir / "POTCAR")
+        copy_potcar_if_needed(potcar_path, output_dir / "POTCAR")
 
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,

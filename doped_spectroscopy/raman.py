@@ -81,7 +81,6 @@ see ``character_filter``'s docstring for a worked example.
 from __future__ import annotations
 
 import hashlib
-import shutil
 import warnings
 from pathlib import Path
 from typing import Callable, Sequence
@@ -90,6 +89,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
+from ._files import copy_potcar_if_needed
 from ._vendored.spectroscopy import raman as _raman
 from .core import Spectrum
 from .inputs import raman_dielectric_incar
@@ -664,7 +664,7 @@ def generate_raman_calculation(
             incar.write_file(d / "INCAR")
             kpts.write_file(d / "KPOINTS")
             if potcar_path is not None:
-                shutil.copy(potcar_path, d / "POTCAR")
+                copy_potcar_if_needed(potcar_path, d / "POTCAR")
 
             entries.append(
                 {

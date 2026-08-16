@@ -201,6 +201,23 @@ def test_generate_pdos_calculation_falls_back_to_gaussian_on_gamma_only(tmp_path
     assert manifest["provenance"]["ismear"] == 0  # tetrahedra unusable at a single k-point
 
 
+def test_generate_pdos_calculation_accepts_potcar_already_at_destination(tmp_path, cdte):
+    """Regression test: a natural way to call generate_pdos_calculation is
+    to have already placed the POTCAR directly at output_dir/POTCAR before
+    calling -- src and dst then resolve to the same file, which used to
+    raise shutil.SameFileError (see doped_spectroscopy._files.
+    copy_potcar_if_needed, now used here instead of a bare shutil.copy)."""
+    output_dir = tmp_path / "pdos"
+    output_dir.mkdir()
+    potcar_path = output_dir / "POTCAR"
+    potcar_path.write_text(_fake_potcar({"Cd": 12.0, "Te": 6.0}))
+    kpoints = Kpoints.gamma_automatic((4, 4, 4))
+
+    out = pe.generate_pdos_calculation(cdte, output_dir, kpoints, potcar_path=potcar_path)
+
+    assert (out["output_dir"] / "POTCAR").exists()
+
+
 def test_generate_pdos_calculation_requires_nbands_or_potcar(tmp_path, cdte):
     kpoints = Kpoints.gamma_automatic((4, 4, 4))
     with pytest.raises(ValueError):

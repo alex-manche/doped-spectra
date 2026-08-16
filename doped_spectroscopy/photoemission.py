@@ -276,6 +276,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
+from ._files import copy_potcar_if_needed
 from .core import Spectrum
 from .inputs import pdos_incar
 from .vasp_binary import is_single_gamma_kpoint, vasp_binary_for
@@ -441,9 +442,7 @@ def generate_pdos_calculation(
     incar.write_file(output_dir / "INCAR")
     kpoints.write_file(output_dir / "KPOINTS")
     if potcar_path is not None:
-        import shutil
-
-        shutil.copy(potcar_path, output_dir / "POTCAR")
+        copy_potcar_if_needed(potcar_path, output_dir / "POTCAR")
 
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,

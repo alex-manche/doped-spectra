@@ -36,7 +36,6 @@ Defect-specific notes
 from __future__ import annotations
 
 import importlib.util
-import shutil
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -45,6 +44,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints
 
+from ._files import copy_potcar_if_needed
 from .core import Spectrum
 from .inputs import born_charges_incar, phonon_incar
 from .phonons import THZ_TO_CM1, gamma_eigendisplacements, pmg_to_phonopy
@@ -254,7 +254,7 @@ def generate_ir_calculation(
         incar.write_file(d / "INCAR")
         kpts.write_file(d / "KPOINTS")
         if potcar_path is not None:
-            shutil.copy(potcar_path, d / "POTCAR")
+            copy_potcar_if_needed(potcar_path, d / "POTCAR")
         disp_dirs.append(d)
 
     # Written *after* generate_displacements: phonon.save() serialises the
@@ -270,7 +270,7 @@ def generate_ir_calculation(
     born_incar.write_file(born_dir / "INCAR")
     kpts.write_file(born_dir / "KPOINTS")
     if potcar_path is not None:
-        shutil.copy(potcar_path, born_dir / "POTCAR")
+        copy_potcar_if_needed(potcar_path, born_dir / "POTCAR")
 
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
