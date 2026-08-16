@@ -1,5 +1,13 @@
 # CdTe worked example (mirrors the doped tutorial)
 
+**See [`walkthrough.ipynb`](walkthrough.ipynb) for the full reference
+walkthrough** — bulk CdTe validation (fully reproducible from
+`tests/data/`) plus the real v$_{Cd}^0$ IR/Raman/XPS/NMR results (code
+shown, real figures in `cdte_figures/`), the package's limits stated
+explicitly, and exact reproducibility details (VASP parameters, pitfalls
+hit along the way). The IR-specific CLI scripts below (`setup_ir.py`/
+`parse_ir.py`) are what the walkthrough's IR section actually used.
+
 Plan:
 1. Generate defects with doped as in the SMTG tutorial (v_Cd, Te_Cd, Cd_i...),
    relax with ShakeNBreak/doped, keep the neutral charge states first.
