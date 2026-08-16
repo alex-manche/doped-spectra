@@ -30,6 +30,7 @@ Contract every function here follows
 
 from __future__ import annotations
 
+import warnings
 from typing import Sequence
 
 import matplotlib.pyplot as plt
@@ -55,6 +56,8 @@ __all__ = [
     "plot_xas_vs_distance",
     "plot_subgap_absorption",
     "plot_mode_character",
+    "plot_photoemission_comparison",
+    "plot_photoemission_regimes",
 ]
 
 _XLABELS = {
@@ -63,6 +66,11 @@ _XLABELS = {
     "nmr": r"$\delta$ (ppm)",
     "xas": "Energy (eV)",
     "xps": "Binding energy (eV)",
+    # photoemission.py's Spectrum.metadata["flipx"] decides which of these
+    # two actually applies -- see plot_photoemission_comparison/
+    # plot_photoemission_regimes, which pick between them per-spectrum
+    # rather than using this fixed default.
+    "photoemission": r"Energy relative to $E_F$ (eV)",
 }
 
 
@@ -778,4 +786,164 @@ def plot_mode_character(
     }
     ax.set_ylabel(ylabels[by])
     ax.set_ylim(-0.05, 1.05)
+    return ax
+
+
+# ---------------------------------------------------------------------------
+# Photoemission (valence-band PDOS via Galore -- see photoemission.py's
+# module docstring; NOT the same physics as plot_core_level_shifts above)
+# ---------------------------------------------------------------------------
+
+
+def _photoemission_xlabel_and_direction(spectra: dict[str, Spectrum]) -> tuple[str, bool]:
+    """Shared x-axis label/direction logic for both photoemission plots
+    below: ``photoemission.py``'s ``flipx`` (binding-energy convention,
+    default True) means positions are already positive-into-occupied-
+    states, but the *conventional* photoemission plot direction (binding
+    energy increasing to the *left*, E$_F$ at the right) still needs an
+    explicit ``ax.invert_xaxis()`` on top of that sign flip -- matplotlib
+    has no way to know this is a binding-energy axis on its own. Every
+    ``Spectrum`` is expected to agree on ``metadata["flipx"]`` (they will,
+    if all built by the same ``photoemission.py`` call with one ``flipx``
+    setting, as ``compare_bulk_defect_pdos``/``three_regime_spectra`` do);
+    a mix triggers a warning rather than silently picking one.
+    """
+    flags = {s.metadata.get("flipx", False) for s in spectra.values()}
+    if len(flags) > 1:
+        warnings.warn(
+            "Plotting photoemission spectra with inconsistent "
+            "metadata['flipx'] (some binding-energy, some not) on the "
+            "same axes -- their x-axes are not on the same convention, "
+            "so this overlay is not meaningful as drawn.",
+            stacklevel=3,
+        )
+    flipped = True in flags
+    xlabel = "Binding energy (eV)" if flipped else _XLABELS["photoemission"]
+    return xlabel, flipped
+
+
+@styled_plot(family="spectrum")
+def plot_photoemission_comparison(
+    spectra: dict[str, Spectrum],
+    normalise: bool = True,
+    bulk_label: str | None = None,
+    gap_window: tuple[float, float] | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """Overlay of valence-band photoemission spectra (e.g. bulk vs
+    defect), e.g. ``photoemission.compare_bulk_defect_pdos``'s
+    ``"bulk"``/``"defect"`` output -- the main defect-photoemission plot
+    (see that function's docstring, which computes the ``gap_excess``
+    this can optionally shade).
+
+    Unlike ``plot_comparison``, this does **not** call ``Spectrum.
+    broadened`` -- a Galore-processed spectrum from ``photoemission.py``
+    is already a dense, broadened curve (see that module's docstring),
+    not a stick spectrum; broadening it again would double-smear it.
+
+    Parameters
+    ----------
+    spectra
+        ``{label: Spectrum}``, e.g. ``{"CdTe bulk": bulk, "v_Cd_0":
+        defect}`` from ``photoemission.compare_bulk_defect_pdos``.
+    normalise
+        Scale each spectrum to its own max intensity before plotting --
+        photoionisation-cross-section-weighted PDOS has no natural
+        common absolute scale between a bulk and a (different-sized, if
+        charged/relaxed differently) defect supercell, so this defaults
+        to ``True``, same reasoning as ``plot_xas_comparison``.
+    bulk_label, colormap
+        Same bulk-vs-defect colour convention as ``plot_xas_comparison``/
+        ``plot_comparison`` -- see there.
+    gap_window
+        If given, shades ``(e_min, e_max)`` (same convention as
+        ``spectra``'s own positions) -- the visual counterpart of
+        ``photoemission.compare_bulk_defect_pdos``'s ``gap_excess``
+        quantification, mirroring ``plot_subgap_absorption``'s sub-gap
+        shading.
+    """
+    if not spectra:
+        raise ValueError("No spectra given")
+
+    if ax is None:
+        _, ax = plt.subplots()
+
+    defect_labels = [lbl for lbl in spectra if lbl != bulk_label]
+    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
+    color_by_label = dict(zip(defect_labels, defect_colors))
+    if bulk_label is not None and bulk_label in spectra:
+        color_by_label[bulk_label] = BULK_COLOR
+
+    xlabel, flipped = _photoemission_xlabel_and_direction(spectra)
+
+    if gap_window is not None:
+        ax.axvspan(gap_window[0], gap_window[1], color="0.85", zorder=0, label="gap window")
+
+    for label, s in spectra.items():
+        y = s.intensities / s.intensities.max() if normalise and s.intensities.max() > 0 else s.intensities
+        ls = BULK_LINESTYLE if label == bulk_label else "-"
+        ax.plot(s.positions, y, label=_label(label), color=color_by_label[label], ls=ls)
+
+    ax.set_xlabel(xlabel)
+    if flipped:
+        ax.invert_xaxis()
+    ax.set_ylabel("Weighted PDOS (arb. units)" if normalise else "Weighted PDOS")
+    ax.legend(frameon=False, fontsize=get_legend_font_size())
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_photoemission_regimes(
+    spectra: dict[str, Spectrum],
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """UPS/XPS/HAXPES spectra overlaid, each normalised to its own max --
+    e.g. ``photoemission.three_regime_spectra``'s output, computed "for
+    free" from a single PDOS calculation (see that function's docstring).
+
+    Normalisation here is **not** optional the way ``plot_photoemission_
+    comparison``'s is: photoionisation cross-sections vary by orders of
+    magnitude in absolute scale between a 40.8 eV and an 8 keV source, so
+    an un-normalised overlay would just show one enormous curve and two
+    flat lines -- the point of this view is comparing which orbitals
+    dominate the *shape* of the spectrum under each source, not absolute
+    intensity (which isn't even a meaningful comparison across different
+    photon energies without photon-flux/detector-efficiency information
+    this package has no way to model).
+
+    Parameters
+    ----------
+    spectra
+        ``{label: Spectrum}``, e.g. ``photoemission.three_regime_
+        spectra``'s ``{"UPS": ..., "XPS": ..., "HAXPES": ...}``.
+    colormap
+        Forwarded to ``_doped_style.get_colormap``.
+    """
+    if not spectra:
+        raise ValueError("No spectra given")
+
+    if ax is None:
+        _, ax = plt.subplots()
+
+    cmap = get_colormap(colormap)
+    n = len(spectra)
+    colors = [cmap(i / max(n - 1, 1)) for i in range(n)]
+
+    xlabel, flipped = _photoemission_xlabel_and_direction(spectra)
+
+    for (label, s), color in zip(spectra.items(), colors):
+        y = s.intensities / s.intensities.max() if s.intensities.max() > 0 else s.intensities
+        ax.plot(s.positions, y, label=_label(label), color=color)
+
+    ax.set_xlabel(xlabel)
+    if flipped:
+        ax.invert_xaxis()
+    ax.set_ylabel("Normalised weighted PDOS")
+    ax.legend(frameon=False, fontsize=get_legend_font_size())
     return ax

@@ -1,6 +1,17 @@
 """XPS via core-level eigenvalues, on the same setup/parse contract as
 ``ir.py``/``nmr.py``/``xas.py``.
 
+**Not the same physics as ``photoemission.py``** -- this module computes
+CORE levels (``ICORELEVEL``, one eigenvalue or a handful per atom/shell,
+and the chemical *shift* of that eigenvalue near a defect). If the
+question is instead "what does the defect's *valence-band* photoemission
+spectrum (UPS/XPS/HAXPES) look like, weighted by photoionisation cross-
+sections and broadened the way a real spectrometer would see it, and are
+there defect states in the gap", that is ``photoemission.py`` (built on
+Galore), not this module -- see that module's docstring part 0 for the
+full comparison. Both can be run on the same supercell for complementary
+information.
+
 Target system: CdTe bulk + v_Cd, Cd 3d and Te 3d/4d core levels (the
 levels an in-house/lab XPS source can actually reach). **Written and
 tested against VASP 6.6.0** -- see "What's confirmed vs not" below.

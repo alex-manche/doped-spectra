@@ -26,6 +26,7 @@ __all__ = [
     "xas_sch_incar",
     "xps_initial_state_incar",
     "optical_incar",
+    "pdos_incar",
 ]
 
 # Tight electronic convergence common to all finite-difference/response calcs.
@@ -509,5 +510,70 @@ def optical_incar(
         "NBANDS": nbands,
         "NEDOS": nedos,
         "CSHIFT": cshift,
+    }
+    return _merge(_BASE, extra, user_incar_settings)
+
+
+def pdos_incar(
+    nbands: int,
+    ismear: int = -5,
+    nedos: int = 3000,
+    user_incar_settings: dict | None = None,
+) -> Incar:
+    """Projected density-of-states calculation (``LORBIT=11``) -- the
+    basis for ``photoemission.py``'s PDOS-weighted valence-band spectra
+    (UPS/XPS/HAXPES via Galore; see that module's docstring for why this
+    is a *different* calculation from ``xps_initial_state_incar``'s core
+    -level route).
+
+    The same two convergence parameters matter here as for
+    ``optical_incar``'s ``LOPTICS``, and for a related reason -- both need
+    an accurate picture of states beyond the strictly-occupied ones a
+    normal SCF/relaxation converges (LOPTICS: unoccupied conduction
+    states for transitions into; here: enough bands and a fine enough
+    k-mesh for a smooth DOS/PDOS near and above E$_F$, not just a
+    converged total energy):
+
+    - **NBANDS** (required, no silent default -- see ``photoemission.
+      generate_pdos_calculation``, which computes it via ``xas.
+      resolve_nbands``, shared with ``optical.generate_optical_
+      calculation``, not duplicated).
+    - **k-mesh** -- not an INCAR tag, flagged here anyway: DOS convergence
+      is notoriously slow with k-point density (the same class of problem
+      as ``LOPTICS``, worse than a total-energy calculation) -- see
+      ``generate_pdos_calculation``, which warns if the resolved k-mesh
+      is Gamma-only (``vasp_binary.is_single_gamma_kpoint``).
+
+    ``ismear``: VASP wiki, ISMEAR -- the tetrahedron method with Bloechl
+    corrections (``ISMEAR=-5``, the default here) is the standard
+    recommendation for an accurate DOS/PDOS on an insulator/semiconductor,
+    but needs a real k-point mesh to build tetrahedra from; a Gamma-only
+    (single k-point) run cannot use it. ``generate_pdos_calculation``
+    checks the k-mesh and falls back to ``ISMEAR=0`` (Gaussian, ``_BASE``'s
+    own default elsewhere in this package) with a warning rather than
+    handing VASP an ``ISMEAR=-5`` it can't honour on a single k-point --
+    pass ``ismear`` explicitly to override either choice.
+
+    ``LORBIT=11``: lm-decomposed PDOS -- more detail than Galore's own
+    s/p/d/f orbital weighting actually uses, but the tag that makes VASP
+    write *any* meaningful per-species/per-orbital PDOS to ``vasprun.xml``
+    at all (checked against the VASP wiki ``LORBIT`` page).
+
+    ``nedos``: same reasoning and default as ``optical_incar``'s (VASP
+    wiki, LOPTICS: "Values around NEDOS=2000 are strongly recommended") --
+    a PDOS that's about to be broadened and weighted by Galore needs a
+    dense energy grid to start from just as much as an optical spectrum
+    does.
+    """
+    if nbands < 1:
+        raise ValueError(f"nbands must be positive, got {nbands}")
+
+    extra = {
+        "IBRION": -1,
+        "NSW": 0,
+        "LORBIT": 11,
+        "NBANDS": nbands,
+        "ISMEAR": ismear,
+        "NEDOS": nedos,
     }
     return _merge(_BASE, extra, user_incar_settings)

@@ -14,6 +14,13 @@ requires-python = ">=3.10"
 # README.md there for origin/commit/attribution) rather than kept as an
 # external dependency -- no licence conflict, so no extra install step for
 # raman.py beyond the "phonons" extra below.
+#
+# Galore (Scanlon Materials Theory Group), used by photoemission.py, is
+# **GPL v3** -- NOT MIT, unlike Phonopy-Spectroscopy above, despite being
+# from the same research lineage as doped. It is never vendored (only
+# imported, optionally, via the "photoemission" extra below), so this
+# stays a normal MIT/GPL optional-runtime-dependency arrangement rather
+# than a licence conflict -- see photoemission.py's module docstring.
 license = { text = "MIT" }
 authors = [{ name = "Alex Manche" }]
 dependencies = [
@@ -31,6 +38,24 @@ dependencies = [
 
 [project.optional-dependencies]
 phonons = ["phonopy>=2.20"]
+# Galore (Scanlon Materials Theory Group -- same lineage as doped, formerly
+# SMTG-UCL, now SMTG-Bham) does the actual broadening/photoionisation-
+# cross-section-weighting maths behind photoemission.py -- called directly,
+# not vendored (unlike Raman's Phonopy-Spectroscopy maths, see
+# _vendored/README.md), so it's a normal optional dependency here rather
+# than bundled source. IMPORTANT (licence): Galore is **GPL v3**, not MIT
+# -- despite being from the same research group as doped, it is not
+# licence-compatible the way Phonopy-Spectroscopy (also MIT) was. Kept as
+# an optional, user-installed runtime import (this package never vendors
+# or redistributes Galore's source, and photoemission.py degrades to a
+# clean ImportError-guarded skip if it isn't installed, same pattern as
+# the "phonons" extra for Phonopy) rather than a core dependency, so
+# doped-spectroscopy itself stays MIT throughout -- see photoemission.py's
+# module docstring for the full reasoning. `galore[vasp]`, not bare
+# `galore`, because Galore's own vasprun.xml reading needs pymatgen, which
+# is an optional extra on Galore's side (already a hard dependency here,
+# but Galore doesn't know that).
+photoemission = ["galore[vasp]>=0.6"]
 tests = ["pytest", "pytest-cov"]
 
 [tool.setuptools.packages.find]

@@ -1,6 +1,7 @@
 # doped-spectroscopy
 
-Simulated spectroscopy (IR, Raman, NMR, XAS, XPS, UV-Vis/EELS) of doped/defective solids from
+Simulated spectroscopy (IR, Raman, NMR, XAS, XPS, UV-Vis/EELS, valence-band
+photoemission) of doped/defective solids from
 VASP (≥ 6.6.1), designed to interoperate with
 [doped](https://github.com/SMTG-Bham/doped): take the relaxed defect
 supercells that doped produces, generate the spectroscopy inputs, parse the
@@ -27,6 +28,7 @@ plotting.py   ->  pristine-vs-doped stacked/overlaid comparisons
 | XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0**, and a real `ICORELEVEL=2` `OUTCAR` (`tests/data/CdTe_bulk_XAS_TeK_OUTCAR`) confirmed the parser reads real output cleanly but also surfaced a real bug: left at VASP's ground-state-default `NBANDS`, the spectrum was 998/1000 exactly zero (too few empty conduction-band states) — `generate_xas_calculation` now defaults `NBANDS` generously via `resolve_nbands` (shared with `optical.py`, not duplicated) and warns on a Gamma-only k-mesh too, both documented in the module docstring; see `tests/data/README.md` for the fixture's full story and what's still *not* pinned (real spectrum values, since this specific fixture's spectrum isn't physically meaningful) |
 | XPS | Core-level eigenvalues: `ICORELEVEL=1` (initial-state, one cheap calc) or `ICORELEVEL=2` (final-state, core-hole per site) | `xps.py` | setup (`generate_xps_calculation`) + parse (`parse_xps_calculation` -> `XPSResult`) wired for both routes; the `final_state` route *calls* `xas.generate_xas_calculation` directly rather than re-implementing the supercell-core-hole machinery (site enumeration, split-absorber `POSCAR`/`POTCAR`, distance truncation) a second time. Built around **core-level shifts**, not absolute binding energies (`core_level_shifts`/`shifts_vs_distance` + `plotting.plot_core_level_shifts`) — see the note below and `xps.py`'s module docstring part 1; also **written and tested against VASP 6.6.0**, and `ICORELEVEL=1` (initial-state) is now **pinned against a real OUTCAR** (`tests/data/CdTe_bulk_ICORELEVEL1_OUTCAR`: identical core levels across every site of a species, Cd 3d = 387.5652 eV, Te 3d = 551.7828 eV) — `ICORELEVEL=2` (final-state) is not yet separately pinned |
 | UV-Vis / EELS | Frequency-dependent dielectric function (`LOPTICS`) | `optical.py` | setup (`generate_optical_calculation`, `NBANDS`/k-mesh treated as convergence parameters, not cosmetic defaults — see the note below) + parse (`parse_optical_calculation` -> `DielectricFunction`) wired; absorption coefficient/reflectivity/EELS loss function (`absorption_coefficient`/`reflectivity`/`energy_loss_function`) all derived from the same parsed tensor via `dielectric.py` (shared with `xas.py`'s SCH intensities, not duplicated); the deliverable is **sub-gap absorption** from defect in-gap states (`subgap_absorption` + `plotting.plot_subgap_absorption`) — independent-particle approximation only, no excitons (BSE not implemented, see `optical.py`'s module docstring part 6); **written and tested against VASP 6.6.0** |
+| Photoemission (valence band, UPS/XPS/HAXPES) | Projected DOS (`LORBIT=11`) weighted by photoionisation cross-sections via [Galore](https://github.com/SMTG-UCL/galore) (Scanlon Materials Theory Group) | `photoemission.py` | setup (`generate_pdos_calculation`, required dense k-mesh, `ISMEAR=-5`→`0` fallback on a Gamma-only mesh) + parse (`photoemission_spectrum`, delegating to `galore.process_pdos` — called directly, not reimplemented) wired for all three regimes (`REGIMES`: UPS `"he2"`, XPS `"alka"`, HAXPES `"yeh_haxpes"` or an arbitrary keV via the Scofield fit); the deliverable is **`compare_bulk_defect_pdos`** (bulk-vs-defect overlay + in-gap excess weight, mirroring `optical.subgap_absorption`'s excess-vs-bulk pattern) plus an atom-subset projection (`atom_subset_photoemission_spectrum`, e.g. a defect's own dimer atoms — composed from pymatgen's per-site DOS + Galore's own broadening/weighting primitives, since Galore's own file-reading shortcut only groups by whole element, see `photoemission.py`'s module docstring part 4); plotting via `plotting.plot_photoemission_comparison`/`plot_photoemission_regimes`. **Not the same physics as XPS above** — that module is core levels, this one is the valence band under a given photon source (see `photoemission.py`'s module docstring part 0 and `xps.py`'s cross-reference). Galore is an **optional** dependency (`pip install "doped-spectroscopy[photoemission]"`) and is **GPL v3, not MIT** — never vendored, only imported at runtime if installed (see `photoemission.py`'s module docstring part 1); citation: Jackson, A. J. et al., Galore, https://github.com/SMTG-UCL/galore; cross-sections from Yeh, J.J. and Lindau, I. (1985), *At. Data Nucl. Data Tables* 32, 1-155, and J. H. Scofield (1973), LLNL Report UCRL-51326. No `tests/data/` fixture has a usable PDOS `vasprun.xml` yet — see the named TODO in `tests/test_photoemission.py` |
 
 NMR has two first-rank routes, not a primary/secondary split — which one
 applies depends on the nucleus, not on maturity: **CdTe** itself (¹¹³Cd,
@@ -256,6 +258,20 @@ made) in [`doped_spectroscopy/_vendored/README.md`
 its own attribution header. Vendoring MIT code this way doesn't change
 doped-spectroscopy's own licence — it stays MIT.
 
+[Galore](https://github.com/SMTG-UCL/galore) (also Scanlon Materials
+Theory Group, used by `photoemission.py`) is **GPL v3, not MIT** —
+despite the shared research lineage with Phonopy-Spectroscopy above, it
+is *not* vendored: it's an optional runtime dependency only (the
+`"photoemission"` extra, `pip install "doped-spectroscopy[photoemission]"`),
+imported lazily and never bundled with this package, which is the normal,
+licence-compatible way to combine an MIT package with an optional GPL
+tool — see `photoemission.py`'s module docstring part 1 for the full
+reasoning. Citation: A. J. Jackson et al., *Galore*,
+https://github.com/SMTG-UCL/galore; photoionisation cross-sections from
+Yeh, J.J. and Lindau, I. (1985), *Atomic Data and Nuclear Data Tables*
+32, 1-155, and J. H. Scofield (1973), Lawrence Livermore National
+Laboratory Report No. UCRL-51326.
+
 ## Roadmap
 
 1. **IR on pristine CdTe supercell** — validates the whole Phonopy chain
@@ -278,7 +294,11 @@ doped-spectroscopy's own licence — it stays MIT.
 7. **UV-Vis/EELS** — bulk CdTe absorption edge as a sanity check
    (converge `NBANDS`/k-mesh first), then v_Cd sub-gap absorption from the
    defect's in-gap states (`optical.py`).
-8. Charged defects (jellium caveats), configurational averaging, and a
+8. **Valence-band photoemission (UPS/XPS/HAXPES)** — bulk CdTe PDOS as a
+   sanity check (dense k-mesh convergence, same caveat as UV-Vis/EELS),
+   then v_Cd bulk-vs-defect in-gap states and the Te-Te dimer's own
+   atom-subset contribution (`photoemission.py`, via Galore).
+9. Charged defects (jellium caveats), configurational averaging, and a
    `doped` `DefectEntry`-native API once the file-level API is stable.
 
 ## Dev quickstart
