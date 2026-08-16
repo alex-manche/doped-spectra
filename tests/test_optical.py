@@ -395,8 +395,8 @@ def test_subgap_absorption_detects_defect_peak():
     defect_peak = 500.0 * np.exp(-((energies - 1.0) ** 2) / (2 * 0.05**2))
     defect_alpha = bulk_alpha + defect_peak
 
-    bulk = Spectrum(energies, bulk_alpha, kind="optical", units="eV")
-    defect = Spectrum(energies, defect_alpha, kind="optical", units="eV")
+    bulk = Spectrum(energies, bulk_alpha, kind="optical", units="eV", is_stick=False)
+    defect = Spectrum(energies, defect_alpha, kind="optical", units="eV", is_stick=False)
 
     result = subgap_absorption(defect, bulk, gap_energy=gap)
     assert np.all(result["energies_eV"] < gap)
@@ -410,8 +410,8 @@ def test_subgap_absorption_no_defect_gives_near_zero_excess():
     energies = np.linspace(0.1, 3.0, 300)
     gap = 1.5
     alpha = np.where(energies > gap, (energies - gap) * 1.0e4, 0.0)
-    bulk = Spectrum(energies, alpha, kind="optical", units="eV")
-    identical = Spectrum(energies, alpha.copy(), kind="optical", units="eV")
+    bulk = Spectrum(energies, alpha, kind="optical", units="eV", is_stick=False)
+    identical = Spectrum(energies, alpha.copy(), kind="optical", units="eV", is_stick=False)
 
     result = subgap_absorption(identical, bulk, gap_energy=gap)
     np.testing.assert_allclose(result["excess_alpha_cm-1"], 0.0, atol=1e-8)
@@ -420,7 +420,7 @@ def test_subgap_absorption_no_defect_gives_near_zero_excess():
 
 def test_subgap_absorption_no_energies_below_gap_raises():
     energies = np.linspace(2.0, 3.0, 10)
-    spec = Spectrum(energies, np.ones_like(energies), kind="optical", units="eV")
+    spec = Spectrum(energies, np.ones_like(energies), kind="optical", units="eV", is_stick=False)
     with pytest.raises(ValueError, match="gap_energy"):
         subgap_absorption(spec, spec, gap_energy=1.0)
 

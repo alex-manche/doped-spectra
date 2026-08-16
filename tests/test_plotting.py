@@ -92,7 +92,7 @@ def _stick_spectrum(kind, seed=0, n=8):
     rng = np.random.default_rng(seed)
     positions = np.sort(rng.uniform(50.0, 600.0, n))
     intensities = rng.uniform(0.1, 5.0, n)
-    return Spectrum(positions=positions, intensities=intensities, kind=kind, units="cm-1")
+    return Spectrum(positions=positions, intensities=intensities, kind=kind, units="cm-1", is_stick=True)
 
 
 @pytest.fixture
@@ -137,10 +137,12 @@ def core_level_rows():
 def xas_spectra():
     e = np.linspace(31600.0, 31650.0, 50)
     bulk = Spectrum(
-        e, np.abs(np.sin(e / 5)), kind="xas", units="eV", metadata={"aligned": True}
+        e, np.abs(np.sin(e / 5)), kind="xas", units="eV", is_stick=False,
+        metadata={"aligned": True},
     )
     defect = Spectrum(
-        e, np.abs(np.cos(e / 5)), kind="xas", units="eV", metadata={"aligned": True}
+        e, np.abs(np.cos(e / 5)), kind="xas", units="eV", is_stick=False,
+        metadata={"aligned": True},
     )
     return bulk, defect
 
@@ -151,7 +153,7 @@ def xas_site_spectra():
     sites = {}
     for i, d in enumerate([1.5, 4.0, 8.0]):
         sites[i] = Spectrum(
-            e, np.abs(np.sin(e / (5 + i))), kind="xas", units="eV",
+            e, np.abs(np.sin(e / (5 + i))), kind="xas", units="eV", is_stick=False,
             metadata={"aligned": True, "distance_to_defect": d},
         )
     return sites
@@ -160,8 +162,8 @@ def xas_site_spectra():
 @pytest.fixture
 def subgap_spectra():
     e = np.linspace(0.0, 3.0, 40)
-    bulk = Spectrum(e, np.clip(e - 1.5, 0.0, None), kind="optical", units="eV")
-    defect = Spectrum(e, np.clip(e - 1.5, 0.0, None) + 0.1 * np.exp(-((e - 1.0) ** 2)), kind="optical", units="eV")
+    bulk = Spectrum(e, np.clip(e - 1.5, 0.0, None), kind="optical", units="eV", is_stick=False)
+    defect = Spectrum(e, np.clip(e - 1.5, 0.0, None) + 0.1 * np.exp(-((e - 1.0) ** 2)), kind="optical", units="eV", is_stick=False)
     return bulk, defect
 
 
@@ -347,6 +349,117 @@ def test_plot_comparison_empty_raises():
         plot_comparison({})
 
 
+# ---------------------------------------------------------------------------
+# plot_comparison: is_stick-aware broadening (regression tests for the bug
+# where a continuous, already-broadened spectrum -- e.g. photoemission --
+# was silently re-broadened with a cm^-1-scale default fwhm, producing a
+# ~40 eV-wide envelope that swamped the real structure)
+# ---------------------------------------------------------------------------
+
+
+def _continuous_spectrum(kind="xas", n=400, metadata=None):
+    """A dense, already-"broadened" narrow-featured spectrum -- the
+    is_stick=False stand-in for a real Galore/XAS/optical output. Default
+    kind="xas" (no _DEFAULT_XLIM entry) so tests unrelated to the
+    photoemission-specific default-xlim mechanism don't also trigger its
+    "no recorded Fermi-level alignment" warning as a side effect."""
+    x = np.linspace(-3.0, 3.0, n)
+    y = np.exp(-(x**2) / (2 * 0.3**2))  # a single, narrow (sigma=0.3) peak
+    return Spectrum(
+        positions=x, intensities=y, kind=kind, units="eV", is_stick=False,
+        metadata=metadata or {},
+    )
+
+
+def test_plot_comparison_does_not_rebroaden_continuous_spectrum():
+    """The reported bug, reproduced directly: plot_comparison used to call
+    Spectrum.broadened() unconditionally, so a narrow (sigma=0.3 eV) peak
+    got smeared by fwhm=10's default (a cm^-1-scale value) into something
+    tens of eV wide. is_stick=False must mean the raw curve is plotted
+    as-is."""
+    s = _continuous_spectrum()
+    ax = plot_comparison({"only": s}, offset=0.0)
+
+    (line,) = [ln for ln in ax.get_lines() if ln.get_label() == "only"]
+    x_plotted = line.get_xdata()
+    # Plotted on the spectrum's own native grid (3000-pt broadening grid
+    # was the old behaviour) -- not resampled/broadened onto a new one.
+    assert len(x_plotted) == len(s.positions)
+    assert x_plotted.max() - x_plotted.min() == pytest.approx(6.0, abs=1e-6)  # -3..3, not tens of eV wide
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_broadens_stick_spectrum_by_default(ir_spectra):
+    """Sanity check that the fix didn't also disable broadening for the
+    case it's actually needed (is_stick=True, e.g. IR/Raman)."""
+    ax = plot_comparison(ir_spectra, offset=0.0)
+    (line,) = [ln for ln in ax.get_lines() if "bulk" not in ln.get_label().lower()][:1]
+    # The stick-spectrum broadening grid is 3000 points wide, not the
+    # handful of raw stick positions.
+    assert len(line.get_xdata()) == 3000
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_mixed_is_stick_raises():
+    stick = Spectrum(np.array([1.0, 2.0]), np.array([1.0, 1.0]), kind="xas", units="eV", is_stick=True)
+    continuous = Spectrum(np.array([1.0, 2.0]), np.array([1.0, 1.0]), kind="xas", units="eV", is_stick=False)
+    with pytest.raises(ValueError, match="is_stick"):
+        plot_comparison({"a": stick, "b": continuous})
+
+
+def test_plot_comparison_broaden_override_forces_broadening():
+    s = _continuous_spectrum()
+    ax = plot_comparison({"only": s}, broaden=True, offset=0.0, fwhm=0.1)
+    (line,) = ax.get_lines()
+    assert len(line.get_xdata()) == 3000  # took the broadening code path
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_sticks_markers_skipped_for_continuous_spectrum():
+    s = _continuous_spectrum()
+    ax = plot_comparison({"only": s}, offset=0.0, sticks=True)
+    # Only the one plotted line -- no vlines collection added for the
+    # (meaningless, thousands-of-points) "stick markers" on continuous data.
+    assert len(ax.collections) == 0
+    plt.close(ax.figure)
+
+
+# ---------------------------------------------------------------------------
+# plot_comparison: per-technique default x-window (photoemission)
+# ---------------------------------------------------------------------------
+
+
+def test_plot_comparison_applies_default_photoemission_xlim():
+    s = _continuous_spectrum(kind="photoemission", metadata={"aligned_to_efermi": True, "flipx": True})
+    ax = plot_comparison({"only": s}, offset=0.0)
+    assert ax.get_xlim() == pytest.approx((-2.0, 6.0))
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_default_photoemission_xlim_negated_when_not_flipx():
+    s = _continuous_spectrum(kind="photoemission", metadata={"aligned_to_efermi": True, "flipx": False})
+    ax = plot_comparison({"only": s}, offset=0.0)
+    assert ax.get_xlim() == pytest.approx((-6.0, 2.0))
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_skips_default_xlim_and_warns_when_unaligned():
+    s = _continuous_spectrum(kind="photoemission", metadata={"flipx": True})  # no aligned_to_efermi
+    with pytest.warns(UserWarning, match="aligned_to_efermi"):
+        ax = plot_comparison({"only": s}, offset=0.0)
+    # Falls back to the full (auto-scaled) data range, not the default window.
+    lo, hi = ax.get_xlim()
+    assert hi - lo > 6.0  # wider than the ~8 eV default window would be
+    plt.close(ax.figure)
+
+
+def test_plot_comparison_explicit_xlim_overrides_default():
+    s = _continuous_spectrum(kind="photoemission", metadata={"aligned_to_efermi": True, "flipx": True})
+    ax = plot_comparison({"only": s}, offset=0.0, xlim=(-10.0, 10.0))
+    assert ax.get_xlim() == pytest.approx((-10.0, 10.0))
+    plt.close(ax.figure)
+
+
 def test_plot_shifts_vs_distance_basic(shift_rows):
     axes = plot_shifts_vs_distance(shift_rows)
     assert len(axes) == 2  # Cd, Te
@@ -419,7 +532,7 @@ def test_plot_xas_comparison_works_without_doped(no_doped, xas_spectra):
 
 def test_plot_xas_comparison_warns_on_unaligned():
     e = np.linspace(0, 10, 5)
-    s = Spectrum(e, np.ones_like(e), kind="xas", units="eV")  # no "aligned" metadata
+    s = Spectrum(e, np.ones_like(e), kind="xas", units="eV", is_stick=False)  # no "aligned" metadata
     with pytest.warns(UserWarning):
         ax = plot_xas_comparison({"a": s, "b": s})
     plt.close(ax.figure)
@@ -434,7 +547,7 @@ def test_plot_xas_vs_distance_basic(xas_site_spectra):
 def test_plot_xas_vs_distance_with_bulk(xas_site_spectra, xas_spectra):
     bulk, _ = xas_spectra
     bulk = Spectrum(
-        np.linspace(31600.0, 31650.0, 30), np.ones(30), kind="xas", units="eV",
+        np.linspace(31600.0, 31650.0, 30), np.ones(30), kind="xas", units="eV", is_stick=False,
         metadata={"aligned": True},
     )
     ax = plot_xas_vs_distance(xas_site_spectra, bulk=bulk)

@@ -846,7 +846,9 @@ def parse_xas_calculation(
             **(metadata or {}),
         }
         site_spectra[entry["site_index"]] = Spectrum(
-            positions=energies, intensities=intensity, kind="xas", units="eV", metadata=md
+            positions=energies, intensities=intensity, kind="xas", units="eV",
+            is_stick=False,  # already CH_SIGMA-broadened, dense OUTCAR curve
+            metadata=md,
         )
 
     # Multiplicity-weighted total on the first site's energy grid --
@@ -867,6 +869,7 @@ def parse_xas_calculation(
         intensities=total_intensity / total_multiplicity,
         kind="xas",
         units="eV",
+        is_stick=False,  # multiplicity-weighted sum of dense curves
         metadata={
             "technique": "XAS",
             "absorber_species": manifest["provenance"]["absorber_species"],

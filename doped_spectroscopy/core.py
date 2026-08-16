@@ -8,6 +8,7 @@ uniform way.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -38,9 +39,33 @@ class Spectrum:
     intensities
         Peak intensities (same length as ``positions``).
     kind
-        One of ``"ir"``, ``"raman"``, ``"nmr"``, ``"xas"``.
+        One of ``"ir"``, ``"raman"``, ``"nmr"``, ``"xas"``, ``"xps"``,
+        ``"optical"``, ``"photoemission"``.
     units
         Unit of ``positions`` (e.g. ``"cm-1"``, ``"ppm"``, ``"eV"``).
+    is_stick
+        **Required, no default -- every producer must decide.** ``True``
+        for a discrete "stick" spectrum: a handful of delta-function-like
+        peaks (vibrational mode intensities from ``ir.py``/``raman.py``,
+        per-site shifts from ``nmr.nmr_stick_spectrum``/``xps.
+        xps_stick_spectrum``) that are meaningless as a plotted line
+        until broadened (``broadened()`` below) onto a continuous grid.
+        ``False`` for a spectrum that is *already* a dense, continuous
+        curve, pre-broadened/sampled by the calculation or the parsing
+        library itself (``xas.py``'s CH_SIGMA-broadened OUTCAR curve,
+        ``optical.py``'s dielectric-function-derived quantities,
+        ``photoemission.py``'s Galore-broadened PDOS) -- broadening one
+        of these *again* double-smears it and, since it can have
+        thousands of sample points, is also needlessly slow if treated
+        as that many individual sticks. ``plotting.py``'s comparison
+        functions (``plot_comparison`` in particular, which historically
+        broadened unconditionally) read this to decide whether to
+        broaden before plotting -- see its ``broaden`` parameter. This
+        was a real bug (not hypothetical): a Galore-broadened
+        photoemission spectrum (~4000 points, ``gaussian=0.2`` eV) run
+        through ``plot_comparison`` picked up a *second*, cm^-1-scaled
+        default ``fwhm=10`` broadening on top, producing a ~40 eV-wide
+        envelope that swamped the real, few-eV-wide structure.
     labels
         Optional per-peak labels (e.g. irreducible representations for
         vibrational modes, or site labels for NMR/XAS).
@@ -53,6 +78,7 @@ class Spectrum:
     intensities: np.ndarray
     kind: str
     units: str
+    is_stick: bool
     labels: list[str] | None = None
     metadata: dict = field(default_factory=dict)
 
@@ -77,7 +103,26 @@ class Spectrum:
 
         ``fwhm`` is in the same units as ``positions``. If ``x`` is not given,
         a grid spanning the peaks (with padding) is generated.
+
+        Warns (does not raise -- deliberately re-broadening an already-
+        continuous spectrum, e.g. extra instrumental smoothing, is a
+        legitimate if unusual thing to want) if ``is_stick`` is
+        ``False``: see its docstring for why broadening a spectrum that
+        is already a dense, continuous curve double-smears it. Plotting
+        code should generally check ``is_stick`` itself and skip this
+        call entirely for continuous spectra (``plotting.plot_comparison``
+        does) rather than rely on this warning.
         """
+        if not self.is_stick:
+            warnings.warn(
+                f"Spectrum.broadened() called on a non-stick {self.kind!r} "
+                "spectrum (is_stick=False) -- this is already a dense, "
+                "continuous curve (see Spectrum.is_stick's docstring); "
+                "broadening it again will double-smear it, and a bare "
+                "cm^-1-scale fwhm default applied to an eV-scale spectrum "
+                "(or vice versa) can swamp the real structure entirely.",
+                stacklevel=2,
+            )
         if shape not in ("lorentzian", "gaussian"):
             raise ValueError(f"Unknown line shape: {shape!r}")
         func = lorentzian if shape == "lorentzian" else gaussian
@@ -100,6 +145,7 @@ class Spectrum:
             intensities=self.intensities / maxi if maxi > 0 else self.intensities,
             kind=self.kind,
             units=self.units,
+            is_stick=self.is_stick,
             labels=list(self.labels) if self.labels else None,
             metadata=dict(self.metadata),
         )
@@ -112,6 +158,7 @@ class Spectrum:
             intensities=self.intensities.copy(),
             kind=self.kind,
             units=self.units,
+            is_stick=self.is_stick,
             labels=list(self.labels) if self.labels else None,
             metadata=dict(self.metadata),
         )

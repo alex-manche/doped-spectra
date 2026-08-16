@@ -128,6 +128,7 @@ def ir_spectrum_from_arrays(
         intensities=intensities[mask],
         kind="ir",
         units="cm-1",
+        is_stick=True,  # discrete Gamma-point mode intensities, not a curve
         metadata=md,
     )
 

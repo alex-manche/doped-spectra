@@ -1138,5 +1138,6 @@ def nmr_stick_spectrum(
         intensities=np.ones_like(positions),
         kind="nmr",
         units="ppm",
+        is_stick=True,  # one unit-intensity stick per site, not a curve
         metadata=md,
     )

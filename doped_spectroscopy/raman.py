@@ -549,6 +549,7 @@ def raman_spectrum(
         intensities=intensities,
         kind="raman",
         units="cm-1",
+        is_stick=True,  # one entry per discrete mode, not a curve
         metadata=md,
     )
 

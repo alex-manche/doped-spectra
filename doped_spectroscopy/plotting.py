@@ -82,6 +82,86 @@ def _label(raw: str | None) -> str | None:
     return raw if raw is None else format_defect_name(raw)
 
 
+# Per-technique default x-view window, applied instead of the full
+# computed-data range when the caller doesn't pass an explicit xlim= --
+# only populated for a kind with a genuine, material-independent physical
+# anchor to hang a default on. "photoemission" has one: 0 is always the
+# Fermi level once align_to_efermi=True (the module's own default) has
+# been applied, so "a few eV either side of E_F" is a sensible default
+# regardless of which material/defect produced the spectrum -- unlike,
+# say, XAS (absolute edge energies span keV-to-tens-of-keV depending on
+# element/edge) or NMR (ppm ranges vary by orders of magnitude between
+# nuclei), where no single default window would be sensible across
+# different uses, so those kinds are deliberately left out rather than
+# given an invented number. This was a real bug, not a hypothetical: a
+# whole-cell PDOS calculation's raw vasprun.xml energy grid can span tens
+# of eV of semicore states that are never of interest for VALENCE-band
+# photoemission (observed: -80 to +65 eV), drowning out the few-eV window
+# around E_F where the actual physics (valence-band edge, defect gap
+# states) lives.
+#
+# Expressed in the flipx=True (binding-energy) convention --
+# photoemission_spectrum's own default and the standard photoemission
+# plotting convention (see _photoemission_xlabel_and_direction) --
+# _apply_default_xlim negates it for any spectrum built with flipx=False.
+_DEFAULT_XLIM: dict[str, tuple[float, float]] = {
+    "photoemission": (-2.0, 6.0),
+}
+
+
+def _apply_default_xlim(
+    ax: Axes, kind: str, xlim: tuple[float, float] | None, spectra: dict[str, Spectrum]
+) -> None:
+    """Apply ``xlim`` if given; else this package's own per-``kind``
+    default (``_DEFAULT_XLIM``) if one exists *and* every spectrum being
+    shown was actually Fermi-aligned (``metadata["aligned_to_efermi"]``
+    -- the default's assumed zero only means something relative to that
+    reference; skipped with a warning, not silently applied to the wrong
+    axis, if that's missing); else leaves matplotlib's own auto-scaled
+    full-data-range limits alone.
+
+    Only handles the ``flipx`` sign convention for ``kind="photoemission"``
+    specifically (the only kind with a default so far) -- see
+    ``_DEFAULT_XLIM``'s comment.
+    """
+    if xlim is not None:
+        ax.set_xlim(xlim)
+        return
+
+    default = _DEFAULT_XLIM.get(kind)
+    if default is None:
+        return
+
+    unaligned = [lbl for lbl, s in spectra.items() if not s.metadata.get("aligned_to_efermi")]
+    if unaligned:
+        warnings.warn(
+            f"Not applying the default {kind!r} x-window {default} -- "
+            f"{unaligned} has no recorded Fermi-level alignment "
+            "(metadata['aligned_to_efermi']) -- the default's assumed "
+            "zero doesn't necessarily mean anything for it. Pass xlim= "
+            "explicitly, or build the spectrum with align_to_efermi=True "
+            "(the default) if that's not deliberate.",
+            stacklevel=3,
+        )
+        return
+
+    if kind == "photoemission":
+        flips = {s.metadata.get("flipx", False) for s in spectra.values()}
+        if len(flips) > 1:
+            warnings.warn(
+                "Not applying the default photoemission x-window -- "
+                "spectra disagree on metadata['flipx'], so a single "
+                "default direction can't be chosen; pass xlim= "
+                "explicitly.",
+                stacklevel=3,
+            )
+            return
+        if not flips.pop():
+            default = (-default[1], -default[0])
+
+    ax.set_xlim(default)
+
+
 # ---------------------------------------------------------------------------
 # IR / Raman / NMR stick-spectrum comparison
 # ---------------------------------------------------------------------------
@@ -95,6 +175,8 @@ def plot_comparison(
     normalise: bool = True,
     offset: float = 1.1,
     sticks: bool = True,
+    broaden: bool | None = None,
+    xlim: tuple[float, float] | None = None,
     bulk_label: str | None = None,
     colormap=None,
     ax: Axes | None = None,
@@ -103,15 +185,42 @@ def plot_comparison(
 ) -> Axes:
     """Stacked (or overlaid, ``offset=0``) comparison of labelled spectra,
     e.g. ``{"CdTe (pristine)": s0, "v_Cd^0": s1, "Te_Cd^0": s2}`` -- the
-    main IR/Raman (and NMR stick-spectrum) comparison plot.
+    main IR/Raman (and NMR stick-spectrum) comparison plot, but usable
+    generically for any ``Spectrum`` kind (see ``broaden`` below).
 
-    All spectra are broadened on a common x-grid; ``offset`` vertically
-    separates the traces (``0`` to overlay).
+    Stick spectra (``Spectrum.is_stick``, e.g. IR/Raman/NMR/XPS) are
+    broadened onto a common x-grid before plotting -- meaningless as a
+    line otherwise. Already-continuous spectra (``is_stick=False``, e.g.
+    XAS/optical/photoemission) are plotted as-is, on their own native
+    grid: broadening a spectrum that is already a dense, pre-broadened
+    curve double-smears it, and applying ``fwhm``'s default (10, meant
+    for a cm^-1-scale stick spectrum) to an eV-scale continuous one
+    produces a broadening envelope tens of eV wide that swamps the real,
+    few-eV-wide structure -- a real bug this ``broaden``/``is_stick``
+    mechanism fixes, not a hypothetical one; see ``Spectrum.is_stick``'s
+    docstring. ``offset`` vertically separates the traces (``0`` to
+    overlay) either way.
 
     Parameters
     ----------
     spectra
-        ``{label: Spectrum}``, all the same ``kind``.
+        ``{label: Spectrum}``, all the same ``kind`` *and* the same
+        ``is_stick`` (raises if either is mixed -- pass ``broaden=``
+        explicitly to force a decision instead of mixing incompatible
+        spectra in one call).
+    broaden
+        ``None`` (default): decide from ``spectra``'s own ``is_stick``
+        (every producer in this package sets it correctly, see
+        ``Spectrum.is_stick``'s docstring). Pass ``True``/``False`` to
+        override -- e.g. extra visual smoothing on top of an already-
+        continuous spectrum, deliberately chosen rather than accidental.
+    xlim
+        Explicit ``(lo, hi)`` x-axis limits. If not given, this
+        package's own per-``kind`` default view window is used when one
+        exists (``_DEFAULT_XLIM`` -- currently just ``"photoemission"``,
+        anchored at the Fermi level rather than the full, often far
+        wider, computed-data range -- see its comment), else matplotlib's
+        own auto-scaled full-data-range limits are left alone.
     bulk_label
         If given and present in ``spectra``, that trace is drawn in the
         shared bulk colour/linestyle (``_doped_style.BULK_COLOR``/
@@ -132,10 +241,23 @@ def plot_comparison(
         raise ValueError(f"Mixed spectrum kinds: {kinds}")
     kind = kinds.pop()
 
-    lo = min(s.positions.min() for s in spectra.values())
-    hi = max(s.positions.max() for s in spectra.values())
-    pad = max((hi - lo) * 0.05, 5 * fwhm)
-    x = np.linspace(lo - pad, hi + pad, 3000)
+    if broaden is None:
+        stick_flags = {s.is_stick for s in spectra.values()}
+        if len(stick_flags) > 1:
+            raise ValueError(
+                f"Mixed Spectrum.is_stick values among {list(spectra)} -- "
+                "can't decide whether to broaden a mix of stick and "
+                "already-continuous spectra; pass broaden= explicitly, "
+                "or don't mix them."
+            )
+        broaden = stick_flags.pop()
+
+    x = None
+    if broaden:
+        lo = min(s.positions.min() for s in spectra.values())
+        hi = max(s.positions.max() for s in spectra.values())
+        pad = max((hi - lo) * 0.05, 5 * fwhm)
+        x = np.linspace(lo - pad, hi + pad, 3000)
 
     if ax is None:
         base_w, base_h = plt.rcParams["figure.figsize"]
@@ -149,14 +271,21 @@ def plot_comparison(
 
     for i, (label, s) in enumerate(spectra.items()):
         s_ = s.normalised() if normalise else s
-        _, y = s_.broadened(x=x, fwhm=fwhm, shape=shape)
+        if broaden:
+            plot_x, y = s_.broadened(x=x, fwhm=fwhm, shape=shape)
+        else:
+            plot_x, y = s_.positions, s_.intensities
         if normalise and y.max() > 0:
             y = y / y.max()
         base = i * offset
         color = color_by_label[label]
         ls = BULK_LINESTYLE if label == bulk_label else "-"
-        ax.plot(x, y + base, label=_label(label), color=color, ls=ls, zorder=3)
-        if sticks:
+        ax.plot(plot_x, y + base, label=_label(label), color=color, ls=ls, zorder=3)
+        if sticks and broaden:
+            # A vertical marker per discrete peak under the broadened
+            # line -- meaningless for an already-continuous spectrum
+            # (thousands of sample points, not a handful of peaks), so
+            # only drawn when actually broadening a stick spectrum.
             ax.vlines(
                 s_.positions,
                 base,
@@ -171,6 +300,7 @@ def plot_comparison(
     ax.set_yticks([])
     if kind == "nmr":
         ax.invert_xaxis()  # NMR convention: delta decreases to the right
+    _apply_default_xlim(ax, kind, xlim, spectra)
     ax.legend(frameon=False, fontsize=get_legend_font_size())
     return ax
 
@@ -828,6 +958,7 @@ def plot_photoemission_comparison(
     normalise: bool = True,
     bulk_label: str | None = None,
     gap_window: tuple[float, float] | None = None,
+    xlim: tuple[float, float] | None = None,
     colormap=None,
     ax: Axes | None = None,
     style_file: str | None = None,
@@ -864,6 +995,15 @@ def plot_photoemission_comparison(
         ``photoemission.compare_bulk_defect_pdos``'s ``gap_excess``
         quantification, mirroring ``plot_subgap_absorption``'s sub-gap
         shading.
+    xlim
+        Explicit ``(lo, hi)`` x-axis limits, in ascending physical order
+        (the standard photoemission left-right *display* direction, if
+        applicable, is still applied on top -- see ``_photoemission_
+        xlabel_and_direction``). If not given, defaults to
+        ``_DEFAULT_XLIM["photoemission"]`` (a few eV either side of
+        E$_F$, not the full computed-data range -- see its comment for
+        why a whole-cell PDOS's raw energy grid is usually far wider
+        than the physically relevant window).
     """
     if not spectra:
         raise ValueError("No spectra given")
@@ -888,6 +1028,10 @@ def plot_photoemission_comparison(
         ax.plot(s.positions, y, label=_label(label), color=color_by_label[label], ls=ls)
 
     ax.set_xlabel(xlabel)
+    # xlim (explicit or the per-kind default) must be applied *before*
+    # invert_xaxis(), which just reverses whatever the current limits
+    # are -- reversing the order here.
+    _apply_default_xlim(ax, "photoemission", xlim, spectra)
     if flipped:
         ax.invert_xaxis()
     ax.set_ylabel("Weighted PDOS (arb. units)" if normalise else "Weighted PDOS")
@@ -898,6 +1042,7 @@ def plot_photoemission_comparison(
 @styled_plot(family="spectrum")
 def plot_photoemission_regimes(
     spectra: dict[str, Spectrum],
+    xlim: tuple[float, float] | None = None,
     colormap=None,
     ax: Axes | None = None,
     style_file: str | None = None,
@@ -922,6 +1067,8 @@ def plot_photoemission_regimes(
     spectra
         ``{label: Spectrum}``, e.g. ``photoemission.three_regime_
         spectra``'s ``{"UPS": ..., "XPS": ..., "HAXPES": ...}``.
+    xlim
+        Same meaning/default as ``plot_photoemission_comparison``'s.
     colormap
         Forwarded to ``_doped_style.get_colormap``.
     """
@@ -942,6 +1089,7 @@ def plot_photoemission_regimes(
         ax.plot(s.positions, y, label=_label(label), color=color)
 
     ax.set_xlabel(xlabel)
+    _apply_default_xlim(ax, "photoemission", xlim, spectra)
     if flipped:
         ax.invert_xaxis()
     ax.set_ylabel("Normalised weighted PDOS")

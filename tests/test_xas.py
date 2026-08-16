@@ -579,8 +579,8 @@ def test_align_spectra_stamps_metadata_and_shifts(cdte, fake_potcar_path, tmp_pa
     from doped_spectroscopy.core import Spectrum
 
     e = np.linspace(0.0, 10.0, 5)
-    s_bulk = Spectrum(e, np.ones_like(e), kind="xas", units="eV")
-    s_defect = Spectrum(e, np.ones_like(e), kind="xas", units="eV")
+    s_bulk = Spectrum(e, np.ones_like(e), kind="xas", units="eV", is_stick=False)
+    s_defect = Spectrum(e, np.ones_like(e), kind="xas", units="eV", is_stick=False)
 
     aligned = align_spectra(
         {"bulk": s_bulk, "defect": s_defect},
@@ -599,7 +599,7 @@ def test_align_spectra_stamps_metadata_and_shifts(cdte, fake_potcar_path, tmp_pa
 def test_align_spectra_missing_shift_raises():
     from doped_spectroscopy.core import Spectrum
 
-    s = Spectrum(np.array([1.0]), np.array([1.0]), kind="xas", units="eV")
+    s = Spectrum(np.array([1.0]), np.array([1.0]), kind="xas", units="eV", is_stick=False)
     with pytest.raises(ValueError, match="a"):
         align_spectra({"a": s, "b": s}, shifts={"a": 0.0})
 
@@ -607,12 +607,13 @@ def test_align_spectra_missing_shift_raises():
 def test_require_aligned_warns_on_unaligned_and_silent_when_aligned():
     from doped_spectroscopy.core import Spectrum
 
-    s_unaligned = Spectrum(np.array([1.0]), np.array([1.0]), kind="xas", units="eV")
+    s_unaligned = Spectrum(np.array([1.0]), np.array([1.0]), kind="xas", units="eV", is_stick=False)
     with pytest.warns(UserWarning, match="not on a common energy scale|alignment"):
         _require_aligned({"a": s_unaligned}, "some_caller")
 
     s_aligned = Spectrum(
-        np.array([1.0]), np.array([1.0]), kind="xas", units="eV", metadata={"aligned": True}
+        np.array([1.0]), np.array([1.0]), kind="xas", units="eV", is_stick=False,
+        metadata={"aligned": True},
     )
     import warnings
 
@@ -626,7 +627,7 @@ def test_plot_xas_comparison_refuses_silent_unaligned_comparison():
     from doped_spectroscopy.plotting import plot_xas_comparison
 
     e = np.linspace(0, 10, 5)
-    s_unaligned = Spectrum(e, np.ones_like(e), kind="xas", units="eV")
+    s_unaligned = Spectrum(e, np.ones_like(e), kind="xas", units="eV", is_stick=False)
     with pytest.warns(UserWarning):
         plot_xas_comparison({"a": s_unaligned, "b": s_unaligned})
 

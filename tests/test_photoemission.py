@@ -303,7 +303,48 @@ def test_photoemission_spectrum_flipx_negates_aligned_axis(monkeypatch, cdte):
     flipped = pe.photoemission_spectrum("fake.xml", weighting=None, flipx=True, align_to_efermi=True)
     unflipped = pe.photoemission_spectrum("fake.xml", weighting=None, flipx=False, align_to_efermi=True)
 
-    np.testing.assert_allclose(flipped.positions, -unflipped.positions)
+    # flipped.positions is the negation of unflipped.positions as a SET,
+    # not index-by-index -- both are returned in ascending order (see
+    # test_photoemission_spectrum_flipx_returns_ascending_positions
+    # below), and negating an ascending array reverses it, so comparing
+    # sorted values (rather than raw arrays) is what actually matches the
+    # documented contract.
+    np.testing.assert_allclose(np.sort(flipped.positions), np.sort(-unflipped.positions))
+
+
+@requires_galore
+def test_photoemission_spectrum_flipx_returns_ascending_positions(monkeypatch, cdte):
+    """Regression test: flipx=True (the default) used to return strictly
+    *descending* positions (Galore's own energy grid is ascending;
+    negating it for the binding-energy convention leaves it descending),
+    which silently breaks numpy.interp/trapz-based downstream code (e.g.
+    compare_bulk_defect_pdos's gap_excess) rather than raising -- see
+    photoemission.py's module docstring, "Fermi-level referencing"."""
+    dos = _synthetic_complete_dos(cdte, efermi=0.5)
+    monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.5, cdte))
+
+    flipped = pe.photoemission_spectrum("fake.xml", weighting=None, flipx=True, align_to_efermi=True)
+
+    assert np.all(np.diff(flipped.positions) > 0)
+    # intensities must be reordered in lockstep, not just positions.
+    assert flipped.intensities.shape == flipped.positions.shape
+
+
+@requires_galore
+def test_photoemission_spectrum_flipx_reorders_intensities_in_lockstep(monkeypatch, cdte):
+    """The sort must move intensities together with positions, not just
+    make positions ascending while leaving intensities in their old
+    (now-mismatched) order -- checked via a distinctive peak's location,
+    not just array shapes."""
+    dos = _synthetic_complete_dos(cdte, extra_peak_site_indices=[0], extra_peak_center=1.0)
+    monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
+
+    unflipped = pe.photoemission_spectrum("fake.xml", weighting=None, flipx=False, align_to_efermi=False)
+    flipped = pe.photoemission_spectrum("fake.xml", weighting=None, flipx=True, align_to_efermi=False)
+
+    peak_energy_unflipped = unflipped.positions[np.argmax(unflipped.intensities)]
+    peak_energy_flipped = flipped.positions[np.argmax(flipped.intensities)]
+    assert peak_energy_flipped == pytest.approx(-peak_energy_unflipped, abs=0.05)
 
 
 @requires_galore

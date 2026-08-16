@@ -263,6 +263,18 @@ absolute reference. ``align_to_efermi=True`` (default, on every
 public spectrum function here) subtracts that calculation's own
 ``Vasprun.efermi`` before returning; the raw value is preserved in
 ``metadata["efermi_eV"]``.
+
+Every ``Spectrum`` returned here has strictly **ascending** ``positions``,
+regardless of ``flipx``/``align_to_efermi``. Galore's own energy grid is
+built ascending; negating it for the binding-energy convention
+(``flipx=True``, the default) leaves it descending, which is not just a
+cosmetic detail -- ``numpy.interp`` (used by ``compare_bulk_defect_pdos``'s
+``gap_excess`` and by any caller doing its own interpolation) *silently*
+returns wrong values on a descending x-array rather than raising, and
+trapezoidal integration would return the negated integral. ``_finalise_
+spectrum`` re-sorts ``positions``/``intensities``/every per-element/
+orbital array in lockstep after any sign flip, so this is not something
+callers need to guard against themselves.
 """
 
 from __future__ import annotations
@@ -501,12 +513,13 @@ def _finalise_spectrum(
     extra_metadata: dict,
 ) -> Spectrum:
     """Shared energy-axis handling (Fermi alignment, binding-energy sign
-    flip) + ``Spectrum`` assembly for both ``photoemission_spectrum`` and
-    ``atom_subset_photoemission_spectrum`` -- both start from a Galore-
-    shaped ``{"El": {"energy": ..., "s": ..., ...}}`` dict, just built
-    differently upstream (whole-cell via ``galore.process_pdos``,
-    atom-subset via ``_broaden_and_weight``); everything from here on is
-    identical, so it isn't duplicated between the two.
+    flip, ascending re-sort) + ``Spectrum`` assembly for both
+    ``photoemission_spectrum`` and ``atom_subset_photoemission_spectrum``
+    -- both start from a Galore-shaped ``{"El": {"energy": ..., "s":
+    ..., ...}}`` dict, just built differently upstream (whole-cell via
+    ``galore.process_pdos``, atom-subset via ``_broaden_and_weight``);
+    everything from here on is identical, so it isn't duplicated between
+    the two.
     """
     energies = next(iter(pdos_data.values()))["energy"].copy()
     if align_to_efermi:
@@ -517,7 +530,11 @@ def _finalise_spectrum(
         # Binding-energy convention (occupied valence states -> positive
         # binding energy), applied *after* Galore's own broadening/
         # weighting -- never via galore.process_pdos's own flipx, see the
-        # module docstring's empirical-finding box.
+        # module docstring's empirical-finding box. Galore's own energy
+        # grid is built ascending, so this negation alone leaves
+        # `energies` strictly *descending* -- fixed below (the sort),
+        # not here, since the reordering has to touch every array
+        # (`total`/`per_element_orbital`) in lockstep, not just this one.
         energies = -energies
 
     total = np.zeros_like(energies)
@@ -530,6 +547,24 @@ def _finalise_spectrum(
             per_element_orbital[element][orbital] = np.asarray(values)
             total += values
 
+    if flipx:
+        # Undo the descending order flipx just introduced: a Spectrum
+        # with decreasing positions silently breaks anything that
+        # assumes an ascending grid -- np.interp (used by e.g.
+        # compare_bulk_defect_pdos's gap_excess and by any caller doing
+        # its own interpolation) gives *wrong, not erroring* results on
+        # a descending x, and np.trapz/trapezoid integration would
+        # return the negated integral. flipx=True is this module's own
+        # default, so this must be handled here, not left as a footgun
+        # documented-and-hoped-nobody-hits-it -- every Spectrum this
+        # module returns is ascending regardless of flipx/align_to_efermi.
+        order = np.argsort(energies, kind="stable")
+        energies = energies[order]
+        total = total[order]
+        for element in per_element_orbital:
+            for orbital, values in per_element_orbital[element].items():
+                per_element_orbital[element][orbital] = values[order]
+
     md = {
         "technique": "photoemission",
         "efermi_eV": efermi,
@@ -538,7 +573,11 @@ def _finalise_spectrum(
         "pdos_by_element_orbital": per_element_orbital,
         **extra_metadata,
     }
-    return Spectrum(positions=energies, intensities=total, kind="photoemission", units="eV", metadata=md)
+    return Spectrum(
+        positions=energies, intensities=total, kind="photoemission", units="eV",
+        is_stick=False,  # Galore-broadened, dense PDOS curve
+        metadata=md,
+    )
 
 
 def photoemission_spectrum(

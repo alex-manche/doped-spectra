@@ -844,4 +844,8 @@ def xps_stick_spectrum(
         "level": level,
         **(metadata or {}),
     }
-    return Spectrum(positions=positions, intensities=intensities, kind="xps", units="eV", metadata=md)
+    return Spectrum(
+        positions=positions, intensities=intensities, kind="xps", units="eV",
+        is_stick=True,  # one stick per (site, level), not a curve
+        metadata=md,
+    )

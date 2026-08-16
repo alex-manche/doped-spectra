@@ -469,7 +469,11 @@ def absorption_coefficient(
         "intensity_units": "cm^-1",
         **(metadata or {}),
     }
-    return Spectrum(positions=diel.energies_eV, intensities=alpha, kind="optical", units="eV", metadata=md)
+    return Spectrum(
+        positions=diel.energies_eV, intensities=alpha, kind="optical", units="eV",
+        is_stick=False,  # dense LOPTICS dielectric-function-derived curve
+        metadata=md,
+    )
 
 
 def energy_loss_function(
@@ -490,7 +494,11 @@ def energy_loss_function(
         "intensity_units": "dimensionless",
         **(metadata or {}),
     }
-    return Spectrum(positions=diel.energies_eV, intensities=loss, kind="optical", units="eV", metadata=md)
+    return Spectrum(
+        positions=diel.energies_eV, intensities=loss, kind="optical", units="eV",
+        is_stick=False,  # dense LOPTICS dielectric-function-derived curve
+        metadata=md,
+    )
 
 
 def reflectivity(
@@ -514,7 +522,11 @@ def reflectivity(
         "intensity_units": "dimensionless",
         **(metadata or {}),
     }
-    return Spectrum(positions=diel.energies_eV, intensities=r, kind="optical", units="eV", metadata=md)
+    return Spectrum(
+        positions=diel.energies_eV, intensities=r, kind="optical", units="eV",
+        is_stick=False,  # dense LOPTICS dielectric-function-derived curve
+        metadata=md,
+    )
 
 
 # ---------------------------------------------------------------------------
