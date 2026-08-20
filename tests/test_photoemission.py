@@ -32,6 +32,7 @@ skipped TODO tests in test_nmr.py/test_xps.py/test_xas.py/test_optical.py.
 from __future__ import annotations
 
 import importlib.util
+import warnings
 
 import numpy as np
 import pytest
@@ -114,6 +115,80 @@ def _synthetic_complete_dos(structure: Structure, extra_peak_site_indices=(), ex
     )}
     total_dos = Dos(efermi, energies, total_density)
     return CompleteDos(structure, total_dos, pdoss)
+
+
+# ---------------------------------------------------------------------------
+# Low-level unit tests: _truncate_occupied_dos / _warn_if_semicore_suspected
+# ---------------------------------------------------------------------------
+
+
+@requires_galore
+def test_truncate_occupied_dos_zeroes_above_efermi_only(cdte):
+    dos = _synthetic_complete_dos(cdte, efermi=0.5)
+    truncated = pe._truncate_occupied_dos(dos, efermi=0.5)
+
+    above = truncated.energies > 0.5
+    below = ~above
+    assert np.all(truncated.get_densities()[above] == 0.0)
+    assert np.any(truncated.get_densities()[below] > 0.0)  # occupied side untouched
+
+
+@requires_galore
+def test_truncate_occupied_dos_does_not_mutate_original(cdte):
+    dos = _synthetic_complete_dos(cdte, efermi=0.5)
+    original_densities = dos.get_densities().copy()
+
+    pe._truncate_occupied_dos(dos, efermi=0.5)
+
+    np.testing.assert_array_equal(dos.get_densities(), original_densities)
+
+
+@requires_galore
+def test_truncate_occupied_dos_noop_when_nothing_above_efermi(cdte):
+    # Built with a low embedded energy grid (-6..6), then truncated
+    # against a much higher efermi -- decoupling the two is what puts
+    # the whole grid comfortably below the truncation cutoff.
+    dos = _synthetic_complete_dos(cdte, efermi=0.0)
+    truncated = pe._truncate_occupied_dos(dos, efermi=200.0)
+    assert truncated is dos  # short-circuited, no copy made
+
+
+def _dos_with_deep_state(cdte, deep_energy=-50.0, deep_amplitude=10.0):
+    """A CompleteDos spanning a wide range (-60..10 eV) with a small
+    valence-like background near E_F=0 plus an isolated peak at
+    ``deep_energy`` -- the stand-in for a semi-core POTCAR's Fe 3p/Na
+    2p/O 2s-like states (module docstring: Fe 3p observed at ~-50 eV)."""
+    from pymatgen.electronic_structure.core import Orbital, Spin
+    from pymatgen.electronic_structure.dos import CompleteDos, Dos
+
+    energies = np.linspace(-60.0, 10.0, 1400)
+    valence = 0.3 * np.exp(-((energies - (-2.0)) ** 2) / (2 * 1.0**2))
+    deep = deep_amplitude * np.exp(-((energies - deep_energy) ** 2) / (2 * 0.3**2))
+    density = valence + deep
+    pdoss = {site: {Orbital.s: {Spin.up: density.copy()}} for site in cdte}
+    total_dos = Dos(0.0, energies, {Spin.up: density * len(cdte)})
+    return CompleteDos(cdte, total_dos, pdoss)
+
+
+def test_warn_if_semicore_suspected_fires_on_deep_structure(cdte):
+    dos = _dos_with_deep_state(cdte)
+    with pytest.warns(UserWarning, match="semi-core"):
+        pe._warn_if_semicore_suspected(dos, efermi=0.0, xmin=None, caller="test_caller")
+
+
+def test_warn_if_semicore_suspected_silent_without_deep_structure(cdte):
+    dos = _synthetic_complete_dos(cdte, efermi=0.0)  # only -6..6 eV, nothing deep
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pe._warn_if_semicore_suspected(dos, efermi=0.0, xmin=None, caller="test_caller")
+
+
+def test_warn_if_semicore_suspected_silent_when_xmin_given(cdte):
+    dos = _dos_with_deep_state(cdte)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # xmin given -> caller already restricted the window explicitly
+        pe._warn_if_semicore_suspected(dos, efermi=0.0, xmin=-15.0, caller="test_caller")
 
 
 # ---------------------------------------------------------------------------
@@ -336,15 +411,132 @@ def test_photoemission_spectrum_flipx_reorders_intensities_in_lockstep(monkeypat
     make positions ascending while leaving intensities in their old
     (now-mismatched) order -- checked via a distinctive peak's location,
     not just array shapes."""
+    # extra_peak_center=1.0 (default) sits above E_F -- occupied_only=False
+    # here since this test is about sort/lockstep behaviour, not about
+    # occupied_only's own truncation (which would remove this peak).
     dos = _synthetic_complete_dos(cdte, extra_peak_site_indices=[0], extra_peak_center=1.0)
     monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
 
-    unflipped = pe.photoemission_spectrum("fake.xml", weighting=None, flipx=False, align_to_efermi=False)
-    flipped = pe.photoemission_spectrum("fake.xml", weighting=None, flipx=True, align_to_efermi=False)
+    unflipped = pe.photoemission_spectrum(
+        "fake.xml", weighting=None, flipx=False, align_to_efermi=False, occupied_only=False
+    )
+    flipped = pe.photoemission_spectrum(
+        "fake.xml", weighting=None, flipx=True, align_to_efermi=False, occupied_only=False
+    )
 
     peak_energy_unflipped = unflipped.positions[np.argmax(unflipped.intensities)]
     peak_energy_flipped = flipped.positions[np.argmax(flipped.intensities)]
     assert peak_energy_flipped == pytest.approx(-peak_energy_unflipped, abs=0.05)
+
+
+# ---------------------------------------------------------------------------
+# occupied_only: UPS/XPS/HAXPES only ever probe occupied electrons -- see
+# the module docstring's "Occupied-only truncation" section for the real
+# bug (Na4Fe3(PO4)2(P2O7), PBE+U gap 3.0 eV) this fixes.
+# ---------------------------------------------------------------------------
+
+
+@requires_galore
+def test_photoemission_spectrum_occupied_only_removes_unoccupied_states(monkeypatch, cdte):
+    """Reproduces the reported bug directly: a wide-gap system with a
+    large, purely-unoccupied peak inside the gap (the synthetic stand-in
+    for Na4Fe3(PO4)2(P2O7)'s empty minority-spin Fe 3d peak at -3.29 eV
+    inside a 3.0 eV gap) must not survive when occupied_only=True
+    (default), and must survive when occupied_only=False."""
+    dos = _synthetic_complete_dos(
+        cdte, extra_peak_site_indices=[0], extra_peak_center=1.5, extra_peak_amplitude=5.0
+    )
+    monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
+
+    truncated = pe.photoemission_spectrum(
+        "fake.xml", weighting=None, gaussian=0.2, align_to_efermi=False, flipx=False,
+    )  # occupied_only=True is the default
+    full = pe.photoemission_spectrum(
+        "fake.xml", weighting=None, gaussian=0.2, align_to_efermi=False, flipx=False, occupied_only=False,
+    )
+
+    window = (truncated.positions > 1.0) & (truncated.positions < 2.0)
+    assert truncated.intensities[window].max() < 0.05  # spurious unoccupied peak is gone
+    assert full.intensities[window].max() > 1.0  # ...but present without truncation
+    assert truncated.metadata["occupied_only"] is True
+    assert full.metadata["occupied_only"] is False
+
+
+@requires_galore
+def test_atom_subset_photoemission_spectrum_occupied_only_default_true(monkeypatch, cdte):
+    """occupied_only must default to True (and be forwarded correctly)
+    on the atom-subset entry point too, not just the whole-cell one."""
+    dos = _synthetic_complete_dos(
+        cdte, extra_peak_site_indices=[0], extra_peak_center=1.5, extra_peak_amplitude=5.0
+    )
+    monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
+
+    spectrum = pe.atom_subset_photoemission_spectrum(
+        "fake.xml", site_indices=[0], weighting=None, gaussian=0.2,
+        align_to_efermi=False, flipx=False,
+    )
+    window = (spectrum.positions > 1.0) & (spectrum.positions < 2.0)
+    assert spectrum.intensities[window].max() < 0.05
+    assert spectrum.metadata["occupied_only"] is True
+
+
+@requires_galore
+def test_compare_bulk_defect_pdos_occupied_only_removes_unoccupied_gap_state(monkeypatch, cdte):
+    """gap_excess must not mistake an unoccupied in-gap state for a
+    genuine (occupied) defect state -- occupied_only=True (default) must
+    remove it before the excess is even computed."""
+    bulk_dos = _synthetic_complete_dos(cdte)
+    defect_dos = _synthetic_complete_dos(
+        cdte, extra_peak_site_indices=[0], extra_peak_center=1.5, extra_peak_amplitude=5.0
+    )
+
+    def _fake_load(path):
+        return (defect_dos, 0.0, cdte) if "defect" in str(path) else (bulk_dos, 0.0, cdte)
+
+    monkeypatch.setattr(pe, "_load_vasprun_dos", _fake_load)
+
+    result = pe.compare_bulk_defect_pdos(
+        "bulk.xml", "defect.xml", gap_window=(1.0, 2.0), weighting=None,
+        align_to_efermi=False, flipx=False,
+    )  # occupied_only=True is the default
+    assert result["gap_excess"]["excess_intensity"].max() < 0.05
+
+
+@requires_galore
+def test_photoemission_spectrum_truncation_precedes_broadening(monkeypatch, cdte):
+    """Order-of-operations regression test (module docstring: 'attention
+    a l'ordre des operations'): truncating at E_F must happen BEFORE
+    Gaussian broadening, not after. Broadening a uniform (flat) DOS and
+    THEN cropping above E_F would leave the value right at E_F equal to
+    the (un-suppressed) full plateau, with a hard discontinuity just
+    past it. Truncating first (this module's actual order) instead
+    convolves a genuine step function with the Gaussian kernel -- by
+    the symmetry of that convolution, the value exactly AT E_F must be
+    about half the deep-occupied plateau value, decaying smoothly to
+    zero above it -- the physically expected zero-temperature Fermi edge
+    broadened by instrumental resolution, verified here numerically
+    (not just "some truncation happened somewhere")."""
+    from pymatgen.electronic_structure.core import Orbital, Spin
+    from pymatgen.electronic_structure.dos import CompleteDos, Dos
+
+    npts = 1200
+    energies = np.linspace(-6.0, 6.0, npts)
+    flat = np.full(npts, 2.0)  # uniform DOS on both sides of E_F=0
+    pdoss = {site: {Orbital.s: {Spin.up: flat.copy()}} for site in cdte}
+    total_dos = Dos(0.0, energies, {Spin.up: flat * len(cdte)})
+    dos = CompleteDos(cdte, total_dos, pdoss)
+    monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
+
+    spectrum = pe.photoemission_spectrum(
+        "fake.xml", weighting=None, gaussian=1.0, align_to_efermi=False, flipx=False, sampling=0.01,
+    )  # occupied_only=True is the default
+
+    at_ef = spectrum.intensities[np.argmin(np.abs(spectrum.positions - 0.0))]
+    deep_occupied = spectrum.intensities[np.argmin(np.abs(spectrum.positions - (-3.0)))]
+    well_above = spectrum.intensities[np.argmin(np.abs(spectrum.positions - 3.0))]
+
+    assert at_ef == pytest.approx(deep_occupied / 2, rel=0.02)
+    assert well_above < deep_occupied * 1e-4
 
 
 @requires_galore
@@ -355,6 +547,9 @@ def test_atom_subset_photoemission_spectrum_isolates_extra_peak(monkeypatch, cdt
     instead of the whole cell."""
     te_indices = [i for i, s in enumerate(cdte) if s.specie.symbol == "Te"]
     cd_indices = [i for i, s in enumerate(cdte) if s.specie.symbol == "Cd"]
+    # extra_peak_center=1.0 (default) sits above E_F -- occupied_only=False
+    # below since this test is about atom-subset isolation, not about
+    # occupied_only's own truncation (which would remove this peak).
     dos = _synthetic_complete_dos(cdte, extra_peak_site_indices=te_indices[:1], extra_peak_center=1.0)
     monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
 
@@ -362,9 +557,11 @@ def test_atom_subset_photoemission_spectrum_isolates_extra_peak(monkeypatch, cdt
     # carrying the synthetic extra peak vs. one Cd site that doesn't.
     on_peak = pe.atom_subset_photoemission_spectrum(
         "fake.xml", site_indices=te_indices[:1], weighting=None, align_to_efermi=False, flipx=False,
+        occupied_only=False,
     )
     off_peak = pe.atom_subset_photoemission_spectrum(
         "fake.xml", site_indices=cd_indices[:1], weighting=None, align_to_efermi=False, flipx=False,
+        occupied_only=False,
     )
 
     window = (on_peak.positions > 0.5) & (on_peak.positions < 1.5)
@@ -385,6 +582,11 @@ def test_atom_subset_photoemission_spectrum_rejects_bad_index(monkeypatch, cdte)
 def test_compare_bulk_defect_pdos_flags_gap_excess(monkeypatch, cdte):
     te_indices = [i for i, s in enumerate(cdte) if s.specie.symbol == "Te"]
     bulk_dos = _synthetic_complete_dos(cdte)
+    # extra_peak_center=1.0 (default) sits above E_F -- occupied_only=False
+    # below since this test is about gap_excess detection, not about
+    # occupied_only's own truncation (which would remove this peak; that
+    # interaction is covered separately, see test_compare_bulk_defect_
+    # pdos_occupied_only_removes_unoccupied_gap_state below).
     defect_dos = _synthetic_complete_dos(cdte, extra_peak_site_indices=te_indices[:2], extra_peak_center=1.0)
 
     def _fake_load(path):
@@ -394,7 +596,7 @@ def test_compare_bulk_defect_pdos_flags_gap_excess(monkeypatch, cdte):
 
     result = pe.compare_bulk_defect_pdos(
         "bulk.xml", "defect.xml", gap_window=(-1.5, 1.5), weighting=None,
-        align_to_efermi=False, flipx=False,
+        align_to_efermi=False, flipx=False, occupied_only=False,
     )
 
     assert result["bulk"].metadata["role"] == "bulk"

@@ -264,6 +264,55 @@ public spectrum function here) subtracts that calculation's own
 ``Vasprun.efermi`` before returning; the raw value is preserved in
 ``metadata["efermi_eV"]``.
 
+Occupied-only truncation -- read before trusting any spectrum from this module
+------------------------------------------------------------------------------
+UPS/XPS/HAXPES only ever probe **occupied** electrons -- a photon knocks
+one out; there is no process by which they show an *empty* state. A raw
+``vasprun.xml`` PDOS makes no such distinction: it includes the
+unoccupied side (conduction band, empty minority-spin states, ...) right
+alongside the occupied one, and neither pymatgen nor Galore filters it
+out. Left unfiltered, this is not a cosmetic issue -- it is a real,
+confirmed bug: on Na4Fe3(PO4)2(P2O7) (PBE+U gap 3.0 eV, wide enough for
+this to be obviously wrong at a glance), a "valence-band" spectrum's
+*dominant peak* sat at -3.29 eV, inside the gap **above** E_F -- empty,
+minority-spin Fe 3d states, not anything a real measurement could ever
+show. This went unnoticed while this module was originally developed
+against CdTe purely because CdTe's ~0.7 eV PBE gap is too narrow for the
+spurious above-E_F weight to visibly separate from the real valence-band
+edge -- the bug was present the whole time, just invisible there.
+
+``occupied_only=True`` (**default**, on every public spectrum function
+here) fixes this by zeroing density above E_F in the raw ``CompleteDos``
+*before* weighting/broadening -- see ``_truncate_occupied_dos`` for the
+full mechanism and, importantly, why the order matters: truncating
+*after* broadening is too late (a large unoccupied peak's Gaussian tail
+has already spread weight down into the occupied side by then, and
+cropping the output range afterwards can't undo that), whereas a hard
+cutoff at E_F *before* broadening produces exactly the physically
+expected soft, resolution-broadened zero-temperature Fermi edge. This is
+a **behaviour change** from earlier versions of this module (which
+included the unoccupied side unconditionally) -- ``occupied_only=False``
+remains available for anyone who deliberately wants the full,
+unfiltered DOS (e.g. cross-checking against the calculation's own DOS
+plot), but should never be used for anything claiming to be a
+photoemission spectrum.
+
+A **second, independent** pitfall was found on the same system: with
+semi-core POTCARs (``_pv``/``_sv``, e.g. treating Fe 3p as valence), the
+resulting semi-core states are occupied (so ``occupied_only`` does
+*not* remove them) but sit tens of eV below E_F and carry enormous
+photoionisation cross-sections at typical XPS/UPS/HAXPES energies --
+observed directly: the whole-cell spectrum's dominant peak was Fe 3p at
+~50 eV binding energy, intensity 5.677, against 0.35 for the *entire*
+genuine valence band. ``_warn_if_semicore_suspected`` gives a best-effort
+heuristic warning (a heuristic energy-range check on the PDOS itself --
+this module never has the POTCAR, only what ``vasprun.xml`` says the
+result looks like, so it cannot *know* semi-core states are present,
+only that something is suspiciously deep) when no explicit ``xmin`` was
+given; the only real fix is an explicit ``xmin``/``xmax`` window that
+isolates the true valence band for that specific material's POTCAR
+choice, which this module cannot pick automatically.
+
 Every ``Spectrum`` returned here has strictly **ascending** ``positions``,
 regardless of ``flipx``/``align_to_efermi``. Galore's own energy grid is
 built ascending; negating it for the binding-energy convention
@@ -505,6 +554,137 @@ def _load_vasprun_dos(vasprun_path: str | Path):
     return vasprun.complete_dos, vasprun.efermi, vasprun.final_structure
 
 
+def _truncate_occupied_dos(complete_dos, efermi: float):
+    """Return a **new** ``CompleteDos`` (the original is not mutated) with
+    every density -- total and per-site/per-orbital -- zeroed for
+    energies above ``efermi``, i.e. the unoccupied side.
+
+    Why this exists (a real bug, not a hypothetical): UPS/XPS/HAXPES are
+    photoemission techniques -- a photon knocks an *occupied* electron
+    out of the material; there is no physical process by which they
+    probe an empty state. But a plain ``vasprun.xml`` PDOS/``CompleteDos``
+    includes the unoccupied side (conduction band, empty minority-spin
+    d states, ...) with no distinction from the occupied side -- neither
+    pymatgen nor Galore filters this out (confirmed directly: ``galore.
+    process_pdos``/``read_vasprun_pdos`` pass every energy point straight
+    through). Left unfiltered, a large unoccupied peak survives
+    broadening/weighting and can dominate the "spectrum" entirely with
+    something that could never actually be measured. Caught directly on
+    Na4Fe3(PO4)2(P2O7) (PBE+U gap 3.0 eV -- wide enough for this to be
+    obviously wrong at a glance): the dominant peak of a supposedly
+    valence-band spectrum sat at -3.29 eV, i.e. *inside the gap above
+    E_F* -- empty, minority-spin Fe 3d states, not anything a real UPS/
+    XPS/HAXPES measurement could show. This went unnoticed on CdTe (this
+    module's original development system) purely because CdTe's PBE gap
+    (~0.7 eV) is too narrow for spurious above-E_F weight to visibly
+    separate from the real valence-band edge -- the bug was there the
+    whole time, just not visible. See ``occupied_only`` on
+    ``photoemission_spectrum`` et al.
+
+    **Order of operations matters**: this must run *before* Galore's own
+    resampling/broadening (``galore.process_pdos``/``_broaden_and_
+    weight``), never after. Truncating the already-broadened curve
+    instead would be too late -- a large unoccupied-side peak's Gaussian
+    tail has already spread weight *down* into the occupied side (the
+    physically valid region) by the time you'd crop it, and cropping the
+    output range afterwards cannot undo that contamination. Zeroing the
+    *raw* density first means there is nothing there for the broadening
+    kernel to spread from in the first place; a hard cutoff at E_F
+    followed by broadening instead produces a smooth, resolution-
+    broadened step *down* to zero right at E_F -- exactly the physically
+    expected zero-temperature Fermi edge convolved with instrumental
+    resolution, not an artefact.
+    """
+    from pymatgen.electronic_structure.dos import CompleteDos, Dos
+
+    energies = complete_dos.energies
+    mask = energies > efermi
+    if not mask.any():
+        return complete_dos  # nothing above E_F to remove; avoid a needless copy
+
+    def _zeroed(densities_by_spin):
+        return {
+            spin: np.where(mask, 0.0, np.asarray(density, dtype=float))
+            for spin, density in densities_by_spin.items()
+        }
+
+    total_dos = Dos(efermi, energies, _zeroed(complete_dos.densities))
+    truncated_pdos = {
+        site: {orbital: _zeroed(spins) for orbital, spins in orbitals.items()}
+        for site, orbitals in complete_dos.pdos.items()
+    }
+    return CompleteDos(complete_dos.structure, total_dos, truncated_pdos)
+
+
+# Heuristic-only energy threshold (eV, relative to E_F) below which
+# non-zero density is flagged as "possibly semi-core" -- see
+# _warn_if_semicore_suspected. Deliberately conservative: chosen to sit
+# well below typical valence-band bottoms (usually within ~10-15 eV of
+# E_F, even generously, e.g. O 2s in some oxides) but well above where
+# semi-core levels from a _pv/_sv POTCAR tend to sit (tens of eV -- the
+# motivating case, Fe 3p, was observed at ~50 eV binding energy) -- this
+# errs toward missing genuinely deep valence structure (a false
+# negative, silently allowed through) rather than warning on legitimate
+# spectra (a false positive), since this is a heads-up, not a hard block.
+_SEMICORE_SUSPICION_THRESHOLD_EV = -20.0
+
+
+def _warn_if_semicore_suspected(complete_dos, efermi: float, xmin: float | None, caller: str) -> None:
+    """Warn if ``complete_dos`` has non-zero density more than
+    ``_SEMICORE_SUSPICION_THRESHOLD_EV`` below E_F *and* the caller
+    didn't already restrict the window with an explicit ``xmin`` --
+    the second pitfall found on Na4Fe3(PO4)2(P2O7): with semi-core
+    POTCARs (``_pv``/``_sv``, e.g. treating Fe 3p as valence), those
+    deep, narrow, atomic-like orbitals have enormous photoionisation
+    cross-sections at typical XPS/UPS/HAXPES energies and can swamp the
+    real valence-band signal entirely -- observed directly: the whole-
+    cell spectrum's dominant peak was Fe 3p at ~50 eV binding energy,
+    intensity 5.677, against 0.35 for the *entire* genuine valence band
+    combined. ``occupied_only`` (``_truncate_occupied_dos``) does **not**
+    fix this -- semi-core states are occupied, just implausibly deep, so
+    they survive that truncation unchanged.
+
+    This is a heuristic energy-range check on the ``CompleteDos`` this
+    function already has, **not** POTCAR introspection (neither this
+    function nor ``atom_subset_photoemission_spectrum`` has the POTCAR
+    itself, only whatever ``vasprun.xml`` says the resulting PDOS looks
+    like) -- it cannot know *why* deep structure is present, only that
+    it is, so the message says "if this used a semi-core POTCAR",
+    doesn't assert it. Silenced by passing an explicit ``xmin`` (the
+    caller has then made a deliberate choice about the window, whatever
+    it is) -- there is no way to auto-pick a safe ``xmin`` generically,
+    since the real valence bandwidth varies by material.
+    """
+    if xmin is not None:
+        return
+    energies_rel_ef = complete_dos.energies - efermi
+    deep = energies_rel_ef < _SEMICORE_SUSPICION_THRESHOLD_EV
+    if not deep.any():
+        return
+    if not np.any(np.asarray(complete_dos.get_densities())[deep] > 0):
+        return
+    warnings.warn(
+        f"{caller}: this PDOS has non-zero density more than "
+        f"{-_SEMICORE_SUSPICION_THRESHOLD_EV:g} eV below E_F -- if the "
+        "POTCAR used semi-core valence electrons (e.g. an _pv/_sv "
+        "variant treating a shallow core shell as valence), those "
+        "states have enormous photoionisation cross-sections at typical "
+        "XPS/UPS/HAXPES energies and can dominate the weighted spectrum "
+        "entirely, drowning out the real valence band (observed "
+        "directly on Na4Fe3(PO4)2(P2O7) with a semi-core POTCAR: the "
+        "whole-spectrum's dominant peak was Fe 3p at ~50 eV binding "
+        "energy, intensity 5.677, vs. 0.35 for the entire genuine "
+        "valence band -- occupied_only does not catch this, since "
+        "semi-core states are occupied, just implausibly deep). This is "
+        "a heuristic energy-range check on the PDOS itself, not POTCAR "
+        "introspection -- pass an explicit xmin (in the same raw, non-"
+        f"Fermi-aligned convention as this function's own xmin parameter "
+        f"-- e.g. xmin=efermi-15={efermi - 15.0:g} -- to isolate the true "
+        "valence band) to silence this warning.",
+        stacklevel=3,
+    )
+
+
 def _finalise_spectrum(
     pdos_data: dict,
     efermi: float | None,
@@ -590,6 +770,7 @@ def photoemission_spectrum(
     xmax: float | None = None,
     align_to_efermi: bool = True,
     flipx: bool = True,
+    occupied_only: bool = True,
     metadata: dict | None = None,
 ) -> Spectrum:
     """Whole-cell valence-band photoemission spectrum from a finished
@@ -621,7 +802,8 @@ def photoemission_spectrum(
         Energy window (eV, in the *original*, non-Fermi-aligned,
         non-flipped convention -- i.e. before ``align_to_efermi``/
         ``flipx`` are applied), forwarded to ``galore.process_pdos``. If
-        ``None`` (default), Galore auto-ranges with a 5% pad.
+        ``None`` (default), Galore auto-ranges with a 5% pad. Also used
+        by ``occupied_only``'s semi-core heuristic warning -- see there.
     align_to_efermi
         Subtract this calculation's own ``Vasprun.efermi`` before
         returning -- **default True**, see the module docstring's
@@ -636,6 +818,31 @@ def photoemission_spectrum(
         this module itself, never via ``galore.process_pdos``'s own
         ``flipx`` (see the module docstring's empirical-finding box for
         why that one is unsafe with auto-ranged limits).
+    occupied_only
+        Zero out density above E_F *before* weighting/broadening --
+        **default True**, and it should almost never be ``False``: UPS/
+        XPS/HAXPES only ever probe *occupied* electrons, but a raw
+        ``vasprun.xml`` PDOS includes the unoccupied side too (conduction
+        band, empty minority-spin states, ...) with nothing to
+        distinguish it. Left in, unoccupied structure can dominate the
+        weighted spectrum with something no real measurement could ever
+        show -- caught directly on Na4Fe3(PO4)2(P2O7) (PBE+U gap 3.0 eV):
+        the "valence-band" spectrum's dominant peak sat at -3.29 eV,
+        *inside the gap above E_F* -- empty, minority-spin Fe 3d states.
+        This is a **behaviour change** from earlier versions of this
+        module (which included the unoccupied side unconditionally); it
+        went unnoticed on CdTe purely because CdTe's ~0.7 eV PBE gap is
+        too narrow for the spurious weight to visibly separate from the
+        real valence-band edge -- see ``_truncate_occupied_dos``'s
+        docstring for the full story and why truncation must happen
+        *before* broadening (not after: a hard E_F cutoff followed by
+        broadening produces the physically expected soft
+        zero-temperature Fermi edge; broadening first and cropping after
+        does not undo the contamination already smeared into the
+        occupied side by then). Set ``False`` only to deliberately
+        inspect the full, unfiltered DOS (e.g. sanity-checking against
+        the calculation's own DOS plot) -- not for anything claiming to
+        be a photoemission spectrum.
     metadata
         Merged into the returned ``Spectrum.metadata``.
 
@@ -652,6 +859,10 @@ def photoemission_spectrum(
     import galore
 
     complete_dos, efermi, _structure = _load_vasprun_dos(vasprun_path)
+
+    _warn_if_semicore_suspected(complete_dos, efermi, xmin, "photoemission_spectrum")
+    if occupied_only:
+        complete_dos = _truncate_occupied_dos(complete_dos, efermi)
 
     pdos_data = galore.process_pdos(
         input=complete_dos,
@@ -674,6 +885,7 @@ def photoemission_spectrum(
             "gaussian_fwhm_eV": gaussian,
             "lorentzian_fwhm_eV": lorentzian,
             "vasprun_path": str(vasprun_path),
+            "occupied_only": occupied_only,
             **(metadata or {}),
         },
     )
@@ -780,6 +992,7 @@ def atom_subset_photoemission_spectrum(
     xmax: float | None = None,
     align_to_efermi: bool = True,
     flipx: bool = True,
+    occupied_only: bool = True,
     metadata: dict | None = None,
 ) -> Spectrum:
     """Valence-band photoemission spectrum projected onto a chosen
@@ -804,8 +1017,12 @@ def atom_subset_photoemission_spectrum(
         calculation ran with) to sum the PDOS over -- e.g. the two Te
         dimer sites, ``site_indices=[37, 55]``.
     weighting, gaussian, lorentzian, sampling, xmin, xmax, align_to_efermi,
-    flipx, metadata
-        Same meaning as ``photoemission_spectrum``.
+    flipx, occupied_only, metadata
+        Same meaning as ``photoemission_spectrum``. ``occupied_only``
+        (default ``True``) truncates ``complete_dos`` to the occupied
+        side *before* ``_site_projected_pdos``/``_broaden_and_weight``
+        run, for the same reason and in the same order as
+        ``photoemission_spectrum`` -- see ``_truncate_occupied_dos``.
 
     Returns
     -------
@@ -822,6 +1039,10 @@ def atom_subset_photoemission_spectrum(
     site_indices = list(site_indices)
     complete_dos, efermi, structure = _load_vasprun_dos(vasprun_path)
 
+    _warn_if_semicore_suspected(complete_dos, efermi, xmin, "atom_subset_photoemission_spectrum")
+    if occupied_only:
+        complete_dos = _truncate_occupied_dos(complete_dos, efermi)
+
     pdos_data = _site_projected_pdos(complete_dos, site_indices, structure)
     weighted = _broaden_and_weight(pdos_data, gaussian, lorentzian, weighting, sampling, xmin, xmax)
 
@@ -837,6 +1058,7 @@ def atom_subset_photoemission_spectrum(
             "gaussian_fwhm_eV": gaussian,
             "lorentzian_fwhm_eV": lorentzian,
             "vasprun_path": str(vasprun_path),
+            "occupied_only": occupied_only,
             **(metadata or {}),
         },
     )
@@ -856,6 +1078,7 @@ def compare_bulk_defect_pdos(
     lorentzian: float | None = None,
     align_to_efermi: bool = True,
     flipx: bool = True,
+    occupied_only: bool = True,
     metadata: dict | None = None,
 ) -> dict:
     """Bulk vs. defect valence-band photoemission spectra on a common,
@@ -900,8 +1123,16 @@ def compare_bulk_defect_pdos(
         in-gap peak isn't partially cancelled by unrelated noise
         elsewhere in the window) is a single scalar summary. If omitted
         (default), no excess is computed -- only the two spectra.
-    weighting, gaussian, lorentzian, align_to_efermi, flipx
-        Forwarded to ``photoemission_spectrum`` for both calculations.
+    weighting, gaussian, lorentzian, align_to_efermi, flipx, occupied_only
+        Forwarded to ``photoemission_spectrum`` for both calculations --
+        including ``occupied_only`` (default ``True``): the "defect
+        states in the gap" this function's whole purpose is to surface
+        must be occupied ones a real UPS/XPS/HAXPES measurement could
+        show, not unoccupied states that happen to sit in the gap too
+        (see ``photoemission_spectrum``'s ``occupied_only`` docstring for
+        exactly the failure mode -- an unoccupied Fe 3d peak sitting
+        *inside the gap*, which without this would look identical to a
+        genuine in-gap defect state to ``gap_excess`` below).
     metadata
         Merged into both returned spectra's ``metadata`` (before the
         ``"role"`` tag below).
@@ -918,11 +1149,13 @@ def compare_bulk_defect_pdos(
     base_metadata = metadata or {}
     bulk = photoemission_spectrum(
         bulk_vasprun, weighting=weighting, gaussian=gaussian, lorentzian=lorentzian,
-        align_to_efermi=align_to_efermi, flipx=flipx, metadata={"role": "bulk", **base_metadata},
+        align_to_efermi=align_to_efermi, flipx=flipx, occupied_only=occupied_only,
+        metadata={"role": "bulk", **base_metadata},
     )
     defect = photoemission_spectrum(
         defect_vasprun, weighting=weighting, gaussian=gaussian, lorentzian=lorentzian,
-        align_to_efermi=align_to_efermi, flipx=flipx, metadata={"role": "defect", **base_metadata},
+        align_to_efermi=align_to_efermi, flipx=flipx, occupied_only=occupied_only,
+        metadata={"role": "defect", **base_metadata},
     )
 
     result = {"bulk": bulk, "defect": defect}
@@ -960,6 +1193,7 @@ def three_regime_spectra(
     lorentzian: float | None = None,
     align_to_efermi: bool = True,
     flipx: bool = True,
+    occupied_only: bool = True,
     metadata: dict | None = None,
 ) -> dict[str, Spectrum]:
     """UPS/XPS/HAXPES spectra (or any other ``{label: weighting}``
@@ -980,8 +1214,11 @@ def three_regime_spectra(
         ``"he2"``, ``"XPS"``: ``"alka"``, ``"HAXPES"``: ``"yeh_haxpes"``).
         Pass a custom mapping to compare, e.g., a specific HAXPES beam
         energy instead of the tabulated preset (``{"HAXPES @ 6 keV": 6.0}``).
-    gaussian, lorentzian, align_to_efermi, flipx, metadata
-        Forwarded to ``photoemission_spectrum`` for every regime.
+    gaussian, lorentzian, align_to_efermi, flipx, occupied_only, metadata
+        Forwarded to ``photoemission_spectrum`` for every regime --
+        including ``occupied_only`` (default ``True``, see that
+        function's docstring): all three regimes are still UPS/XPS/
+        HAXPES, none of which can show unoccupied states.
 
     Returns
     -------
@@ -995,6 +1232,7 @@ def three_regime_spectra(
             lorentzian=lorentzian,
             align_to_efermi=align_to_efermi,
             flipx=flipx,
+            occupied_only=occupied_only,
             metadata={"regime": name, **(metadata or {})},
         )
         for name, weighting in regimes.items()
