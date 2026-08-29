@@ -519,6 +519,13 @@ def parse_xps_calculation(
         ``entry["dir"]`` for ``final_state``).
     metadata
         Merged into the returned ``XPSResult.metadata``.
+
+    Core-level eigenvalues are read via ``pymatgen.io.vasp.outputs.Outcar.
+    read_core_state_eigen``, through ``_outcar.load_outcar_for_reading``
+    rather than a bare ``Outcar(outcar_path)`` -- see that module's
+    docstring for why a plain construction is not safe here (pymatgen's
+    own eager, unrelated ``__init__`` parse can crash on a block this
+    function never asked about).
     """
     root = Path(root)
     manifest_path = root / "xps_manifest.yaml"
@@ -547,7 +554,7 @@ def parse_xps_calculation(
                     stacklevel=2,
                 )
 
-    from pymatgen.io.vasp.outputs import Outcar
+    from ._outcar import load_outcar_for_reading
 
     method = manifest["provenance"]["method"]
     sites: list[XPSSiteResult] = []
@@ -556,7 +563,7 @@ def parse_xps_calculation(
         outcar_path = root / outcar_name
         if not outcar_path.exists():
             raise FileNotFoundError(outcar_path)
-        eigs = Outcar(outcar_path).read_core_state_eigen()
+        eigs = load_outcar_for_reading(outcar_path).read_core_state_eigen()
 
         for entry in manifest["entries"]:
             idx = entry["site_index"]
@@ -588,7 +595,7 @@ def parse_xps_calculation(
                 outcar_path = root / dir_name / outcar_name
                 if not outcar_path.exists():
                     raise FileNotFoundError(outcar_path)
-                eigs = Outcar(outcar_path).read_core_state_eigen()
+                eigs = load_outcar_for_reading(outcar_path).read_core_state_eigen()
                 # The absorber is always written as the *last* atom in a
                 # split-absorber POSCAR (xas.write_absorber_poscar/
                 # _species_blocks) regardless of species-block splitting,

@@ -154,6 +154,14 @@ a real LEFG OUTCAR (ideally with ``QUAD_EFG`` set, to also cross-check
 ``tests/data/`` and this note is revisited -- see the TODO below and
 ``test_pin_against_real_lefg_outcar`` in ``tests/test_nmr.py``.
 
+A *different*, narrower risk in the same neighbourhood -- ``Outcar.
+__init__`` itself crashing (``IndexError``, unrelated to EFG content at
+all -- see ``_outcar.py``'s module docstring) before ``read_nmr_efg_
+tensor`` is ever reached -- **is** now fixed (``_outcar.load_outcar_for_
+reading`` bypasses that eager parse entirely). This says nothing about
+whether the EFG table-layout assumptions themselves match real output --
+that part of the note above still stands.
+
 The EFG principal-value ordering convention documented here (descending
 magnitude, |V_zz| >= |V_yy| >= |V_xx|, eta=(V_xx-V_yy)/V_zz -- the standard
 NMR-literature Haeberlen-style convention also used by the Pyykkoe
@@ -842,33 +850,38 @@ def parse_nmr_calculation(
         core_shielding = _parse_core_shielding_table(outcar_text)
         extra_md = {"core_shielding_ppm": core_shielding} if core_shielding else {}
     elif calc_type == "efg":
-        # EFG still goes through pymatgen's Outcar -- kept as-is, risk of
-        # the same class of bug documented but unverified (module
-        # docstring, "EFG (LEFG) -- pymatgen backend kept, risk documented,
-        # unverified").
-        from pymatgen.io.vasp.outputs import Outcar
+        # EFG still goes through pymatgen's Outcar.read_nmr_efg_tensor --
+        # kept as-is, risk of the same class of bug documented but
+        # unverified (module docstring, "EFG (LEFG) -- pymatgen backend
+        # kept, risk documented, unverified") -- except that a bare
+        # ``Outcar(outcar_path)`` construction is exactly the previously-
+        # documented-but-unverified risk turning out to be real: pymatgen's
+        # eager, unrelated __init__ parse (e.g. its own "total plane-waves
+        # NPLWV=" requirement) can crash before this function ever gets to
+        # read_nmr_efg_tensor at all, on a real (truncated) or synthetic
+        # OUTCAR alike. Uses ``_outcar.load_outcar_for_reading`` instead
+        # (see that module's docstring) -- the actual EFG-table parsing
+        # below is untouched.
+        from ._outcar import load_outcar_for_reading
 
-        try:
-            outcar = Outcar(outcar_path)
-        except ValueError as exc:
-            raise ValueError(
-                f"pymatgen could not parse {outcar_path} ({exc}) -- if this "
-                "is a genuine LEFG=.TRUE. OUTCAR, check it isn't truncated "
-                "(e.g. an interrupted/still-running VASP job). Note: "
-                "pymatgen's EFG parser has not been independently checked "
-                "against real LEFG output the way the shielding parser now "
-                "has been -- see module docstring."
-            ) from exc
+        outcar = load_outcar_for_reading(outcar_path)
 
-        if not outcar.data.get("unsym_efg_tensor"):
-            # Outcar.__init__ only auto-calls read_nmr_efg_tensor() when it
-            # also finds a "NMR quadrupolar parameters" table -- i.e. only
-            # when QUAD_EFG was set at calculation time. V_zz/eta need no
-            # such thing (see nmr.py's module docstring), so the raw
-            # tensor -- which VASP itself prints unconditionally for any
-            # LEFG=.TRUE. run -- is fetched explicitly here rather than
-            # depending on that unrelated flag.
-            outcar.read_nmr_efg_tensor()
+        # Outcar.__init__ used to call both of these for us, but only when
+        # it also found a "NMR quadrupolar parameters" table (i.e. only
+        # when QUAD_EFG was set at calculation time) -- see pymatgen's own
+        # source. Since __init__ is skipped entirely here (see
+        # _outcar.load_outcar_for_reading's docstring), both are called
+        # explicitly instead:
+        # - read_nmr_efg_tensor: the raw EFG tensor (V_zz/eta, see nmr.py's
+        #   module docstring) -- VASP prints this unconditionally for any
+        #   LEFG=.TRUE. run, so this one never depended on QUAD_EFG anyway.
+        # - read_nmr_efg: VASP's own directly-computed Cq/eta/Q table --
+        #   only present with QUAD_EFG set; safe to call unconditionally
+        #   otherwise (read_table_pattern returns an empty table, no
+        #   warning/error, when the header pattern isn't found at all --
+        #   checked directly against its source).
+        outcar.read_nmr_efg_tensor()
+        outcar.read_nmr_efg()
         sites = _parse_efg_sites(outcar, species, quad_efg_moments)
         g0_convention = None
         g0_tensor = None

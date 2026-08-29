@@ -432,7 +432,13 @@ def parse_born_charges(
     (``tests/data/CdTe_bulk_IR/born_charges/``) ships only an ``OUTCAR``.
     Both give the same physical quantities; ``vasprun.xml`` is tried first
     only because that path was implemented and tested here first, not
-    because it's more authoritative.
+    because it's more authoritative. The OUTCAR path reads via
+    ``_outcar.load_outcar_for_reading`` rather than a bare ``Outcar(
+    outcar_path)`` -- see that module's docstring for why a plain
+    construction is not safe here (pymatgen's own eager, unrelated
+    ``__init__`` parse can crash on a block this function never asked
+    about, on a genuinely truncated real OUTCAR just as much as an
+    incomplete synthetic test fixture).
 
     Returns ``(born_charges, epsilon)``: ``born_charges`` has shape
     ``(natoms, 3, 3)`` in POSCAR order, *unreduced* by symmetry — this is
@@ -469,9 +475,9 @@ def parse_born_charges(
             "vasprun_name if the LEPSILON output was renamed"
         )
 
-    from pymatgen.io.vasp.outputs import Outcar
+    from ._outcar import load_outcar_for_reading
 
-    outcar = Outcar(outcar_path)
+    outcar = load_outcar_for_reading(outcar_path)
     outcar.read_lepsilon()
     born = np.asarray(outcar.born)
     if born.size == 0:

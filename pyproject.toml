@@ -26,6 +26,19 @@ authors = [{ name = "Alex Manche" }]
 dependencies = [
     "numpy",
     "matplotlib",
+    # No upper bound, deliberately -- checked directly (not assumed) while
+    # fixing a real break: pymatgen's Outcar.__init__ unconditionally
+    # requires a "total plane-waves NPLWV=" line (IndexError if absent,
+    # even as of the current latest release, 2026.5.4 at the time of this
+    # check -- this is not a hypothetical future regression), which broke
+    # every OUTCAR reader in this package that only ever wanted one
+    # unrelated block. The fix is in doped_spectroscopy._outcar (bypasses
+    # Outcar.__init__'s eager parse entirely, see its module docstring),
+    # not a pymatgen version pin -- a pin would still break the moment
+    # pymatgen's __init__ requires yet another field, since every version
+    # newer than whatever the pin allowed would be locked out for
+    # unrelated reasons. Revisit only if a *different* pymatgen change
+    # breaks something _outcar.py's bypass can't route around.
     "pymatgen>=2024.1.1",
     # >=3.2.1, not just >=3.0: photoluminescence.py relies on
     # doped.utils.configurations (get_dQ/orient_s2_like_s1/

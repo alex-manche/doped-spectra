@@ -727,16 +727,18 @@ def core_level_shift_from_outcar(
     verbatim; this OUTCAR block ("average (electrostatic) potential at
     core") is a standard VASP output, not XAS-specific -- present in any
     calculation, and read via ``pymatgen.io.vasp.outputs.Outcar.
-    read_avg_core_poten`` rather than a hand-rolled parser).
+    read_avg_core_poten`` rather than a hand-rolled parser -- via
+    ``_outcar.load_outcar_for_reading``, not a bare ``Outcar(outcar_path)``,
+    see that module's docstring for why).
 
     ``reference_site_index`` should be an atom of the *same species and as
     far from the defect/core hole as the supercell allows* in both the
     calculation being aligned and whatever it's being aligned against --
     picking a site close to either perturbation defeats the point.
     """
-    from pymatgen.io.vasp.outputs import Outcar
+    from ._outcar import load_outcar_for_reading
 
-    outcar = Outcar(outcar_path)
+    outcar = load_outcar_for_reading(outcar_path)
     core_potentials = outcar.read_avg_core_poten()
     if not core_potentials:
         raise ValueError(f"No core-potential data found in {outcar_path}")

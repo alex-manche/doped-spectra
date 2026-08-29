@@ -60,10 +60,16 @@ def read_frequency_dependent_dielectric_function(
     function block, and pymatgen's own parser handles it already (see
     ``optical.py``'s module docstring for the synthetic-OUTCAR checks run
     against it during development).
-    """
-    from pymatgen.io.vasp.outputs import Outcar
 
-    outcar = Outcar(outcar_path)
+    Uses ``_outcar.load_outcar_for_reading`` rather than a bare
+    ``Outcar(outcar_path)`` -- see that module's docstring for why a plain
+    construction is not safe here (pymatgen's own eager, unrelated
+    ``__init__`` parse can crash on a block this function never asked
+    about).
+    """
+    from ._outcar import load_outcar_for_reading
+
+    outcar = load_outcar_for_reading(outcar_path)
     outcar.read_freq_dielectric()
     energies = np.asarray(outcar.dielectric_energies, dtype=float)
     eps = np.asarray(outcar.dielectric_tensor_function, dtype=complex)
