@@ -60,7 +60,8 @@ A low-symmetry defect cell can have hundreds of modes; doing full
 (2 supercell dielectric-tensor calculations per mode). ``mode_filter`` is
 the hook for cutting that down -- typically a frequency window combined
 with a defect-localisation cut via ``doped_spectroscopy.phonons.
-localization_ratio``/``sites_within``; see ``generate_raman_displacements``'s
+localization_ratio``/``doped_spectroscopy.geometry.sites_within``; see
+``generate_raman_displacements``'s
 docstring for a worked example. There's no built-in default beyond
 dropping non-positive (acoustic/imaginary) frequencies -- the localisation
 cutoff and frequency window are physically/system-specific choices for the
@@ -73,14 +74,13 @@ sits at 153.6 cm^-1 (89% of its weight on the two dimer atoms), while the
 carried by Cd atoms 5.4 Angstrom from the defect -- ranking by frequency
 picks exactly the wrong modes. ``character_filter`` builds a ``mode_filter``
 from ``doped_spectroscopy.phonons.mode_character`` instead, so a defect
-motif (typically a bonded pair, e.g. via ``phonons.find_shortest_pair``)
+motif (typically a bonded pair, e.g. via ``geometry.find_shortest_pair``)
 can be targeted directly rather than hoping frequency correlates with it;
 see ``character_filter``'s docstring for a worked example.
 """
 
 from __future__ import annotations
 
-import hashlib
 import warnings
 from pathlib import Path
 from typing import Callable, Sequence
@@ -89,7 +89,8 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
-from ._files import copy_potcar_if_needed
+from ._files import copy_potcar_if_needed, poscar_sha256
+from ._manifest import read_manifest
 from ._vendored.spectroscopy import raman as _raman
 from .core import Spectrum
 from .inputs import raman_dielectric_incar
@@ -133,11 +134,13 @@ _MANIFEST_SCHEMA_VERSION = 1
 def _require_phonopy() -> None:
     if not phonopy_available():
         raise ImportError(
-            "Phonopy is required for the Raman disk workflow -- both to "
-            "parse the LEPSILON vasprun.xml outputs (collect_dielectric_"
-            "tensors) and, transitively, for PyYAML to read/write "
-            "raman_manifest.yaml -- but was not found. Install it with:\n"
-            '  pip install "doped-spectroscopy[phonons]"'
+            "Phonopy is required for the Raman disk workflow -- to parse "
+            "the LEPSILON vasprun.xml outputs (collect_dielectric_tensors) "
+            "-- but was not found. Install it with:\n"
+            '  pip install "doped-spectroscopy[phonons]"\n'
+            "(PyYAML, used to read/write raman_manifest.yaml, is already "
+            "a core dependency of doped-spectroscopy itself -- not "
+            "something Phonopy pulls in transitively.)"
         )
 
 
@@ -147,15 +150,6 @@ def _structure_to_vendored(structure: Structure) -> tuple:
     fractional coordinates as it requires."""
     symbols = [site.specie.symbol for site in structure]
     return (structure.lattice.matrix, symbols, structure.frac_coords)
-
-
-def _poscar_sha256(structure: Structure) -> str:
-    """SHA-256 of the structure's POSCAR text -- a best-effort integrity
-    check (see parse_raman_calculation), not a strict physical-equality
-    guarantee: the *same* structure re-serialised via a different code path
-    (e.g. read back from a different file format) can hash differently
-    even though it's physically identical."""
-    return hashlib.sha256(str(Poscar(structure)).encode()).hexdigest()
 
 
 def _select_mode(
@@ -187,7 +181,7 @@ def character_filter(
     mode_character`` -- the natural filter for this module, and the answer
     to "frequency alone doesn't tell you which modes carry the defect" (see
     the module docstring): this targets a chosen atomic motif (typically a
-    bonded pair, e.g. a dimer from ``phonons.find_shortest_pair``) directly.
+    bonded pair, e.g. a dimer from ``geometry.find_shortest_pair``) directly.
 
     Also always drops non-positive (acoustic/imaginary) frequencies, same
     as the default filter used when ``mode_filter=None``.
@@ -236,7 +230,7 @@ def character_filter(
     rather than picking the top few modes by frequency (which, for this
     real system, would pick the *wrong* ones -- see the module docstring)::
 
-        from doped_spectroscopy.phonons import find_shortest_pair
+        from doped_spectroscopy.geometry import find_shortest_pair
 
         dimer_i, dimer_j, _ = find_shortest_pair(structure, species="Te")
 
@@ -346,7 +340,8 @@ def generate_raman_displacements(
     practical filter this is meant for -- doing every mode is normally
     intractable, see the module docstring)::
 
-        from doped_spectroscopy.phonons import localization_ratio, sites_within
+        from doped_spectroscopy.geometry import sites_within
+        from doped_spectroscopy.phonons import localization_ratio
 
         defect_indices = sites_within(structure, defect_frac_coords, radius=5.0)
 
@@ -627,7 +622,7 @@ def generate_raman_calculation(
     ``generate_raman_displacements``) and ``entries`` (the flat list also
     written to the manifest: one dict per mode/step directory).
     """
-    _require_phonopy()  # also guarantees PyYAML (a phonopy dependency)
+    _require_phonopy()
     import yaml
 
     output_dir = Path(output_dir)
@@ -682,7 +677,7 @@ def generate_raman_calculation(
             "generated_by": "doped_spectroscopy.raman.generate_raman_calculation",
             "phonopy_disp_yaml": str(phonopy_disp_yaml) if phonopy_disp_yaml else None,
             "cell_volume_ang3": float(structure.volume),
-            "poscar_sha256": _poscar_sha256(structure),
+            "poscar_sha256": poscar_sha256(structure),
             "nominal_step": float(step),
             "step_type": step_type,
             "normal_coordinate_convention": _NORMAL_COORDINATE_CONVENTION,
@@ -724,7 +719,7 @@ def parse_raman_calculation(
     structure
         Optional: the undisplaced (defect) supercell, for a best-effort
         integrity check against the POSCAR hash recorded in the manifest
-        (warns, doesn't raise, on a mismatch -- see ``_poscar_sha256``).
+        (warns, doesn't raise, on a mismatch -- see ``_files.poscar_sha256``).
         Not otherwise needed: the cell volume needed for the Raman
         activity-tensor normalisation is read from the manifest itself.
     vasprun_name
@@ -741,31 +736,18 @@ def parse_raman_calculation(
     Same as ``raman_spectrum``.
     """
     _require_phonopy()
-    import yaml
 
     root = Path(root)
     manifest_path = root / "raman_manifest.yaml"
-    if not manifest_path.exists():
-        raise FileNotFoundError(
-            f"{manifest_path} not found -- run generate_raman_calculation "
-            "first"
-        )
-
-    with open(manifest_path) as f:
-        manifest = yaml.safe_load(f)
-
-    schema_version = manifest.get("schema_version")
-    if schema_version != _MANIFEST_SCHEMA_VERSION:
-        raise ValueError(
-            f"Unsupported raman_manifest.yaml schema_version "
-            f"{schema_version!r} in {manifest_path} (expected "
-            f"{_MANIFEST_SCHEMA_VERSION})"
-        )
+    manifest = read_manifest(
+        manifest_path, _MANIFEST_SCHEMA_VERSION,
+        not_found_hint="run generate_raman_calculation first",
+    )
 
     provenance = manifest["provenance"]
 
     if structure is not None:
-        actual_hash = _poscar_sha256(structure)
+        actual_hash = poscar_sha256(structure)
         expected_hash = provenance.get("poscar_sha256")
         if expected_hash is not None and actual_hash != expected_hash:
             warnings.warn(
@@ -774,7 +756,7 @@ def parse_raman_calculation(
                 f"({expected_hash[:12]}...) -- make sure this is the same "
                 "undisplaced structure generate_raman_calculation was "
                 "given (this is a best-effort text-hash check, not a "
-                "guarantee -- see _poscar_sha256).",
+                "guarantee -- see _files.poscar_sha256).",
                 stacklevel=2,
             )
 

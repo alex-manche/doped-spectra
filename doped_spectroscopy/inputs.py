@@ -336,7 +336,7 @@ def xas_sch_incar(
           background instead, avoiding XCH's self-interaction error at
           the cost of that approximation. Requires ``nelect`` (the
           *neutral* electron count for this POSCAR/POTCAR, e.g. from
-          ``xas.neutral_nelect``) since VASP does not adjust it
+          ``vasp_electrons.neutral_nelect``) since VASP does not adjust it
           automatically for this method; ``NELECT = nelect - cl_z`` is
           set explicitly.
     nelect
@@ -355,7 +355,7 @@ def xas_sch_incar(
         (unlike ``optical_incar``'s *required* ``nbands``) only because
         this function has no access to ``structure``/``potcar_path`` to
         compute a default from -- ``xas.generate_xas_calculation`` always
-        computes and passes one explicitly via ``xas.resolve_nbands``
+        computes and passes one explicitly via ``vasp_electrons.resolve_nbands``
         (shared with ``optical.generate_optical_calculation``, not
         duplicated); if omitted here and not set via
         ``user_incar_settings`` either, ``NBANDS`` is simply left unset
@@ -425,7 +425,7 @@ def xas_sch_incar(
         if nelect is None:
             raise ValueError(
                 "method='fch' requires nelect (the neutral-cell electron "
-                "count, e.g. from xas.neutral_nelect) -- VASP does not "
+                "count, e.g. from vasp_electrons.neutral_nelect) -- VASP does not "
                 "adjust NELECT automatically for FCH the way it does for "
                 "XCH."
             )
@@ -536,8 +536,8 @@ def pdos_incar(
     converged total energy):
 
     - **NBANDS** (required, no silent default -- see ``photoemission.
-      generate_pdos_calculation``, which computes it via ``xas.
-      resolve_nbands``, shared with ``optical.generate_optical_
+      generate_pdos_calculation``, which computes it via
+      ``vasp_electrons.resolve_nbands``, shared with ``optical.generate_optical_
       calculation``, not duplicated).
     - **k-mesh** -- not an INCAR tag, flagged here anyway: DOS convergence
       is notoriously slow with k-point density (the same class of problem

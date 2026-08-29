@@ -2,19 +2,44 @@
 ``generate_*_calculation`` -- plain plumbing, not physics, kept out of
 ``vasp_binary.py`` (scoped there to "which binary", nothing else, see its
 own module docstring) and out of ``inputs.py`` (scoped to INCAR
-construction) rather than duplicated per-module the way e.g.
-``_poscar_sha256`` deliberately is (that duplication avoids pulling
-Phonopy-heavy modules into ones that don't need it -- no such concern
-here, this is pure ``shutil``/``pathlib``, so one shared copy is strictly
-better than seven near-identical ones).
+construction).
+
+``poscar_sha256`` used to be an independent, byte-identical copy in each of
+``ir.py``/``raman.py``/``nmr.py``/``xps.py``/``xas.py``/
+``photoluminescence.py``/``photoemission.py``, each justified by a comment
+pointing at one of the others ("mirrors nmr.py's copy", "see xas.py's copy
+for why") -- circularly, since none of those actually gives a reason that
+survives inspection: the one substantive claim (nmr.py's, that a shared
+import would "pull in raman.py/ir.py's Phonopy dependency") doesn't hold up
+either, since the function itself only ever needed ``hashlib`` and
+``pymatgen.io.vasp.inputs.Poscar`` -- both already unconditional imports in
+every one of those modules, no Phonopy involved. So unlike that duplication,
+which had no real dependency reason to avoid a shared import, this one
+module-level function belongs in exactly one place.
 """
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from pathlib import Path
 
-__all__ = ["copy_potcar_if_needed"]
+from pymatgen.core import Structure
+from pymatgen.io.vasp.inputs import Poscar
+
+__all__ = ["copy_potcar_if_needed", "poscar_sha256"]
+
+
+def poscar_sha256(structure: Structure) -> str:
+    """SHA-256 of the structure's POSCAR text -- a best-effort integrity
+    check (e.g. ``raman.parse_raman_calculation``/``nmr.parse_nmr_
+    calculation`` warn, rather than raise, on a mismatch against a
+    manifest's recorded hash), not a strict physical-equality guarantee:
+    the *same* structure re-serialised via a different code path (e.g.
+    read back from a different file format) can hash differently even
+    though it's physically identical.
+    """
+    return hashlib.sha256(str(Poscar(structure)).encode()).hexdigest()
 
 
 def copy_potcar_if_needed(src: str | Path, dst: str | Path) -> bool:

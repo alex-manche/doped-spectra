@@ -44,10 +44,14 @@ def test_pmg_phonopy_roundtrip(cdte):
 
 def test_thz_to_cm1_matches_phonopy():
     # Guards against the hardcoded literal in phonons.py drifting from
-    # Phonopy's own physical-constants registry.
-    from phonopy.physical_units import get_physical_units
+    # Phonopy's own physical-constants registry. There is no
+    # ``get_physical_units()`` function anywhere in Phonopy (checked
+    # directly against upstream source from v2.20.0 through the current
+    # release, 2.34.1) -- ``THzToCm`` is a plain module-level constant in
+    # ``phonopy.units``, not something returned by an accessor function.
+    from phonopy.units import THzToCm
 
-    assert THZ_TO_CM1 == pytest.approx(get_physical_units().THzToCm, rel=1e-12)
+    assert THZ_TO_CM1 == pytest.approx(THzToCm, rel=1e-12)
 
 
 # ---------------------------------------------------------------------------

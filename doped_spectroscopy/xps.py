@@ -159,7 +159,6 @@ OUTCAR TODOs in ``ir.py``/``raman.py``/``nmr.py``/``xas.py``).
 
 from __future__ import annotations
 
-import hashlib
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -169,10 +168,11 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
-from ._files import copy_potcar_if_needed
+from ._files import copy_potcar_if_needed, poscar_sha256
+from ._manifest import read_manifest
 from .core import Spectrum
+from .geometry import distance_table, sites_within
 from .inputs import xps_initial_state_incar
-from .phonons import distance_table, sites_within
 from .vasp_binary import vasp_binary_for
 from .xas import (
     core_level_shift_from_outcar,
@@ -250,13 +250,6 @@ class XPSResult:
 # ---------------------------------------------------------------------------
 
 
-def _poscar_sha256(structure: Structure) -> str:
-    """SHA-256 of the structure's POSCAR text -- mirrors nmr.py/xas.py's
-    own copies, see nmr.py's for why this stays an independent copy per
-    module rather than a shared import."""
-    return hashlib.sha256(str(Poscar(structure)).encode()).hexdigest()
-
-
 def _distance(structure: Structure, defect_frac_coords, idx: int) -> float | None:
     if defect_frac_coords is None:
         return None
@@ -307,7 +300,7 @@ def _generate_initial_state(
             "generated_by": "doped_spectroscopy.xps.generate_xps_calculation",
             "method": "initial_state",
             "species": species_list,
-            "poscar_sha256": _poscar_sha256(structure),
+            "poscar_sha256": poscar_sha256(structure),
             "max_radius": max_radius,
             "defect_frac_coords": (
                 [float(c) for c in defect_frac_coords] if defect_frac_coords is not None else None
@@ -391,7 +384,7 @@ def _generate_final_state(
             "edge": edge,
             "cl_z": cl_z,
             "core_hole_method": core_hole_method,
-            "poscar_sha256": _poscar_sha256(structure),
+            "poscar_sha256": poscar_sha256(structure),
             "max_radius": max_radius,
             "defect_frac_coords": (
                 [float(c) for c in defect_frac_coords] if defect_frac_coords is not None else None
@@ -529,20 +522,10 @@ def parse_xps_calculation(
     """
     root = Path(root)
     manifest_path = root / "xps_manifest.yaml"
-    if not manifest_path.exists():
-        raise FileNotFoundError(
-            f"{manifest_path} not found -- run generate_xps_calculation first"
-        )
-
-    import yaml
-
-    manifest = yaml.safe_load(manifest_path.read_text())
-    schema_version = manifest.get("schema_version")
-    if schema_version != _MANIFEST_SCHEMA_VERSION:
-        raise ValueError(
-            f"Unsupported xps_manifest.yaml schema_version {schema_version!r} "
-            f"in {manifest_path} (expected {_MANIFEST_SCHEMA_VERSION})"
-        )
+    manifest = read_manifest(
+        manifest_path, _MANIFEST_SCHEMA_VERSION,
+        not_found_hint="run generate_xps_calculation first",
+    )
 
     if structure is None:
         poscar_path = root / "POSCAR"
@@ -552,7 +535,7 @@ def parse_xps_calculation(
     if structure is not None:
         expected_hash = manifest["provenance"].get("poscar_sha256")
         if expected_hash is not None:
-            actual_hash = _poscar_sha256(structure)
+            actual_hash = poscar_sha256(structure)
             if actual_hash != expected_hash:
                 warnings.warn(
                     f"POSCAR hash of the supplied structure "
@@ -778,7 +761,7 @@ def shifts_vs_distance(
     Parameters
     ----------
     result, structure, defect_frac_coords, level
-        As ``core_level_shifts``/``phonons.distance_table``: ``result``
+        As ``core_level_shifts``/``geometry.distance_table``: ``result``
         must have been parsed against ``structure`` (or a structure with
         the same site ordering).
     reference, reference_radius, alignment_shift

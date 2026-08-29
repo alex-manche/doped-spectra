@@ -286,7 +286,8 @@ from pymatgen.io.vasp.inputs import Kpoints, Poscar
 from scipy import constants as _const
 from scipy.special import iv as _modified_bessel_i
 
-from ._files import copy_potcar_if_needed
+from ._files import copy_potcar_if_needed, poscar_sha256
+from ._manifest import read_manifest
 from .core import Spectrum, gaussian as _gaussian_kernel
 from .inputs import cc_static_incar
 from .vasp_binary import vasp_binary_for
@@ -321,6 +322,46 @@ def nonrad_available() -> bool:
     part 0 for why); used by the test suite to gate the cross-checks
     against ``nonrad.ccd``'s own formulas."""
     return importlib.util.find_spec("nonrad") is not None
+
+
+def _require_doped() -> None:
+    """Verify the installed ``doped`` actually has ``get_dQ``/
+    ``orient_s2_like_s1``/``get_path_structures`` in
+    ``doped.utils.configurations`` -- this module's ``doped>=3.2.1`` floor
+    (``pyproject.toml``) is declared but was never actually *checked* at
+    runtime, unlike every optional-dependency floor elsewhere in this
+    package (``ir.phonopy_available``/``photoemission.photoemission_
+    available``): ``doped`` is a hard dependency, so nothing gated its
+    import on a version check the way the ``phonons``/``photoemission``
+    extras are gated on presence. A real, observed gap -- doped 3.2.0 (one
+    release below the floor) has no ``get_dQ`` at all (confirmed directly
+    against both releases' ``doped/utils/configurations.py`` source: added
+    in 3.2.1, the module docstring part 0's "first released in 3.2.1"
+    claim) -- gives a bare ``ImportError: cannot import name 'get_dQ' from
+    'doped.utils.configurations'`` with no indication that *upgrading
+    doped* is the fix, if this module's own floor was never enforced (an
+    existing environment that predates it, or a resolver that picked an
+    older doped for an unrelated reason).
+    """
+    try:
+        from doped.utils.configurations import (  # noqa: F401
+            get_dQ,
+            get_path_structures,
+            orient_s2_like_s1,
+        )
+    except ImportError as exc:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            installed = version("doped")
+        except PackageNotFoundError:
+            installed = "not installed"
+        raise ImportError(
+            "doped_spectroscopy.photoluminescence needs doped>=3.2.1 for "
+            "doped.utils.configurations.get_dQ/orient_s2_like_s1/"
+            f"get_path_structures -- installed doped version: {installed}. "
+            'Upgrade with:\n  pip install "doped>=3.2.1"'
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +409,7 @@ def delta_Q(
     -------
     :math:`\\Delta Q` in amu :math:`^{1/2}` Å.
     """
+    _require_doped()
     from doped.utils.configurations import get_dQ, orient_s2_like_s1
 
     if reorient:
@@ -711,15 +753,6 @@ def pl_spectrum(
 # ---------------------------------------------------------------------------
 
 
-def _poscar_sha256(structure: Structure) -> str:
-    """SHA-256 of the structure's POSCAR text -- best-effort integrity
-    check, mirroring every other module's own independent copy of this
-    (see ``xas.py``'s copy for why it's not a shared import)."""
-    import hashlib
-
-    return hashlib.sha256(str(Poscar(structure)).encode()).hexdigest()
-
-
 def generate_cc_calculation(
     ground_structure: Structure,
     excited_structure: Structure,
@@ -818,6 +851,7 @@ def generate_cc_calculation(
     if q_min >= q_max:
         raise ValueError(f"q_range must be (q_min, q_max) with q_min < q_max, got {q_range}")
 
+    _require_doped()
     from doped.utils.configurations import get_path_structures, orient_s2_like_s1
 
     if reorient:
@@ -867,8 +901,8 @@ def generate_cc_calculation(
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
             "generated_by": "doped_spectroscopy.photoluminescence.generate_cc_calculation",
-            "ground_poscar_sha256": _poscar_sha256(ground_structure),
-            "excited_poscar_sha256": _poscar_sha256(excited_structure),
+            "ground_poscar_sha256": poscar_sha256(ground_structure),
+            "excited_poscar_sha256": poscar_sha256(excited_structure),
             "delta_Q_amu_sqrt_angstrom": full_delta_Q,
             "q_range": [q_min, q_max],
             "n_points": n_points,
@@ -962,18 +996,10 @@ def parse_cc_calculation(
     """
     root = Path(root)
     manifest_path = root / "cc_manifest.yaml"
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"{manifest_path} not found -- run generate_cc_calculation first")
-
-    import yaml
-
-    manifest = yaml.safe_load(manifest_path.read_text())
-    schema_version = manifest.get("schema_version")
-    if schema_version != _MANIFEST_SCHEMA_VERSION:
-        raise ValueError(
-            f"Unsupported cc_manifest.yaml schema_version {schema_version!r} in {manifest_path} "
-            f"(expected {_MANIFEST_SCHEMA_VERSION})"
-        )
+    manifest = read_manifest(
+        manifest_path, _MANIFEST_SCHEMA_VERSION,
+        not_found_hint="run generate_cc_calculation first",
+    )
 
     result: dict = {"delta_Q_amu_sqrt_angstrom": manifest["provenance"]["delta_Q_amu_sqrt_angstrom"]}
 

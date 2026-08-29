@@ -30,6 +30,30 @@ is empty):
 | `units.py` | yes | Leaf module; frequency-unit conversion helpers. Not currently imported by the vendored `raman.py`/`ir.py`, but small, self-contained, and explicitly in scope — kept for parity with upstream and for future use (e.g. reporting Raman shifts in non-cm⁻¹ units). |
 | `utilities.py` | yes | Structure/eigenvector helpers (`eigenvectors_to_eigendisplacements`, `rotate_tensors`, fractional/Cartesian conversions, ...) that `raman.py` needs. |
 | `ir.py` | yes | Explicitly in scope (`calculate_ir_intensity`). Not currently called by `doped_spectroscopy.raman` or `doped_spectroscopy.ir` (the latter has its own NumPy `einsum` implementation, `ir_spectrum_from_arrays`) — vendored for completeness/parity per the vendoring brief, not because anything wires to it yet. |
+
+**Explicit decision on `units.py`/`ir.py` (revisited during the architectural
+audit that also produced `geometry.py`/`vasp_electrons.py`/`_manifest.py`):
+kept, not deleted.** Both are unused by any *other* module in this package
+today (`units.py`: no importer at all; `ir.py`: exercised only by its own
+`tests/test_vendored_spectroscopy.py::test_ir_calculate_ir_intensity_
+translation_is_silent`, not by `doped_spectroscopy.ir`/`doped_spectroscopy.
+raman`) — that's dead code by the usual standard, and worth calling out
+explicitly rather than leaving the reader to wonder whether it was noticed.
+The reason it stays anyway: both are leaf modules with no internal
+dependency on anything else vendored here, both are tiny (157 and 92 lines),
+both are correctly licensed/attributed (this file + `LICENSE`), and both are
+already under real test coverage that would catch a broken re-copy on a
+future update (see "Updating this vendored copy" below) -- so the ongoing
+cost of keeping them is close to zero, while deleting them would mean
+re-vendoring from scratch (re-checking the dependency graph, re-applying the
+import adaptations, re-attributing) if `ir.py`'s `calculate_ir_intensity`
+or `units.py`'s conversions are ever wanted later (e.g. cross-checking
+`doped_spectroscopy.ir.ir_spectrum_from_arrays`'s own NumPy implementation
+against upstream's, or reporting Raman shifts in non-cm⁻¹ units). If that
+balance changes -- upstream diverges enough that re-vendoring later would be
+its own project anyway, or the unused-code cost stops feeling negligible --
+delete both files (and their test cases) and note that reversal here rather
+than re-opening this question from scratch.
 | `raman.py` | yes | Core of what `doped_spectroscopy.raman` wraps: `generate_displaced_structures`, `calculate_raman_activity_tensor`, `scalar_average_raman_activity_tensor`. |
 | `spectrum.py` | **no** | Compared against `doped_spectroscopy.core.Spectrum` before deciding (see below) and deliberately left out. |
 | `interfaces/vasp_interface.py` | **no** | Considered for its LEPSILON-parsing logic (`parse_outcar`'s `epsilon_static` branch) and deliberately left out. |

@@ -10,10 +10,28 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
+from typing import Literal
 
 import numpy as np
 
-__all__ = ["Spectrum", "gaussian", "lorentzian"]
+__all__ = ["Spectrum", "SpectrumKind", "gaussian", "lorentzian"]
+
+# The single authoritative list of Spectrum.kind values -- every technique
+# that builds a Spectrum uses one of these, and everything downstream that
+# switches on `kind` (plotting.py's per-kind x-axis labels/defaults chief
+# among them) should be checked against this list, not maintain its own
+# separate copy. This used to drift silently: this Literal itself once
+# listed "optical" but not "pl" (photoluminescence.py's own kind) while
+# plotting.py's _XLABELS had the exact opposite gap ("pl" but not
+# "optical") -- each half of the contract independently out of date with
+# what the other techniques actually produce, and no single place either
+# one could be checked against. plotting.py's own module-level assertion
+# (see there) fails loudly on import if a new kind is added to this list
+# without also giving it a label, rather than silently falling back to a
+# plain Spectrum.units string.
+SpectrumKind = Literal[
+    "ir", "raman", "nmr", "xas", "xps", "optical", "photoemission", "pl"
+]
 
 
 def gaussian(x: np.ndarray, x0: float, fwhm: float) -> np.ndarray:
@@ -39,8 +57,8 @@ class Spectrum:
     intensities
         Peak intensities (same length as ``positions``).
     kind
-        One of ``"ir"``, ``"raman"``, ``"nmr"``, ``"xas"``, ``"xps"``,
-        ``"optical"``, ``"photoemission"``.
+        One of ``SpectrumKind``'s values: ``"ir"``, ``"raman"``, ``"nmr"``,
+        ``"xas"``, ``"xps"``, ``"optical"``, ``"photoemission"``, ``"pl"``.
     units
         Unit of ``positions`` (e.g. ``"cm-1"``, ``"ppm"``, ``"eV"``).
     is_stick
@@ -76,7 +94,7 @@ class Spectrum:
 
     positions: np.ndarray
     intensities: np.ndarray
-    kind: str
+    kind: SpectrumKind
     units: str
     is_stick: bool
     labels: list[str] | None = None

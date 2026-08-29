@@ -168,7 +168,6 @@ is, (b) pin the EFG ordering convention above.
 
 from __future__ import annotations
 
-import hashlib
 import re
 import warnings
 from dataclasses import dataclass, field
@@ -179,10 +178,11 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
-from ._files import copy_potcar_if_needed
+from ._files import copy_potcar_if_needed, poscar_sha256
+from ._manifest import read_manifest
 from .core import Spectrum
+from .geometry import distance_table, sites_within
 from .inputs import nmr_efg_incar, nmr_shielding_incar
-from .phonons import distance_table, sites_within
 from .vasp_binary import vasp_binary_for
 
 __all__ = [
@@ -378,16 +378,6 @@ class NMRResult:
 # ---------------------------------------------------------------------------
 
 
-def _poscar_sha256(structure: Structure) -> str:
-    """SHA-256 of the structure's POSCAR text -- a best-effort integrity
-    check (see parse_nmr_calculation), not a strict physical-equality
-    guarantee, mirroring raman.py's ``_poscar_sha256`` (kept as an
-    independent copy here rather than a cross-module import so nmr.py
-    stays usable without pulling in raman.py/ir.py's Phonopy dependency --
-    LCHIMAG/LEFG need neither)."""
-    return hashlib.sha256(str(Poscar(structure)).encode()).hexdigest()
-
-
 def generate_nmr_calculation(
     structure: Structure,
     output_dir: str | Path,
@@ -464,7 +454,7 @@ def generate_nmr_calculation(
         "provenance": {
             "generated_by": "doped_spectroscopy.nmr.generate_nmr_calculation",
             "calc_type": calc_type,
-            "poscar_sha256": _poscar_sha256(structure),
+            "poscar_sha256": poscar_sha256(structure),
             "quad_efg": list(quad_efg) if quad_efg is not None else None,
             "vasp_binary": vasp_binary_for(kpts, incar),
         },
@@ -798,18 +788,7 @@ def parse_nmr_calculation(
         raise FileNotFoundError(outcar_path)
 
     manifest_path = root / "nmr_manifest.yaml"
-    manifest = None
-    if manifest_path.exists():
-        import yaml
-
-        manifest = yaml.safe_load(manifest_path.read_text())
-        schema_version = manifest.get("schema_version")
-        if schema_version != _MANIFEST_SCHEMA_VERSION:
-            raise ValueError(
-                f"Unsupported nmr_manifest.yaml schema_version "
-                f"{schema_version!r} in {manifest_path} (expected "
-                f"{_MANIFEST_SCHEMA_VERSION})"
-            )
+    manifest = read_manifest(manifest_path, _MANIFEST_SCHEMA_VERSION, required=False)
 
     if structure is None:
         poscar_path = root / "POSCAR"
@@ -819,7 +798,7 @@ def parse_nmr_calculation(
     if structure is not None and manifest is not None:
         expected_hash = manifest["provenance"].get("poscar_sha256")
         if expected_hash is not None:
-            actual_hash = _poscar_sha256(structure)
+            actual_hash = poscar_sha256(structure)
             if actual_hash != expected_hash:
                 warnings.warn(
                     f"POSCAR hash of the supplied structure "
@@ -828,7 +807,7 @@ def parse_nmr_calculation(
                     "...) -- make sure this is the same structure "
                     "generate_nmr_calculation was given (this is a "
                     "best-effort text-hash check, not a guarantee -- see "
-                    "_poscar_sha256).",
+                    "_files.poscar_sha256).",
                     stacklevel=2,
                 )
 
@@ -939,7 +918,7 @@ def nmr_shifts(
           the standard approach), or
         - if ``reference_radius``/``defect_frac_coords`` are given,
           ``result``'s *own* sites beyond that radius from the defect
-          (``phonons.sites_within``, inverted) -- a self-referencing shift
+          (``geometry.sites_within``, inverted) -- a self-referencing shift
           that needs no separate bulk calculation, at the cost of assuming
           the supercell is large enough that far-from-defect sites have
           converged back to the bulk value (a assumption worth checking,

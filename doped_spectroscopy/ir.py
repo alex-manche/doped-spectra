@@ -45,6 +45,7 @@ from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints
 
 from ._files import copy_potcar_if_needed
+from ._manifest import read_manifest
 from .core import Spectrum
 from .inputs import born_charges_incar, phonon_incar
 from .phonons import THZ_TO_CM1, gamma_eigendisplacements, pmg_to_phonopy
@@ -57,7 +58,7 @@ __all__ = [
     "ir_spectrum_from_arrays",
     "phonopy_available",
     "generate_ir_calculation",
-    "setup_ir_calculation",
+    "read_ir_manifest",
     "parse_force_sets",
     "parse_born_charges",
     "gamma_point_ir_spectrum",
@@ -198,7 +199,9 @@ def generate_ir_calculation(
     the same ``kpoints`` here but could in principle use different INCAR
     overrides, hence one value each rather than a single shared one), the
     same role ``*_manifest.yaml`` plays for every other technique in this
-    package.
+    package -- reloaded by ``read_ir_manifest``, e.g. from a later session/
+    process that just wants the recorded ``vasp_binary`` values without
+    re-deriving them.
 
     Parameters
     ----------
@@ -296,11 +299,26 @@ def generate_ir_calculation(
     }
 
 
-def setup_ir_calculation(contcar_path: str | Path, output_dir: str | Path, **kwargs) -> dict:
-    """Convenience wrapper: read a CONTCAR/POSCAR and call
-    ``generate_ir_calculation``. ``**kwargs`` are forwarded unchanged."""
-    structure = Structure.from_file(contcar_path)
-    return generate_ir_calculation(structure, output_dir, **kwargs)
+def read_ir_manifest(output_dir: str | Path) -> dict:
+    """Reload ``ir_manifest.yaml``'s ``provenance`` (``displacements_
+    vasp_binary``/``born_charges_vasp_binary``, see ``generate_ir_
+    calculation``'s docstring for why this manifest is separate from
+    Phonopy's own ``phonopy_disp.yaml``) -- written by ``generate_ir_
+    calculation`` but, unlike every other technique's manifest, not
+    otherwise reloaded anywhere in this package: ``parse_force_sets``
+    reloads ``phonopy_disp.yaml`` directly (the dataset it actually needs),
+    so ``ir_manifest.yaml``'s own provenance had no reader of its own. This
+    is that reader, for the same "check which VASP binary a submission
+    script should invoke without re-deriving it" use every other
+    technique's manifest supports (see ``vasp_binary.py``'s module
+    docstring).
+    """
+    output_dir = Path(output_dir)
+    manifest = read_manifest(
+        output_dir / "ir_manifest.yaml", _MANIFEST_SCHEMA_VERSION,
+        not_found_hint="run generate_ir_calculation first",
+    )
+    return manifest["provenance"]
 
 
 # ---------------------------------------------------------------------------
@@ -502,8 +520,6 @@ def gamma_point_ir_spectrum(
     born, epsilon = parse_born_charges(output_dir)
 
     if nac:
-        from phonopy.interface.calculator import get_calculator_physical_units
-
         # `born` is already the full per-atom, symmetry-unreduced set from
         # parse_born_charges, in the same atom order as phonon.primitive --
         # exactly what NacParams wants, since primitive == supercell here
@@ -512,7 +528,21 @@ def gamma_point_ir_spectrum(
         # Phonopy only fills it in for us when loading a BORN file through
         # its own CLI/`load()` machinery, not for a bare `nac_params =`
         # assignment, so it's set explicitly here for the VASP interface.
-        nac_factor = get_calculator_physical_units("vasp").nac_factor
+        #
+        # ``get_calculator_physical_units`` (previously called here) does
+        # not exist anywhere in ``phonopy.interface.calculator`` -- checked
+        # directly against upstream source from v2.5.0 through the current
+        # release (2.34.1) and specifically 2.29.1 -- the real, and
+        # apparently *always* correct, name at that path is
+        # ``get_default_physical_units``, returning a plain dict (not an
+        # object with attribute access) across that entire range. So unlike
+        # ``phonons.frequencies_and_eigenvectors_at_q``'s ``run_qpoints``
+        # vs. ``get_frequencies_with_eigenvectors`` fallback (a genuine
+        # version-dependent API change), there is nothing to fall back to
+        # here: just the name/access-pattern fix.
+        from phonopy.interface.calculator import get_default_physical_units
+
+        nac_factor = get_default_physical_units("vasp")["nac_factor"]
         phonon.nac_params = {"born": born, "dielectric": epsilon, "factor": nac_factor}
 
     # gamma_eigendisplacements (phonons.py): run_qpoints under the hood

@@ -1,9 +1,10 @@
 """Tests of doped_spectroscopy.phonons's mode-selection metrics
 (participation_ratio, localization_ratio, mode_character,
-rank_modes_by_character, find_shortest_pair, sites_within) and the generic
-distance_table helper (nmr.py/xps.py's shifts_vs_distance both delegate to
-it) -- deliberately does not need Phonopy (only NumPy/pymatgen) *except* for
-the one real-IR-fixture integration test at the end, which is individually
+rank_modes_by_character) and doped_spectroscopy.geometry's generic
+defect-geometry helpers (find_shortest_pair, sites_within, distance_table
+-- nmr.py/xps.py's shifts_vs_distance both delegate to the latter) --
+deliberately does not need Phonopy (only NumPy/pymatgen) *except* for the
+one real-IR-fixture integration test at the end, which is individually
 skipped if Phonopy/the fixture aren't available rather than gating the
 whole file.
 """
@@ -16,14 +17,12 @@ import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
 
+from doped_spectroscopy.geometry import distance_table, find_shortest_pair, sites_within
 from doped_spectroscopy.phonons import (
-    distance_table,
-    find_shortest_pair,
     localization_ratio,
     mode_character,
     participation_ratio,
     rank_modes_by_character,
-    sites_within,
 )
 
 _REAL_IR_DIR = Path(__file__).parent / "data" / "CdTe_bulk_IR"

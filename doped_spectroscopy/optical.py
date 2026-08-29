@@ -60,7 +60,7 @@ rather than silently reusing this package's usual (Gamma-only, occupied-
 bands-only) defaults, which are wrong here:
 
 - **NBANDS**: if not given explicitly, computed from the *neutral*
-  valence electron count (``xas.neutral_nelect``, reused rather than
+  valence electron count (``vasp_electrons.neutral_nelect``, reused rather than
   reimplemented -- needs ``potcar_path``) as
   ``ceil(3 * NELECT / 2)`` -- three times the occupied-band count
   (``NELECT / 2``, spin-unpolarised), at the top of the wiki's "doubled or
@@ -180,7 +180,6 @@ TODO(first real OUTCARs): pin the OUTCAR table-formatting assumptions in
 
 from __future__ import annotations
 
-import hashlib
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -189,7 +188,8 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
-from ._files import copy_potcar_if_needed
+from ._files import copy_potcar_if_needed, poscar_sha256
+from ._manifest import read_manifest
 from .core import Spectrum
 from .dielectric import (
     DielectricTensorData,
@@ -198,7 +198,7 @@ from .dielectric import (
 )
 from .inputs import optical_incar
 from .vasp_binary import vasp_binary_for
-from .xas import resolve_nbands
+from .vasp_electrons import resolve_nbands
 
 __all__ = [
     "DielectricFunction",
@@ -213,11 +213,13 @@ __all__ = [
 _MANIFEST_SCHEMA_VERSION = 1
 
 # NBANDS multiplier/warn-floor constants ("roughly doubled or tripled",
-# VASP wiki LOPTICS) now live in xas.py (NBANDS_MULTIPLIER/
-# NBANDS_WARN_MULTIPLIER) and are applied here via xas.resolve_nbands --
-# not duplicated, since ICORELEVEL=2 XAS needs exactly the same generous
-# empty-conduction-band NBANDS this module's LOPTICS does (see xas.py's
-# NBANDS_MULTIPLIER comment for why).
+# VASP wiki LOPTICS) live in vasp_electrons.py (NBANDS_MULTIPLIER/
+# NBANDS_WARN_MULTIPLIER, generic across every technique whose spectrum
+# comes from transitions into empty conduction-band states, not XAS-
+# specific) and are applied here via vasp_electrons.resolve_nbands -- not
+# duplicated, since ICORELEVEL=2 XAS needs exactly the same generous
+# empty-conduction-band NBANDS this module's LOPTICS does (see
+# vasp_electrons.py's NBANDS_MULTIPLIER comment for why).
 
 # hc in eV*cm: h (CODATA-2018, eV*s) * c (exact, SI-2019, m/s) * 1e2 cm/m.
 # h = 6.62607015e-34 J*s / 1.602176634e-19 J/eV = 4.135667696e-15 eV*s.
@@ -263,13 +265,6 @@ def _eps1_eps2(diel: DielectricFunction, component: str) -> tuple[np.ndarray, np
 # ---------------------------------------------------------------------------
 
 
-def _poscar_sha256(structure: Structure) -> str:
-    """SHA-256 of the structure's POSCAR text -- mirrors nmr.py/xas.py/
-    xps.py's own copies, see nmr.py's for why this stays an independent
-    copy per module rather than a shared import."""
-    return hashlib.sha256(str(Poscar(structure)).encode()).hexdigest()
-
-
 def generate_optical_calculation(
     structure: Structure,
     output_dir: str | Path,
@@ -292,15 +287,15 @@ def generate_optical_calculation(
         part 2 for why this technique specifically needs a real k-mesh.
     nbands
         Number of bands. If omitted, computed from ``potcar_path`` (then
-        required) via ``xas.resolve_nbands`` (shared with ``xas.
+        required) via ``vasp_electrons.resolve_nbands`` (shared with ``xas.
         generate_xas_calculation``, not duplicated here -- see part 2) as
         ``ceil(3 * NELECT / 2)``. If given explicitly and ``potcar_path``
         is also available, checked against the doubled-occupied floor and
         a warning fires (not raised) if it looks too low.
     potcar_path
         A normal POTCAR for ``structure`` -- used only to estimate the
-        occupied-band count (``xas.neutral_nelect``, via ``xas.
-        resolve_nbands``) for the ``nbands`` default/sanity-check above;
+        occupied-band count (``vasp_electrons.neutral_nelect``, via
+        ``vasp_electrons.resolve_nbands``) for the ``nbands`` default/sanity-check above;
         also copied verbatim into ``output_dir`` if given (no
         absorber-splitting is needed here, unlike ``xas.py``/``xps.py``'s
         final-state route).
@@ -334,7 +329,7 @@ def generate_optical_calculation(
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
             "generated_by": "doped_spectroscopy.optical.generate_optical_calculation",
-            "poscar_sha256": _poscar_sha256(structure),
+            "poscar_sha256": poscar_sha256(structure),
             "nbands": nbands,
             "nbands_recommended": recommended_nbands,
             "nedos": nedos,
@@ -380,18 +375,7 @@ def parse_optical_calculation(
     """
     root = Path(root)
     manifest_path = root / "optical_manifest.yaml"
-    manifest = None
-    if manifest_path.exists():
-        import yaml
-
-        manifest = yaml.safe_load(manifest_path.read_text())
-        schema_version = manifest.get("schema_version")
-        if schema_version != _MANIFEST_SCHEMA_VERSION:
-            raise ValueError(
-                f"Unsupported optical_manifest.yaml schema_version "
-                f"{schema_version!r} in {manifest_path} (expected "
-                f"{_MANIFEST_SCHEMA_VERSION})"
-            )
+    manifest = read_manifest(manifest_path, _MANIFEST_SCHEMA_VERSION, required=False)
 
     if structure is None:
         poscar_path = root / "POSCAR"
@@ -401,7 +385,7 @@ def parse_optical_calculation(
     if structure is not None and manifest is not None:
         expected_hash = manifest["provenance"].get("poscar_sha256")
         if expected_hash is not None:
-            actual_hash = _poscar_sha256(structure)
+            actual_hash = poscar_sha256(structure)
             if actual_hash != expected_hash:
                 warnings.warn(
                     f"POSCAR hash of the supplied structure "

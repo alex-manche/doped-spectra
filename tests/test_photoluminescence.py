@@ -14,7 +14,6 @@ are gated with ``requires_nonrad``.
 
 from __future__ import annotations
 
-import importlib.util
 import math
 
 import numpy as np
@@ -27,8 +26,7 @@ yaml = pytest.importorskip("yaml")
 import doped_spectroscopy.photoluminescence as pl  # noqa: E402
 from doped_spectroscopy.core import Spectrum  # noqa: E402
 
-NONRAD_AVAILABLE = importlib.util.find_spec("nonrad") is not None
-requires_nonrad = pytest.mark.skipif(not NONRAD_AVAILABLE, reason="nonrad not installed")
+requires_nonrad = pytest.mark.skipif(not pl.nonrad_available(), reason="nonrad not installed")
 
 
 @pytest.fixture

@@ -31,7 +31,7 @@ Contract every function here follows
 from __future__ import annotations
 
 import warnings
-from typing import Sequence
+from typing import Sequence, get_args
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -46,8 +46,16 @@ from ._doped_style import (
     get_legend_font_size,
     styled_plot,
 )
-from .core import Spectrum
-from .photoluminescence import evaluate_harmonic_pes
+from .core import Spectrum, SpectrumKind
+
+# .photoluminescence (evaluate_harmonic_pes) is imported lazily, inside
+# plot_configuration_coordinate_diagram below -- the only function here
+# that needs it -- mirroring the nmr.py/xps.py/xas.py deferred imports
+# elsewhere in this module. It used to be a top-level import, which meant
+# `import doped_spectroscopy` (via __init__.py -> plotting.py ->
+# photoluminescence.py -> pymatgen.io.vasp -> h5py) paid photoluminescence's
+# whole import chain just for one function's one call, regardless of
+# whether photoluminescence was ever used.
 
 __all__ = [
     "plot_comparison",
@@ -69,6 +77,7 @@ _XLABELS = {
     "nmr": r"$\delta$ (ppm)",
     "xas": "Energy (eV)",
     "xps": "Binding energy (eV)",
+    "optical": "Energy (eV)",
     # photoemission.py's Spectrum.metadata["flipx"] decides which of these
     # two actually applies -- see plot_photoemission_comparison/
     # plot_photoemission_regimes, which pick between them per-spectrum
@@ -76,6 +85,18 @@ _XLABELS = {
     "photoemission": r"Energy relative to $E_F$ (eV)",
     "pl": "Photon energy (eV)",
 }
+# This used to silently drift from core.SpectrumKind (it once had "pl" but
+# was missing "optical", while SpectrumKind had "optical" but was missing
+# "pl" -- each contract's gap invisible from the other's file, see
+# core.SpectrumKind's comment): a Spectrum of a kind missing here just
+# falls back to plot_comparison's `s.units` (e.g. plain "eV" instead of
+# "Energy (eV)") rather than erroring, so the drift went unnoticed. Checked
+# here, once, at import time, so a future new SpectrumKind value without a
+# label fails loudly instead.
+assert set(get_args(SpectrumKind)) <= set(_XLABELS), (
+    f"_XLABELS is missing an entry for: {set(get_args(SpectrumKind)) - set(_XLABELS)} "
+    "-- every core.SpectrumKind value needs a label here."
+)
 
 
 def _label(raw: str | None) -> str | None:
@@ -651,9 +672,9 @@ def plot_xas_comparison(
     if not spectra:
         raise ValueError("No spectra given")
 
-    from .xas import _require_aligned
+    from .xas import require_aligned
 
-    _require_aligned(spectra, "plot_xas_comparison")
+    require_aligned(spectra, "plot_xas_comparison")
 
     if ax is None:
         _, ax = plt.subplots()
@@ -724,12 +745,12 @@ def plot_xas_vs_distance(
             "was this parsed from a manifest written with defect_frac_coords?"
         )
 
-    from .xas import _require_aligned
+    from .xas import require_aligned
 
     to_check = dict(site_spectra)
     if bulk is not None:
         to_check["__bulk__"] = bulk
-    _require_aligned(to_check, "plot_xas_vs_distance")
+    require_aligned(to_check, "plot_xas_vs_distance")
 
     if ax is None:
         _, ax = plt.subplots()
@@ -1151,6 +1172,8 @@ def plot_configuration_coordinate_diagram(
     in this package, even though "ground vs. excited state" isn't quite
     the same bulk/defect axis those other plots compare along.
     """
+    from .photoluminescence import evaluate_harmonic_pes
+
     ground, excited = cc_result["ground"], cc_result["excited"]
     zpl = E_ZPL if E_ZPL is not None else cc_result["E_ZPL_from_PES_eV"]
 

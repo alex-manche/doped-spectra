@@ -59,10 +59,11 @@ was run at VASP's ground-state-default `NBANDS=346` for `NELECT=577` (only
 ~57 unoccupied bands) — an X-ray absorption spectrum is the matrix element
 into *empty* conduction-band states, so this starves it: the parsed
 spectrum is 998/1000 exactly zero, the other 2 points ~1e-9 (numerical
-noise). `xas.py`'s `resolve_nbands`/`generate_xas_calculation` (shared with
-`optical.py`) now default `NBANDS` to a generous
-`ceil(3 * NELECT / 2)` specifically so future real runs don't repeat this —
-see `xas.py`'s `NBANDS_MULTIPLIER` comment. Because this specific fixture's
+noise). `vasp_electrons.py`'s `resolve_nbands` (used by `xas.py`'s
+`generate_xas_calculation`, shared with `optical.py`/`photoemission.py`)
+now defaults `NBANDS` to a generous `ceil(3 * NELECT / 2)` specifically so
+future real runs don't repeat this — see `vasp_electrons.py`'s
+`NBANDS_MULTIPLIER` comment. Because this specific fixture's
 spectrum is not physically meaningful, `tests/test_xas.py::
 test_parse_real_outcar_smoke` deliberately only checks that the parser
 reads it without error and produces a well-formed `Spectrum` (right shape,

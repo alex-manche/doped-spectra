@@ -4,8 +4,8 @@ tests/test_ir.py's phonopy_disp.yaml round trip and tests/test_nmr.py's
 synthetic-OUTCAR strategy.
 
 Builds a minimal but format-correct fake POTCAR (checked against
-xas._split_potcar_blocks, not pymatgen's PotcarSingle -- see xas.py's
-_split_potcar_blocks docstring for why) and fake OUTCAR "frequency
+vasp_electrons.split_potcar_blocks, not pymatgen's PotcarSingle -- see
+vasp_electrons.py's split_potcar_blocks docstring for why) and fake OUTCAR "frequency
 dependent IMAGINARY DIELECTRIC FUNCTION" / "average (electrostatic)
 potential at core" blocks, verified line-by-line against
 pymatgen.io.vasp.outputs.Outcar's own parsing (read_freq_dielectric,
@@ -17,9 +17,9 @@ see ``tests/data/README.md`` for full provenance) and exercised by
 ``test_parse_real_outcar_smoke`` below -- but its spectrum itself is
 essentially empty (998/1000 zero, the rest ~1e-9 numerical noise): it was
 run at VASP's ground-state-default NBANDS (346 for NELECT=577, ~57
-unoccupied bands), the exact under-converged-NBANDS bug ``xas.
+unoccupied bands), the exact under-converged-NBANDS bug ``vasp_electrons.
 resolve_nbands``/``generate_xas_calculation`` now defaults against (see
-xas.py's ``NBANDS_MULTIPLIER`` comment) -- so this fixture is **not**
+vasp_electrons.py's ``NBANDS_MULTIPLIER`` comment) -- so this fixture is **not**
 suitable for pinning real spectrum *values* (isotropic-averaging
 convention, exact table formatting beyond "parses without error", ...),
 only for confirming the parser doesn't choke on real output. See
@@ -42,8 +42,6 @@ _REAL_XAS_MANIFEST = Path(__file__).parent / "data" / "CdTe_bulk_XAS_manifest.ya
 
 from doped_spectroscopy.inputs import xas_sch_incar  # noqa: E402
 from doped_spectroscopy.xas import (  # noqa: E402
-    _require_aligned,
-    _split_potcar_blocks,
     align_spectra,
     core_level_shift_from_outcar,
     generate_xas_calculation,
@@ -51,7 +49,9 @@ from doped_spectroscopy.xas import (  # noqa: E402
     make_absorber_structure,
     neutral_nelect,
     parse_xas_calculation,
+    require_aligned,
     resolve_nbands,
+    split_potcar_blocks,
     write_absorber_poscar,
     write_absorber_potcar,
 )
@@ -236,7 +236,7 @@ def test_write_absorber_potcar_matches_poscar_blocks(cdte, fake_potcar_path, tmp
     info = write_absorber_poscar(reordered, absorber_idx, tmp_path / "POSCAR")
     write_absorber_potcar(fake_potcar_path, info["blocks"], tmp_path / "POTCAR")
 
-    potcar_blocks = _split_potcar_blocks((tmp_path / "POTCAR").read_text())
+    potcar_blocks = split_potcar_blocks((tmp_path / "POTCAR").read_text())
     assert [el for el, _ in potcar_blocks] == [sym for sym, _ in info["blocks"]]
     assert len(potcar_blocks) == 3  # Cd, Te, Te -- the absorber's element duplicated
     # The duplicated Te block must be byte-identical to the original.
@@ -316,7 +316,7 @@ def test_generate_xas_calculation_layout_pristine(cdte, fake_potcar_path, tmp_pa
 # (NBANDS=346 for NELECT=577) produced a spectrum that was 998/1000 zero
 # (tests/data/CdTe_bulk_XAS_TeK_OUTCAR) -- generate_xas_calculation must
 # compute a generous default via the same logic optical.py uses
-# (xas.resolve_nbands, not duplicated).
+# (vasp_electrons.resolve_nbands, not duplicated).
 # ---------------------------------------------------------------------------
 
 
@@ -609,7 +609,7 @@ def test_require_aligned_warns_on_unaligned_and_silent_when_aligned():
 
     s_unaligned = Spectrum(np.array([1.0]), np.array([1.0]), kind="xas", units="eV", is_stick=False)
     with pytest.warns(UserWarning, match="not on a common energy scale|alignment"):
-        _require_aligned({"a": s_unaligned}, "some_caller")
+        require_aligned({"a": s_unaligned}, "some_caller")
 
     s_aligned = Spectrum(
         np.array([1.0]), np.array([1.0]), kind="xas", units="eV", is_stick=False,
@@ -619,7 +619,7 @@ def test_require_aligned_warns_on_unaligned_and_silent_when_aligned():
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        _require_aligned({"a": s_aligned}, "some_caller")  # must not raise/warn
+        require_aligned({"a": s_aligned}, "some_caller")  # must not raise/warn
 
 
 def test_plot_xas_comparison_refuses_silent_unaligned_comparison():

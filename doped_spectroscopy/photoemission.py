@@ -328,7 +328,6 @@ callers need to guard against themselves.
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import warnings
 from pathlib import Path
@@ -337,17 +336,19 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
-from ._files import copy_potcar_if_needed
+from ._files import copy_potcar_if_needed, poscar_sha256
+from ._manifest import read_manifest
 from .core import Spectrum
 from .inputs import pdos_incar
 from .vasp_binary import is_single_gamma_kpoint, vasp_binary_for
-from .xas import resolve_nbands
+from .vasp_electrons import resolve_nbands
 
 __all__ = [
     "photoemission_available",
     "REGIMES",
     "WEIGHTING_INFO",
     "generate_pdos_calculation",
+    "read_pdos_manifest",
     "photoemission_spectrum",
     "atom_subset_photoemission_spectrum",
     "compare_bulk_defect_pdos",
@@ -411,14 +412,6 @@ def _require_galore() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _poscar_sha256(structure: Structure) -> str:
-    """SHA-256 of the structure's POSCAR text -- best-effort integrity
-    check, mirroring ``xas.py``/``raman.py``/``nmr.py``'s
-    ``_poscar_sha256`` (kept as an independent per-module copy rather
-    than a shared import -- see ``xas.py``'s copy for why)."""
-    return hashlib.sha256(str(Poscar(structure)).encode()).hexdigest()
-
-
 def generate_pdos_calculation(
     structure: Structure,
     output_dir: str | Path,
@@ -448,20 +441,21 @@ def generate_pdos_calculation(
         (Gaussian) -- tetrahedra cannot be built from a single k-point.
     nbands
         Number of bands. If omitted, computed from ``potcar_path`` (then
-        required) via ``xas.resolve_nbands`` (shared with ``xas.py``/
-        ``optical.py``, not duplicated here) as ``ceil(3 * NELECT / 2)``.
-        A converged PDOS needs enough unoccupied bands to resolve
-        conduction-band-edge/defect states above E$_F$ the same way
-        LOPTICS/ICORELEVEL=2 need them for their own transitions -- see
-        ``xas.NBANDS_MULTIPLIER``'s comment. If given explicitly and
-        ``potcar_path`` is also available, checked against the doubled-
-        occupied floor and a warning (not an error) fires if it looks
-        too low.
+        required) via ``vasp_electrons.resolve_nbands`` (shared with
+        ``xas.py``/``optical.py``, not duplicated here) as
+        ``ceil(3 * NELECT / 2)``. A converged PDOS needs enough
+        unoccupied bands to resolve conduction-band-edge/defect states
+        above E$_F$ the same way LOPTICS/ICORELEVEL=2 need them for their
+        own transitions -- see ``vasp_electrons.NBANDS_MULTIPLIER``'s
+        comment. If given explicitly and ``potcar_path`` is also
+        available, checked against the doubled-occupied floor and a
+        warning (not an error) fires if it looks too low.
     potcar_path
         A normal POTCAR for ``structure`` -- used only to estimate the
-        occupied-band count (``xas.neutral_nelect``, via ``xas.
-        resolve_nbands``) for the ``nbands`` default/sanity-check above;
-        also copied verbatim into ``output_dir`` if given.
+        occupied-band count (``vasp_electrons.neutral_nelect``, via
+        ``vasp_electrons.resolve_nbands``) for the ``nbands`` default/
+        sanity-check above; also copied verbatim into ``output_dir`` if
+        given.
     nedos
         Forwarded to ``inputs.pdos_incar`` -- see there for why a
         generous energy grid matters (Galore resamples/broadens onto its
@@ -473,7 +467,8 @@ def generate_pdos_calculation(
     Returns
     -------
     dict with keys ``output_dir``, ``manifest_path``, ``incar``, ``nbands``
-    (the value actually used, whether given or computed).
+    (the value actually used, whether given or computed) -- reload
+    ``manifest_path``'s provenance later via ``read_pdos_manifest``.
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -509,7 +504,7 @@ def generate_pdos_calculation(
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
             "generated_by": "doped_spectroscopy.photoemission.generate_pdos_calculation",
-            "poscar_sha256": _poscar_sha256(structure),
+            "poscar_sha256": poscar_sha256(structure),
             "nbands": nbands,
             "nbands_recommended": recommended_nbands,
             "nedos": nedos,
@@ -529,6 +524,27 @@ def generate_pdos_calculation(
         "incar": incar,
         "nbands": nbands,
     }
+
+
+def read_pdos_manifest(output_dir: str | Path) -> dict:
+    """Reload ``pdos_manifest.yaml``'s ``provenance`` (``nbands``/
+    ``nbands_recommended``/``nedos``/``ismear``/``vasp_binary``/
+    ``poscar_sha256``) -- written by ``generate_pdos_calculation`` but,
+    unlike every other technique's manifest, not otherwise reloaded
+    anywhere in this package: ``photoemission_spectrum`` takes a
+    ``vasprun_path`` directly rather than reloading the manifest that led
+    to it, so the manifest's own provenance had no reader of its own. This
+    is that reader, for the same "check which VASP binary/NBANDS a
+    submission script or later analysis should use without re-deriving
+    them" use every other technique's manifest supports (see
+    ``vasp_binary.py``'s module docstring).
+    """
+    output_dir = Path(output_dir)
+    manifest = read_manifest(
+        output_dir / "pdos_manifest.yaml", _MANIFEST_SCHEMA_VERSION,
+        not_found_hint="run generate_pdos_calculation first",
+    )
+    return manifest["provenance"]
 
 
 # ---------------------------------------------------------------------------

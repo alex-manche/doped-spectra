@@ -31,7 +31,7 @@ Distance truncation
 A defect supercell can have dozens of inequivalent absorber sites, most of
 them far enough from the defect to be indistinguishable from bulk. When
 ``defect_frac_coords``/``max_radius`` are given to ``generate_xas_
-calculation``, sites beyond ``max_radius`` (``phonons.sites_within``,
+calculation``, sites beyond ``max_radius`` (``geometry.sites_within``,
 inverted) are **not** each given their own calculation: they share one
 representative "far/bulk-like" calculation (the highest-multiplicity site
 beyond the radius, on the reasoning that it best represents "typical bulk"
@@ -136,28 +136,40 @@ TODOs in ir.py/raman.py/nmr.py.
 
 from __future__ import annotations
 
-import hashlib
-import re
 import warnings
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 from pymatgen.core import Structure
-from pymatgen.io.vasp.inputs import Kpoints, Poscar
+from pymatgen.io.vasp.inputs import Kpoints
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
+from ._files import poscar_sha256
+from ._manifest import read_manifest
 from .core import Spectrum
 from .dielectric import isotropic_average, read_frequency_dependent_dielectric_function
+from .geometry import sites_within
 from .inputs import xas_sch_incar
-from .phonons import sites_within
 from .vasp_binary import is_single_gamma_kpoint, vasp_binary_for
+from .vasp_electrons import (
+    NBANDS_MULTIPLIER,
+    NBANDS_WARN_MULTIPLIER,
+    neutral_nelect,
+    resolve_nbands,
+    split_potcar_blocks,
+)
 
 __all__ = [
     "inequivalent_absorber_sites",
     "make_absorber_structure",
     "write_absorber_poscar",
     "write_absorber_potcar",
+    # Re-exported from vasp_electrons.py (generic VASP electron-counting,
+    # not XAS-specific -- see that module's docstring for why it moved out
+    # of here) for backwards compatibility with existing `xas.neutral_
+    # nelect`/`xas.resolve_nbands`/etc. callers; optical.py/photoemission.py
+    # import these from vasp_electrons.py directly now, not from here.
     "neutral_nelect",
     "NBANDS_MULTIPLIER",
     "NBANDS_WARN_MULTIPLIER",
@@ -166,10 +178,10 @@ __all__ = [
     "parse_xas_calculation",
     "core_level_shift_from_outcar",
     "align_spectra",
+    "require_aligned",
 ]
 
 _MANIFEST_SCHEMA_VERSION = 1
-_POTCAR_BLOCK_END = "End of Dataset"
 
 
 def inequivalent_absorber_sites(
@@ -329,66 +341,6 @@ def write_absorber_poscar(
     }
 
 
-_ZVAL_PATTERN = re.compile(r"ZVAL\s*=\s*([\d.]+)")
-
-
-def _split_potcar_blocks(potcar_text: str) -> list[tuple[str, str]]:
-    """Split raw POTCAR text into ``(element_symbol, block_text)`` per
-    block, preserving each block's exact original text (so re-
-    concatenation is byte-identical to the source, not a re-serialisation)
-    -- deliberately independent of ``pymatgen.io.vasp.inputs.PotcarSingle``,
-    which insists on parsing the full numeric PAW dataset body and is
-    unnecessary work (and a fragility risk) for what is pure text
-    splitting/concatenation here; the POTCAR is never regenerated from a
-    pseudopotential library, only cut and pasted, so nothing needs to
-    understand its numeric content -- except ZVAL (``_potcar_zvals``), read
-    by a plain regex on the header instead of full parsing.
-
-    Split on the ``"End of Dataset"`` marker, which terminates every PAW
-    POTCAR block in every VASP POTCAR (standard, checked against real
-    POTCAR files, not assumed).
-    """
-    blocks: list[tuple[str, str]] = []
-    remainder = potcar_text
-    while remainder.strip():
-        idx = remainder.find(_POTCAR_BLOCK_END)
-        if idx == -1:
-            raise ValueError(
-                "Malformed POTCAR: no 'End of Dataset' marker found for "
-                "trailing content -- is this really a POTCAR file?"
-            )
-        end = idx + len(_POTCAR_BLOCK_END)
-        newline = remainder.find("\n", end)
-        block_text = remainder[: newline + 1] if newline != -1 else remainder[:end] + "\n"
-
-        first_line = block_text.strip().splitlines()[0]
-        tokens = first_line.split()
-        if len(tokens) < 2:
-            raise ValueError(
-                f"Could not parse an element symbol from POTCAR header "
-                f"line {first_line!r}"
-            )
-        element = tokens[1].split("_")[0]  # e.g. "Cd_sv" (semicore) -> "Cd"
-        blocks.append((element, block_text))
-        remainder = remainder[newline + 1 :] if newline != -1 else ""
-    return blocks
-
-
-def _potcar_zvals(blocks: list[tuple[str, str]]) -> dict[str, float]:
-    """{element: ZVAL} from each block's header (first PAW block found per
-    element; VASP POTCARs list exactly one block per element in practice,
-    so first-found is also only-found)."""
-    zvals: dict[str, float] = {}
-    for element, text in blocks:
-        if element in zvals:
-            continue
-        m = _ZVAL_PATTERN.search(text)
-        if not m:
-            raise ValueError(f"No ZVAL found in the {element} POTCAR block")
-        zvals[element] = float(m.group(1))
-    return zvals
-
-
 def write_absorber_potcar(
     potcar_path: str | Path,
     blocks: list[tuple[str, int]],
@@ -404,9 +356,10 @@ def write_absorber_potcar(
 
     ``potcar_path`` is a normal, single POTCAR with one block per element
     of the *original* (unsplit) structure -- never regenerated from a
-    pseudopotential library, only re-sliced; see ``_split_potcar_blocks``.
+    pseudopotential library, only re-sliced; see
+    ``vasp_electrons.split_potcar_blocks``.
     """
-    source_blocks = _split_potcar_blocks(Path(potcar_path).read_text())
+    source_blocks = split_potcar_blocks(Path(potcar_path).read_text())
     text_by_element: dict[str, str] = {}
     for element, text in source_blocks:
         text_by_element.setdefault(element, text)
@@ -419,127 +372,10 @@ def write_absorber_potcar(
     Path(out_path).write_text(out_text)
 
 
-def neutral_nelect(structure: Structure, potcar_path: str | Path) -> float:
-    """Neutral-cell valence electron count (sum of ZVAL * natoms per
-    species), for ``inputs.xas_sch_incar(method="fch", nelect=...)``.
-
-    Independent of any absorber-block splitting: splitting one species
-    into two POTCAR blocks with identical ZVAL doesn't change the total.
-    """
-    source_blocks = _split_potcar_blocks(Path(potcar_path).read_text())
-    zvals = _potcar_zvals(source_blocks)
-    missing = sorted(set(structure.symbol_set) - set(zvals))
-    if missing:
-        raise ValueError(f"{potcar_path} has no POTCAR block for: {missing}")
-    return sum(zvals[site.specie.symbol] for site in structure)
-
-
-# "roughly doubled or tripled" (VASP wiki, LOPTICS) -- the top of that
-# range, deliberately: an under-converged NBANDS truncates the high-energy
-# part of the spectrum silently, so erring generous is the safer default.
-# Shared with optical.py (imported from here, not duplicated): LOPTICS and
-# ICORELEVEL=2 XAS/XPS-final-state both need "an appreciable number of
-# empty conduction band states" for the same underlying reason -- an X-ray
-# absorption spectrum literally *is* the matrix element into those same
-# empty final states, so leaving NBANDS at VASP's ground-state default
-# silently truncates it exactly the same way LOPTICS does (this is what
-# was actually observed: a real ICORELEVEL=2 run at the ground-state
-# default NBANDS=346 for NELECT=577 -- only ~57 unoccupied bands -- gives a
-# spectrum that is 998/1000 zero, the other 2 points ~1e-9 numerical noise;
-# see tests/data/CdTe_bulk_XAS_TeK_OUTCAR and tests/test_xas.py).
-NBANDS_MULTIPLIER = 3.0
-# The "doubled" floor from the same wiki sentence -- what an explicit,
-# user-supplied nbands is checked against for the too-low warning.
-NBANDS_WARN_MULTIPLIER = 2.0
-
-
-def resolve_nbands(
-    structure: Structure,
-    potcar_path: str | Path | None,
-    nbands: int | None,
-    multiplier: float = NBANDS_MULTIPLIER,
-    warn_multiplier: float = NBANDS_WARN_MULTIPLIER,
-    technique: str = "this calculation",
-) -> tuple[int, int | None]:
-    """Shared NBANDS default/sanity-check logic for any technique whose
-    spectrum comes from transitions into empty conduction-band states --
-    ``optical.generate_optical_calculation`` (LOPTICS) and this module's
-    own ``generate_xas_calculation`` (ICORELEVEL=2) both call this rather
-    than each computing/duplicating the same "doubled or tripled NELECT/2"
-    logic (VASP LOPTICS wiki) -- see ``NBANDS_MULTIPLIER``'s comment for
-    why the same physics applies to both.
-
-    Parameters
-    ----------
-    structure, potcar_path
-        Used to estimate the occupied-band count via ``neutral_nelect``
-        (``potcar_path`` may be ``None`` if the caller has no POTCAR
-        available -- then no recommendation/check is possible, and
-        ``nbands`` must be given explicitly).
-    nbands
-        Caller-supplied value, or ``None`` to use the computed
-        recommendation. If given *and* ``potcar_path`` is available, it is
-        checked against ``warn_multiplier * occupied_bands`` and a warning
-        (not an error -- a deliberately narrow/cheap calculation is a
-        legitimate if unusual choice) fires if it looks too low.
-    technique
-        Free-text label used in the warning/error messages (e.g. ``"a
-        LOPTICS calculation"``, ``"an ICORELEVEL=2 XAS/XPS-final-state
-        calculation"``) so the caller's message is specific about which
-        technique is affected.
-
-    Returns
-    -------
-    ``(nbands_to_use, recommended_nbands)`` -- ``recommended_nbands`` is
-    ``None`` if ``potcar_path`` wasn't given.
-
-    Raises
-    ------
-    ValueError
-        If both ``nbands`` and ``potcar_path`` are ``None`` (nothing to
-        return and no way to compute a default).
-    """
-    recommended: int | None = None
-    if potcar_path is not None:
-        nelect = neutral_nelect(structure, potcar_path)
-        occupied_bands = nelect / 2.0  # spin-unpolarised, doubly occupied
-        recommended = int(np.ceil(multiplier * occupied_bands))
-
-        if nbands is not None and nbands < warn_multiplier * occupied_bands:
-            warnings.warn(
-                f"nbands={nbands} is less than {warn_multiplier:g}x the "
-                f"estimated occupied-band count ({occupied_bands:.1f}) for "
-                f"{technique} -- the VASP wiki's own LOPTICS guidance "
-                "(which applies equally here, see xas.py's NBANDS_"
-                "MULTIPLIER comment) is to roughly double or triple NBANDS "
-                "relative to the ground-state default; an under-converged "
-                "NBANDS truncates the high-energy part of the spectrum "
-                f"silently, not with an error. Consider nbands={recommended} "
-                "(the default this function would have used).",
-                stacklevel=3,
-            )
-
-    if nbands is None:
-        if recommended is None:
-            raise ValueError(
-                f"nbands must be given explicitly when potcar_path isn't "
-                "(there's no way to estimate the occupied-band count "
-                f"without the POTCAR's ZVAL) for {technique}."
-            )
-        nbands = recommended
-    return nbands, recommended
-
-
 # ---------------------------------------------------------------------------
 # Setup: relaxed (bulk/defect) supercell -> per-site SCH inputs + manifest
 # ---------------------------------------------------------------------------
 
-
-def _poscar_sha256(structure: Structure) -> str:
-    """SHA-256 of the structure's POSCAR text -- best-effort integrity
-    check, mirroring ``raman.py``/``nmr.py``'s ``_poscar_sha256`` (kept
-    independent per-module, see ``nmr.py``'s copy for why)."""
-    return hashlib.sha256(str(Poscar(structure)).encode()).hexdigest()
 
 
 def generate_xas_calculation(
@@ -601,7 +437,7 @@ def generate_xas_calculation(
         noise (~1e-9) -- an absorption spectrum literally *is* the matrix
         element into empty conduction-band states, so too few of them
         means too little spectrum, exactly as for ``optical.py``'s LOPTICS
-        (see ``xas.NBANDS_MULTIPLIER``'s comment). If given explicitly, is
+        (see ``vasp_electrons.NBANDS_MULTIPLIER``'s comment). If given explicitly, is
         checked against the doubled-occupied floor and a warning (not an
         error) fires if it looks too low.
     incar_settings, kpoints
@@ -734,7 +570,7 @@ def generate_xas_calculation(
             "nelect_neutral": nelect,
             "nbands": nbands,
             "nbands_recommended": recommended_nbands_val,
-            "poscar_sha256": _poscar_sha256(structure),
+            "poscar_sha256": poscar_sha256(structure),
             "max_radius": max_radius,
             "defect_frac_coords": (
                 [float(c) for c in defect_frac_coords] if defect_frac_coords is not None else None
@@ -806,20 +642,10 @@ def parse_xas_calculation(
     """
     root = Path(root)
     manifest_path = root / "xas_manifest.yaml"
-    if not manifest_path.exists():
-        raise FileNotFoundError(
-            f"{manifest_path} not found -- run generate_xas_calculation first"
-        )
-
-    import yaml
-
-    manifest = yaml.safe_load(manifest_path.read_text())
-    schema_version = manifest.get("schema_version")
-    if schema_version != _MANIFEST_SCHEMA_VERSION:
-        raise ValueError(
-            f"Unsupported xas_manifest.yaml schema_version {schema_version!r} "
-            f"in {manifest_path} (expected {_MANIFEST_SCHEMA_VERSION})"
-        )
+    manifest = read_manifest(
+        manifest_path, _MANIFEST_SCHEMA_VERSION,
+        not_found_hint="run generate_xas_calculation first",
+    )
 
     dir_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
@@ -977,10 +803,13 @@ def align_spectra(
     return aligned
 
 
-def _require_aligned(spectra: dict[str, Spectrum], caller: str) -> None:
+def require_aligned(spectra: dict[str, Spectrum], caller: str) -> None:
     """Shared guard for plotting.py's XAS comparison functions -- warns
     (does not raise) rather than silently plotting an unaligned overlay,
-    see the module docstring."""
+    see the module docstring. Public (not ``_require_aligned``): called
+    from across a module boundary by ``plotting.py``, so it's part of this
+    module's real API surface, not an internal helper reached into from
+    outside."""
     unaligned = [label for label, s in spectra.items() if not s.metadata.get("aligned")]
     if unaligned:
         warnings.warn(
