@@ -5,11 +5,19 @@ docstring part 1) is imported lazily inside photoemission.py, never at
 module import time, so ``import doped_spectroscopy.photoemission`` must
 never fail even when Galore isn't installed --
 test_import_without_galore checks this directly, and
-test_require_galore_raises_when_absent simulates absence via
-monkeypatching ``importlib.util.find_spec`` (Galore actually *is*
-installed in this dev/CI environment, and uninstalling it here would be
-destructive and would break every other test in this file, so absence is
-simulated rather than arranged for real).
+test_require_galore_raises_when_absent simulates absence by evicting
+``galore`` (and, for the pkg_resources-specific case, ``pkg_resources``
+too) from ``sys.modules`` (Galore actually *is* installed in this dev/CI
+environment, and uninstalling it here would be destructive and would
+break every other test in this file, so absence is simulated rather than
+arranged for real). This is a real change from an earlier version of
+these tests, which monkeypatched ``importlib.util.find_spec`` instead --
+that only worked because ``photoemission_available``/``_require_galore``
+themselves used to call ``find_spec`` rather than actually attempting
+``import galore``; see those functions' own docstrings for why a bare
+``find_spec`` check turned out not to be enough (it says a module is
+importable without ever executing it, so it can't see an ``ImportError``
+buried inside the module's own top-level code).
 
 Tests that need Galore's real broadening/photoionisation-cross-section
 weighting maths are gated with ``requires_galore``
@@ -31,7 +39,7 @@ skipped TODO tests in test_nmr.py/test_xps.py/test_xas.py/test_optical.py.
 
 from __future__ import annotations
 
-import importlib.util
+import sys
 import warnings
 
 import numpy as np
@@ -44,8 +52,43 @@ yaml = pytest.importorskip("yaml")
 import doped_spectroscopy.photoemission as pe  # noqa: E402
 from doped_spectroscopy.core import Spectrum  # noqa: E402
 
-GALORE_AVAILABLE = importlib.util.find_spec("galore") is not None
+# photoemission_available() actually attempts `import galore` (see its own
+# docstring for why find_spec alone isn't reliable here) -- reused for the
+# skip gate too, so a galore that's on disk but broken (e.g. the
+# pkg_resources bug _require_galore gives an actionable message for) skips
+# these tests instead of failing them outright.
+GALORE_AVAILABLE = pe.photoemission_available()
 requires_galore = pytest.mark.skipif(not GALORE_AVAILABLE, reason="galore not installed")
+
+
+def _evict_galore_from_sys_modules(monkeypatch):
+    """Force the next ``import galore`` to actually re-execute galore's
+    module body (not just return the already-imported, cached module) --
+    needed for both ``_simulate_galore_absent`` (below) and the
+    pkg_resources-specific simulation, which both rely on a *fresh* import
+    actually failing, not a cached success being returned unconditionally.
+    """
+    for name in list(sys.modules):
+        if name == "galore" or name.startswith("galore."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+
+
+def _simulate_galore_absent(monkeypatch):
+    """Make the next ``import galore`` raise ``ModuleNotFoundError``,
+    simulating Galore genuinely not being installed."""
+    _evict_galore_from_sys_modules(monkeypatch)
+    monkeypatch.setitem(sys.modules, "galore", None)
+
+
+def _simulate_pkg_resources_missing(monkeypatch):
+    """Make the next ``import galore`` raise ``ModuleNotFoundError: No
+    module named 'pkg_resources'`` -- simulating the real bug
+    ``_require_galore`` gives an actionable message for (galore's own
+    ``cross_sections.py`` still does ``from pkg_resources import
+    resource_filename`` as of its latest PyPI release), without needing an
+    environment where pkg_resources is genuinely missing."""
+    _evict_galore_from_sys_modules(monkeypatch)
+    monkeypatch.setitem(sys.modules, "pkg_resources", None)
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +253,7 @@ def test_photoemission_available_reflects_environment():
 
 
 def test_require_galore_raises_clean_importerror_when_absent(monkeypatch):
-    monkeypatch.setattr(pe.importlib.util, "find_spec", lambda name: None)
+    _simulate_galore_absent(monkeypatch)
     assert pe.photoemission_available() is False
     with pytest.raises(ImportError, match="photoemission"):
         pe._require_galore()
@@ -221,13 +264,32 @@ def test_require_galore_raises_clean_importerror_when_absent(monkeypatch):
     ["photoemission_spectrum", "atom_subset_photoemission_spectrum"],
 )
 def test_public_functions_raise_clean_importerror_when_galore_absent(monkeypatch, func_name):
-    monkeypatch.setattr(pe.importlib.util, "find_spec", lambda name: None)
+    _simulate_galore_absent(monkeypatch)
     func = getattr(pe, func_name)
     with pytest.raises(ImportError, match="galore\\[vasp\\]|photoemission"):
         if func_name == "atom_subset_photoemission_spectrum":
             func("does_not_matter.xml", [0])
         else:
             func("does_not_matter.xml")
+
+
+def test_require_galore_gives_actionable_message_for_missing_pkg_resources(monkeypatch):
+    """The bug this task fixes, pinned directly: galore installed but its
+    own top-level ``from pkg_resources import resource_filename`` (still
+    present as of its latest PyPI release, 0.9.2) fails -- must give an
+    actionable message (setuptools pin / git-install workaround), not a
+    bare ``ModuleNotFoundError: No module named 'pkg_resources'`` bubbling
+    up from inside galore's own code with no indication of the real cause.
+    """
+    _simulate_pkg_resources_missing(monkeypatch)
+    assert pe.photoemission_available() is False
+    with pytest.raises(ImportError, match="pkg_resources") as excinfo:
+        pe._require_galore()
+    message = str(excinfo.value)
+    assert "setuptools<81" in message
+    assert "git+https://github.com/SMTG-Bham/galore.git" in message
+    # The original ModuleNotFoundError must still be chained, not swallowed.
+    assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
 
 
 # ---------------------------------------------------------------------------

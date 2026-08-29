@@ -58,13 +58,30 @@ comparison). Consequently Galore is:
   and why that still doesn't reimplement any of Galore's own physics.
 
 **Known environment issues** (not bugs in this module -- confirmed by
-direct reproduction against Galore 0.9.2, not assumed):
+direct reproduction against Galore 0.9.2, not assumed). Both of the
+following are already fixed on Galore's own ``master`` branch (commit
+``1e66eb9``, 2024-10-08, "Package modernisation: Python >= 3.9,
+pyproject.toml, tox", #57 -- checked directly against that commit's diff,
+not assumed) but not released to PyPI since: 0.9.2 itself was tagged
+2024-10-07, the day *before* that fix landed, and no release has picked it
+up in the time since:
 
 - Galore's ``cross_sections.py`` does ``from pkg_resources import
-  resource_filename``, which fails under ``setuptools>=81``
-  (``pkg_resources`` deprecated/removed there). If ``import galore``
-  raises ``ModuleNotFoundError: No module named 'pkg_resources'``,
-  ``pip install "setuptools<81"`` in the same environment.
+  resource_filename``, which fails if ``pkg_resources`` (shipped by
+  ``setuptools``, not guaranteed present in every environment -- observed
+  directly: absent in one HPC environment with a newer setuptools,
+  present in a laptop dev environment with setuptools 68.1.2) isn't
+  importable, with ``ModuleNotFoundError: No module named
+  'pkg_resources'``. ``_require_galore``/``photoemission_available``
+  below detect this exact failure and give an actionable message (a
+  ``setuptools<81`` pin -- setuptools's own deprecation warning
+  recommends exactly this, though pkg_resources itself was directly
+  checked to still import fine on every setuptools release up to and
+  including 84.0.0, the latest at the time of that check -- or installing
+  Galore directly from its ``master`` branch) rather than this raw
+  ``ModuleNotFoundError`` bubbling up from inside Galore's own code with
+  no indication of the real cause. Fixed upstream by switching to
+  ``importlib.resources``.
 - **The arbitrary-keV (Scofield 1973) weighting path is broken under
   NumPy>=2.0**: ``get_cross_sections_scofield`` (what a ``float``
   ``weighting`` -- part 3 below -- dispatches to) calls
@@ -78,9 +95,11 @@ direct reproduction against Galore 0.9.2, not assumed):
   unaffected data path and are unaffected. There is no fix available
   from this package's side (it is entirely inside Galore's own
   ``get_cross_sections_scofield``); downgrading to ``numpy<2`` in the
-  same environment is the only known workaround until Galore itself is
-  updated. ``tests/test_photoemission.py``'s float-weighting case is
-  marked ``xfail`` for this reason, not silently skipped.
+  same environment is the only known workaround until Galore's fix above
+  (which also replaces this exact ``fromstring`` call with
+  ``frombuffer``) is released. ``tests/test_photoemission.py``'s
+  float-weighting case is marked ``xfail`` for this reason, not silently
+  skipped.
 
 2. What Galore actually does (called directly, not reimplemented)
 ------------------------------------------------------------------------
@@ -328,7 +347,6 @@ callers need to guard against themselves.
 
 from __future__ import annotations
 
-import importlib.util
 import warnings
 from pathlib import Path
 
@@ -389,14 +407,61 @@ WEIGHTING_INFO: dict[str | None, str] = {
 
 
 def photoemission_available() -> bool:
-    """True if Galore is importable (the ``"photoemission"`` extra is
-    installed) -- see the module docstring part 1 for why this is
-    optional (Galore is GPL v3, this package is MIT)."""
-    return importlib.util.find_spec("galore") is not None
+    """True if Galore is *actually importable right now* -- not merely
+    present on disk (see the module docstring part 1 for why Galore is
+    optional at all: GPL v3, this package is MIT). Deliberately a real
+    ``import galore``, not ``importlib.util.find_spec("galore") is not
+    None``: a real, observed gap between the two -- Galore's own
+    ``cross_sections.py`` still does ``from pkg_resources import
+    resource_filename`` as of its latest PyPI release (0.9.2), which
+    raises ``ModuleNotFoundError: No module named 'pkg_resources'`` the
+    moment ``import galore`` actually runs if ``pkg_resources`` (shipped by
+    ``setuptools``, not guaranteed present in every environment) isn't
+    importable -- while ``find_spec("galore")`` still happily returns
+    non-``None`` (the ``galore`` package *is* on disk; ``find_spec`` never
+    executes it, so it can't see this). See ``_require_galore`` for the
+    actionable message this specific failure gets, and its own comment for
+    why this is a Galore bug, not a doped-spectroscopy one."""
+    try:
+        import galore  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 def _require_galore() -> None:
-    if not photoemission_available():
+    try:
+        import galore  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name == "pkg_resources":
+            # A bug in Galore, not here: cross_sections.py's `from
+            # pkg_resources import resource_filename` (still present as of
+            # Galore's latest PyPI release, 0.9.2) assumes pkg_resources
+            # (shipped by setuptools) is always importable, which it isn't
+            # guaranteed to be. Already fixed on Galore's own master branch
+            # -- commit 1e66eb9 (2024-10-08, "Package modernisation: Python
+            # >= 3.9, pyproject.toml, tox", #57), which switched to
+            # importlib.resources -- but 0.9.2 itself was tagged the day
+            # *before* that fix landed (2024-10-07), and no release since
+            # has picked it up (checked directly against the repo's tags,
+            # not assumed).
+            raise ImportError(
+                "Galore is installed but failed to import because "
+                "'pkg_resources' (part of setuptools) is not available in "
+                "this environment -- Galore's own cross_sections.py still "
+                "does `from pkg_resources import resource_filename` as of "
+                "its latest PyPI release (0.9.2). This is a bug in Galore, "
+                "not doped-spectroscopy: already fixed on Galore's master "
+                "branch (switched to importlib.resources) but not yet "
+                "released to PyPI. Two workarounds:\n"
+                '  1. pip install "setuptools<81" in this environment '
+                "(setuptools's own deprecation warning recommends exactly "
+                "this pin -- pkg_resources is slated for removal).\n"
+                "  2. Install Galore directly from its master branch "
+                "instead of PyPI:\n"
+                '     pip install "galore[vasp] @ git+https://github.com/'
+                'SMTG-Bham/galore.git"\n'
+            ) from exc
         raise ImportError(
             "Galore is required for valence-band photoemission simulation "
             "but was not found. Install it with:\n"
@@ -404,7 +469,7 @@ def _require_galore() -> None:
             "Note: Galore is GPL v3 (not MIT, unlike doped-spectroscopy "
             "itself) -- see photoemission.py's module docstring, part 1, "
             "before installing if that matters for your project."
-        )
+        ) from exc
 
 
 # ---------------------------------------------------------------------------

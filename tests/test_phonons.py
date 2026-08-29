@@ -44,14 +44,31 @@ def test_pmg_phonopy_roundtrip(cdte):
 
 def test_thz_to_cm1_matches_phonopy():
     # Guards against the hardcoded literal in phonons.py drifting from
-    # Phonopy's own physical-constants registry. There is no
-    # ``get_physical_units()`` function anywhere in Phonopy (checked
-    # directly against upstream source from v2.20.0 through the current
-    # release, 2.34.1) -- ``THzToCm`` is a plain module-level constant in
-    # ``phonopy.units``, not something returned by an accessor function.
-    from phonopy.units import THzToCm
+    # Phonopy's own physical-constants registry -- another moving target,
+    # checked directly (not assumed) against two very different Phonopy
+    # generations:
+    # - v2.20.0 through (at least) v2.34.1: no ``phonopy.physical_units``
+    #   module at all -- ``THzToCm`` is a plain module-level constant in
+    #   ``phonopy.units``, not something returned by an accessor function.
+    # - v4.4.0 (the current latest -- no 3.x was ever installed while
+    #   checking this): ``phonopy.physical_units.get_physical_units()``
+    #   now exists and is the preferred way -- the old ``phonopy.units.*``
+    #   module-level constants still work, but are themselves deprecated
+    #   (``DeprecationWarning: phonopy.units.* is deprecated``).
+    # Same hasattr/try-except robustness pattern used throughout
+    # phonons.py/ir.py for this exact kind of Phonopy version churn: try
+    # the modern accessor first, fall back to the plain constant for a
+    # Phonopy install old enough to only have that.
+    try:
+        from phonopy.physical_units import get_physical_units
 
-    assert THZ_TO_CM1 == pytest.approx(THzToCm, rel=1e-12)
+        thz_to_cm1 = get_physical_units().THzToCm
+    except ImportError:
+        from phonopy.units import THzToCm
+
+        thz_to_cm1 = THzToCm
+
+    assert THZ_TO_CM1 == pytest.approx(thz_to_cm1, rel=1e-12)
 
 
 # ---------------------------------------------------------------------------

@@ -535,20 +535,38 @@ def gamma_point_ir_spectrum(
         # its own CLI/`load()` machinery, not for a bare `nac_params =`
         # assignment, so it's set explicitly here for the VASP interface.
         #
-        # ``get_calculator_physical_units`` (previously called here) does
-        # not exist anywhere in ``phonopy.interface.calculator`` -- checked
-        # directly against upstream source from v2.5.0 through the current
-        # release (2.34.1) and specifically 2.29.1 -- the real, and
-        # apparently *always* correct, name at that path is
-        # ``get_default_physical_units``, returning a plain dict (not an
-        # object with attribute access) across that entire range. So unlike
-        # ``phonons.frequencies_and_eigenvectors_at_q``'s ``run_qpoints``
-        # vs. ``get_frequencies_with_eigenvectors`` fallback (a genuine
-        # version-dependent API change), there is nothing to fall back to
-        # here: just the name/access-pattern fix.
-        from phonopy.interface.calculator import get_default_physical_units
+        # A real, moving-target version split in phonopy.interface.
+        # calculator, confirmed directly against upstream source (not
+        # assumed) on both sides:
+        # - v2.5.0 through (at least) v2.34.1: the *only* name is
+        #   ``get_default_physical_units``, returning a plain dict
+        #   (subscript access, ``result["nac_factor"]``) --
+        #   ``get_calculator_physical_units`` does not exist at all.
+        # - v4.4.0 (the current latest, a large jump straight from the
+        #   2.x series -- no 3.x was ever installed while checking this):
+        #   ``get_calculator_physical_units`` is the name, returning a
+        #   ``phonopy.physical_units.CalculatorPhysicalUnits`` object
+        #   (attribute access, ``result.nac_factor``); the *old* dict-
+        #   style ``get_default_physical_units`` still exists too, as a
+        #   deprecated wrapper around the same object (dict-style
+        #   subscripting on it also still works, but warns) -- so the
+        #   naming didn't just get corrected once, it was later
+        #   deliberately reversed back to the original (pre-fix) spelling
+        #   as the *preferred* one, with the intermediate spelling now the
+        #   deprecated leftover. Same hasattr/try-except robustness
+        #   pattern as ``phonons.frequencies_and_eigenvectors_at_q``'s
+        #   ``run_qpoints`` vs. ``get_frequencies_with_eigenvectors``
+        #   fallback: try the modern (and, it turns out, also the
+        #   original) spelling first, fall back to the intermediate one
+        #   for a phonopy install old enough to only have that.
+        try:
+            from phonopy.interface.calculator import get_calculator_physical_units
 
-        nac_factor = get_default_physical_units("vasp")["nac_factor"]
+            nac_factor = get_calculator_physical_units("vasp").nac_factor
+        except ImportError:
+            from phonopy.interface.calculator import get_default_physical_units
+
+            nac_factor = get_default_physical_units("vasp")["nac_factor"]
         phonon.nac_params = {"born": born, "dielectric": epsilon, "factor": nac_factor}
 
     # gamma_eigendisplacements (phonons.py): run_qpoints under the hood

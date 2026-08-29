@@ -1,0 +1,142 @@
+# Exact, known-good dependency snapshot for doped-spectroscopy's FULL test
+# matrix -- every extra installed (phonons, photoemission, tests), i.e. the
+# environment `pip install -e ".[all]"` should produce, pinned to the exact
+# versions the full test suite was verified against (375 passed, 6 skipped,
+# 1 xfailed, 0 failed -- see git history for the date this was generated).
+#
+# What this is for: reproducing a KNOWN-GOOD dev/CI environment across
+# machines (e.g. a laptop vs. an HPC cluster like BlueBEAR), not the
+# package's own install requirements -- those stay the flexible, minimum-
+# version bounds in pyproject.toml (dependencies / optional-dependencies),
+# since doped-spectroscopy is a library meant to install alongside other
+# packages with their own requirements, and a hard-pinned lock file there
+# would fight that rather than help it. This file is the complementary
+# tool for the one thing pyproject.toml's flexible bounds can't guarantee:
+# "does everyone's CI/dev environment actually agree on what 'fully
+# installed' means" -- the concrete symptom this fixes is a test run
+# reporting "6 skipped" on one machine and "32 skipped" on another with no
+# record of which tests, from a set of optional dependencies that quietly
+# drifted apart between environments.
+#
+# Regenerate after deliberately updating a dependency (not routinely --
+# this file is a snapshot, not the thing that decides what's installable):
+#   pip install -e ".[all]" --force-reinstall
+#   pip freeze | grep -v "^doped-spectroscopy" > requirements-lock.txt
+#
+# To reproduce this exact environment (recommended for CI):
+#   pip install -r requirements-lock.txt
+#   pip install -e . --no-deps
+#
+# Then, to make CI fail loudly instead of silently skipping if this list
+# and the actually-installed environment ever disagree (e.g. a transitive
+# dependency changed something), run with:
+#   DOPED_SPEC_REQUIRE_ALL_EXTRAS=1 pytest
+# (see tests/conftest.py -- this aborts the whole session before
+# collection if phonopy/galore/nonrad aren't all actually importable,
+# rather than each affected test quietly skipping on its own).
+adjustText==1.4.0
+annotated-types==0.8.0
+arro3-core==0.8.1
+ase==3.29.0
+bibtexparser==1.4.4
+blake3==1.0.9
+boto3==1.43.83
+botocore==1.43.83
+certifi==2026.7.22
+charset-normalizer==3.5.1
+click==8.5.0
+cmcrameri==1.10
+contourpy==1.3.3
+coverage==7.16.0
+cycler==0.12.1
+deltalake==1.5.1
+Deprecated==1.3.1
+docopt==0.6.2
+doped==3.2.1
+dscribe==2.1.2
+emmet-core==0.87.2
+filelock==3.32.4
+fonttools==4.63.0
+galore==0.9.2
+h5py==3.16.0
+hiPhive==1.5
+idna==3.19
+ImageIO==2.37.4
+importlib_metadata==9.0.1
+inflect==7.5.0
+iniconfig==2.3.0
+jmespath==1.1.0
+joblib==1.5.3
+kiwisolver==1.5.1
+latexcodec==3.0.1
+lazy-loader==0.5
+llvmlite==0.49.0
+lxml==6.1.2
+matplotlib==3.11.1
+matplotlib-label-lines==0.8.1
+monty==2026.7.16
+more-itertools==11.1.0
+mp-api==0.46.5
+mp-pyrho==0.5.1
+mpmath==1.3.0
+narwhals==2.25.0
+networkx==3.6.1
+nonrad==1.2.0
+num2words==0.5.14
+numba==0.67.0
+numpy==2.5.2
+orjson==3.12.0
+packaging==26.3
+palettable==3.3.3
+pandas==3.0.5
+phonopy==4.4.0
+phonors==0.3.0
+pillow==12.3.0
+plotly==7.0.0
+pluggy==1.6.0
+PubChemPy==1.0.5
+pyarrow==25.0.1
+pybtex==0.26.1
+pydantic==2.13.5
+pydantic-settings==2.15.0
+pydantic_core==2.46.5
+pydefect==0.10.1
+Pygments==2.21.0
+pymatgen==2026.5.4
+pymatgen-analysis-defects==2026.3.20
+pymatgen-core==2026.8.13
+pymatgen-io-validation==0.1.4
+pyparsing==3.3.2
+pytest==9.1.1
+pytest-cov==7.1.0
+python-dateutil==2.9.0.post0
+python-dotenv==1.2.3
+PyYAML==6.0.3
+requests==2.34.2
+ruamel.yaml==0.19.1
+s3transfer==0.19.2
+scikit-image==0.26.0
+scikit-learn==1.9.0
+scipy==1.18.1
+seaborn==0.13.2
+seekpath==2.2.1
+setuptools==80.10.2
+shakenbreak==3.4.4
+six==1.17.0
+sparse==0.19.2
+spglib==2.7.0
+symfc==1.7.3
+sympy==1.14.0
+tabulate==0.10.0
+threadpoolctl==3.6.0
+tifffile==2026.8.23
+tqdm==4.70.0
+trainstation==1.2
+typeguard==4.6.0
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+uncertainties==3.2.3
+urllib3==2.7.0
+vise==0.9.5
+wrapt==2.3.0
+zipp==4.1.0
