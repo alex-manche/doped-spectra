@@ -27,6 +27,7 @@ __all__ = [
     "xps_initial_state_incar",
     "optical_incar",
     "pdos_incar",
+    "cc_static_incar",
 ]
 
 # Tight electronic convergence common to all finite-difference/response calcs.
@@ -577,3 +578,23 @@ def pdos_incar(
         "NEDOS": nedos,
     }
     return _merge(_BASE, extra, user_incar_settings)
+
+
+def cc_static_incar(user_incar_settings: dict | None = None) -> Incar:
+    """A single static-energy (``IBRION=-1``, ``NSW=0``) point -- the
+    basis for ``photoluminescence.py``'s configuration-coordinate PES
+    points. Unlike every other ``*_incar`` builder here, this adds
+    **nothing** beyond ``_BASE`` itself: a PES point is an ordinary
+    total-energy evaluation at a fixed (interpolated/extrapolated)
+    geometry, with no special physics flag of its own (no ``LOPTICS``,
+    ``LORBIT``, ``LEPSILON``, ``ICORELEVEL``, ...) -- only the geometry
+    fed in via the ``POSCAR`` (``photoluminescence.generate_cc_
+    calculation``) changes between points. Kept as its own named
+    function anyway (rather than callers using ``_BASE`` directly)
+    purely for interface consistency with every other technique in this
+    package, and as the one obvious place to add PES-specific overrides
+    later if a real need arises (e.g. a defect-charge-state-dependent
+    ``NELECT``, which is the caller's job to set via
+    ``user_incar_settings`` for now, not this function's).
+    """
+    return _merge(_BASE, {"IBRION": -1, "NSW": 0}, user_incar_settings)

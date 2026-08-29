@@ -47,6 +47,7 @@ from ._doped_style import (
     styled_plot,
 )
 from .core import Spectrum
+from .photoluminescence import evaluate_harmonic_pes
 
 __all__ = [
     "plot_comparison",
@@ -58,6 +59,8 @@ __all__ = [
     "plot_mode_character",
     "plot_photoemission_comparison",
     "plot_photoemission_regimes",
+    "plot_configuration_coordinate_diagram",
+    "plot_pl_spectrum",
 ]
 
 _XLABELS = {
@@ -71,6 +74,7 @@ _XLABELS = {
     # plot_photoemission_regimes, which pick between them per-spectrum
     # rather than using this fixed default.
     "photoemission": r"Energy relative to $E_F$ (eV)",
+    "pl": "Photon energy (eV)",
 }
 
 
@@ -1094,4 +1098,190 @@ def plot_photoemission_regimes(
         ax.invert_xaxis()
     ax.set_ylabel("Normalised weighted PDOS")
     ax.legend(frameon=False, fontsize=get_legend_font_size())
+    return ax
+
+
+# ---------------------------------------------------------------------------
+# Photoluminescence (1D configuration-coordinate model -- see
+# photoluminescence.py's module docstring)
+# ---------------------------------------------------------------------------
+
+
+@styled_plot(family="spectrum")
+def plot_configuration_coordinate_diagram(
+    cc_result: dict,
+    E_ZPL: float | None = None,
+    npoints: int = 200,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """The canonical configuration-coordinate diagram: two parabolas
+    (ground/excited-state PES branches), the raw computed points each
+    was fitted to, and :math:`\\Delta Q`/:math:`E_\\mathrm{ZPL}`/
+    :math:`E_\\mathrm{rel}` annotated directly on the figure -- *the*
+    reference figure of this whole technique (Alkauskas et al.,
+    *Phys. Rev. B* 90, 075202 (2014), Fig. 1 and equivalent in essentially
+    every configuration-coordinate paper since).
+
+    Parameters
+    ----------
+    cc_result
+        ``photoluminescence.parse_cc_calculation``'s return value
+        (or anything shaped the same way: ``{"ground": {...}, "excited":
+        {...}, "delta_Q_amu_sqrt_angstrom": ..., "E_ZPL_from_PES_eV":
+        ...}``, each branch dict having ``Q``, ``energies_eV``, ``Q0``,
+        ``E0``, ``effective_frequency_eV``, ``anharmonic``).
+    E_ZPL
+        Override for the zero-phonon-line energy (eV) used to vertically
+        offset the excited-state parabola -- if ``None`` (default),
+        ``cc_result["E_ZPL_from_PES_eV"]`` is used (see ``parse_cc_
+        calculation``'s docstring for why that may not be the most
+        accurate value available).
+    npoints
+        Number of points used to draw each smooth parabola
+        (``photoluminescence.evaluate_harmonic_pes``).
+
+    Returns
+    -------
+    The ``Axes`` used. Both branches are drawn in the shared bulk/defect
+    colours (ground: ``_doped_style.BULK_COLOR``/``BULK_LINESTYLE``;
+    excited: the first ``_doped_style.bulk_defect_colors`` colour) for
+    visual consistency with every other bulk-vs-defect(-state) comparison
+    in this package, even though "ground vs. excited state" isn't quite
+    the same bulk/defect axis those other plots compare along.
+    """
+    ground, excited = cc_result["ground"], cc_result["excited"]
+    zpl = E_ZPL if E_ZPL is not None else cc_result["E_ZPL_from_PES_eV"]
+
+    if ax is None:
+        _, ax = plt.subplots()
+
+    # Reference everything to the ground branch's own fitted minimum --
+    # energies_eV/E0 in cc_result are raw absolute DFT total energies
+    # (see parse_cc_calculation's docstring), not meaningful as an
+    # absolute y-axis on their own.
+    zero = ground["E0"]
+    _, (excited_color,) = bulk_defect_colors(1)
+
+    q_ground = np.linspace(ground["Q"].min(), ground["Q"].max(), npoints)
+    q_excited = np.linspace(excited["Q"].min(), excited["Q"].max(), npoints)
+
+    ax.plot(
+        ground["Q"], ground["energies_eV"] - zero, "o", color=BULK_COLOR, ms=4, zorder=3,
+        label="ground (computed)",
+    )
+    ax.plot(
+        q_ground,
+        evaluate_harmonic_pes(q_ground, ground["effective_frequency_eV"], ground["Q0"], ground["E0"]) - zero,
+        color=BULK_COLOR, ls=BULK_LINESTYLE, zorder=2, label="ground (fit)",
+    )
+    ax.plot(
+        excited["Q"], excited["energies_eV"] - zero, "o", color=excited_color, ms=4, zorder=3,
+        label="excited (computed)",
+    )
+    ax.plot(
+        q_excited,
+        evaluate_harmonic_pes(q_excited, excited["effective_frequency_eV"], excited["Q0"], excited["E0"])
+        - zero,
+        color=excited_color, zorder=2, label="excited (fit)",
+    )
+
+    e_rel_ground = evaluate_harmonic_pes(
+        np.array([excited["Q0"]]), ground["effective_frequency_eV"], ground["Q0"], ground["E0"]
+    )[0] - ground["E0"]
+
+    ax.annotate(
+        "", xy=(excited["Q0"], zpl), xytext=(excited["Q0"], 0),
+        arrowprops={"arrowstyle": "<->", "color": "0.4", "lw": 0.8},
+    )
+    ax.annotate(
+        r"$E_\mathrm{ZPL}$" + f" = {zpl:.3f} eV", xy=(excited["Q0"], zpl / 2),
+        xytext=(5, 0), textcoords="offset points", fontsize=get_legend_font_size(), color="0.3",
+    )
+    ax.annotate(
+        "", xy=(ground["Q0"], zpl), xytext=(excited["Q0"], zpl),
+        arrowprops={"arrowstyle": "-", "color": "0.4", "lw": 0.6, "ls": "dotted"},
+    )
+    ax.annotate(
+        r"$\Delta Q$" + f" = {cc_result['delta_Q_amu_sqrt_angstrom']:.2f} amu"
+        r"$^{1/2}$Å",
+        xy=((ground["Q0"] + excited["Q0"]) / 2, zpl + 0.02 * (e_rel_ground or 1)),
+        ha="center", fontsize=get_legend_font_size(), color="0.3",
+    )
+    ax.annotate(
+        r"$E_\mathrm{rel}$" + f" = {e_rel_ground:.3f} eV", xy=(ground["Q0"], e_rel_ground / 2),
+        xytext=(5, 0), textcoords="offset points", fontsize=get_legend_font_size(), color=BULK_COLOR,
+    )
+
+    ax.set_xlabel(r"$Q$ (amu$^{1/2}$Å)")
+    ax.set_ylabel("Energy (eV)")
+    ax.legend(frameon=False, fontsize=get_legend_font_size())
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_pl_spectrum(
+    spectrum: Spectrum,
+    show_vibronic_lines: bool = True,
+    normalise: bool = True,
+    color=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """Photoluminescence emission spectrum (``photoluminescence.
+    pl_spectrum``'s output), with its vibronic (Franck-Condon)
+    progression optionally marked as stick-style ticks under the curve.
+
+    ``spectrum`` is already a dense, broadened curve
+    (``is_stick=False``), plotted directly, never through
+    ``Spectrum.broadened()`` (see that method's docstring for why doing
+    so to an already-continuous spectrum is a real bug class, not a
+    hypothetical one).
+
+    Parameters
+    ----------
+    spectrum
+        A ``Spectrum`` from ``photoluminescence.pl_spectrum`` --
+        ``metadata["vibronic_lines_eV"]``/``metadata["vibronic_weights"]``
+        (populated by that function) drive the vibronic-line markers,
+        so a hand-built ``Spectrum`` without them will just skip the
+        markers, not error.
+    show_vibronic_lines
+        Draw a vertical tick at each vibronic line's energy (weighted by
+        its population, module docstring part 2), with the 0-phonon
+        (zero-phonon line, ZPL) line picked out. Skipped automatically
+        if ``metadata["vibronic_lines_eV"]`` is absent.
+    normalise
+        Scale to the curve's own max intensity -- PL intensity here is
+        not on an absolute/calibrated scale in the first place (see
+        ``pl_spectrum``'s docstring), so this is on by default.
+    color
+        A single colour for the curve/markers (default: the shared
+        "defect" colour from ``_doped_style.bulk_defect_colors`` -- this
+        plot has no bulk/defect split of its own, one spectrum at a
+        time; overlay two calls on the same ``ax=`` to compare).
+    """
+    if ax is None:
+        _, ax = plt.subplots()
+
+    if color is None:
+        _, (color,) = bulk_defect_colors(1)
+
+    y = spectrum.intensities / spectrum.intensities.max() if normalise and spectrum.intensities.max() > 0 else spectrum.intensities
+    ax.plot(spectrum.positions, y, color=color, zorder=3)
+
+    lines = spectrum.metadata.get("vibronic_lines_eV")
+    weights = spectrum.metadata.get("vibronic_weights")
+    if show_vibronic_lines and lines is not None and weights is not None:
+        weights = np.asarray(weights)
+        norm = weights.max() if weights.max() > 0 else 1.0
+        for line_energy, weight in zip(lines, weights):
+            if weight <= 0 or not (spectrum.positions.min() <= line_energy <= spectrum.positions.max()):
+                continue
+            ax.vlines(line_energy, 0, 0.9 * (weight / norm), color=color, alpha=0.3, lw=0.8, zorder=1)
+
+    ax.set_xlabel(_XLABELS.get("pl", "Photon energy (eV)"))
+    ax.set_ylabel("PL intensity (arb. units)" if normalise else "PL intensity")
     return ax

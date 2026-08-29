@@ -27,7 +27,13 @@ dependencies = [
     "numpy",
     "matplotlib",
     "pymatgen>=2024.1.1",
-    "doped>=3.0",
+    # >=3.2.1, not just >=3.0: photoluminescence.py relies on
+    # doped.utils.configurations (get_dQ/orient_s2_like_s1/
+    # get_path_structures/write_path_structures), added to doped in that
+    # module's own first commit (2025-06-09, checked directly against
+    # doped's git history) -- first released in 3.2.1 (the earliest tag
+    # containing that commit), not 3.0/3.1.x.
+    "doped>=3.2.1",
     # YAML manifests (raman_manifest.yaml, nmr_manifest.yaml) are a
     # package-wide persistence pattern now, used by techniques (NMR) that
     # have nothing to do with phonons -- a core dependency, not gated
