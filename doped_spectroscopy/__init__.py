@@ -7,3 +7,5 @@ __version__ = "0.0.1"
 
 from .core import Spectrum
 from .plotting import plot_comparison
+from .report import analyse_defect
+from .windows import default_broadening_fwhm, interesting_windows

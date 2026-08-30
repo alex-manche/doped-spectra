@@ -301,6 +301,34 @@ def _assert_saved_figure_not_clipped(path):
     assert not (arr[:, -1] != 255).any(), "content clipped at right edge"
 
 
+def _assert_unsaved_figure_not_clipped(fig):
+    """Regression check for a *different* clipping bug than the one
+    above: this one shows up on the figure as rendered *without* ever
+    going through styled_plot's own ``savefig(..., bbox_inches="tight")``
+    call -- interactively, inline in a notebook, or a caller's own
+    ``fig.savefig()`` with no such flag. ``bbox_inches="tight"`` only
+    re-measures and grows the canvas at the one save call this package's
+    own code happens to make; it does nothing for any other rendering
+    path, where a multi-panel figure built at a non-standard (wider than
+    doped.mplstyle's own tuned single-panel) figsize genuinely draws its
+    x-axis label partially *below* the canvas (confirmed directly:
+    ``get_window_extent()`` reports a negative y0 for the label without
+    ``layout="constrained"`` on the subplots call). Checked here by
+    drawing the figure and asserting every x-axis label's own bounding
+    box actually lands inside the figure's -- the thing "tight" bbox
+    saving can never verify, since it always fixes this up after the
+    fact rather than confirming the layout was already correct."""
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    fig_bbox = fig.bbox
+    for ax in fig.axes:
+        label_bbox = ax.xaxis.label.get_window_extent(renderer)
+        assert label_bbox.y0 >= fig_bbox.y0, (
+            f"x-axis label {ax.xaxis.label.get_text()!r} renders below the "
+            "figure canvas (clipped) without an explicit tight-bbox save"
+        )
+
+
 def test_plot_comparison_saved_file_labels_not_clipped(ir_spectra, tmp_path):
     path = tmp_path / "ir.png"
     ax = plot_comparison(ir_spectra, bulk_label="CdTe (bulk)", filename=path)
@@ -319,6 +347,33 @@ def test_plot_shifts_vs_distance_saved_file_labels_not_clipped(shift_rows, tmp_p
     path = tmp_path / "nmr.png"
     axes = plot_shifts_vs_distance(shift_rows, filename=path)
     _assert_saved_figure_not_clipped(path)
+    plt.close(axes[0].figure)
+
+
+def test_plot_shifts_vs_distance_unsaved_labels_not_clipped(shift_rows):
+    # The bug this task fixes: shift_rows spans 2 species (2 panels), and
+    # the saved-file check above (bbox_inches="tight") already passed
+    # even before the fix -- this one checks the figure as rendered
+    # *without* going through that save call, see
+    # _assert_unsaved_figure_not_clipped's own docstring.
+    axes = plot_shifts_vs_distance(shift_rows)
+    _assert_unsaved_figure_not_clipped(axes[0].figure)
+    plt.close(axes[0].figure)
+
+
+def test_plot_core_level_shifts_saved_file_labels_not_clipped(core_level_rows, tmp_path):
+    # No equivalent of this existed before this task -- only the NMR side
+    # (plot_shifts_vs_distance) had a saved-file clipping regression test.
+    path = tmp_path / "xps.png"
+    axes = plot_core_level_shifts(core_level_rows, filename=path)
+    _assert_saved_figure_not_clipped(path)
+    plt.close(axes[0].figure)
+
+
+def test_plot_core_level_shifts_unsaved_labels_not_clipped(core_level_rows):
+    # core_level_rows spans 3 (species, level) panels (Cd 3d, Te 3d, Te 4d).
+    axes = plot_core_level_shifts(core_level_rows)
+    _assert_unsaved_figure_not_clipped(axes[0].figure)
     plt.close(axes[0].figure)
 
 

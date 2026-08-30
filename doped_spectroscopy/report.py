@@ -1,0 +1,498 @@
+"""Hands-off bulk-vs-defect analysis across every technique this package
+supports, with no manual tuning: ``analyse_defect`` takes whatever
+calculation directories are actually available, parses each with its own
+technique module, and writes overview + zoom figures plus a
+``summary.md`` -- without the caller having to already know which
+``fwhm``/``xlim`` shows the interesting physics (see ``windows.py`` for
+the two pieces of automatic judgement this removes).
+
+Design
+------
+This module knows nothing technique-specific beyond "how do I turn this
+directory (or pair of directories) into one ``core.Spectrum`` (and,
+where meaningful, a reference ``Spectrum`` to diff it against)" -- one
+small adapter function per technique, ``_ADAPTERS`` below. Each adapter is
+called independently and wrapped in a broad ``try/except``: a missing,
+unfinished, or malformed calculation for one technique is recorded in the
+returned ``"skipped"`` dict with the reason, never aborts the others (item
+1's explicit requirement -- run on XPS alone just as well as on all seven
+techniques at once).
+
+Which techniques get a bulk-vs-defect **difference** window (``windows.
+interesting_windows``'s reference-diff method) vs. only their own
+**outlier-peak** windows (the no-reference method) is a physics decision,
+not a uniform default:
+
+- ``ir``, ``raman``, ``optical``, ``photoemission``: diffed directly
+  against a bulk calculation of the same technique, when one is given --
+  none of these have the "arbitrary per-calculation energy zero" problem
+  ``xas.py``'s/``xps.py``'s module docstrings describe (phonon
+  frequencies, LOPTICS interband transitions and Fermi-referenced PDOS
+  are already on a common, meaningful energy scale between two
+  supercells).
+- ``nmr``, ``xps``: **never** diffed as raw positions across supercells.
+  Both techniques' own internal referencing (``nmr.nmr_shifts``/``xps.
+  core_level_shifts`` with ``defect_frac_coords``/``reference_radius``)
+  already produces a *shift* spectrum relative to far-from-defect sites
+  in the *same* supercell -- exactly the preferred approach per both
+  modules' own docstrings, and one that needs no separate bulk
+  calculation, no cross-supercell alignment, and no defect-site-picking
+  by this module. The resulting shift spectrum is then scanned with the
+  outlier method (most sites near zero shift, a genuine defect signature
+  standing out from that "main mass" the same way an isolated Raman mode
+  or NMR dimer line would). A bulk directory, if given, is used *only* as
+  the fallback external reference when ``defect_frac_coords`` isn't
+  available.
+- ``xas``: **never** diffed, even if a bulk directory is given. Comparing
+  raw ICORELEVEL=2 positions across supercells needs a caller-chosen
+  far-from-defect reference site in *each* calculation (``xas.
+  core_level_shift_from_outcar``) -- there is no automatic way to pick
+  that site here, and getting it wrong produces a spurious shift that can
+  dwarf the real one (see ``xas.py``'s own module docstring). Only this
+  spectrum's own outlier peaks are reported; use ``xas.align_spectra`` +
+  ``plotting.plot_xas_comparison`` directly for a real aligned comparison.
+
+Photoluminescence is out of scope here: it compares a ground and an
+excited *state of the same defect* (``photoluminescence.py``'s
+configuration-coordinate workflow), not a bulk/defect supercell pair, so
+it doesn't fit this module's "bulk_dirs vs. defect_dirs" shape at all --
+call ``photoluminescence``/``plotting.plot_configuration_coordinate_
+diagram`` directly for that.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Sequence
+
+import numpy as np
+
+from .core import Spectrum
+from .windows import default_broadening_fwhm, interesting_windows
+
+__all__ = ["TechniqueResult", "analyse_defect"]
+
+
+@dataclass
+class TechniqueResult:
+    """One technique's output, in the shape ``windows.interesting_windows``
+    and this module's own figure/summary generation need.
+
+    Attributes
+    ----------
+    kind
+        Matches ``core.SpectrumKind`` (``"ir"``, ``"raman"``, ...).
+    spectrum
+        The ``Spectrum`` to scan -- already the *shift* spectrum for
+        ``nmr``/``xps`` (see the module docstring), the defect's own
+        spectrum otherwise.
+    reference
+        The bulk ``Spectrum`` to diff ``spectrum`` against, or ``None`` if
+        this technique only gets outlier-peak detection (see the module
+        docstring for which is which).
+    site_info
+        For stick spectra with atomic assignment available (currently
+        ``nmr``/``xps`` only): a list parallel to ``spectrum.positions``,
+        each entry a dict with whatever of ``site_index``/``species``/
+        ``distance_to_defect`` is known. ``None`` if no assignment is
+        available for this technique (``_top_lines_in_windows`` then just
+        reports positions/intensities).
+    """
+
+    kind: str
+    spectrum: Spectrum
+    reference: Spectrum | None = None
+    site_info: list[dict] | None = None
+
+
+def _adapt_ir(bulk_dir, defect_dir, structure, defect_frac_coords, reference_radius) -> TechniqueResult:
+    from . import ir
+
+    spectrum = ir.gamma_point_ir_spectrum(defect_dir)
+    reference = ir.gamma_point_ir_spectrum(bulk_dir) if bulk_dir else None
+    return TechniqueResult(kind="ir", spectrum=spectrum, reference=reference)
+
+
+def _adapt_raman(bulk_dir, defect_dir, structure, defect_frac_coords, reference_radius) -> TechniqueResult:
+    from . import raman
+
+    spectrum = raman.parse_raman_calculation(defect_dir, structure=structure)
+    reference = raman.parse_raman_calculation(bulk_dir, structure=structure) if bulk_dir else None
+    return TechniqueResult(kind="raman", spectrum=spectrum, reference=reference)
+
+
+def _adapt_nmr(bulk_dir, defect_dir, structure, defect_frac_coords, reference_radius) -> TechniqueResult:
+    from . import nmr
+
+    defect_result = nmr.parse_nmr_calculation(defect_dir, structure=structure)
+    if defect_frac_coords is not None:
+        deltas = nmr.nmr_shifts(
+            defect_result, reference=defect_result,
+            reference_radius=reference_radius, defect_frac_coords=defect_frac_coords,
+        )
+    elif bulk_dir:
+        bulk_result = nmr.parse_nmr_calculation(bulk_dir, structure=structure)
+        deltas = nmr.nmr_shifts(defect_result, reference=bulk_result)
+    else:
+        raise ValueError(
+            "nmr needs either defect_frac_coords (preferred -- internal "
+            "referencing, see nmr.nmr_shifts's own docstring for why) or "
+            "a bulk directory in bulk_dirs['nmr']"
+        )
+
+    # Not nmr.nmr_stick_spectrum directly: that drops the NaN (unavailable-
+    # shift) sites internally, and this needs the *same* filtering applied
+    # to `defect_result.sites` in lockstep, to keep site_info's atomic
+    # assignment aligned with `positions` index-for-index.
+    finite = np.isfinite(deltas)
+    positions = deltas[finite]
+    sites = [s for s, keep in zip(defect_result.sites, finite) if keep]
+
+    site_info = []
+    for site in sites:
+        distance = None
+        if defect_frac_coords is not None and structure is not None:
+            distance, _ = structure.lattice.get_distance_and_image(
+                np.asarray(defect_frac_coords, dtype=float), structure[site.index].frac_coords
+            )
+            distance = float(distance)
+        site_info.append({"site_index": site.index, "species": site.species, "distance_to_defect": distance})
+
+    spectrum = Spectrum(
+        positions=positions, intensities=np.ones_like(positions), kind="nmr", units="ppm",
+        is_stick=True, metadata={"technique": "NMR", "quantity": "shift"},
+    )
+    return TechniqueResult(kind="nmr", spectrum=spectrum, reference=None, site_info=site_info)
+
+
+def _adapt_xps(bulk_dir, defect_dir, structure, defect_frac_coords, reference_radius) -> TechniqueResult:
+    from . import xps
+
+    defect_result = xps.parse_xps_calculation(defect_dir, structure=structure)
+    levels = sorted({site.level for site in defect_result.sites})
+    if not levels:
+        raise ValueError(f"No sites parsed from {defect_dir}")
+
+    bulk_result = None
+    if defect_frac_coords is None and bulk_dir:
+        bulk_result = xps.parse_xps_calculation(bulk_dir, structure=structure)
+    elif defect_frac_coords is None:
+        raise ValueError(
+            "xps needs either defect_frac_coords (preferred -- internal "
+            "referencing, see xps.core_level_shifts's own docstring for "
+            "why) or a bulk directory in bulk_dirs['xps']"
+        )
+
+    positions: list[float] = []
+    site_info: list[dict] = []
+    for level in levels:
+        if defect_frac_coords is not None:
+            shifts = xps.core_level_shifts(
+                defect_result, defect_result, level,
+                reference_radius=reference_radius, defect_frac_coords=defect_frac_coords,
+            )
+        else:
+            shifts = xps.core_level_shifts(defect_result, bulk_result, level)
+        for site in defect_result.sites:
+            if site.level != level or site.index not in shifts:
+                continue
+            positions.append(shifts[site.index])
+            site_info.append(
+                {
+                    "site_index": site.index,
+                    "species": site.species,
+                    "level": level,
+                    "distance_to_defect": site.distance_to_defect,
+                }
+            )
+
+    positions_arr = np.array(positions)
+    spectrum = Spectrum(
+        positions=positions_arr, intensities=np.ones_like(positions_arr), kind="xps", units="eV",
+        is_stick=True, metadata={"technique": "XPS", "quantity": "core_level_shift"},
+    )
+    return TechniqueResult(kind="xps", spectrum=spectrum, reference=None, site_info=site_info)
+
+
+def _adapt_xas(bulk_dir, defect_dir, structure, defect_frac_coords, reference_radius) -> TechniqueResult:
+    from . import xas
+
+    result = xas.parse_xas_calculation(defect_dir)
+    # Deliberately never diffed against bulk_dir, even if given -- see the
+    # module docstring for why a raw, unaligned cross-supercell comparison
+    # here would be actively misleading, not just conservative.
+    return TechniqueResult(kind="xas", spectrum=result["total"], reference=None)
+
+
+def _adapt_optical(bulk_dir, defect_dir, structure, defect_frac_coords, reference_radius) -> TechniqueResult:
+    from . import optical
+
+    spectrum = optical.absorption_coefficient(optical.parse_optical_calculation(defect_dir))
+    reference = None
+    if bulk_dir:
+        reference = optical.absorption_coefficient(optical.parse_optical_calculation(bulk_dir))
+    return TechniqueResult(kind="optical", spectrum=spectrum, reference=reference)
+
+
+def _adapt_photoemission(bulk_dir, defect_dir, structure, defect_frac_coords, reference_radius) -> TechniqueResult:
+    from . import photoemission
+
+    defect_vasprun = Path(defect_dir) / "vasprun.xml"
+    if bulk_dir:
+        bulk_vasprun = Path(bulk_dir) / "vasprun.xml"
+        result = photoemission.compare_bulk_defect_pdos(bulk_vasprun, defect_vasprun)
+        return TechniqueResult(kind="photoemission", spectrum=result["defect"], reference=result["bulk"])
+    spectrum = photoemission.photoemission_spectrum(defect_vasprun)
+    return TechniqueResult(kind="photoemission", spectrum=spectrum, reference=None)
+
+
+_ADAPTERS: dict[str, Callable] = {
+    "ir": _adapt_ir,
+    "raman": _adapt_raman,
+    "nmr": _adapt_nmr,
+    "xps": _adapt_xps,
+    "xas": _adapt_xas,
+    "optical": _adapt_optical,
+    "photoemission": _adapt_photoemission,
+}
+
+
+def _make_figures(kind: str, result: TechniqueResult, windows: list[dict], output_dir: Path) -> list[Path]:
+    """One ``{kind}_overview.png`` plus one ``{kind}_zoom_<n>.png`` per
+    window (in the order ``interesting_windows`` returned them, i.e.
+    highest score first) -- ``plotting.plot_comparison`` handles both
+    stick and continuous spectra, and both the bulk-vs-defect (two
+    labelled traces) and single-spectrum (``nmr``/``xps``/``xas``) cases
+    already, so this doesn't need its own per-kind branching.
+    """
+    import matplotlib.pyplot as plt
+
+    from . import plotting
+
+    spectra = {"defect": result.spectrum}
+    bulk_label = None
+    if result.reference is not None:
+        spectra = {"bulk": result.reference, "defect": result.spectrum}
+        bulk_label = "bulk"
+
+    fwhm = default_broadening_fwhm(result.spectrum) if result.spectrum.is_stick else None
+    plot_kwargs = {"bulk_label": bulk_label}
+    if fwhm is not None:
+        plot_kwargs["fwhm"] = fwhm
+
+    figures = []
+    overview_path = output_dir / f"{kind}_overview.png"
+    ax = plotting.plot_comparison(spectra, filename=overview_path, **plot_kwargs)
+    plt.close(ax.figure)
+    figures.append(overview_path)
+
+    for i, window in enumerate(windows, start=1):
+        zoom_path = output_dir / f"{kind}_zoom_{i}.png"
+        ax = plotting.plot_comparison(
+            spectra, filename=zoom_path, xlim=(window["xmin"], window["xmax"]), **plot_kwargs
+        )
+        plt.close(ax.figure)
+        figures.append(zoom_path)
+
+    return figures
+
+
+def _top_lines_in_windows(result: TechniqueResult, windows: list[dict], n: int = 5) -> dict[int, list[str]]:
+    """The ``n`` most intense lines/peaks inside each window, formatted
+    with atomic assignment (``result.site_info``) when available -- keyed
+    by the window's position in ``windows`` (1-based, matching the zoom
+    figure numbering) so ``_write_summary`` can print them side by side.
+    """
+    spectrum = result.spectrum
+    if spectrum.is_stick:
+        positions, intensities = spectrum.positions, spectrum.intensities
+        site_info = result.site_info
+    else:
+        from scipy.signal import find_peaks
+
+        y = spectrum.intensities
+        if y.size == 0 or y.max() <= 0:
+            return {}
+        peak_idx, _ = find_peaks(y, prominence=0.05 * y.max())
+        positions, intensities = spectrum.positions[peak_idx], y[peak_idx]
+        site_info = None  # peak-finding on a continuous curve has no site to assign
+
+    by_window: dict[int, list[str]] = {}
+    for w_idx, window in enumerate(windows, start=1):
+        mask = (positions >= window["xmin"]) & (positions <= window["xmax"])
+        local_indices = np.where(mask)[0]
+        if local_indices.size == 0:
+            continue
+        ranked = local_indices[np.argsort(intensities[local_indices])[::-1][:n]]
+
+        descriptions = []
+        for j in ranked:
+            desc = f"{positions[j]:.4g} {spectrum.units}"
+            if site_info is not None and j < len(site_info):
+                info = site_info[j]
+                parts = []
+                if info.get("species"):
+                    parts.append(str(info["species"]))
+                if info.get("level"):
+                    parts.append(str(info["level"]))
+                if info.get("site_index") is not None:
+                    parts.append(f"site {info['site_index']}")
+                if info.get("distance_to_defect") is not None:
+                    parts.append(f"{info['distance_to_defect']:.2f} Å from defect")
+                if parts:
+                    desc += " (" + ", ".join(parts) + ")"
+            descriptions.append(desc)
+        by_window[w_idx] = descriptions
+    return by_window
+
+
+def _write_summary(techniques: dict[str, dict], skipped: dict[str, str], path: Path) -> None:
+    lines = ["# Defect analysis summary", ""]
+
+    if skipped:
+        lines.append("## Not analysed")
+        lines.append("")
+        for kind in sorted(skipped):
+            lines.append(f"- **{kind}**: {skipped[kind]}")
+        lines.append("")
+
+    if not techniques:
+        lines.append("No technique produced a usable spectrum.")
+        path.write_text("\n".join(lines) + "\n")
+        return
+
+    for kind in sorted(techniques):
+        entry = techniques[kind]
+        windows: list[dict] = entry["windows"]
+        figures: list[Path] = entry["figures"]
+
+        lines.append(f"## {kind}")
+        lines.append("")
+        lines.append(f"Overview: `{figures[0].name}`")
+        lines.append("")
+
+        if not windows:
+            lines.append(
+                "No windows flagged -- no bulk-vs-defect difference above "
+                "threshold, or no outlier peaks found (see windows.py)."
+            )
+            lines.append("")
+            continue
+
+        lines.append("| # | window | score | method | figure |")
+        lines.append("|---|---|---|---|---|")
+        for i, window in enumerate(windows, start=1):
+            lines.append(
+                f"| {i} | {window['xmin']:.4g} to {window['xmax']:.4g} "
+                f"| {window['score']:.3g} | {window['method']} | `{figures[i].name}` |"
+            )
+        lines.append("")
+
+        top_lines = _top_lines_in_windows(entry["result"], windows)
+        for i in sorted(top_lines):
+            lines.append(f"Window {i} dominant lines:")
+            for desc in top_lines[i]:
+                lines.append(f"- {desc}")
+            lines.append("")
+
+    path.write_text("\n".join(lines) + "\n")
+
+
+def analyse_defect(
+    bulk_dirs: dict[str, str | Path] | None,
+    defect_dirs: dict[str, str | Path],
+    defect_frac_coords: Sequence[float] | None,
+    output_dir: str | Path,
+    structure=None,
+    reference_radius: float = 6.0,
+    threshold: float = 0.05,
+    max_zooms: int | None = None,
+) -> dict:
+    """Parse every technique with a directory in ``defect_dirs``, detect
+    the windows worth a closer look (``windows.interesting_windows``),
+    and write overview/zoom figures plus ``output_dir/summary.md`` -- with
+    no per-technique ``fwhm``/``xlim`` tuning from the caller.
+
+    Parameters
+    ----------
+    bulk_dirs
+        ``{technique: directory}`` for the bulk/pristine calculations,
+        e.g. ``{"ir": "bulk/ir", "raman": "bulk/raman"}``. Optional per
+        technique (some don't need one at all -- see the module
+        docstring); pass ``None``/``{}`` if none are available (every
+        technique then falls back to ``defect_frac_coords``-based internal
+        referencing where that applies, or outlier-only detection
+        otherwise).
+    defect_dirs
+        ``{technique: directory}`` for the defect calculations -- the
+        only required argument besides ``output_dir``. Any subset of
+        ``"ir"``/``"raman"``/``"nmr"``/``"xps"``/``"xas"``/``"optical"``/
+        ``"photoemission"``; a technique missing here is simply not
+        analysed (not an error).
+    defect_frac_coords
+        Fractional coordinates of the defect site, for ``nmr``/``xps``'s
+        internal referencing and per-site distance-to-defect reporting.
+        Required for those two techniques unless a bulk directory is
+        given for them instead.
+    output_dir
+        Where figures and ``summary.md`` are written (created if needed).
+    structure
+        The defect supercell structure -- needed by ``raman``/``nmr``/
+        ``xps`` for species labels and (``nmr``) distance-to-defect; if
+        omitted, those still work but with less complete atomic
+        assignment in the summary.
+    reference_radius
+        Forwarded to ``nmr.nmr_shifts``/``xps.core_level_shifts`` for
+        internal referencing (radius beyond which a site counts as "far
+        from the defect", used as that technique's own reference mean).
+    threshold
+        Forwarded to ``interesting_windows`` (reference-diff method only).
+    max_zooms
+        Cap the number of zoom figures/summary rows per technique to the
+        top ``max_zooms`` by score. ``None`` (default): every window
+        found gets its own figure.
+
+    Returns
+    -------
+    dict with keys ``"techniques"`` (``{kind: {"windows": [...],
+    "figures": [Path, ...]}}`` for every technique that was successfully
+    analysed -- ``figures[0]`` is always the overview, the rest the zooms
+    in the same order as ``"windows"``), ``"skipped"`` (``{kind: reason}``
+    for every technique in ``defect_dirs`` that failed to parse or scan,
+    with the exception message -- never raised, per the module docstring),
+    and ``"summary_path"`` (the written ``summary.md``).
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bulk_dirs = bulk_dirs or {}
+
+    techniques: dict[str, dict] = {}
+    skipped: dict[str, str] = {}
+
+    for kind, adapter in _ADAPTERS.items():
+        if kind not in defect_dirs:
+            continue
+        try:
+            result = adapter(
+                bulk_dirs.get(kind), defect_dirs[kind], structure, defect_frac_coords, reference_radius
+            )
+            windows = interesting_windows(result.spectrum, reference=result.reference, threshold=threshold)
+        except Exception as exc:  # noqa: BLE001 -- one technique's failure must never abort the rest
+            skipped[kind] = f"{type(exc).__name__}: {exc}"
+            continue
+
+        if max_zooms is not None:
+            windows = windows[:max_zooms]
+
+        figures = _make_figures(kind, result, windows, output_dir)
+        techniques[kind] = {"result": result, "windows": windows, "figures": figures}
+
+    summary_path = output_dir / "summary.md"
+    _write_summary(techniques, skipped, summary_path)
+
+    return {
+        "techniques": {k: {"windows": v["windows"], "figures": v["figures"]} for k, v in techniques.items()},
+        "skipped": skipped,
+        "summary_path": summary_path,
+    }

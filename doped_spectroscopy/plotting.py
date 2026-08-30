@@ -457,8 +457,24 @@ def _plot_shift_vs_distance(
 
     if axes is None:
         base_w, base_h = plt.rcParams["figure.figsize"]
+        # layout="constrained": without it, the x-axis label on a figure
+        # this much wider than doped.mplstyle's own single-panel figsize
+        # (its margins are tuned for that one size, not an arbitrary
+        # per-panel multiple of it) renders partially *below* the canvas
+        # -- confirmed directly (matplotlib's own get_window_extent()
+        # reports a negative y0 for the label without this). bbox_inches=
+        # "tight" on save (styled_plot, below) happens to paper over this
+        # for the one path that goes through it (an explicit filename=),
+        # by re-measuring and growing the *saved* canvas after the fact --
+        # it does nothing for the figure as rendered anywhere else
+        # (interactively, inline in a notebook, or a caller's own
+        # fig.savefig() without that flag), where the label stays clipped.
+        # constrained_layout fixes the actual internal margins instead, so
+        # every rendering path is correct, not just the one this package's
+        # own savefig call happens to touch.
         _, axes = plt.subplots(
-            1, len(panels), figsize=(base_w * len(panels), base_h), sharey=sharey, squeeze=False
+            1, len(panels), figsize=(base_w * len(panels), base_h), sharey=sharey,
+            squeeze=False, layout="constrained",
         )
         axes = axes[0]
     elif len(axes) != len(panels):
