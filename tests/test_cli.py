@@ -259,33 +259,120 @@ def test_xps_setup_dry_run(cdte_contcar, tmp_path):
     _assert_dir_empty_or_absent(output_dir)
 
 
-def test_optical_setup_dry_run_default_kpoints_is_gamma(cdte_contcar, tmp_path, capsys):
+def test_optical_setup_dry_run_with_explicit_gamma(cdte_contcar, tmp_path, capsys):
     # --nbands given explicitly: optical/photoemission's own resolve_
     # nbands needs either a --potcar (to estimate the neutral electron
     # count) or an explicit --nbands -- neither given is a real,
     # separately-tested error path (test_optical_setup_requires_nbands_
     # or_potcar below), not what this test is checking.
+    #
+    # --kpoints gamma given explicitly: it is required for this technique
+    # (see test_optical_setup_requires_explicit_kpoints below). Gamma-only
+    # is still permitted, it just has to be asked for.
     output_dir = tmp_path / "optical_out"
-    rc = cli.main(
-        ["optical", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir), "--nbands", "100", "--dry-run"]
-    )
+    with pytest.warns(UserWarning, match="single Gamma point"):
+        rc = cli.main(
+            [
+                "optical", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir),
+                "--kpoints", "gamma", "--nbands", "100", "--dry-run",
+            ]
+        )
     assert rc == 0
     _assert_dir_empty_or_absent(output_dir)
     assert "LOPTICS" in capsys.readouterr().out
 
 
 def test_optical_setup_requires_nbands_or_potcar(cdte_contcar, tmp_path):
-    rc = cli.main(["optical", "setup", "--structure", str(cdte_contcar), "--output-dir", str(tmp_path / "out"), "--dry-run"])
+    rc = cli.main(
+        [
+            "optical", "setup", "--structure", str(cdte_contcar),
+            "--output-dir", str(tmp_path / "out"), "--kpoints", "4 4 4", "--dry-run",
+        ]
+    )
     assert rc == 1
 
 
 def test_photoemission_setup_dry_run(cdte_contcar, tmp_path):
     output_dir = tmp_path / "pdos_out"
     rc = cli.main(
-        ["photoemission", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir), "--nbands", "100", "--dry-run"]
+        [
+            "photoemission", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir),
+            "--kpoints", "4 4 4", "--nbands", "100", "--dry-run",
+        ]
     )
     assert rc == 0
     _assert_dir_empty_or_absent(output_dir)
+
+
+@pytest.mark.parametrize("technique", ["optical", "photoemission"])
+def test_setup_requires_explicit_kpoints(technique, cdte_contcar, tmp_path):
+    """``generate_optical_calculation``/``generate_pdos_calculation`` both
+    make ``kpoints`` a required argument with **no Gamma-only default**,
+    because a dielectric function/DOS converges far more slowly with
+    k-point density than a total energy does -- their module docstrings call
+    this package's usual Gamma-only default "wrong, not just imprecise" here.
+
+    Regression: the CLI supplied ``--kpoints gamma`` as a default anyway, so
+    ``spec optical setup --structure S --potcar P`` silently wrote a
+    Gamma-only KPOINTS and produced a junk dielectric function, with the
+    user never having chosen it.
+    """
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(
+            [
+                technique, "setup", "--structure", str(cdte_contcar),
+                "--output-dir", str(tmp_path / "out"), "--nbands", "100", "--dry-run",
+            ]
+        )
+    assert excinfo.value.code != 0
+
+
+@pytest.mark.parametrize("technique", ["ir", "raman", "nmr", "xps", "xas", "pl"])
+def test_other_techniques_keep_the_gamma_default(technique):
+    """The requirement is deliberately scoped to the two techniques whose
+    generators demand it -- IR/Raman/NMR/XPS/XAS default to Gamma-only on
+    purpose (appropriate for the large supercells they target), so they must
+    keep working without --kpoints."""
+    parser = cli.build_parser()
+    argv = [technique, "setup", "--structure", "S"]
+    if technique == "xas":
+        argv += ["--absorber-species", "Te"]
+    if technique == "raman":
+        argv += ["--ir-dir", "ir"]
+    if technique == "pl":
+        argv = ["pl", "setup", "--ground-structure", "S", "--excited-structure", "S"]
+    args = parser.parse_args(argv)
+    if technique != "pl":  # pl setup has no --kpoints flag of its own
+        assert args.kpoints == "gamma"
+
+
+def test_optical_gamma_only_warns_even_when_asked_for(cdte_contcar, tmp_path):
+    """Requiring --kpoints stops Gamma-only being *inherited*; the warning
+    covers it being *chosen*. generate_pdos_calculation already warned here;
+    generate_optical_calculation -- the case its own docstring calls "wrong,
+    not just imprecise" -- was silent.
+    """
+    with pytest.warns(UserWarning, match="Gamma-only LOPTICS dielectric"):
+        rc = cli.main(
+            [
+                "optical", "setup", "--structure", str(cdte_contcar),
+                "--output-dir", str(tmp_path / "out"), "--kpoints", "gamma",
+                "--nbands", "100", "--dry-run",
+            ]
+        )
+    assert rc == 0
+
+
+def test_optical_real_mesh_does_not_warn(cdte_contcar, tmp_path, recwarn):
+    rc = cli.main(
+        [
+            "optical", "setup", "--structure", str(cdte_contcar),
+            "--output-dir", str(tmp_path / "out"), "--kpoints", "4 4 4",
+            "--nbands", "100", "--dry-run",
+        ]
+    )
+    assert rc == 0
+    assert [w for w in recwarn.list if "Gamma point" in str(w.message)] == []
 
 
 def test_xas_setup_dry_run_requires_potcar(cdte_contcar, tmp_path):

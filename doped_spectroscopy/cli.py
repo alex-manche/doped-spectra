@@ -257,11 +257,39 @@ def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict])
     return 0
 
 
-def _add_common_setup_args(parser: argparse.ArgumentParser, *, structure_help: str = "Relaxed structure (POSCAR/CONTCAR/CIF/...)") -> None:
+def _add_common_setup_args(
+    parser: argparse.ArgumentParser,
+    *,
+    structure_help: str = "Relaxed structure (POSCAR/CONTCAR/CIF/...)",
+    kpoints_required: bool = False,
+) -> None:
+    """Shared ``setup`` flags.
+
+    ``kpoints_required``: for the two techniques whose underlying
+    ``generate_*_calculation`` makes ``kpoints`` a **required** argument with
+    no Gamma-only default -- ``optical`` (LOPTICS) and ``photoemission``
+    (LORBIT=11 PDOS). Both module docstrings are explicit that this
+    package's usual Gamma-only default is "wrong, not just imprecise" there,
+    because a dielectric function/DOS converges far more slowly with k-point
+    density than a total energy does. Supplying ``gamma`` as a CLI default
+    silently reintroduced exactly what those two functions refuse to assume,
+    and wrote a junk-producing KPOINTS without the user ever choosing it.
+    ``--kpoints gamma`` is still accepted -- Gamma-only just has to be asked
+    for rather than inherited.
+    """
     parser.add_argument("--structure", required=True, help=structure_help)
     parser.add_argument("--output-dir", default=".", help="Where to write the VASP inputs (default: current directory)")
     parser.add_argument("--potcar", default=None, help="POTCAR to copy verbatim into the output directory")
-    parser.add_argument("--kpoints", default="gamma", help="'gamma' (default) or three integers, e.g. '4 4 4'")
+    if kpoints_required:
+        parser.add_argument(
+            "--kpoints", required=True,
+            help="Required for this technique, no default: 'gamma' or three integers, "
+                 "e.g. '4 4 4'. A dielectric function/DOS converges far more slowly with "
+                 "k-point density than a total energy, so Gamma-only has to be chosen "
+                 "deliberately here (see optical.py/photoemission.py's module docstrings)",
+        )
+    else:
+        parser.add_argument("--kpoints", default="gamma", help="'gamma' (default) or three integers, e.g. '4 4 4'")
     parser.add_argument("--encut", type=float, default=None, help="Shortcut for --incar ENCUT=...")
     parser.add_argument("--ispin", type=int, choices=(1, 2), default=None, help="Shortcut for --incar ISPIN=...")
     parser.add_argument(
@@ -929,7 +957,7 @@ def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
     stages = optical_parser.add_subparsers(dest="stage", required=True)
 
     setup = stages.add_parser("setup", help="Write the LOPTICS VASP inputs")
-    _add_common_setup_args(setup)
+    _add_common_setup_args(setup, kpoints_required=True)
     setup.add_argument("--nbands", type=int, default=None, help="Default: a generous estimate (see vasp_electrons.resolve_nbands) -- needs --potcar")
     setup.add_argument("--nedos", type=int, default=3000)
     setup.add_argument("--cshift", type=float, default=0.1)
@@ -986,7 +1014,7 @@ def _add_photoemission_parser(techniques: argparse._SubParsersAction) -> None:
     stages = pe_parser.add_subparsers(dest="stage", required=True)
 
     setup = stages.add_parser("setup", help="Write the LORBIT=11 PDOS VASP inputs")
-    _add_common_setup_args(setup)
+    _add_common_setup_args(setup, kpoints_required=True)
     setup.add_argument("--nbands", type=int, default=None, help="Default: a generous estimate (see vasp_electrons.resolve_nbands) -- needs --potcar")
     setup.add_argument("--nedos", type=int, default=3000)
     setup.set_defaults(func=_cmd_photoemission_setup)

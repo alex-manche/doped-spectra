@@ -197,7 +197,7 @@ from .dielectric import (
     read_frequency_dependent_dielectric_function,
 )
 from .inputs import optical_incar
-from .vasp_binary import vasp_binary_for
+from .vasp_binary import is_single_gamma_kpoint, vasp_binary_for
 from .vasp_electrons import resolve_nbands
 
 __all__ = [
@@ -316,6 +316,24 @@ def generate_optical_calculation(
     nbands, recommended_nbands = resolve_nbands(
         structure, potcar_path, nbands, technique="a LOPTICS calculation"
     )
+
+    # `kpoints` being required (see the module docstring's part 2) stops a
+    # Gamma-only mesh being *inherited*, but not chosen -- and a deliberate
+    # choice still deserves the same caution photoemission.
+    # generate_pdos_calculation gives for the identical problem, which this
+    # was previously the only one of the two not to give at all.
+    if is_single_gamma_kpoint(kpoints):
+        warnings.warn(
+            "generate_optical_calculation: kpoints is a single Gamma point "
+            f"({kpoints.kpts[0]}) -- optical absorption converges far more "
+            "slowly with k-point density than a total energy does (see this "
+            "module's docstring part 2, and the same class of problem in "
+            "photoemission.py's PDOS), so a Gamma-only LOPTICS dielectric "
+            "function is very unlikely to be meaningful. Converge against a "
+            "denser k-mesh before trusting this spectrum, the same way "
+            "NBANDS needs converging.",
+            stacklevel=2,
+        )
 
     incar = optical_incar(nbands=nbands, nedos=nedos, cshift=cshift, user_incar_settings=incar_settings)
 

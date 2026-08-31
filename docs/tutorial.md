@@ -264,10 +264,13 @@ What to actually change:
   automatically either, since that's a materials-specific decision.
 - **k-mesh convergence is technique-dependent, not a single number.**
   UV-Vis/EELS (`optical`) and photoemission (`photoemission`) need a
-  genuinely converged, usually non-Gamma-only mesh (`--kpoints "N N N"`)
-  — both warn if given a single Gamma point, since DOS/optical-transition
-  convergence is far more k-point-sensitive than a total-energy
-  calculation. IR/Raman/NMR/XPS/XAS default to Gamma-only, appropriate
+  genuinely converged, usually non-Gamma-only mesh, so `--kpoints "N N N"`
+  is **required** for those two `setup` commands — there is deliberately no
+  default, because DOS/optical-transition convergence is far more
+  k-point-sensitive than a total-energy calculation and a silently
+  inherited Gamma-only mesh produces a junk spectrum. `--kpoints gamma` is
+  still accepted if you really want it; both warn when given a single
+  Gamma point. IR/Raman/NMR/XPS/XAS default to Gamma-only, appropriate
   for the large supercells these techniques typically target — but check
   this assumption for your own supercell size.
 - **The `--defect-frac-coords`** you give NMR/XPS/Raman/`spec report`
