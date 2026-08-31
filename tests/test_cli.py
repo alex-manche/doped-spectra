@@ -812,3 +812,89 @@ def test_info_prints_the_extras_install_command_for_a_missing_dependency(monkeyp
     assert cli.main(["info"]) == 0
     out = capsys.readouterr().out
     assert 'pip install "doped-spectroscopy[phonons]"' in out
+
+
+# ---------------------------------------------------------------------------
+# xas plot: the alignment guard must not be bypassed
+# ---------------------------------------------------------------------------
+
+
+def _write_xas_spectrum_json(path, aligned: bool = False):
+    """A dense (non-stick) XAS curve, as `spec xas parse` writes."""
+    from doped_spectroscopy.core import Spectrum
+
+    energies = [5000.0 + 0.5 * i for i in range(200)]
+    intensities = [float(i % 17) for i in range(200)]
+    metadata = {"technique": "XAS"}
+    if aligned:
+        metadata["aligned"] = True
+    cli._write_spectrum_json(
+        Spectrum(
+            positions=energies, intensities=intensities, kind="xas", units="eV",
+            is_stick=False, metadata=metadata,
+        ),
+        path,
+    )
+    return path
+
+
+def test_xas_plot_warns_about_unaligned_bulk_comparison(tmp_path):
+    """``spec xas plot --bulk`` must go through plotting.plot_xas_comparison,
+    which applies xas.require_aligned.
+
+    Regression: xas plot was wired to the generic plot_comparison path,
+    which has no alignment check, so the default `xas parse` -> `xas plot
+    --bulk` run silently produced exactly the raw cross-supercell overlay
+    that plot_xas_comparison/plot_xas_vs_distance refuse to make quietly
+    and report._adapt_xas declines to plot at all -- with the only hint
+    hidden behind `xas parse --verbose`.
+    """
+    defect = _write_xas_spectrum_json(tmp_path / "defect.json")
+    bulk = _write_xas_spectrum_json(tmp_path / "bulk.json")
+    figure = tmp_path / "xas.png"
+
+    with pytest.warns(UserWarning, match="without a recorded energy alignment"):
+        rc = cli.main(["xas", "plot", "--input", str(defect), "--bulk", str(bulk), "--output", str(figure)])
+    assert rc == 0
+    assert figure.exists()
+
+
+def test_xas_plot_is_silent_for_aligned_spectra(tmp_path, recwarn):
+    """The flip side: once alignment *is* recorded (xas.align_spectra), the
+    same comparison plots without the warning -- so the guard is signal,
+    not unconditional noise."""
+    defect = _write_xas_spectrum_json(tmp_path / "defect.json", aligned=True)
+    bulk = _write_xas_spectrum_json(tmp_path / "bulk.json", aligned=True)
+    figure = tmp_path / "xas.png"
+
+    rc = cli.main(["xas", "plot", "--input", str(defect), "--bulk", str(bulk), "--output", str(figure)])
+    assert rc == 0
+    assert [w for w in recwarn.list if "energy alignment" in str(w.message)] == []
+
+
+def test_xas_plot_rejects_fwhm(tmp_path):
+    """An ICORELEVEL=2 spectrum is already CH_SIGMA-broadened, so --fwhm
+    would double-smear it -- rejected rather than silently applied."""
+    defect = _write_xas_spectrum_json(tmp_path / "defect.json")
+    rc = cli.main(
+        ["xas", "plot", "--input", str(defect), "--output", str(tmp_path / "x.png"), "--fwhm", "0.5"]
+    )
+    assert rc == 2
+
+
+def test_xas_plot_still_honours_xlim(tmp_path):
+    """--xlim must keep working after the reroute (plot_xas_comparison
+    gained the parameter for exactly this)."""
+    import matplotlib.pyplot as plt
+
+    defect = _write_xas_spectrum_json(tmp_path / "defect.json", aligned=True)
+    figure = tmp_path / "xas.png"
+    rc = cli.main(
+        [
+            "xas", "plot", "--input", str(defect), "--output", str(figure),
+            "--xlim", "5010", "5040",
+        ]
+    )
+    assert rc == 0
+    assert figure.exists()
+    plt.close("all")

@@ -798,6 +798,54 @@ def _cmd_xas_parse(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_xas_plot(args: argparse.Namespace) -> int:
+    """XAS plots go through ``plotting.plot_xas_comparison``, not the
+    generic ``plot_comparison`` path every other technique uses.
+
+    Two reasons, both specific to ICORELEVEL=2 spectra (see ``xas.py``'s
+    module docstring):
+
+    * ``plot_xas_comparison`` applies ``xas.require_aligned``, which warns
+      when a spectrum carries no recorded energy alignment. Routing XAS
+      through ``plot_comparison`` meant ``spec xas plot --bulk`` silently
+      produced exactly the raw, unaligned cross-supercell overlay that
+      ``plot_xas_comparison``/``plot_xas_vs_distance`` refuse to make
+      quietly and that ``report._adapt_xas`` declines to plot at all --
+      with the only hint hidden behind ``xas parse --verbose``.
+    * An XAS spectrum is already a dense, CH_SIGMA-broadened curve, so it
+      must not be re-broadened; ``--fwhm`` has no meaning here, and is
+      rejected rather than silently ignored.
+
+    The CLI has no alignment step of its own (``xas.align_spectra`` is
+    Python-API only), so the warning is expected on a plain ``spec xas
+    parse`` -> ``spec xas plot`` run -- which is the point: that comparison
+    genuinely isn't meaningful yet.
+    """
+    from . import plotting
+
+    if args.fwhm is not None:
+        raise CLIError(
+            "xas plot does not take --fwhm: an ICORELEVEL=2 spectrum is "
+            "already a dense, CH_SIGMA-broadened curve (see xas.py's module "
+            "docstring), so broadening it again would double-smear it"
+        )
+
+    spectrum = _read_spectrum_json(args.input)
+    spectra = {"defect": spectrum}
+    bulk_label = None
+    if args.bulk:
+        spectra = {"bulk": _read_spectrum_json(args.bulk), "defect": spectrum}
+        bulk_label = "bulk"
+
+    kwargs: dict = {"bulk_label": bulk_label}
+    if args.xlim is not None:
+        kwargs["xlim"] = tuple(args.xlim)
+
+    plotting.plot_xas_comparison(spectra, filename=args.output, **kwargs)
+    print(f"Wrote {args.output}")
+    return 0
+
+
 def _add_xas_parser(techniques: argparse._SubParsersAction) -> None:
     xas_parser = techniques.add_parser("xas", help="X-ray absorption (supercell core-hole, ICORELEVEL=2)")
     stages = xas_parser.add_subparsers(dest="stage", required=True)
@@ -821,7 +869,7 @@ def _add_xas_parser(techniques: argparse._SubParsersAction) -> None:
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
     _add_common_plot_args(plot)
-    plot.set_defaults(func=_cmd_plot_generic)
+    plot.set_defaults(func=_cmd_xas_plot)
 
 
 # ---------------------------------------------------------------------------

@@ -657,6 +657,7 @@ def plot_core_level_shifts(
 def plot_xas_comparison(
     spectra: dict[str, Spectrum],
     normalise: bool = True,
+    xlim: tuple[float, float] | None = None,
     bulk_label: str | None = None,
     colormap=None,
     ax: Axes | None = None,
@@ -681,6 +682,12 @@ def plot_xas_comparison(
     smaller version of the right answer, it's a different question):
     ``warnings.warn``s rather than raising, so the plot can still be made
     for a quick look, but the warning is impossible to miss.
+
+    ``xlim``: explicit x-axis window, as ``plot_comparison``'s. There is no
+    per-kind default for XAS (absolute edge energies span keV to tens of
+    keV depending on element/edge, so no single window is sensible across
+    uses -- see ``_DEFAULT_XLIM``'s comment), so omitting it leaves
+    matplotlib's full-data-range limits alone.
 
     ``bulk_label``/``colormap``: same bulk-vs-defect colour convention as
     ``plot_comparison`` -- see there.
@@ -708,6 +715,7 @@ def plot_xas_comparison(
 
     ax.set_xlabel(_XLABELS.get("xas", "Energy (eV)"))
     ax.set_ylabel("Absorption (arb. units)" if normalise else r"Im($\varepsilon$), isotropic")
+    _apply_default_xlim(ax, "xas", xlim, spectra)
     ax.legend(frameon=False, fontsize=get_legend_font_size())
     return ax
 
