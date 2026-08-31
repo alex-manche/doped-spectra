@@ -939,3 +939,83 @@ def test_report_rejects_a_bulk_without_a_matching_defect(tmp_path):
     assert rc == 2
 
 
+def test_report_exits_nonzero_when_every_technique_fails(tmp_path, capsys):
+    """Regression: analyse_defect never raises (deliberately), so a run where
+    every requested technique failed printed its reasons to stderr and still
+    returned 0 -- a wrapper script or CI job saw success plus a summary.md
+    with no analysis in it.
+    """
+    rc = cli.main(
+        [
+            "report", "--defect", f"xps={tmp_path / 'nonexistent'}",
+            "--defect-frac-coords", "0", "0", "0",
+            "--output-dir", str(tmp_path / "report"),
+        ]
+    )
+    assert rc == 1
+    captured = capsys.readouterr()
+    # The analysis that *did* happen is still reported, and the summary is
+    # still written -- only the exit code changes.
+    assert "Summary:" in captured.out
+    assert "xps: skipped" in captured.err
+    assert "1 of 1 requested technique(s) produced no analysis" in captured.err
+
+
+def test_report_exits_nonzero_on_partial_failure_but_keeps_what_worked(
+    vcd_contcar, tmp_path, capsys
+):
+    """A technique the user explicitly asked for producing nothing is a
+    failure of the request even when another one succeeded -- but everything
+    that worked is still written."""
+    structure = Structure.from_file(vcd_contcar)
+    xps_dir = tmp_path / "xps"
+    assert cli.main(
+        [
+            "xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(xps_dir),
+            "--defect-frac-coords", "0", "0", "0",
+        ]
+    ) == 0
+    _write_fake_xps_outcar(xps_dir / "OUTCAR", len(structure))
+
+    output_dir = tmp_path / "report"
+    rc = cli.main(
+        [
+            "report",
+            "--defect", f"xps={xps_dir}",
+            "--defect", f"nmr={tmp_path / 'nonexistent'}",
+            "--defect-frac-coords", "0", "0", "0",
+            "--structure", str(vcd_contcar),
+            "--output-dir", str(output_dir),
+        ]
+    )
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "1 of 2 requested technique(s) produced no analysis" in captured.err
+    assert "nmr: skipped" in captured.err
+    # The xps half really did run.
+    assert (output_dir / "summary.md").exists()
+    assert list(output_dir.glob("xps_*.png"))
+
+
+def test_report_exits_zero_when_everything_requested_succeeds(vcd_contcar, tmp_path):
+    """The guard against over-strictness: a fully successful run must stay
+    exit 0."""
+    structure = Structure.from_file(vcd_contcar)
+    xps_dir = tmp_path / "xps"
+    assert cli.main(
+        [
+            "xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(xps_dir),
+            "--defect-frac-coords", "0", "0", "0",
+        ]
+    ) == 0
+    _write_fake_xps_outcar(xps_dir / "OUTCAR", len(structure))
+
+    rc = cli.main(
+        [
+            "report", "--defect", f"xps={xps_dir}",
+            "--defect-frac-coords", "0", "0", "0",
+            "--structure", str(vcd_contcar),
+            "--output-dir", str(tmp_path / "report"),
+        ]
+    )
+    assert rc == 0

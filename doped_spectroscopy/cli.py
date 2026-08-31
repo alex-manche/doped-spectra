@@ -1146,6 +1146,28 @@ def _cmd_report(args: argparse.Namespace) -> int:
         print(f"{kind}: skipped -- {result['skipped'][kind]}", file=sys.stderr)
 
     print(f"Summary: {result['summary_path']}")
+
+    if result["skipped"]:
+        # Non-zero so a wrapper script or CI job cannot read "spec report
+        # succeeded" off a run where a technique the user explicitly asked
+        # for produced no analysis at all. analyse_defect deliberately never
+        # raises (one technique's failure must not abort the rest, see
+        # report.py), and everything that did work is still written --
+        # figures, summary.md, the lines above -- but the exit code has to
+        # reflect that the request was not fully satisfied. Only ever
+        # populated for techniques that *were* requested: analyse_defect
+        # skips unrequested ones by `continue`, without recording them.
+        # Exit 1 (an error out of the API this CLI calls into), not 2 (a
+        # usage error -- the flags were fine).
+        total = len(result["skipped"]) + len(result["techniques"])
+        print(
+            f"error: {len(result['skipped'])} of {total} requested "
+            f"technique(s) produced no analysis "
+            f"({', '.join(sorted(result['skipped']))}) -- see the reasons "
+            "above",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
