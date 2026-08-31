@@ -764,3 +764,51 @@ def test_xps_external_reference_distance_table_is_reachable(vcd_contcar, tmp_pat
     assert all(row["distance_ang"] is not None for row in rows)
     # Bulk-referenced, not self-referenced (which would be 0.0 throughout).
     assert all(abs(row["shift_eV"] - (-8.1)) < 1e-6 for row in rows)
+
+
+# ---------------------------------------------------------------------------
+# spec info: the actionable half of a dependency error
+# ---------------------------------------------------------------------------
+
+
+def test_dependency_status_keeps_every_line_of_the_message():
+    """Regression: the status line used to be built from
+    ``str(exc).splitlines()[0]``, dropping everything after the first line
+    -- which is exactly where both dependency guards put the fix (the pip
+    command; galore's two pkg_resources workarounds), so the BROKEN case
+    ended on a bare "Two workarounds:" with nothing after it.
+    """
+    def _broken():
+        raise ImportError(
+            "Installed but failed to import. Two workarounds:\n"
+            "  1. pin the thing\n"
+            "  2. or install from git"
+        )
+
+    status = cli._dependency_status("thing", "no-such-distribution-at-all", _broken)
+    lines = status.splitlines()
+    assert len(lines) == 3
+    assert "Two workarounds:" in lines[0]
+    assert "1. pin the thing" in lines[1]
+    assert "2. or install from git" in lines[2]
+    # Continuation lines stay indented under the status prefix, and keep the
+    # message's own relative indentation.
+    assert lines[1].startswith(" ") and lines[2].startswith(" ")
+
+
+def test_info_prints_the_extras_install_command_for_a_missing_dependency(monkeypatch, capsys):
+    """The end-to-end version of the above, through the real guard: `spec
+    info` must show the *whole* of _require_phonopy's message, whose second
+    line is the only place the install command appears.
+
+    Deliberately checks the extras command specifically, not a bare "pip
+    install" -- _cmd_info always prints its own `pip install -e ".[all]"`
+    footer, which is what made the pre-existing test pass straight through
+    the truncation bug.
+    """
+    from doped_spectroscopy import ir
+
+    monkeypatch.setattr(ir, "phonopy_available", lambda: False)
+    assert cli.main(["info"]) == 0
+    out = capsys.readouterr().out
+    assert 'pip install "doped-spectroscopy[phonons]"' in out

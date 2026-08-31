@@ -1108,9 +1108,18 @@ def _dependency_status(display_name: str, import_name: str, require_callable) ->
     try:
         require_callable()
     except ImportError as exc:
-        detail = str(exc).splitlines()[0]
         status = "MISSING" if installed_version is None else "BROKEN"
-        return f"[{status}] {display_name} ({installed_version or 'not installed'}) -- {detail}"
+        # The *whole* message, not just its first line. Both _require_phonopy
+        # and _require_galore put the actionable half on line 2 onwards (the
+        # pip command; galore's two pkg_resources workarounds), so truncating
+        # here dropped precisely the part that tells the user what to do --
+        # most visibly in the BROKEN/pkg_resources case, which ended on a
+        # bare "Two workarounds:" with nothing after it. Continuation lines
+        # are indented to the width of the status prefix; the messages carry
+        # their own relative indentation, which this preserves.
+        detail, *rest = str(exc).splitlines()
+        head = f"[{status}] {display_name} ({installed_version or 'not installed'}) -- {detail}"
+        return "\n".join([head, *(f"{' ' * 10}{line}" for line in rest)])
     return f"[OK]      {display_name} {installed_version}"
 
 

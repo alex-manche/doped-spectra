@@ -20,6 +20,8 @@ doped-spectroscopy 0.0.1
 
 [OK]      phonopy 2.34.1
 [MISSING] galore (not installed) -- Galore is required for valence-band photoemission simulation but was not found. Install it with:
+            pip install "doped-spectroscopy[photoemission]"
+          Note: Galore is GPL v3 (not MIT, unlike doped-spectroscopy itself) -- see photoemission.py's module docstring, part 1, before installing if that matters for your project.
 
 Techniques needing phonopy ('phonons' extra): ir, raman
 Techniques needing galore ('photoemission' extra): photoemission
