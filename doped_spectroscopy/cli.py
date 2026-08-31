@@ -618,7 +618,12 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
     if args.defect_frac_coords is not None:
         reference = result
     else:
-        reference = xps.parse_xps_calculation(args.reference, structure=structure)
+        # structure=None deliberately: `structure` is the *defect* supercell,
+        # while args.reference is a separate *bulk* directory with its own
+        # POSCAR. Forwarding it here defeated the POSCAR-hash integrity check
+        # (guaranteed mismatch warning on every external-reference run) and
+        # would supply species labels from the wrong cell.
+        reference = xps.parse_xps_calculation(args.reference, structure=None)
 
     levels = sorted({site.level for site in result.sites})
     positions, intensities = [], []

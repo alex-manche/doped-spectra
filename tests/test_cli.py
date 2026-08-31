@@ -617,3 +617,37 @@ def test_xps_rows_output_falls_back_to_the_manifest_defect_position(vcd_contcar,
     assert all(row["distance_ang"] is not None for row in rows)
 
 
+def test_xps_parse_does_not_apply_defect_structure_to_bulk_reference(
+    vcd_contcar, cdte_supercell_contcar, tmp_path, recwarn
+):
+    """``--structure`` (the defect supercell) must not be forwarded to the
+    ``--reference`` directory's parse.
+
+    Regression: it was, which guaranteed a spurious "POSCAR hash ... does
+    not match" warning on every external-reference run -- defeating the
+    integrity check entirely, since it could then never indicate a real
+    mismatch.
+    """
+    defect = Structure.from_file(vcd_contcar)
+    pristine = Structure.from_file(cdte_supercell_contcar)
+
+    defect_dir = tmp_path / "defect_xps"
+    assert cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(defect_dir)]) == 0
+    _write_fake_xps_outcar(defect_dir / "OUTCAR", len(defect))
+
+    bulk_dir = tmp_path / "bulk_xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_supercell_contcar), "--output-dir", str(bulk_dir)]) == 0
+    _write_fake_xps_outcar(bulk_dir / "OUTCAR", len(pristine))
+
+    spectrum_path = tmp_path / "xps_spectrum.json"
+    rc = cli.main(
+        [
+            "xps", "parse", "--dir", str(defect_dir), "--structure", str(vcd_contcar),
+            "--reference", str(bulk_dir), "--output", str(spectrum_path),
+        ]
+    )
+    assert rc == 0
+    hash_warnings = [w for w in recwarn.list if "POSCAR hash" in str(w.message)]
+    assert hash_warnings == []
+
+
