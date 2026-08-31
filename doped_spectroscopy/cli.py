@@ -510,7 +510,14 @@ def _cmd_nmr_parse(args: argparse.Namespace) -> int:
     if args.defect_frac_coords is not None:
         reference = result
     else:
-        reference = nmr.parse_nmr_calculation(args.reference, structure=structure)
+        # structure=None deliberately: `structure` is the *defect* supercell
+        # (see --structure's help), while args.reference is a separate *bulk*
+        # directory. Passing it here would override parse_nmr_calculation's
+        # own root/POSCAR fallback (generate_nmr_calculation always writes
+        # one) with a cell that has different site ordering -- and often a
+        # different site count -- silently mislabelling every reference
+        # species, so nmr_shifts' per-species means would mix elements.
+        reference = nmr.parse_nmr_calculation(args.reference, structure=None)
 
     spectrum = nmr.nmr_stick_spectrum(
         result, reference=reference, reference_radius=args.reference_radius,

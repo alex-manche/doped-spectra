@@ -217,3 +217,75 @@ def test_technique_result_is_a_plain_dataclass():
     result = TechniqueResult(kind="xps", spectrum=spectrum)
     assert result.reference is None
     assert result.site_info is None
+
+
+# ---------------------------------------------------------------------------
+# nmr against a separate bulk directory (the non-self-referencing branch)
+# ---------------------------------------------------------------------------
+
+
+def _write_nmr_calculation(structure, output_dir: Path) -> Path:
+    """A full generate_nmr_calculation round trip with a synthetic LCHIMAG
+    OUTCAR -- one isotropic CSA block per ion, own copy of the builder per
+    this file's stated convention (see the module docstring)."""
+    from doped_spectroscopy.nmr import generate_nmr_calculation
+
+    generate_nmr_calculation(structure, output_dir, calc_type="shielding")
+    lines = [
+        " --------------------------------------------------------------------------",
+        "  CSA tensor (J. Mason, Solid State Nucl. Magn. Reson. 2, 285 (1993))",
+        "  for chemical shielding  (including the isotropic core contribution)",
+        " --------------------------------------------------------------------------",
+        "                EXCLUDING G=0 CONTRIBUTION              INCLUDING G=0 CONTRIBUTION        ",
+        " --------------------------------------------------------------------------",
+        " ion  BDIR            X           Y           Z                X           Y           Z",
+        "         (   iso_shield        span        skew ) (   iso_shield        span        skew )",
+        " --------------------------------------------------------------------------",
+    ]
+    for i in range(1, len(structure) + 1):
+        iso = 100.0 + i
+        lines.append(f"   {i}     1    {iso:.4f}      0.0000      0.0000        {iso:.4f}      0.0000      0.0000")
+        lines.append(f"         2       0.0000   {iso:.4f}      0.0000          0.0000   {iso:.4f}      0.0000")
+        lines.append(f"         3       0.0000      0.0000   {iso:.4f}           0.0000      0.0000   {iso:.4f}")
+        lines.append(f"         (    {iso:.4f}      0.0000      0.0000 ) (    {iso:.4f}      0.0000      0.0000 )")
+        lines.append("")
+    lines += [
+        " --------------------------------------------------------------------------",
+        " IF SPAN.EQ.0, THEN SKEW IS ILL-DEFINED",
+        " --------------------------------------------------------------------------",
+    ]
+    text = _MINIMAL_OUTCAR_HEADER + " LCHIMAG   =      T\n" + "\n".join(lines) + "\n"
+    (output_dir / "OUTCAR").write_text(text)
+    return output_dir
+
+
+def test_nmr_bulk_reference_does_not_get_the_defect_structure(cdte_64, tmp_path):
+    """``structure`` is the *defect* supercell, so ``_adapt_nmr`` must not
+    forward it to the separate bulk directory's parse -- that directory has
+    its own POSCAR with a different site count (64 pristine vs 63 here).
+
+    Regression: it used to be passed to both parses, so the bulk parse
+    indexed a 63-entry species list with the pristine cell's 64th ion
+    (``IndexError``, surfacing as a silently skipped technique) -- and where
+    the counts happened to match, it mislabelled the reference species so
+    ``nmr_shifts``' per-species means mixed Cd with Te.
+    """
+    pristine = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    pristine.make_supercell([2, 2, 2])
+    assert len(pristine) == len(cdte_64) + 1
+
+    defect_dir = _write_nmr_calculation(cdte_64, tmp_path / "defect_nmr")
+    bulk_dir = _write_nmr_calculation(pristine, tmp_path / "bulk_nmr")
+
+    result = analyse_defect(
+        bulk_dirs={"nmr": bulk_dir},
+        defect_dirs={"nmr": defect_dir},
+        defect_frac_coords=None,  # forces the bulk-reference branch
+        output_dir=tmp_path / "report",
+        structure=cdte_64,
+    )
+
+    assert result["skipped"] == {}
+    assert set(result["techniques"]) == {"nmr"}

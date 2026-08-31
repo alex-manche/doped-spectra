@@ -132,7 +132,13 @@ def _adapt_nmr(bulk_dir, defect_dir, structure, defect_frac_coords, reference_ra
             reference_radius=reference_radius, defect_frac_coords=defect_frac_coords,
         )
     elif bulk_dir:
-        bulk_result = nmr.parse_nmr_calculation(bulk_dir, structure=structure)
+        # structure=None deliberately: `structure` is the *defect* supercell,
+        # while bulk_dir is a separate bulk calculation with its own POSCAR
+        # (generate_nmr_calculation always writes one). Forwarding it here
+        # would override that fallback with a cell of different site ordering
+        # -- and usually a different site count -- so the per-species
+        # reference means below would be built from mislabelled species.
+        bulk_result = nmr.parse_nmr_calculation(bulk_dir, structure=None)
         deltas = nmr.nmr_shifts(defect_result, reference=bulk_result)
     else:
         raise ValueError(

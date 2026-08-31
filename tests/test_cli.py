@@ -55,6 +55,20 @@ def vcd_contcar(tmp_path):
     return path
 
 
+@pytest.fixture
+def cdte_supercell_contcar(tmp_path):
+    """The *pristine* 2x2x2 supercell matching ``vcd_contcar`` -- one site
+    more (64 vs 63), so using one where the other belongs is detectable
+    rather than silently plausible."""
+    structure = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    structure.make_supercell([2, 2, 2])
+    path = tmp_path / "bulk_CONTCAR"
+    structure.to(filename=str(path))
+    return path
+
+
 def _assert_dir_empty_or_absent(path) -> None:
     assert not path.exists() or not any(path.iterdir())
 
@@ -426,3 +440,80 @@ def test_spectrum_json_round_trip(tmp_path):
     assert restored.metadata == spectrum.metadata
     assert list(restored.positions) == list(spectrum.positions)
     assert list(restored.intensities) == list(spectrum.intensities)
+
+
+# ---------------------------------------------------------------------------
+# Defect-vs-bulk referencing: which structure goes with which directory
+# ---------------------------------------------------------------------------
+
+
+def _write_fake_lchimag_outcar(path, natoms: int) -> None:
+    """Minimal LCHIMAG OUTCAR: one isotropic CSA block per ion, in the real
+    layout (mirrors tests/test_nmr.py's own builder, which is the version
+    confirmed against tests/data/CdTe_bulk_LCHIMAG_OUTCAR)."""
+    header = (
+        " vasp.6.4.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
+        " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
+        " IBRION =     -1\n LCHIMAG   =      T\n"
+    )
+    lines = [
+        " --------------------------------------------------------------------------",
+        "  CSA tensor (J. Mason, Solid State Nucl. Magn. Reson. 2, 285 (1993))",
+        "  for chemical shielding  (including the isotropic core contribution)",
+        " --------------------------------------------------------------------------",
+        "                EXCLUDING G=0 CONTRIBUTION              INCLUDING G=0 CONTRIBUTION        ",
+        " --------------------------------------------------------------------------",
+        " ion  BDIR            X           Y           Z                X           Y           Z",
+        "         (   iso_shield        span        skew ) (   iso_shield        span        skew )",
+        " --------------------------------------------------------------------------",
+    ]
+    for i in range(1, natoms + 1):
+        iso = 100.0 + i
+        lines.append(f"   {i}     1    {iso:.4f}      0.0000      0.0000        {iso:.4f}      0.0000      0.0000")
+        lines.append(f"         2       0.0000   {iso:.4f}      0.0000          0.0000   {iso:.4f}      0.0000")
+        lines.append(f"         3       0.0000      0.0000   {iso:.4f}           0.0000      0.0000   {iso:.4f}")
+        lines.append(f"         (    {iso:.4f}      0.0000      0.0000 ) (    {iso:.4f}      0.0000      0.0000 )")
+        lines.append("")
+    lines += [
+        " --------------------------------------------------------------------------",
+        " IF SPAN.EQ.0, THEN SKEW IS ILL-DEFINED",
+        " --------------------------------------------------------------------------",
+    ]
+    path.write_text(header + "\n".join(lines) + "\n")
+
+
+def test_nmr_parse_does_not_apply_defect_structure_to_bulk_reference(
+    vcd_contcar, cdte_supercell_contcar, tmp_path
+):
+    """``--structure`` is the *defect* supercell (its own help says so), so
+    it must not be forwarded to the separate bulk ``--reference`` parse,
+    which has its own POSCAR.
+
+    Regression: it used to be passed to both, overriding
+    ``parse_nmr_calculation``'s ``root/POSCAR`` fallback with a cell of a
+    different site count -- ``IndexError`` off the end of the defect cell's
+    63-entry species list on the bulk's 64th ion here, and (worse, when the
+    counts happen to match) silently mislabelled reference species, so
+    ``nmr_shifts``' per-species means would average Cd against Te.
+    """
+    bulk_dir = tmp_path / "bulk_nmr"
+    assert cli.main(["nmr", "setup", "--structure", str(cdte_supercell_contcar), "--output-dir", str(bulk_dir)]) == 0
+    _write_fake_lchimag_outcar(bulk_dir / "OUTCAR", 64)
+
+    defect_dir = tmp_path / "defect_nmr"
+    assert cli.main(["nmr", "setup", "--structure", str(vcd_contcar), "--output-dir", str(defect_dir)]) == 0
+    _write_fake_lchimag_outcar(defect_dir / "OUTCAR", 63)
+
+    spectrum_path = tmp_path / "nmr_spectrum.json"
+    rc = cli.main(
+        [
+            "nmr", "parse", "--dir", str(defect_dir), "--structure", str(vcd_contcar),
+            "--reference", str(bulk_dir), "--output", str(spectrum_path),
+        ]
+    )
+    assert rc == 0
+
+    data = json.loads(spectrum_path.read_text())
+    assert len(data["positions"]) == 63
+
+
