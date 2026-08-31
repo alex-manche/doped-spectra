@@ -124,7 +124,7 @@ def test_report_parses_repeated_defect_and_bulk_flags():
     )
     assert args.defect == ["xps=defect/xps", "nmr=defect/nmr"]
     assert args.bulk == ["xps=bulk/xps"]
-    assert cli._parse_dir_map(args.defect) == {"xps": "defect/xps", "nmr": "defect/nmr"}
+    assert cli._parse_dir_map(args.defect, "--defect") == {"xps": "defect/xps", "nmr": "defect/nmr"}
 
 
 # ---------------------------------------------------------------------------
@@ -903,3 +903,39 @@ def test_xas_plot_still_honours_xlim(tmp_path):
     assert rc == 0
     assert figure.exists()
     plt.close("all")
+
+
+# ---------------------------------------------------------------------------
+# spec report: unusable flags and honest exit codes
+# ---------------------------------------------------------------------------
+
+
+def test_report_rejects_an_unrecognised_technique_key(tmp_path):
+    """Regression: _parse_dir_map validated only the '=', and analyse_defect
+    iterates its own adapter table -- so a typo produced neither an error nor
+    a 'skipped' entry, just an empty summary and exit 0."""
+    rc = cli.main(["report", "--defect", "xsp=some/dir", "--output-dir", str(tmp_path)])
+    assert rc == 2
+
+
+def test_report_rejects_a_technique_with_no_adapter(tmp_path, capsys):
+    """`pl` is a real `spec` technique but report.py has no adapter for it,
+    so it was silently dropped -- the error must name the usable set."""
+    rc = cli.main(["report", "--defect", "pl=some/dir", "--output-dir", str(tmp_path)])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "xps" in err and "nmr" in err  # names what *is* analysable
+
+
+def test_report_rejects_a_bulk_without_a_matching_defect(tmp_path):
+    """--bulk is only ever looked up for a technique that is also in
+    --defect, so a lone --bulk could never be consulted."""
+    rc = cli.main(
+        [
+            "report", "--defect", "xps=some/xps", "--bulk", "nmr=some/nmr",
+            "--output-dir", str(tmp_path),
+        ]
+    )
+    assert rc == 2
+
+

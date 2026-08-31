@@ -1081,24 +1081,50 @@ def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _parse_dir_map(items: list[str] | None) -> dict:
-    """``["xps=some/dir", "nmr=other/dir"]`` -> ``{"xps": "some/dir", ...}``."""
+def _parse_dir_map(items: list[str] | None, flag: str, valid: Sequence[str] | None = None) -> dict:
+    """``["xps=some/dir", "nmr=other/dir"]`` -> ``{"xps": "some/dir", ...}``.
+
+    ``valid``, when given, is the set of technique names the caller can
+    actually do something with; anything else is rejected here rather than
+    accepted and then quietly ignored downstream (``analyse_defect``
+    iterates its *own* adapter table and simply never visits a key it
+    doesn't recognise, so a typo -- or a real technique with no adapter,
+    like ``pl`` -- produced neither an error nor a "skipped" entry, just a
+    summary with nothing in it and exit 0).
+    """
     mapping: dict = {}
     for item in items or []:
         if "=" not in item:
             raise CLIError(f"expected TECHNIQUE=DIR, got {item!r}")
         technique, _, directory = item.partition("=")
-        mapping[technique.strip()] = directory.strip()
+        technique = technique.strip()
+        if valid is not None and technique not in valid:
+            raise CLIError(
+                f"{flag} {technique!r} is not a technique 'spec report' can "
+                f"analyse -- choose from: {', '.join(sorted(valid))}"
+            )
+        mapping[technique] = directory.strip()
     return mapping
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
-    from .report import analyse_defect
+    from .report import _ADAPTERS, analyse_defect
 
-    defect_dirs = _parse_dir_map(args.defect)
+    defect_dirs = _parse_dir_map(args.defect, "--defect", valid=_ADAPTERS)
     if not defect_dirs:
         raise CLIError("spec report needs at least one --defect TECHNIQUE=DIR")
-    bulk_dirs = _parse_dir_map(args.bulk)
+    bulk_dirs = _parse_dir_map(args.bulk, "--bulk", valid=_ADAPTERS)
+    # A --bulk for a technique with no --defect can never be consulted
+    # (analyse_defect only ever looks up bulk_dirs[kind] for a kind that is
+    # in defect_dirs), so it is the same silent no-op as an unrecognised
+    # key -- say so instead of accepting it.
+    unusable_bulk = sorted(set(bulk_dirs) - set(defect_dirs))
+    if unusable_bulk:
+        raise CLIError(
+            f"--bulk given for {', '.join(repr(k) for k in unusable_bulk)} "
+            "without a matching --defect, so it would never be used -- add "
+            f"--defect {unusable_bulk[0]}=DIR, or drop the --bulk"
+        )
     structure = _read_structure(args.structure) if args.structure else None
 
     result = analyse_defect(
