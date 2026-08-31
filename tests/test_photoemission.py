@@ -6,11 +6,16 @@ module import time, so ``import doped_spectroscopy.photoemission`` must
 never fail even when Galore isn't installed --
 test_import_without_galore checks this directly, and
 test_require_galore_raises_when_absent simulates absence by evicting
-``galore`` (and, for the pkg_resources-specific case, ``pkg_resources``
-too) from ``sys.modules`` (Galore actually *is* installed in this dev/CI
-environment, and uninstalling it here would be destructive and would
-break every other test in this file, so absence is simulated rather than
-arranged for real). This is a real change from an earlier version of
+``galore`` from ``sys.modules`` and making the next import of it fail
+(Galore actually *is* installed in this dev/CI environment, and
+uninstalling it here would be destructive and would break every other
+test in this file, so absence is simulated rather than arranged for
+real). The pkg_resources-specific case raises its ``ModuleNotFoundError``
+at the import boundary directly, rather than making ``pkg_resources``
+unimportable and leaving Galore's own module body to trip over it -- see
+``_simulate_pkg_resources_missing`` for why that indirection was only
+valid against a Galore build that still has the bug. This is a real
+change from an earlier version of
 these tests, which monkeypatched ``importlib.util.find_spec`` instead --
 that only worked because ``photoemission_available``/``_require_galore``
 themselves used to call ``find_spec`` rather than actually attempting
@@ -39,6 +44,7 @@ skipped TODO tests in test_nmr.py/test_xps.py/test_xas.py/test_optical.py.
 
 from __future__ import annotations
 
+import builtins
 import sys
 import warnings
 
@@ -82,13 +88,38 @@ def _simulate_galore_absent(monkeypatch):
 
 def _simulate_pkg_resources_missing(monkeypatch):
     """Make the next ``import galore`` raise ``ModuleNotFoundError: No
-    module named 'pkg_resources'`` -- simulating the real bug
-    ``_require_galore`` gives an actionable message for (galore's own
-    ``cross_sections.py`` still does ``from pkg_resources import
-    resource_filename`` as of its latest PyPI release), without needing an
-    environment where pkg_resources is genuinely missing."""
+    module named 'pkg_resources'`` -- the exact failure Galore 0.9.2's own
+    ``cross_sections.py`` produces from its top-level ``from pkg_resources
+    import resource_filename`` when pkg_resources isn't importable.
+
+    Raised directly at the import boundary, rather than by making
+    ``pkg_resources`` itself unimportable and relying on Galore's module
+    body to trip over it. That indirection only reproduced the bug when the
+    *installed* Galore actually still had it -- and it is already fixed on
+    Galore's master branch (commit 1e66eb9, which switched to
+    ``importlib.resources``), while a Galore installed from there still
+    reports version 0.9.2, because upstream never tagged a release
+    afterwards. On such an install ``import galore`` simply succeeded,
+    ``photoemission_available()`` returned True, and this test failed while
+    ``_require_galore`` was working exactly as intended.
+
+    What is under test is how *this* package reacts to that ImportError --
+    Galore's own behaviour is Galore's business -- so the exception is
+    injected instead of being coaxed out of a third party, which keeps the
+    test true whichever Galore build happens to be installed. Mirrors
+    tests/test_ir.py's ``_make_phonopy_import_fail``.
+    """
     _evict_galore_from_sys_modules(monkeypatch)
-    monkeypatch.setitem(sys.modules, "pkg_resources", None)
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "galore" or name.startswith("galore."):
+            raise ModuleNotFoundError(
+                "No module named 'pkg_resources'", name="pkg_resources"
+            )
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
 
 
 # ---------------------------------------------------------------------------
