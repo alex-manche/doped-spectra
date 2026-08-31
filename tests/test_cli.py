@@ -1019,3 +1019,62 @@ def test_report_exits_zero_when_everything_requested_succeeds(vcd_contcar, tmp_p
         ]
     )
     assert rc == 0
+
+
+# ---------------------------------------------------------------------------
+# nmr parse: --rows-output prerequisites are checked before any output
+# ---------------------------------------------------------------------------
+
+
+def test_nmr_rows_output_without_its_prerequisites_writes_nothing(vcd_contcar, tmp_path):
+    """Regression: the ``--rows-output needs both --structure and
+    --defect-frac-coords`` check sat *below* the spectrum write, so this
+    invocation re-parsed every OUTCAR, wrote nmr_spectrum.json, printed
+    "Wrote ...", and only then exited 2 -- leaving half the requested output
+    behind, in direct contradiction of the fail-fast comment at the top of
+    the handler.
+    """
+    structure = Structure.from_file(vcd_contcar)
+    defect_dir = tmp_path / "defect_nmr"
+    assert cli.main(["nmr", "setup", "--structure", str(vcd_contcar), "--output-dir", str(defect_dir)]) == 0
+    _write_fake_lchimag_outcar(defect_dir / "OUTCAR", len(structure))
+
+    spectrum_path = tmp_path / "nmr_spectrum.json"
+    rows_path = tmp_path / "rows.json"
+    # --defect-frac-coords satisfies the referencing check, so the handler
+    # gets past it; --structure is what --rows-output is missing.
+    rc = cli.main(
+        [
+            "nmr", "parse", "--dir", str(defect_dir),
+            "--defect-frac-coords", "0", "0", "0",
+            "--output", str(spectrum_path), "--rows-output", str(rows_path),
+        ]
+    )
+    assert rc == 2
+    assert not rows_path.exists()
+    assert not spectrum_path.exists()
+    # Not even the default-named spectrum next to the calculation.
+    assert not (defect_dir / "nmr_spectrum.json").exists()
+
+
+def test_nmr_rows_output_still_works_with_both_prerequisites(vcd_contcar, tmp_path):
+    """The happy path the reordering must not disturb."""
+    structure = Structure.from_file(vcd_contcar)
+    defect_dir = tmp_path / "defect_nmr"
+    assert cli.main(["nmr", "setup", "--structure", str(vcd_contcar), "--output-dir", str(defect_dir)]) == 0
+    _write_fake_lchimag_outcar(defect_dir / "OUTCAR", len(structure))
+
+    spectrum_path = tmp_path / "nmr_spectrum.json"
+    rows_path = tmp_path / "rows.json"
+    rc = cli.main(
+        [
+            "nmr", "parse", "--dir", str(defect_dir), "--structure", str(vcd_contcar),
+            "--defect-frac-coords", "0", "0", "0",
+            "--output", str(spectrum_path), "--rows-output", str(rows_path),
+        ]
+    )
+    assert rc == 0
+    assert spectrum_path.exists()
+    rows = json.loads(rows_path.read_text())
+    assert len(rows) > 0
+    assert all(row["distance_ang"] is not None for row in rows)

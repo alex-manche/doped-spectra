@@ -503,6 +503,14 @@ def _cmd_nmr_parse(args: argparse.Namespace) -> int:
     # unrelated OUTCAR-parsing error happens to come first.
     if args.defect_frac_coords is None and not args.reference:
         raise CLIError("nmr parse needs either --defect-frac-coords (internal referencing) or --reference (a bulk directory)")
+    # Up here with the check above, not down at the --rows-output block: it
+    # depends on nothing but the flags themselves, and leaving it there meant
+    # `nmr parse --rows-output` without them re-parsed every OUTCAR, wrote
+    # nmr_spectrum.json, printed "Wrote ...", and only *then* exited 2 --
+    # half the requested output left behind, which is exactly what the
+    # comment above says this block exists to prevent.
+    if args.rows_output and (not args.structure or args.defect_frac_coords is None):
+        raise CLIError("--rows-output needs both --structure and --defect-frac-coords")
 
     structure = _read_structure(args.structure) if args.structure else None
     result = nmr.parse_nmr_calculation(args.dir, structure=structure)
@@ -532,18 +540,26 @@ def _cmd_nmr_parse(args: argparse.Namespace) -> int:
         result, reference=reference, reference_radius=args.reference_radius,
         defect_frac_coords=args.defect_frac_coords,
     )
+    # Built before anything is written, as in xps parse: a failure inside
+    # shifts_vs_distance (a species with no reference sites, say) must not
+    # leave nmr_spectrum.json behind as though the run had half-succeeded.
+    rows = (
+        nmr.shifts_vs_distance(
+            result, structure, args.defect_frac_coords,
+            # reference is result itself in the internal-referencing case;
+            # shifts_vs_distance spells that as reference=None.
+            reference=reference if reference is not result else None,
+            reference_radius=args.reference_radius,
+        )
+        if args.rows_output
+        else None
+    )
+
     output = args.output or str(Path(args.dir) / "nmr_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output} ({spectrum.positions.size} sites)")
 
-    if args.rows_output:
-        if structure is None or args.defect_frac_coords is None:
-            raise CLIError("--rows-output needs both --structure and --defect-frac-coords")
-        rows = nmr.shifts_vs_distance(
-            result, structure, args.defect_frac_coords,
-            reference=reference if reference is not result else None,
-            reference_radius=args.reference_radius,
-        )
+    if rows is not None:
         _write_rows_json(rows, args.rows_output)
         print(f"Wrote {args.rows_output} ({len(rows)} rows)")
     return 0
