@@ -304,6 +304,43 @@ def test_photoemission_setup_dry_run(cdte_contcar, tmp_path):
     _assert_dir_empty_or_absent(output_dir)
 
 
+def test_photoemission_parse_forwards_xmin_xmax_and_broadening(tmp_path, monkeypatch):
+    """Regression: ``photoemission_spectrum`` accepts ``xmin``/``xmax``, and
+    its own semi-core-DOS warning explicitly tells the user to "pass an
+    explicit xmin ... to silence this warning" -- but `spec photoemission
+    parse` never forwarded them, leaving that diagnostic actionable from
+    the Python API but not from the CLI. Same check for ``gaussian``/
+    ``lorentzian``, forwarded alongside them. Monkeypatches ``photoemission_
+    spectrum`` itself rather than requiring a real vasprun.xml: this test is
+    about argument *forwarding*, not photoemission's own parsing logic
+    (covered by test_photoemission.py).
+    """
+    from doped_spectroscopy import photoemission
+    from doped_spectroscopy.core import Spectrum
+
+    captured = {}
+
+    def _fake_spectrum(vasprun_path, **kwargs):
+        captured["vasprun_path"] = vasprun_path
+        captured.update(kwargs)
+        return Spectrum(positions=[0.0], intensities=[1.0], kind="photoemission", units="eV", is_stick=False)
+
+    monkeypatch.setattr(photoemission, "photoemission_spectrum", _fake_spectrum)
+
+    rc = cli.main(
+        [
+            "photoemission", "parse", "--dir", str(tmp_path),
+            "--xmin", "-8", "--xmax", "2", "--gaussian", "none", "--lorentzian", "0.15",
+            "--output", str(tmp_path / "out.json"),
+        ]
+    )
+    assert rc == 0
+    assert captured["xmin"] == -8.0
+    assert captured["xmax"] == 2.0
+    assert captured["gaussian"] is None
+    assert captured["lorentzian"] == 0.15
+
+
 @pytest.mark.parametrize("technique", ["optical", "photoemission"])
 def test_setup_requires_explicit_kpoints(technique, cdte_contcar, tmp_path):
     """``generate_optical_calculation``/``generate_pdos_calculation`` both
@@ -395,6 +432,50 @@ def test_pl_setup_dry_run(cdte_contcar, tmp_path):
     )
     assert rc == 0
     _assert_dir_empty_or_absent(output_dir)
+
+
+def test_pl_parse_forwards_n_max_xmin_xmax_and_broadening(tmp_path, monkeypatch):
+    """Regression: ``pl_spectrum`` raises ``ValueError("Resolved xmin ...
+    >= xmax ... -- check E_ZPL/effective_frequency_eV/n_max")`` when its
+    auto-derived window collapses, but `spec pl parse` never exposed
+    ``n_max``/``xmin``/``xmax`` (or ``gaussian_fwhm_eV``/``npoints``) to let
+    a user actually act on that message. Monkeypatches ``parse_cc_
+    calculation``/``pl_spectrum`` themselves rather than requiring a real
+    completed calculation directory: this test is about argument
+    *forwarding*, not the configuration-coordinate fitting logic (covered
+    by test_photoluminescence.py).
+    """
+    from doped_spectroscopy import photoluminescence as pl
+    from doped_spectroscopy.core import Spectrum
+
+    fake_cc_result = {
+        "ground": {"effective_frequency_eV": 0.02, "anharmonic": False},
+        "excited": {"effective_frequency_eV": 0.02, "anharmonic": False},
+        "delta_Q_amu_sqrt_angstrom": 1.0,
+        "E_ZPL_from_PES_eV": 1.5,
+    }
+    captured = {}
+
+    def _fake_pl_spectrum(e_zpl, huang_rhys, effective_frequency_eV, **kwargs):
+        captured.update(kwargs)
+        return Spectrum(positions=[0.0], intensities=[1.0], kind="pl", units="eV", is_stick=False)
+
+    monkeypatch.setattr(pl, "parse_cc_calculation", lambda *a, **k: fake_cc_result)
+    monkeypatch.setattr(pl, "pl_spectrum", _fake_pl_spectrum)
+
+    rc = cli.main(
+        [
+            "pl", "parse", "--dir", str(tmp_path),
+            "--n-max", "50", "--xmin", "-1", "--xmax", "5", "--gaussian-fwhm", "0.05", "--npoints", "500",
+            "--output", str(tmp_path / "out.json"),
+        ]
+    )
+    assert rc == 0
+    assert captured["n_max"] == 50
+    assert captured["xmin"] == -1.0
+    assert captured["xmax"] == 5.0
+    assert captured["gaussian_fwhm_eV"] == 0.05
+    assert captured["npoints"] == 500
 
 
 # ---------------------------------------------------------------------------

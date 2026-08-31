@@ -127,6 +127,18 @@ def _literal_or_str(raw: str):
         return raw
 
 
+def _float_or_none(raw: str) -> float | None:
+    """``argparse`` ``type=`` for a flag whose underlying Python
+    parameter is ``float | None`` with a non-``None`` default (e.g.
+    ``photoemission_spectrum``'s ``gaussian``) -- ``"none"``/``"None"``
+    is how the disabled state is spelled on the command line, since a
+    bare absence of the flag means "keep the default", not "pass
+    ``None`` through"."""
+    if raw.strip().lower() == "none":
+        return None
+    return float(raw)
+
+
 def _parse_incar_overrides(items: list[str] | None) -> dict:
     """``["EDIFF=1e-6", "LREAL=False"]`` -> ``{"EDIFF": 1e-6, "LREAL":
     False}`` -- one dict, forwarded verbatim into whichever
@@ -1002,6 +1014,7 @@ def _cmd_photoemission_parse(args: argparse.Namespace) -> int:
     vasprun_path = args.vasprun or str(Path(args.dir) / "vasprun.xml")
     spectrum = photoemission.photoemission_spectrum(
         vasprun_path, weighting=args.weighting, align_to_efermi=not args.no_align, occupied_only=not args.include_unoccupied,
+        gaussian=args.gaussian, lorentzian=args.lorentzian, xmin=args.xmin, xmax=args.xmax,
     )
     output = args.output or str(Path(args.dir) / "photoemission_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -1025,6 +1038,15 @@ def _add_photoemission_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--weighting", default="alka", help="'alka' (XPS, default), 'he2' (UPS), 'yeh_haxpes', or a beam energy in keV")
     parse.add_argument("--no-align", action="store_true", help="Do not align to E_F")
     parse.add_argument("--include-unoccupied", action="store_true", help="Do not truncate to the occupied side")
+    parse.add_argument(
+        "--xmin", type=float, default=None,
+        help="Lower energy bound (eV, original vasprun.xml convention -- before E_F alignment/binding-energy flip). "
+             "Also silences the semi-core-DOS warning by restricting the window to the genuine valence band "
+             "(see photoemission_spectrum's docstring); default: Galore auto-ranges with a 5%% pad",
+    )
+    parse.add_argument("--xmax", type=float, default=None, help="Upper energy bound (eV), same convention as --xmin")
+    parse.add_argument("--gaussian", type=_float_or_none, default=0.3, help="Gaussian broadening FWHM (eV); 'none' disables it (default: 0.3)")
+    parse.add_argument("--lorentzian", type=_float_or_none, default=None, help="Lorentzian broadening FWHM (eV) (default: none)")
     parse.add_argument("--output", default=None)
     parse.set_defaults(func=_cmd_photoemission_parse)
 
@@ -1077,7 +1099,11 @@ def _cmd_pl_parse(args: argparse.Namespace) -> int:
         if cc_result[branch_name]["anharmonic"]:
             print(f"warning: the {branch_name} branch's harmonic fit looks anharmonic (see parse_cc_calculation's docstring)", file=sys.stderr)
 
-    spectrum = pl.pl_spectrum(e_zpl, huang_rhys, effective_frequency_eV, temperature=args.temperature)
+    spectrum = pl.pl_spectrum(
+        e_zpl, huang_rhys, effective_frequency_eV, temperature=args.temperature,
+        gaussian_fwhm_eV=args.gaussian_fwhm, n_max=args.n_max, xmin=args.xmin, xmax=args.xmax,
+        npoints=args.npoints,
+    )
     output = args.output or str(Path(args.dir) / "pl_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output}")
@@ -1111,6 +1137,15 @@ def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--e-zpl", type=float, default=None, help="Override for the zero-phonon-line energy (default: from the fitted PES branches)")
     parse.add_argument("--temperature", type=float, default=0.0, help="Kelvin (default: 0, the T=0 Poissonian progression)")
     parse.add_argument("--anharmonicity-threshold", type=float, default=None)
+    parse.add_argument("--gaussian-fwhm", type=float, default=0.02, help="Instrumental broadening FWHM (eV) applied to every vibronic line (default: 0.02)")
+    parse.add_argument("--n-max", type=int, default=None, help="Max phonon quanta summed over; default: derived from the Huang-Rhys factor S (see pl_spectrum's docstring)")
+    parse.add_argument(
+        "--xmin", type=float, default=None,
+        help="Output energy grid lower bound (eV); default: derived from E_ZPL/effective_frequency_eV/n_max. "
+             "If pl_spectrum reports 'Resolved xmin >= xmax', an explicit --xmin/--xmax/--n-max is how to fix it",
+    )
+    parse.add_argument("--xmax", type=float, default=None, help="Output energy grid upper bound (eV), same convention as --xmin")
+    parse.add_argument("--npoints", type=int, default=2000, help="Number of points on the output energy grid (default: 2000)")
     parse.add_argument("--output", default=None)
     parse.add_argument("--verbose", action="store_true")
     parse.set_defaults(func=_cmd_pl_parse)
