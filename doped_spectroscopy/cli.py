@@ -1,0 +1,1133 @@
+"""Command-line interface: a single ``spec`` executable
+(``[project.scripts]`` in ``pyproject.toml``), not one script per
+technique -- one place for ``--help``, one place for shell completion, one
+place to keep the CLI's own conventions (``--dry-run``, ``--incar
+KEY=VALUE``, ``--verbose``) consistent across all eight techniques rather
+than reinvented eight times.
+
+::
+
+    spec <technique> setup   [options]   # write VASP inputs
+    spec <technique> parse   [options]   # VASP outputs -> a serialised
+                                          # core.Spectrum (JSON)
+    spec <technique> plot    [options]   # Spectrum JSON(s) -> a figure
+    spec report              [options]   # report.analyse_defect
+    spec info                            # what's installed, what's usable
+
+``<technique>`` is one of ``ir``/``raman``/``nmr``/``xps``/``xas``/
+``optical``/``photoemission``/``pl``.
+
+Design
+------
+- **argparse, not a third-party CLI framework** -- already in the stdlib,
+  and the same choice this package's own vendored Phonopy-Spectroscopy
+  maths (``_vendored/spectroscopy/``, see ``_vendored/README.md``) is
+  built around for its own (not vendored here) CLI.
+- **``parse`` always writes a plain ``core.Spectrum`` JSON** (positions/
+  intensities/kind/units/is_stick/labels/metadata -- ``_write_spectrum_
+  json``/``_read_spectrum_json`` below), regardless of which technique-
+  specific result type (``NMRResult``, ``XPSResult``, ``DielectricFunction``,
+  ...) the underlying Python API actually returns. This is the one
+  intermediate format every technique's ``plot`` stage needs to
+  understand, rather than eight bespoke serialisations -- ``nmr``/``xps``
+  additionally support a "distance" plot mode (their real scientific
+  deliverable, see ``plotting.plot_shifts_vs_distance``/
+  ``plot_core_level_shifts``) from a second, "rows" JSON.
+- **``--dry-run`` is generic, not re-implemented per technique**: every
+  ``setup`` handler is written as "call this ``generate_*_calculation``
+  with this ``output_dir``" via ``_run_setup``, which redirects
+  ``output_dir`` to a throwaway temporary directory and prints the
+  resulting file tree instead of the real one when ``--dry-run`` is
+  given -- guaranteed to show *exactly* what would be written (it's the
+  same code path, not a separate preview implementation that could drift
+  from it), and guaranteed to never touch the real target directory.
+- **``--incar KEY=VALUE``** is the escape hatch for every INCAR tag this
+  CLI doesn't expose its own flag for -- forwarded verbatim into
+  whichever ``*_incar_settings`` dict the underlying Python function
+  expects (``_parse_incar_overrides``). Values are parsed with
+  ``ast.literal_eval`` where possible (so ``--incar ISPIN=2`` gives an
+  ``int``, ``--incar LREAL=False`` gives a ``bool``), falling back to the
+  raw string otherwise.
+- **Errors are not re-worded**: every handler lets exceptions from the
+  underlying Python API (``ir._require_phonopy``, ``photoemission.
+  _require_galore``, a plain ``FileNotFoundError`` from a missing
+  ``--structure``, ...) propagate to ``main``'s own top-level handler,
+  which prints the exception's own message (already written to be
+  actionable, see each module's own error-message docstrings/comments)
+  and returns a non-zero exit code -- never swallowed or replaced with a
+  generic "something went wrong".
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import sys
+import tempfile
+from pathlib import Path
+from typing import Callable, Sequence
+
+import numpy as np
+
+from .core import Spectrum
+
+__all__ = ["main", "build_parser"]
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers -- structure/kpoints/INCAR-override parsing, Spectrum JSON
+# round-tripping, and the generic --dry-run mechanism every `setup`
+# subcommand is built on.
+# ---------------------------------------------------------------------------
+
+
+class CLIError(Exception):
+    """Raised for a CLI-level problem (bad argument combination, etc.) --
+    caught in ``main`` exactly like any other exception (same actionable-
+    message contract), kept as its own type only so tests can assert on
+    it specifically rather than a bare ``Exception``."""
+
+
+def _read_structure(path: str):
+    from pymatgen.core import Structure
+
+    return Structure.from_file(path)
+
+
+def _parse_kpoints(spec: str):
+    """``"gamma"`` (default, matching every technique's own Gamma-only
+    default where one exists) or three space-separated integers, e.g.
+    ``"4 4 4"``."""
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    if spec.strip().lower() == "gamma":
+        return Kpoints.gamma_automatic((1, 1, 1))
+    parts = spec.split()
+    if len(parts) == 3:
+        try:
+            mesh = tuple(int(p) for p in parts)
+        except ValueError:
+            parts = None
+        else:
+            return Kpoints.gamma_automatic(mesh)
+    raise CLIError(f"--kpoints must be 'gamma' or three integers (e.g. '4 4 4'), got {spec!r}")
+
+
+def _parse_frac_coords(values: Sequence[float] | None):
+    if values is None:
+        return None
+    return [float(v) for v in values]
+
+
+def _literal_or_str(raw: str):
+    try:
+        return ast.literal_eval(raw)
+    except (ValueError, SyntaxError):
+        return raw
+
+
+def _parse_incar_overrides(items: list[str] | None) -> dict:
+    """``["EDIFF=1e-6", "LREAL=False"]`` -> ``{"EDIFF": 1e-6, "LREAL":
+    False}`` -- one dict, forwarded verbatim into whichever
+    ``*_incar_settings`` parameter the calling handler picks."""
+    overrides: dict = {}
+    for item in items or []:
+        if "=" not in item:
+            raise CLIError(f"--incar expects KEY=VALUE, got {item!r}")
+        key, _, raw = item.partition("=")
+        key = key.strip().upper()
+        if not key:
+            raise CLIError(f"--incar expects KEY=VALUE, got {item!r}")
+        overrides[key] = _literal_or_str(raw.strip())
+    return overrides
+
+
+def _incar_overrides_with_shortcuts(args: argparse.Namespace) -> dict:
+    """``--incar`` overrides, plus the common-case shortcuts (``--encut``,
+    ``--ispin``) folded in -- both are just sugar for ``--incar
+    ENCUT=...``/``--incar ISPIN=...``, not a separate mechanism, so an
+    explicit ``--incar ENCUT=...`` always wins if both are given."""
+    overrides = _parse_incar_overrides(args.incar)
+    if getattr(args, "encut", None) is not None:
+        overrides.setdefault("ENCUT", args.encut)
+    if getattr(args, "ispin", None) is not None:
+        overrides.setdefault("ISPIN", args.ispin)
+    return overrides
+
+
+def _vprint(args: argparse.Namespace, message: str) -> None:
+    if getattr(args, "verbose", False):
+        print(message)
+
+
+def _json_default(obj):
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (np.floating,)):
+        return float(obj)
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serialisable")
+
+
+def _write_spectrum_json(spectrum: Spectrum, path: str | Path) -> None:
+    data = {
+        "positions": spectrum.positions,
+        "intensities": spectrum.intensities,
+        "kind": spectrum.kind,
+        "units": spectrum.units,
+        "is_stick": spectrum.is_stick,
+        "labels": spectrum.labels,
+        "metadata": spectrum.metadata,
+    }
+    Path(path).write_text(json.dumps(data, indent=2, default=_json_default))
+
+
+def _read_spectrum_json(path: str | Path) -> Spectrum:
+    data = json.loads(Path(path).read_text())
+    return Spectrum(
+        positions=data["positions"],
+        intensities=data["intensities"],
+        kind=data["kind"],
+        units=data["units"],
+        is_stick=data["is_stick"],
+        labels=data.get("labels"),
+        metadata=data.get("metadata") or {},
+    )
+
+
+def _write_rows_json(rows: list[dict], path: str | Path) -> None:
+    Path(path).write_text(json.dumps(rows, indent=2, default=_json_default))
+
+
+def _read_rows_json(path: str | Path) -> list[dict]:
+    return json.loads(Path(path).read_text())
+
+
+def _print_dry_run_tree(tmp_root: Path, display_root: str) -> None:
+    print(f"DRY RUN -- nothing written. Would create, under {display_root}/:")
+    paths = sorted(p for p in tmp_root.rglob("*") if p.is_file())
+    if not paths:
+        print("  (no files)")
+    for path in paths:
+        rel = path.relative_to(tmp_root)
+        print(f"  {display_root}/{rel}")
+
+    # The physically important file, shown in full -- so e.g. --incar/
+    # --encut/--ispin overrides are actually visible in a dry run, not
+    # just the fact that *an* INCAR would be written. Deduplicated by
+    # *content*, not just the first one found: a technique with more than
+    # one distinct INCAR (ir's phonon vs. born_charges, pl's ground vs.
+    # excited) would otherwise only ever show whichever sorts first,
+    # silently hiding a genuinely different second INCAR (and any
+    # override that only applies to it) from the dry run entirely.
+    incar_paths = [p for p in paths if p.name == "INCAR"]
+    seen_content: dict[str, Path] = {}
+    for path in incar_paths:
+        seen_content.setdefault(path.read_text(), path)
+    for content, representative in seen_content.items():
+        print(f"\n{display_root}/{representative.relative_to(tmp_root)}:")
+        for line in content.splitlines():
+            print(f"  {line}")
+
+
+def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict]) -> int:
+    """Call ``setup_callable(output_dir)`` (a thin closure around the
+    real ``generate_*_calculation``) -- redirected to a throwaway
+    temporary directory and its resulting file tree printed instead of
+    actually being written, if ``--dry-run`` was given. The exact same
+    code path either way, so a dry run can never show something
+    different from what a real run would actually write.
+    """
+    if args.dry_run:
+        with tempfile.TemporaryDirectory() as tmp:
+            setup_callable(Path(tmp))
+            _print_dry_run_tree(Path(tmp), args.output_dir)
+        return 0
+
+    output_dir = Path(args.output_dir)
+    info = setup_callable(output_dir)
+    manifest_path = info.get("manifest_path")
+    print(f"Wrote {output_dir}/" + (f" (manifest: {manifest_path})" if manifest_path else ""))
+    if "nbands" in info:
+        _vprint(args, f"(nbands used: {info['nbands']}, recommended: {info.get('recommended_nbands')})")
+    return 0
+
+
+def _add_common_setup_args(parser: argparse.ArgumentParser, *, structure_help: str = "Relaxed structure (POSCAR/CONTCAR/CIF/...)") -> None:
+    parser.add_argument("--structure", required=True, help=structure_help)
+    parser.add_argument("--output-dir", default=".", help="Where to write the VASP inputs (default: current directory)")
+    parser.add_argument("--potcar", default=None, help="POTCAR to copy verbatim into the output directory")
+    parser.add_argument("--kpoints", default="gamma", help="'gamma' (default) or three integers, e.g. '4 4 4'")
+    parser.add_argument("--encut", type=float, default=None, help="Shortcut for --incar ENCUT=...")
+    parser.add_argument("--ispin", type=int, choices=(1, 2), default=None, help="Shortcut for --incar ISPIN=...")
+    parser.add_argument(
+        "--incar", action="append", metavar="KEY=VALUE",
+        help="Extra INCAR override, repeatable (e.g. --incar EDIFF=1e-6 --incar LREAL=False)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Show what would be written, without writing it")
+    parser.add_argument("--verbose", action="store_true", help="Show derived defaults (NBANDS, ...) as they're resolved")
+
+
+def _add_common_plot_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--input", required=True, help="Spectrum JSON (from 'parse', or 'parse --output')")
+    parser.add_argument("--bulk", default=None, help="Optional second Spectrum JSON (bulk/reference) to overlay")
+    parser.add_argument("--output", required=True, help="Figure file to write (e.g. spectrum.png)")
+    parser.add_argument("--fwhm", type=float, default=None, help="Broadening width; default: derived from the data (windows.default_broadening_fwhm)")
+    parser.add_argument("--xlim", type=float, nargs=2, metavar=("MIN", "MAX"), default=None, help="Explicit x-axis window")
+    parser.add_argument("--verbose", action="store_true", help="Show the auto-derived fwhm, if used")
+
+
+def _cmd_plot_generic(args: argparse.Namespace) -> int:
+    from . import plotting
+    from .windows import default_broadening_fwhm
+
+    spectrum = _read_spectrum_json(args.input)
+    spectra = {"defect": spectrum}
+    bulk_label = None
+    if args.bulk:
+        spectra = {"bulk": _read_spectrum_json(args.bulk), "defect": spectrum}
+        bulk_label = "bulk"
+
+    fwhm = args.fwhm
+    if fwhm is None and spectrum.is_stick:
+        fwhm = default_broadening_fwhm(spectrum)
+        _vprint(args, f"(auto fwhm: {fwhm:.4g} {spectrum.units}, from windows.default_broadening_fwhm)")
+
+    kwargs: dict = {"bulk_label": bulk_label}
+    if fwhm is not None:
+        kwargs["fwhm"] = fwhm
+    if args.xlim is not None:
+        kwargs["xlim"] = tuple(args.xlim)
+
+    plotting.plot_comparison(spectra, filename=args.output, **kwargs)
+    print(f"Wrote {args.output}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# ir
+# ---------------------------------------------------------------------------
+
+
+def _cmd_ir_setup(args: argparse.Namespace) -> int:
+    from . import ir
+
+    structure = _read_structure(args.structure)
+    kpoints = _parse_kpoints(args.kpoints)
+    phonon_incar_settings = _incar_overrides_with_shortcuts(args)
+    born_incar_settings = _parse_incar_overrides(args.born_incar)
+
+    def _setup(output_dir: Path) -> dict:
+        return ir.generate_ir_calculation(
+            structure, output_dir,
+            distance=args.distance, is_diagonal=not args.no_diagonal, symprec=args.symprec,
+            phonon_incar_settings=phonon_incar_settings or None,
+            born_incar_settings=born_incar_settings or None,
+            kpoints=kpoints, potcar_path=args.potcar,
+        )
+
+    return _run_setup(args, _setup)
+
+
+def _cmd_ir_parse(args: argparse.Namespace) -> int:
+    from . import ir
+
+    spectrum = ir.gamma_point_ir_spectrum(args.dir, drop_below_cm1=args.drop_below, nac=args.nac)
+    output = args.output or str(Path(args.dir) / "ir_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output} ({spectrum.positions.size} modes kept)")
+    return 0
+
+
+def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
+    ir_parser = techniques.add_parser("ir", help="Infrared spectra (Phonopy phonons + LEPSILON Born charges)")
+    stages = ir_parser.add_subparsers(dest="stage", required=True)
+
+    setup = stages.add_parser("setup", help="Write the finite-displacement + LEPSILON VASP inputs")
+    _add_common_setup_args(setup)
+    setup.add_argument("--distance", type=float, default=0.01, help="Finite-displacement distance (Angstrom)")
+    setup.add_argument("--no-diagonal", action="store_true", help="Disable diagonal displacements")
+    setup.add_argument("--symprec", type=float, default=1e-5, help="Symmetry tolerance for displacement reduction")
+    setup.add_argument("--born-incar", action="append", metavar="KEY=VALUE", help="INCAR override for the born_charges/ LEPSILON calculation, repeatable")
+    setup.set_defaults(func=_cmd_ir_setup)
+
+    parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
+    parse.add_argument("--dir", required=True, help="generate_ir_calculation output directory")
+    parse.add_argument("--nac", action="store_true", help="Attach the non-analytic-term correction (see gamma_point_ir_spectrum's docstring)")
+    parse.add_argument("--drop-below", type=float, default=5.0, help="Discard modes below this frequency (cm^-1)")
+    parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/ir_spectrum.json)")
+    parse.set_defaults(func=_cmd_ir_parse)
+
+    plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
+    _add_common_plot_args(plot)
+    plot.set_defaults(func=_cmd_plot_generic)
+
+
+# ---------------------------------------------------------------------------
+# raman
+# ---------------------------------------------------------------------------
+
+
+def _build_mode_filter(args: argparse.Namespace, structure):
+    """A ``mode_filter(index, freq_cm1) -> bool`` from the common
+    "frequency window + defect-localisation" pattern documented in
+    ``raman.generate_raman_displacements``'s own docstring -- the
+    ``mode_filter`` parameter itself is an opaque callable in the Python
+    API, so this is the CLI's own translation of the *documented common
+    case* into flags, not the full generality of an arbitrary callable.
+    ``None`` (no filtering beyond the default acoustic/imaginary cut) if
+    none of the filtering flags were given.
+    """
+    if args.freq_min is None and args.freq_max is None and args.defect_frac_coords is None:
+        return None, None
+
+    freq_min = args.freq_min if args.freq_min is not None else 0.0
+    freq_max = args.freq_max if args.freq_max is not None else float("inf")
+    description_parts = [f"{freq_min:g}-{freq_max:g} cm^-1" if freq_max != float("inf") else f">= {freq_min:g} cm^-1"]
+
+    site_indices = None
+    if args.defect_frac_coords is not None:
+        from .geometry import sites_within
+
+        site_indices = sites_within(structure, args.defect_frac_coords, args.localization_radius)
+        description_parts.append(
+            f"localization_ratio(sites within {args.localization_radius:g} Ang of defect) > {args.min_weight:g}"
+        )
+
+    def _mode_filter(index: int, freq_cm1: float) -> bool:
+        if not (freq_min <= freq_cm1 <= freq_max):
+            return False
+        if site_indices is not None:
+            from .phonons import localization_ratio
+
+            eigendisplacement = args.__eigendisplacements__[index]
+            if localization_ratio(eigendisplacement, site_indices) <= args.min_weight:
+                return False
+        return True
+
+    return _mode_filter, " AND ".join(description_parts)
+
+
+def _cmd_raman_setup(args: argparse.Namespace) -> int:
+    from . import ir, phonons, raman
+
+    structure = _read_structure(args.structure)
+    kpoints = _parse_kpoints(args.kpoints)
+    raman_incar_settings = _incar_overrides_with_shortcuts(args)
+
+    phonon = ir.parse_force_sets(args.ir_dir)
+    freqs_cm1, eigendisplacements = phonons.gamma_eigendisplacements(phonon)
+    args.__eigendisplacements__ = eigendisplacements  # threaded into the mode_filter closure
+    mode_filter, mode_filter_description = _build_mode_filter(args, structure)
+    _vprint(args, f"({freqs_cm1.size} Gamma-point modes available from {args.ir_dir})")
+
+    def _setup(output_dir: Path) -> dict:
+        return raman.generate_raman_calculation(
+            structure, freqs_cm1, eigendisplacements, output_dir,
+            step=args.step, mode_filter=mode_filter, mode_filter_description=mode_filter_description,
+            raman_incar_settings=raman_incar_settings or None, kpoints=kpoints, potcar_path=args.potcar,
+        )
+
+    return _run_setup(args, _setup)
+
+
+def _cmd_raman_parse(args: argparse.Namespace) -> int:
+    from . import raman
+
+    structure = _read_structure(args.structure) if args.structure else None
+    spectrum = raman.parse_raman_calculation(args.dir, structure=structure)
+    output = args.output or str(Path(args.dir) / "raman_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output} ({spectrum.positions.size} modes)")
+    return 0
+
+
+def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
+    raman_parser = techniques.add_parser("raman", help="Raman spectra (finite-difference d(eps)/dQ)")
+    stages = raman_parser.add_subparsers(dest="stage", required=True)
+
+    setup = stages.add_parser("setup", help="Write the +/-step LEPSILON VASP inputs for the selected modes")
+    _add_common_setup_args(setup)
+    setup.add_argument("--ir-dir", required=True, help="A completed 'spec ir setup' directory (force constants come from here)")
+    setup.add_argument("--step", type=float, default=0.01, help="Normal-coordinate displacement step")
+    setup.add_argument("--freq-min", type=float, default=None, help="Minimum mode frequency to include (cm^-1)")
+    setup.add_argument("--freq-max", type=float, default=None, help="Maximum mode frequency to include (cm^-1)")
+    setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Defect site (fractional) for the localisation cut")
+    setup.add_argument("--localization-radius", type=float, default=5.0, help="Radius (Angstrom) defining 'near the defect' for the localisation cut")
+    setup.add_argument("--min-weight", type=float, default=0.3, help="Minimum localization_ratio to include a mode (needs --defect-frac-coords)")
+    setup.set_defaults(func=_cmd_raman_setup)
+
+    parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
+    parse.add_argument("--dir", required=True, help="generate_raman_calculation output directory")
+    parse.add_argument("--structure", default=None, help="Undisplaced structure, for a POSCAR-hash integrity check")
+    parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/raman_spectrum.json)")
+    parse.set_defaults(func=_cmd_raman_parse)
+
+    plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
+    _add_common_plot_args(plot)
+    plot.set_defaults(func=_cmd_plot_generic)
+
+
+# ---------------------------------------------------------------------------
+# nmr
+# ---------------------------------------------------------------------------
+
+
+def _cmd_nmr_setup(args: argparse.Namespace) -> int:
+    from . import nmr
+
+    structure = _read_structure(args.structure)
+    kpoints = _parse_kpoints(args.kpoints)
+    incar_settings = _incar_overrides_with_shortcuts(args)
+    quad_efg = args.quad_efg
+
+    def _setup(output_dir: Path) -> dict:
+        return nmr.generate_nmr_calculation(
+            structure, output_dir, calc_type=args.calc_type, quad_efg=quad_efg,
+            incar_settings=incar_settings or None, kpoints=kpoints, potcar_path=args.potcar,
+        )
+
+    return _run_setup(args, _setup)
+
+
+def _cmd_nmr_parse(args: argparse.Namespace) -> int:
+    from . import nmr
+
+    # Checked before doing any actual (possibly slow, possibly fallible
+    # for unrelated reasons) parsing -- a bad flag combination should
+    # fail fast with its own clear message, not get masked by whatever
+    # unrelated OUTCAR-parsing error happens to come first.
+    if args.defect_frac_coords is None and not args.reference:
+        raise CLIError("nmr parse needs either --defect-frac-coords (internal referencing) or --reference (a bulk directory)")
+
+    structure = _read_structure(args.structure) if args.structure else None
+    result = nmr.parse_nmr_calculation(args.dir, structure=structure)
+
+    if args.defect_frac_coords is not None:
+        reference = result
+    else:
+        reference = nmr.parse_nmr_calculation(args.reference, structure=structure)
+
+    spectrum = nmr.nmr_stick_spectrum(
+        result, reference=reference, reference_radius=args.reference_radius,
+        defect_frac_coords=args.defect_frac_coords,
+    )
+    output = args.output or str(Path(args.dir) / "nmr_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output} ({spectrum.positions.size} sites)")
+
+    if args.rows_output:
+        if structure is None or args.defect_frac_coords is None:
+            raise CLIError("--rows-output needs both --structure and --defect-frac-coords")
+        rows = nmr.shifts_vs_distance(
+            result, structure, args.defect_frac_coords,
+            reference=reference if reference is not result else None,
+            reference_radius=args.reference_radius,
+        )
+        _write_rows_json(rows, args.rows_output)
+        print(f"Wrote {args.rows_output} ({len(rows)} rows)")
+    return 0
+
+
+def _cmd_nmr_plot(args: argparse.Namespace) -> int:
+    if args.mode == "spectrum":
+        return _cmd_plot_generic(args)
+
+    from . import plotting
+
+    rows = _read_rows_json(args.input)
+    plotting.plot_shifts_vs_distance(rows, filename=args.output)
+    print(f"Wrote {args.output}")
+    return 0
+
+
+def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
+    nmr_parser = techniques.add_parser("nmr", help="NMR chemical shieldings (LCHIMAG) / EFG (LEFG)")
+    stages = nmr_parser.add_subparsers(dest="stage", required=True)
+
+    setup = stages.add_parser("setup", help="Write the LCHIMAG or LEFG VASP inputs")
+    _add_common_setup_args(setup)
+    setup.add_argument("--calc-type", choices=("shielding", "efg"), default="shielding")
+    setup.add_argument("--quad-efg", type=float, nargs="+", default=None, metavar="Q", help="Nuclear quadrupole moments (mb), --calc-type efg only")
+    setup.set_defaults(func=_cmd_nmr_setup)
+
+    parse = stages.add_parser(
+        "parse", help="Parse a completed calculation into a (referenced) Spectrum JSON, optionally also a distance-table JSON"
+    )
+    parse.add_argument("--dir", required=True, help="generate_nmr_calculation output directory")
+    parse.add_argument("--structure", default=None, help="The defect supercell structure")
+    parse.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Internal referencing (preferred, see nmr.nmr_shifts's docstring)")
+    parse.add_argument("--reference", default=None, help="A separate bulk calculation directory, if not using --defect-frac-coords")
+    parse.add_argument("--reference-radius", type=float, default=6.0, help="Internal-referencing radius (Angstrom)")
+    parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/nmr_spectrum.json)")
+    parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON (needs --structure and --defect-frac-coords), for 'plot --mode distance'")
+    parse.set_defaults(func=_cmd_nmr_parse)
+
+    plot = stages.add_parser("plot", help="Plot a Spectrum JSON, or a distance-table JSON (--mode distance)")
+    plot.add_argument("--mode", choices=("spectrum", "distance"), default="spectrum")
+    _add_common_plot_args(plot)
+    plot.set_defaults(func=_cmd_nmr_plot)
+
+
+# ---------------------------------------------------------------------------
+# xps
+# ---------------------------------------------------------------------------
+
+
+def _cmd_xps_setup(args: argparse.Namespace) -> int:
+    from . import xps
+
+    structure = _read_structure(args.structure)
+    kpoints = _parse_kpoints(args.kpoints)
+    incar_settings = _incar_overrides_with_shortcuts(args)
+
+    def _setup(output_dir: Path) -> dict:
+        return xps.generate_xps_calculation(
+            structure, output_dir, method=args.method, absorber_species=args.absorber_species,
+            level=args.level, potcar_path=args.potcar, cl_z=args.cl_z, core_hole_method=args.core_hole_method,
+            defect_frac_coords=args.defect_frac_coords, max_radius=args.max_radius,
+            incar_settings=incar_settings or None, kpoints=kpoints,
+        )
+
+    return _run_setup(args, _setup)
+
+
+def _cmd_xps_parse(args: argparse.Namespace) -> int:
+    from . import xps
+
+    # Checked before doing any actual parsing -- see nmr's identical
+    # check for why (fail fast, don't mask a bad flag combination behind
+    # an unrelated OUTCAR-parsing error).
+    if args.defect_frac_coords is None and not args.reference:
+        raise CLIError("xps parse needs either --defect-frac-coords (internal referencing) or --reference (a bulk directory)")
+
+    structure = _read_structure(args.structure) if args.structure else None
+    result = xps.parse_xps_calculation(args.dir, levels=args.levels, structure=structure)
+
+    if args.defect_frac_coords is not None:
+        reference = result
+    else:
+        reference = xps.parse_xps_calculation(args.reference, structure=structure)
+
+    levels = sorted({site.level for site in result.sites})
+    positions, intensities, site_info = [], [], []
+    for level in levels:
+        shifts = xps.core_level_shifts(
+            result, reference, level, reference_radius=args.reference_radius,
+            defect_frac_coords=args.defect_frac_coords,
+        )
+        for site in result.sites:
+            if site.level != level or site.index not in shifts:
+                continue
+            positions.append(shifts[site.index])
+            intensities.append(site.multiplicity)
+            site_info.append({"site_index": site.index, "species": site.species, "level": level, "distance_to_defect": site.distance_to_defect})
+
+    spectrum = Spectrum(
+        positions=positions, intensities=intensities, kind="xps", units="eV", is_stick=True,
+        metadata={"technique": "XPS", "quantity": "core_level_shift"},
+    )
+    output = args.output or str(Path(args.dir) / "xps_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output} ({spectrum.positions.size} (site, level) shifts)")
+
+    if args.rows_output:
+        rows = [
+            {"site_index": info["site_index"], "species": info["species"], "level": info["level"], "distance_ang": info["distance_to_defect"], "shift_eV": shift}
+            for info, shift in zip(site_info, positions)
+            if info["distance_to_defect"] is not None
+        ]
+        _write_rows_json(rows, args.rows_output)
+        print(f"Wrote {args.rows_output} ({len(rows)} rows)")
+    return 0
+
+
+def _cmd_xps_plot(args: argparse.Namespace) -> int:
+    if args.mode == "spectrum":
+        return _cmd_plot_generic(args)
+
+    from . import plotting
+
+    rows = _read_rows_json(args.input)
+    plotting.plot_core_level_shifts(rows, filename=args.output)
+    print(f"Wrote {args.output}")
+    return 0
+
+
+def _add_xps_parser(techniques: argparse._SubParsersAction) -> None:
+    xps_parser = techniques.add_parser("xps", help="XPS core-level shifts (ICORELEVEL=1 or 2)")
+    stages = xps_parser.add_subparsers(dest="stage", required=True)
+
+    setup = stages.add_parser("setup", help="Write the ICORELEVEL=1 (default) or =2 VASP inputs")
+    _add_common_setup_args(setup)
+    setup.add_argument("--method", choices=("initial_state", "final_state"), default="initial_state")
+    setup.add_argument("--absorber-species", default=None, help="Required for --method final_state")
+    setup.add_argument("--level", default=None, help="AO label, e.g. '3d' -- required for --method final_state")
+    setup.add_argument("--cl-z", type=float, default=1.0, help="Core-hole charge (--method final_state)")
+    setup.add_argument("--core-hole-method", choices=("xch", "fch"), default="xch")
+    setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None)
+    setup.add_argument("--max-radius", type=float, default=None, help="Truncate far sites to one representative beyond this radius (needs --defect-frac-coords)")
+    setup.set_defaults(func=_cmd_xps_setup)
+
+    parse = stages.add_parser("parse", help="Parse a completed calculation into a (referenced) Spectrum JSON, optionally also a distance-table JSON")
+    parse.add_argument("--dir", required=True, help="generate_xps_calculation output directory")
+    parse.add_argument("--structure", default=None)
+    parse.add_argument("--levels", nargs="+", default=None, help="AO labels to keep (default: every level present)")
+    parse.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None)
+    parse.add_argument("--reference", default=None, help="A separate bulk calculation directory, if not using --defect-frac-coords")
+    parse.add_argument("--reference-radius", type=float, default=6.0)
+    parse.add_argument("--output", default=None)
+    parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON, for 'plot --mode distance'")
+    parse.set_defaults(func=_cmd_xps_parse)
+
+    plot = stages.add_parser("plot", help="Plot a Spectrum JSON, or a distance-table JSON (--mode distance)")
+    plot.add_argument("--mode", choices=("spectrum", "distance"), default="spectrum")
+    _add_common_plot_args(plot)
+    plot.set_defaults(func=_cmd_xps_plot)
+
+
+# ---------------------------------------------------------------------------
+# xas
+# ---------------------------------------------------------------------------
+
+
+def _cmd_xas_setup(args: argparse.Namespace) -> int:
+    from . import xas
+
+    structure = _read_structure(args.structure)
+    kpoints = _parse_kpoints(args.kpoints)
+    incar_settings = _incar_overrides_with_shortcuts(args)
+    if not args.potcar:
+        raise CLIError("xas setup requires --potcar (needed to split out the absorber species)")
+
+    def _setup(output_dir: Path) -> dict:
+        return xas.generate_xas_calculation(
+            structure, args.potcar, args.absorber_species, output_dir, edge=args.edge, cl_z=args.cl_z,
+            method=args.method, defect_frac_coords=args.defect_frac_coords, max_radius=args.max_radius,
+            nbands=args.nbands, incar_settings=incar_settings or None, kpoints=kpoints,
+        )
+
+    return _run_setup(args, _setup)
+
+
+def _cmd_xas_parse(args: argparse.Namespace) -> int:
+    from . import xas
+
+    result = xas.parse_xas_calculation(args.dir)
+    spectrum = result["total"]
+    output = args.output or str(Path(args.dir) / "xas_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output}")
+    _vprint(
+        args,
+        "(not aligned against a bulk calculation -- see xas.align_spectra/"
+        "plotting.plot_xas_comparison for a proper cross-supercell comparison)",
+    )
+    return 0
+
+
+def _add_xas_parser(techniques: argparse._SubParsersAction) -> None:
+    xas_parser = techniques.add_parser("xas", help="X-ray absorption (supercell core-hole, ICORELEVEL=2)")
+    stages = xas_parser.add_subparsers(dest="stage", required=True)
+
+    setup = stages.add_parser("setup", help="Write the split-absorber ICORELEVEL=2 VASP inputs")
+    _add_common_setup_args(setup)
+    setup.add_argument("--absorber-species", required=True)
+    setup.add_argument("--edge", default="K", help="X-ray edge, e.g. K, L1, L23, M45 (default: K)")
+    setup.add_argument("--cl-z", type=float, default=1.0)
+    setup.add_argument("--method", choices=("xch", "fch"), default="xch")
+    setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None)
+    setup.add_argument("--max-radius", type=float, default=None)
+    setup.add_argument("--nbands", type=int, default=None, help="Default: a generous estimate from the neutral electron count (see vasp_electrons.resolve_nbands)")
+    setup.set_defaults(func=_cmd_xas_setup)
+
+    parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
+    parse.add_argument("--dir", required=True, help="generate_xas_calculation output directory")
+    parse.add_argument("--output", default=None)
+    parse.add_argument("--verbose", action="store_true")
+    parse.set_defaults(func=_cmd_xas_parse)
+
+    plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
+    _add_common_plot_args(plot)
+    plot.set_defaults(func=_cmd_plot_generic)
+
+
+# ---------------------------------------------------------------------------
+# optical
+# ---------------------------------------------------------------------------
+
+
+def _cmd_optical_setup(args: argparse.Namespace) -> int:
+    from . import optical
+
+    structure = _read_structure(args.structure)
+    kpoints = _parse_kpoints(args.kpoints)
+    incar_settings = _incar_overrides_with_shortcuts(args)
+
+    def _setup(output_dir: Path) -> dict:
+        return optical.generate_optical_calculation(
+            structure, output_dir, kpoints, nbands=args.nbands, potcar_path=args.potcar,
+            nedos=args.nedos, cshift=args.cshift, incar_settings=incar_settings or None,
+        )
+
+    return _run_setup(args, _setup)
+
+
+def _cmd_optical_parse(args: argparse.Namespace) -> int:
+    from . import optical
+
+    diel = optical.parse_optical_calculation(args.dir)
+    quantity = {
+        "absorption": optical.absorption_coefficient,
+        "eels": optical.energy_loss_function,
+        "reflectivity": optical.reflectivity,
+    }[args.quantity](diel, component=args.component)
+    output = args.output or str(Path(args.dir) / f"optical_{args.quantity}.json")
+    _write_spectrum_json(quantity, output)
+    print(f"Wrote {output}")
+    return 0
+
+
+def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
+    optical_parser = techniques.add_parser("optical", help="UV-Vis absorption / reflectivity / EELS (LOPTICS)")
+    stages = optical_parser.add_subparsers(dest="stage", required=True)
+
+    setup = stages.add_parser("setup", help="Write the LOPTICS VASP inputs")
+    _add_common_setup_args(setup)
+    setup.add_argument("--nbands", type=int, default=None, help="Default: a generous estimate (see vasp_electrons.resolve_nbands) -- needs --potcar")
+    setup.add_argument("--nedos", type=int, default=3000)
+    setup.add_argument("--cshift", type=float, default=0.1)
+    setup.set_defaults(func=_cmd_optical_setup)
+
+    parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
+    parse.add_argument("--dir", required=True, help="generate_optical_calculation output directory")
+    parse.add_argument("--quantity", choices=("absorption", "eels", "reflectivity"), default="absorption")
+    parse.add_argument("--component", default="isotropic", help="'isotropic' (default), 'xx', 'yy', or 'zz'")
+    parse.add_argument("--output", default=None)
+    parse.set_defaults(func=_cmd_optical_parse)
+
+    plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
+    _add_common_plot_args(plot)
+    plot.set_defaults(func=_cmd_plot_generic)
+
+
+# ---------------------------------------------------------------------------
+# photoemission
+# ---------------------------------------------------------------------------
+
+
+def _cmd_photoemission_setup(args: argparse.Namespace) -> int:
+    from . import photoemission
+
+    structure = _read_structure(args.structure)
+    kpoints = _parse_kpoints(args.kpoints)
+    incar_settings = _incar_overrides_with_shortcuts(args)
+
+    def _setup(output_dir: Path) -> dict:
+        return photoemission.generate_pdos_calculation(
+            structure, output_dir, kpoints, nbands=args.nbands, potcar_path=args.potcar,
+            nedos=args.nedos, incar_settings=incar_settings or None,
+        )
+
+    return _run_setup(args, _setup)
+
+
+def _cmd_photoemission_parse(args: argparse.Namespace) -> int:
+    from . import photoemission
+
+    vasprun_path = args.vasprun or str(Path(args.dir) / "vasprun.xml")
+    spectrum = photoemission.photoemission_spectrum(
+        vasprun_path, weighting=args.weighting, align_to_efermi=not args.no_align, occupied_only=not args.include_unoccupied,
+    )
+    output = args.output or str(Path(args.dir) / "photoemission_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output}")
+    return 0
+
+
+def _add_photoemission_parser(techniques: argparse._SubParsersAction) -> None:
+    pe_parser = techniques.add_parser("photoemission", help="Valence-band photoemission (UPS/XPS/HAXPES via Galore)")
+    stages = pe_parser.add_subparsers(dest="stage", required=True)
+
+    setup = stages.add_parser("setup", help="Write the LORBIT=11 PDOS VASP inputs")
+    _add_common_setup_args(setup)
+    setup.add_argument("--nbands", type=int, default=None, help="Default: a generous estimate (see vasp_electrons.resolve_nbands) -- needs --potcar")
+    setup.add_argument("--nedos", type=int, default=3000)
+    setup.set_defaults(func=_cmd_photoemission_setup)
+
+    parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
+    parse.add_argument("--dir", required=True, help="Directory containing vasprun.xml")
+    parse.add_argument("--vasprun", default=None, help="Explicit vasprun.xml path (default: <dir>/vasprun.xml)")
+    parse.add_argument("--weighting", default="alka", help="'alka' (XPS, default), 'he2' (UPS), 'yeh_haxpes', or a beam energy in keV")
+    parse.add_argument("--no-align", action="store_true", help="Do not align to E_F")
+    parse.add_argument("--include-unoccupied", action="store_true", help="Do not truncate to the occupied side")
+    parse.add_argument("--output", default=None)
+    parse.set_defaults(func=_cmd_photoemission_parse)
+
+    plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
+    _add_common_plot_args(plot)
+    plot.set_defaults(func=_cmd_plot_generic)
+
+
+# ---------------------------------------------------------------------------
+# pl (photoluminescence)
+# ---------------------------------------------------------------------------
+
+
+def _cmd_pl_setup(args: argparse.Namespace) -> int:
+    from . import photoluminescence as pl
+
+    ground = _read_structure(args.ground_structure)
+    excited = _read_structure(args.excited_structure)
+    kpoints = _parse_kpoints(args.kpoints)
+    shared_overrides = _incar_overrides_with_shortcuts(args)
+    ground_incar_settings = {**shared_overrides, **_parse_incar_overrides(args.ground_incar)}
+    excited_incar_settings = {**shared_overrides, **_parse_incar_overrides(args.excited_incar)}
+
+    def _setup(output_dir: Path) -> dict:
+        return pl.generate_cc_calculation(
+            ground, excited, output_dir, n_points=args.n_points, q_range=tuple(args.q_range),
+            ground_incar_settings=ground_incar_settings or None, excited_incar_settings=excited_incar_settings or None,
+            kpoints=kpoints, potcar_path=args.potcar,
+        )
+
+    return _run_setup(args, _setup)
+
+
+def _cmd_pl_parse(args: argparse.Namespace) -> int:
+    from . import photoluminescence as pl
+
+    cc_result = pl.parse_cc_calculation(args.dir, anharmonicity_threshold=args.anharmonicity_threshold)
+    branch = cc_result[args.frequency_branch]
+    effective_frequency_eV = branch["effective_frequency_eV"]
+    huang_rhys = pl.huang_rhys_factor(cc_result["delta_Q_amu_sqrt_angstrom"], effective_frequency_eV)
+    e_zpl = args.e_zpl if args.e_zpl is not None else cc_result["E_ZPL_from_PES_eV"]
+
+    _vprint(
+        args,
+        f"(delta_Q={cc_result['delta_Q_amu_sqrt_angstrom']:.4g} amu^0.5 Ang, "
+        f"hbar*Omega={effective_frequency_eV:.4g} eV from the {args.frequency_branch} branch, "
+        f"S={huang_rhys:.4g}, E_ZPL={e_zpl:.4g} eV)",
+    )
+    for branch_name in ("ground", "excited"):
+        if cc_result[branch_name]["anharmonic"]:
+            print(f"warning: the {branch_name} branch's harmonic fit looks anharmonic (see parse_cc_calculation's docstring)", file=sys.stderr)
+
+    spectrum = pl.pl_spectrum(e_zpl, huang_rhys, effective_frequency_eV, temperature=args.temperature)
+    output = args.output or str(Path(args.dir) / "pl_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output}")
+    return 0
+
+
+def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
+    pl_parser = techniques.add_parser("pl", help="Photoluminescence (1D configuration-coordinate model)")
+    stages = pl_parser.add_subparsers(dest="stage", required=True)
+
+    setup = stages.add_parser("setup", help="Write static-energy points along the ground<->excited path")
+    setup.add_argument("--ground-structure", required=True)
+    setup.add_argument("--excited-structure", required=True)
+    setup.add_argument("--output-dir", default=".")
+    setup.add_argument("--potcar", default=None)
+    setup.add_argument("--kpoints", default="gamma")
+    setup.add_argument("--encut", type=float, default=None)
+    setup.add_argument("--ispin", type=int, choices=(1, 2), default=None)
+    setup.add_argument("--incar", action="append", metavar="KEY=VALUE", help="Applied to both branches")
+    setup.add_argument("--ground-incar", action="append", metavar="KEY=VALUE", help="Ground-branch-only override, repeatable")
+    setup.add_argument("--excited-incar", action="append", metavar="KEY=VALUE", help="Excited-branch-only override, repeatable")
+    setup.add_argument("--n-points", type=int, default=7)
+    setup.add_argument("--q-range", type=float, nargs=2, default=(-0.5, 1.5), metavar=("QMIN", "QMAX"))
+    setup.add_argument("--dry-run", action="store_true")
+    setup.add_argument("--verbose", action="store_true")
+    setup.set_defaults(func=_cmd_pl_setup)
+
+    parse = stages.add_parser("parse", help="Parse a completed calculation into a PL Spectrum JSON")
+    parse.add_argument("--dir", required=True, help="generate_cc_calculation output directory")
+    parse.add_argument("--frequency-branch", choices=("ground", "excited"), default="ground", help="Which branch's effective frequency to use (see pl_spectrum's docstring)")
+    parse.add_argument("--e-zpl", type=float, default=None, help="Override for the zero-phonon-line energy (default: from the fitted PES branches)")
+    parse.add_argument("--temperature", type=float, default=0.0, help="Kelvin (default: 0, the T=0 Poissonian progression)")
+    parse.add_argument("--anharmonicity-threshold", type=float, default=None)
+    parse.add_argument("--output", default=None)
+    parse.add_argument("--verbose", action="store_true")
+    parse.set_defaults(func=_cmd_pl_parse)
+
+    plot = stages.add_parser("plot", help="Plot a PL Spectrum JSON")
+    _add_common_plot_args(plot)
+    plot.set_defaults(func=_cmd_plot_generic)
+
+
+# ---------------------------------------------------------------------------
+# report
+# ---------------------------------------------------------------------------
+
+
+def _parse_dir_map(items: list[str] | None) -> dict:
+    """``["xps=some/dir", "nmr=other/dir"]`` -> ``{"xps": "some/dir", ...}``."""
+    mapping: dict = {}
+    for item in items or []:
+        if "=" not in item:
+            raise CLIError(f"expected TECHNIQUE=DIR, got {item!r}")
+        technique, _, directory = item.partition("=")
+        mapping[technique.strip()] = directory.strip()
+    return mapping
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    from .report import analyse_defect
+
+    defect_dirs = _parse_dir_map(args.defect)
+    if not defect_dirs:
+        raise CLIError("spec report needs at least one --defect TECHNIQUE=DIR")
+    bulk_dirs = _parse_dir_map(args.bulk)
+    structure = _read_structure(args.structure) if args.structure else None
+
+    result = analyse_defect(
+        bulk_dirs or None, defect_dirs, args.defect_frac_coords, args.output_dir,
+        structure=structure, reference_radius=args.reference_radius, threshold=args.threshold,
+        max_zooms=args.max_zooms,
+    )
+
+    for kind in sorted(result["techniques"]):
+        entry = result["techniques"][kind]
+        print(f"{kind}: {len(entry['windows'])} window(s) -- {entry['figures'][0]}")
+        for i, window in enumerate(entry["windows"], start=1):
+            _vprint(
+                args,
+                f"  zoom {i}: [{window['xmin']:.4g}, {window['xmax']:.4g}] "
+                f"score={window['score']:.3g} ({window['method']}) -- {entry['figures'][i]}",
+            )
+    for kind in sorted(result["skipped"]):
+        print(f"{kind}: skipped -- {result['skipped'][kind]}", file=sys.stderr)
+
+    print(f"Summary: {result['summary_path']}")
+    return 0
+
+
+def _add_report_parser(subparsers: argparse._SubParsersAction) -> None:
+    report = subparsers.add_parser("report", help="Automated bulk-vs-defect analysis across every available technique")
+    report.add_argument(
+        "--defect", action="append", required=True, metavar="TECHNIQUE=DIR",
+        help="Repeatable, e.g. --defect xps=defect/xps --defect nmr=defect/nmr",
+    )
+    report.add_argument("--bulk", action="append", default=None, metavar="TECHNIQUE=DIR", help="Repeatable, same shape as --defect")
+    report.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None)
+    report.add_argument("--structure", default=None, help="The defect supercell structure (for species labels / nmr distance-to-defect)")
+    report.add_argument("--output-dir", default=".", help="Where to write figures and summary.md (default: current directory)")
+    report.add_argument("--reference-radius", type=float, default=6.0)
+    report.add_argument("--threshold", type=float, default=0.05)
+    report.add_argument("--max-zooms", type=int, default=None)
+    report.add_argument("--verbose", action="store_true")
+    report.set_defaults(func=_cmd_report)
+
+
+# ---------------------------------------------------------------------------
+# info
+# ---------------------------------------------------------------------------
+
+
+def _dependency_status(display_name: str, import_name: str, require_callable) -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        installed_version = version(import_name)
+    except PackageNotFoundError:
+        installed_version = None
+
+    try:
+        require_callable()
+    except ImportError as exc:
+        detail = str(exc).splitlines()[0]
+        status = "MISSING" if installed_version is None else "BROKEN"
+        return f"[{status}] {display_name} ({installed_version or 'not installed'}) -- {detail}"
+    return f"[OK]      {display_name} {installed_version}"
+
+
+def _cmd_info(args: argparse.Namespace) -> int:
+    from . import __version__
+    from .ir import _require_phonopy
+    from .photoemission import _require_galore
+
+    print(f"doped-spectroscopy {__version__}")
+    print()
+    print(_dependency_status("phonopy", "phonopy", _require_phonopy))
+    print(_dependency_status("galore", "galore", _require_galore))
+    print()
+    print("Techniques needing phonopy ('phonons' extra): ir, raman")
+    print("Techniques needing galore ('photoemission' extra): photoemission")
+    print("Always available (core dependencies only): nmr, xps, xas, optical, pl")
+    print()
+    print('Install everything with:  pip install -e ".[all]"')
+    return 0
+
+
+def _add_info_parser(subparsers: argparse._SubParsersAction) -> None:
+    info = subparsers.add_parser("info", help="Which optional dependencies are present, which techniques are usable")
+    info.set_defaults(func=_cmd_info)
+
+
+# ---------------------------------------------------------------------------
+# Top-level parser and entry point
+# ---------------------------------------------------------------------------
+
+_TECHNIQUE_BUILDERS = (
+    _add_ir_parser,
+    _add_raman_parser,
+    _add_nmr_parser,
+    _add_xps_parser,
+    _add_xas_parser,
+    _add_optical_parser,
+    _add_photoemission_parser,
+    _add_pl_parser,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="spec", description="doped-spectroscopy command-line interface -- see 'spec info' first if something isn't working."
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    for builder in _TECHNIQUE_BUILDERS:
+        builder(subparsers)
+
+    _add_report_parser(subparsers)
+    _add_info_parser(subparsers)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Agg, not whatever interactive backend matplotlib would otherwise try
+    # to autodetect (and fail to find on a headless machine, e.g. "Could
+    # not find the Qt platform plugin 'wayland'") -- every plotting path
+    # this CLI has (plot/report) only ever saves to a file, never displays
+    # interactively, and this must happen before the first `import
+    # matplotlib.pyplot` anywhere (plotting.py's/report.py's own, done
+    # lazily inside their functions) for `use()` to actually take effect.
+    import matplotlib
+
+    matplotlib.use("Agg")
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        return args.func(args)
+    except CLIError as exc:
+        # A CLI-level problem (bad flag combination, etc.), not a VASP/
+        # physics one -- exit 2, matching argparse's own usage-error
+        # convention (a missing --structure also exits 2, via argparse
+        # itself) rather than 1 (any other exception, from the underlying
+        # Python API this CLI just calls into unchanged).
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 -- top-level CLI boundary: print, don't traceback-dump
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

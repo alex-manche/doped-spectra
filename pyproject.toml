@@ -137,6 +137,15 @@ tests = ["pytest>=7.0", "pytest-cov>=4.0", "nonrad>=1.2.0", "pillow>=9.0"]
 # actually installed.
 all = ["doped-spectroscopy[phonons,photoemission,tests]"]
 
+[project.scripts]
+# One executable, `spec`, not one script per technique (`spec-ir`, `spec-
+# raman`, ...) -- a single console_scripts entry point means one place
+# for `--help`, one place shell completion can hook into, and the
+# technique/stage structure (`spec ir setup`, `spec ir parse`, ...) is the
+# CLI's own subcommand tree (doped_spectroscopy/cli.py), not eight
+# separate installed binaries to keep in sync.
+spec = "doped_spectroscopy.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["doped_spectroscopy*"]
 

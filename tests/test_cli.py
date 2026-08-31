@@ -1,0 +1,428 @@
+"""Tests for doped_spectroscopy.cli -- the single `spec` executable.
+
+Deliberately does not shell out to the installed `spec` script (slow, and
+depends on how the test environment was installed) -- every test calls
+``cli.main(argv)`` directly, exactly what the installed console-script
+entry point (``pyproject.toml``'s ``[project.scripts]``) does under the
+hood.
+
+Covers: argument parsing for every technique's setup/parse/plot
+subcommands, --dry-run (never touches the real output directory -- the
+whole point of the mechanism), --incar KEY=VALUE (including the --encut/
+--ispin shortcuts), `spec info`, and non-zero exit codes for both
+CLI-level errors (a bad flag combination) and errors from the underlying
+Python API (a missing file) -- see cli.py's own docstring for why those
+are deliberately two different exit codes.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from pymatgen.core import Lattice, Structure
+
+from doped_spectroscopy import cli
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cdte_contcar(tmp_path):
+    structure = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    path = tmp_path / "CONTCAR"
+    structure.to(filename=str(path))
+    return path
+
+
+@pytest.fixture
+def vcd_contcar(tmp_path):
+    """A defective (v_Cd) 2x2x2 supercell -- needed for nmr/xps's internal
+    referencing, which (like tests/test_report.py's own fixture) needs
+    more than one inequivalent site per species to have anything to
+    reference against."""
+    structure = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    structure.make_supercell([2, 2, 2])
+    structure.remove_sites([0])
+    path = tmp_path / "vCd_CONTCAR"
+    structure.to(filename=str(path))
+    return path
+
+
+def _assert_dir_empty_or_absent(path) -> None:
+    assert not path.exists() or not any(path.iterdir())
+
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "technique", ["ir", "raman", "nmr", "xps", "xas", "optical", "photoemission", "pl"]
+)
+def test_every_technique_has_setup_parse_plot_stages(technique):
+    parser = cli.build_parser()
+    for stage in ("setup", "parse", "plot"):
+        # --help exits 0 via SystemExit -- just checking the subcommand
+        # exists and argparse doesn't choke building its help text.
+        with pytest.raises(SystemExit) as excinfo:
+            parser.parse_args([technique, stage, "--help"])
+        assert excinfo.value.code == 0
+
+
+def test_missing_technique_exits_nonzero():
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["not-a-real-technique", "setup"])
+    assert excinfo.value.code != 0
+
+
+def test_missing_required_structure_flag_exits_nonzero():
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["ir", "setup"])  # no --structure
+    assert excinfo.value.code != 0
+
+
+def test_report_requires_at_least_one_defect_flag():
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["report", "--output-dir", "out"])  # no --defect at all
+
+
+def test_report_parses_repeated_defect_and_bulk_flags():
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "report",
+            "--defect", "xps=defect/xps",
+            "--defect", "nmr=defect/nmr",
+            "--bulk", "xps=bulk/xps",
+            "--output-dir", "out",
+        ]
+    )
+    assert args.defect == ["xps=defect/xps", "nmr=defect/nmr"]
+    assert args.bulk == ["xps=bulk/xps"]
+    assert cli._parse_dir_map(args.defect) == {"xps": "defect/xps", "nmr": "defect/nmr"}
+
+
+# ---------------------------------------------------------------------------
+# --incar KEY=VALUE / --encut / --ispin
+# ---------------------------------------------------------------------------
+
+
+def test_parse_incar_overrides_literal_eval():
+    overrides = cli._parse_incar_overrides(["EDIFF=1e-6", "ISPIN=2", "LREAL=False", "SYSTEM=CdTe"])
+    assert overrides == {"EDIFF": 1e-6, "ISPIN": 2, "LREAL": False, "SYSTEM": "CdTe"}
+
+
+def test_parse_incar_overrides_uppercases_keys():
+    assert cli._parse_incar_overrides(["ediff=1e-6"]) == {"EDIFF": 1e-6}
+
+
+def test_parse_incar_overrides_rejects_missing_equals():
+    with pytest.raises(cli.CLIError, match="KEY=VALUE"):
+        cli._parse_incar_overrides(["EDIFF"])
+
+
+def test_parse_incar_overrides_none_is_empty():
+    assert cli._parse_incar_overrides(None) == {}
+
+
+def test_incar_overrides_with_shortcuts_encut_ispin():
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        ["ir", "setup", "--structure", "x", "--encut", "500", "--ispin", "2", "--incar", "EDIFF=1e-6"]
+    )
+    overrides = cli._incar_overrides_with_shortcuts(args)
+    assert overrides == {"EDIFF": 1e-6, "ENCUT": 500.0, "ISPIN": 2}
+
+
+def test_explicit_incar_encut_wins_over_shortcut():
+    parser = cli.build_parser()
+    args = parser.parse_args(["ir", "setup", "--structure", "x", "--encut", "500", "--incar", "ENCUT=600"])
+    assert cli._incar_overrides_with_shortcuts(args)["ENCUT"] == 600
+
+
+# ---------------------------------------------------------------------------
+# --kpoints
+# ---------------------------------------------------------------------------
+
+
+def test_parse_kpoints_gamma():
+    kpoints = cli._parse_kpoints("gamma")
+    assert kpoints.kpts == [(1, 1, 1)]
+
+
+def test_parse_kpoints_mesh():
+    kpoints = cli._parse_kpoints("4 4 4")
+    assert kpoints.kpts == [(4, 4, 4)]
+
+
+def test_parse_kpoints_rejects_garbage():
+    with pytest.raises(cli.CLIError, match="--kpoints"):
+        cli._parse_kpoints("not a kmesh")
+
+
+# ---------------------------------------------------------------------------
+# --dry-run -- one technique wired end-to-end (ir, the richest INCAR case:
+# two distinct INCAR flavours, phonon vs. born_charges) plus a sweep over
+# every technique's setup stage to check none of them ever touch the real
+# output directory.
+# ---------------------------------------------------------------------------
+
+
+def test_ir_setup_dry_run_shows_both_incar_flavours_and_writes_nothing(cdte_contcar, tmp_path, capsys):
+    output_dir = tmp_path / "ir_out"
+    rc = cli.main(
+        [
+            "ir", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir),
+            "--dry-run", "--incar", "EDIFF=1e-6", "--encut", "500",
+        ]
+    )
+    assert rc == 0
+    _assert_dir_empty_or_absent(output_dir)
+
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out
+    assert "phonon_displacements/disp-001/INCAR" in out
+    assert "born_charges/INCAR" in out
+    # The override must actually show up in the *phonon* INCAR shown, not
+    # just be silently absent because the wrong INCAR flavour got printed
+    # (see _print_dry_run_tree's own docstring for exactly this failure
+    # mode with a single, first-found INCAR).
+    assert "EDIFF = 1e-06" in out
+    assert "ENCUT = 500.0" in out
+
+
+def test_raman_setup_needs_a_completed_ir_dir_with_force_constants(cdte_contcar, tmp_path):
+    # `spec ir setup` alone only writes *inputs* (no force constants
+    # exist until VASP has actually run) -- raman setup needs frequencies/
+    # eigendisplacements from ir.parse_force_sets, so this is expected to
+    # fail with a specific, actionable message, not a CLI bug. A real
+    # dry-run of raman's own setup would need a genuine completed force-
+    # constant calculation, which needs real VASP vasprun.xml output this
+    # test suite doesn't have a synthetic fixture for (see tests/test_ir.py
+    # for the one place that does, via a real phonopy round trip).
+    ir_dir = tmp_path / "ir"
+    cli.main(["ir", "setup", "--structure", str(cdte_contcar), "--output-dir", str(ir_dir)])
+
+    raman_out = tmp_path / "raman_out"
+    rc = cli.main(
+        [
+            "raman", "setup", "--structure", str(cdte_contcar), "--ir-dir", str(ir_dir),
+            "--output-dir", str(raman_out), "--dry-run",
+        ]
+    )
+    assert rc == 1
+    _assert_dir_empty_or_absent(raman_out)
+
+
+def test_nmr_setup_dry_run(cdte_contcar, tmp_path, capsys):
+    output_dir = tmp_path / "nmr_out"
+    rc = cli.main(["nmr", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir), "--dry-run"])
+    assert rc == 0
+    _assert_dir_empty_or_absent(output_dir)
+    assert "LCHIMAG" in capsys.readouterr().out
+
+
+def test_xps_setup_dry_run(cdte_contcar, tmp_path):
+    output_dir = tmp_path / "xps_out"
+    rc = cli.main(
+        [
+            "xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir),
+            "--defect-frac-coords", "0", "0", "0", "--dry-run",
+        ]
+    )
+    assert rc == 0
+    _assert_dir_empty_or_absent(output_dir)
+
+
+def test_optical_setup_dry_run_default_kpoints_is_gamma(cdte_contcar, tmp_path, capsys):
+    # --nbands given explicitly: optical/photoemission's own resolve_
+    # nbands needs either a --potcar (to estimate the neutral electron
+    # count) or an explicit --nbands -- neither given is a real,
+    # separately-tested error path (test_optical_setup_requires_nbands_
+    # or_potcar below), not what this test is checking.
+    output_dir = tmp_path / "optical_out"
+    rc = cli.main(
+        ["optical", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir), "--nbands", "100", "--dry-run"]
+    )
+    assert rc == 0
+    _assert_dir_empty_or_absent(output_dir)
+    assert "LOPTICS" in capsys.readouterr().out
+
+
+def test_optical_setup_requires_nbands_or_potcar(cdte_contcar, tmp_path):
+    rc = cli.main(["optical", "setup", "--structure", str(cdte_contcar), "--output-dir", str(tmp_path / "out"), "--dry-run"])
+    assert rc == 1
+
+
+def test_photoemission_setup_dry_run(cdte_contcar, tmp_path):
+    output_dir = tmp_path / "pdos_out"
+    rc = cli.main(
+        ["photoemission", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir), "--nbands", "100", "--dry-run"]
+    )
+    assert rc == 0
+    _assert_dir_empty_or_absent(output_dir)
+
+
+def test_xas_setup_dry_run_requires_potcar(cdte_contcar, tmp_path):
+    rc = cli.main(
+        [
+            "xas", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+            "--output-dir", str(tmp_path / "xas_out"), "--dry-run",
+        ]
+    )
+    assert rc == 2  # CLIError: xas needs --potcar even to dry-run (splits the absorber out of it)
+
+
+def test_pl_setup_dry_run(cdte_contcar, tmp_path):
+    output_dir = tmp_path / "pl_out"
+    rc = cli.main(
+        [
+            "pl", "setup", "--ground-structure", str(cdte_contcar), "--excited-structure", str(cdte_contcar),
+            "--output-dir", str(output_dir), "--dry-run",
+        ]
+    )
+    assert rc == 0
+    _assert_dir_empty_or_absent(output_dir)
+
+
+# ---------------------------------------------------------------------------
+# spec info
+# ---------------------------------------------------------------------------
+
+
+def test_info_command_exits_zero_and_names_every_extra(capsys):
+    rc = cli.main(["info"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "doped-spectroscopy" in out
+    assert "phonopy" in out
+    assert "galore" in out
+    assert "pip install" in out
+
+
+# ---------------------------------------------------------------------------
+# Exit codes
+# ---------------------------------------------------------------------------
+
+
+def test_missing_structure_file_exits_one(tmp_path):
+    rc = cli.main(["ir", "setup", "--structure", str(tmp_path / "does_not_exist.vasp")])
+    assert rc == 1
+
+
+def test_bad_kpoints_spec_exits_two(cdte_contcar):
+    rc = cli.main(["ir", "setup", "--structure", str(cdte_contcar), "--kpoints", "garbage"])
+    assert rc == 2
+
+
+def test_nmr_parse_without_reference_or_defect_coords_exits_two(cdte_contcar, tmp_path):
+    output_dir = tmp_path / "nmr_out"
+    cli.main(["nmr", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir)])
+    (output_dir / "OUTCAR").write_text(" vasp.6.4.0 complex\n LCHIMAG   =      T\n")
+    rc = cli.main(["nmr", "parse", "--dir", str(output_dir)])  # no --defect-frac-coords, no --reference
+    assert rc == 2
+
+
+def test_argparse_usage_error_exits_via_system_exit():
+    with pytest.raises(SystemExit) as excinfo:
+        cli.build_parser().parse_args(["ir", "setup"])  # missing --structure
+    assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: xps setup -> (synthetic OUTCAR) -> parse -> plot, via the CLI
+# only, mirroring tests/test_report.py's own synthetic-OUTCAR strategy.
+# ---------------------------------------------------------------------------
+
+
+def _write_fake_xps_outcar(path, natoms: int) -> None:
+    header = (
+        " vasp.6.4.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
+        " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
+        " IBRION =     -1\n\n"
+        f"   number of dos      NEDOS =    301   number of ions     NIONS =      {natoms}\n"
+    )
+    lines = [" the core state eigenenergies are"]
+    for i in range(1, natoms + 1):
+        lines.append(f"      {i}- 3d   -11.9000")
+    lines.append(" E-fermi :   0.1302     XC(G=0):  -7.9677    alpha+bet : -5.0607")
+    path.write_text(header + "\n".join(lines) + "\n")
+
+
+def test_xps_end_to_end_via_cli_only(vcd_contcar, tmp_path):
+    output_dir = tmp_path / "xps_out"
+    rc = cli.main(
+        [
+            "xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(output_dir),
+            "--defect-frac-coords", "0", "0", "0",
+        ]
+    )
+    assert rc == 0
+    assert (output_dir / "xps_manifest.yaml").exists()
+
+    structure = Structure.from_file(vcd_contcar)
+    _write_fake_xps_outcar(output_dir / "OUTCAR", len(structure))
+
+    spectrum_path = output_dir / "xps_spectrum.json"
+    rows_path = output_dir / "rows.json"
+    rc = cli.main(
+        [
+            "xps", "parse", "--dir", str(output_dir), "--structure", str(vcd_contcar),
+            "--defect-frac-coords", "0", "0", "0",
+            "--output", str(spectrum_path), "--rows-output", str(rows_path),
+        ]
+    )
+    assert rc == 0
+    assert spectrum_path.exists()
+    assert rows_path.exists()
+
+    data = json.loads(spectrum_path.read_text())
+    assert data["kind"] == "xps"
+    assert data["is_stick"] is True
+    assert len(data["positions"]) > 0
+
+    figure_path = tmp_path / "xps.png"
+    rc = cli.main(["xps", "plot", "--input", str(spectrum_path), "--output", str(figure_path)])
+    assert rc == 0
+    assert figure_path.exists()
+
+    distance_figure_path = tmp_path / "xps_distance.png"
+    rc = cli.main(["xps", "plot", "--mode", "distance", "--input", str(rows_path), "--output", str(distance_figure_path)])
+    assert rc == 0
+    assert distance_figure_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Spectrum JSON round trip (the format 'parse' writes and 'plot' reads)
+# ---------------------------------------------------------------------------
+
+
+def test_spectrum_json_round_trip(tmp_path):
+    from doped_spectroscopy.core import Spectrum
+
+    spectrum = Spectrum(
+        positions=[1.0, 2.0, 3.0], intensities=[0.1, 0.2, 0.3], kind="ir", units="cm-1",
+        is_stick=True, labels=["a", "b", "c"], metadata={"technique": "IR", "n_modes": 3},
+    )
+    path = tmp_path / "spectrum.json"
+    cli._write_spectrum_json(spectrum, path)
+    restored = cli._read_spectrum_json(path)
+
+    assert restored.kind == spectrum.kind
+    assert restored.units == spectrum.units
+    assert restored.is_stick == spectrum.is_stick
+    assert restored.labels == spectrum.labels
+    assert restored.metadata == spectrum.metadata
+    assert list(restored.positions) == list(spectrum.positions)
+    assert list(restored.intensities) == list(spectrum.intensities)

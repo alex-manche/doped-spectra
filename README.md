@@ -10,6 +10,35 @@ outputs, and compare pristine vs doped spectra.
 **Status: private prototype.** First test system: CdTe (the doped tutorial
 material — v_Cd, Te_Cd, Cd_i, ...).
 
+**New to this package? Start with [`docs/tutorial.md`](docs/tutorial.md)**
+— installation, a complete CdTe walkthrough with real numbers, and a
+pitfalls section written from what actually went wrong while developing
+this package (`NCORE` for LEPSILON, under-converged `NBANDS` silently
+emptying a spectrum, THz vs cm⁻¹, ...).
+
+### Command line
+
+Every technique also works without writing any Python, via a single
+`spec` executable (`pyproject.toml`'s `[project.scripts]`,
+`doped_spectroscopy/cli.py`):
+
+```bash
+spec info                                          # what's installed, what's usable -- run this first
+spec ir setup --structure CONTCAR --output-dir ir/  # write VASP inputs
+#  ... run VASP yourself ...
+spec ir parse --dir ir/ --output ir/spectrum.json   # VASP output -> Spectrum JSON
+spec ir plot --input ir/spectrum.json --output ir.png
+spec report --defect xps=defect/xps --defect-frac-coords 0 0 0 \
+    --structure defect_CONTCAR --output-dir report/   # automatic bulk-vs-defect
+                                                        # analysis, no manual fwhm/xlim
+```
+
+`spec <technique> --help` (`ir`/`raman`/`nmr`/`xps`/`xas`/`optical`/
+`photoemission`/`pl`) lists every stage and flag; `--incar KEY=VALUE`
+(repeatable) forwards any INCAR tag the CLI doesn't have its own flag
+for; `--dry-run` shows exactly what `setup` would write without writing
+it. See the tutorial above for a full walkthrough.
+
 ## Design
 
 Each technique lives in its own module and follows the same contract:
