@@ -94,7 +94,7 @@ from ._manifest import read_manifest
 from ._vendored.spectroscopy import raman as _raman
 from .core import Spectrum
 from .inputs import raman_dielectric_incar
-from .ir import phonopy_available
+from .ir import _phonopy_broken_error, _phonopy_import_error
 from .phonons import _warn_if_looks_like_thz, mode_character
 from .vasp_binary import vasp_binary_for
 
@@ -131,17 +131,28 @@ _NORMAL_COORDINATE_CONVENTION = (
 _MANIFEST_SCHEMA_VERSION = 1
 
 
+_RAMAN_PHONOPY_REQUIREMENT = (
+    "the Raman disk workflow -- to parse the LEPSILON vasprun.xml outputs "
+    "(collect_dielectric_tensors)"
+)
+
+
 def _require_phonopy() -> None:
-    if not phonopy_available():
-        raise ImportError(
-            "Phonopy is required for the Raman disk workflow -- to parse "
-            "the LEPSILON vasprun.xml outputs (collect_dielectric_tensors) "
-            "-- but was not found. Install it with:\n"
-            '  pip install "doped-spectroscopy[phonons]"\n'
-            "(PyYAML, used to read/write raman_manifest.yaml, is already "
-            "a core dependency of doped-spectroscopy itself -- not "
-            "something Phonopy pulls in transitively.)"
-        )
+    exc = _phonopy_import_error()
+    if exc is None:
+        return
+    if getattr(exc, "name", None) != "phonopy":
+        # Installed but unimportable -- see ir._phonopy_broken_error.
+        raise _phonopy_broken_error(exc, _RAMAN_PHONOPY_REQUIREMENT) from exc
+    raise ImportError(
+        "Phonopy is required for the Raman disk workflow -- to parse "
+        "the LEPSILON vasprun.xml outputs (collect_dielectric_tensors) "
+        "-- but was not found. Install it with:\n"
+        '  pip install "doped-spectroscopy[phonons]"\n'
+        "(PyYAML, used to read/write raman_manifest.yaml, is already "
+        "a core dependency of doped-spectroscopy itself -- not "
+        "something Phonopy pulls in transitively.)"
+    ) from exc
 
 
 def _structure_to_vendored(structure: Structure) -> tuple:

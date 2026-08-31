@@ -35,7 +35,6 @@ Defect-specific notes
 
 from __future__ import annotations
 
-import importlib.util
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -71,18 +70,68 @@ _IDENTITY = np.eye(3, dtype=int)
 _MANIFEST_SCHEMA_VERSION = 1
 
 
+def _phonopy_import_error() -> ImportError | None:
+    """The exception a real ``import phonopy`` raises right now, or ``None``
+    if it imports cleanly. Shared by ``phonopy_available`` and by both
+    ``_require_phonopy`` guards (this module's and ``raman.py``'s), so all
+    three agree on what "available" means and the broken case can chain the
+    original cause."""
+    try:
+        import phonopy  # noqa: F401
+    except ImportError as exc:
+        return exc
+    return None
+
+
 def phonopy_available() -> bool:
-    """True if Phonopy is importable (the ``phonons`` extra is installed)."""
-    return importlib.util.find_spec("phonopy") is not None
+    """True if Phonopy is *actually importable right now* -- not merely
+    present on disk (the ``phonons`` extra installed).
+
+    Deliberately a real ``import phonopy``, not ``importlib.util.find_spec
+    ("phonopy") is not None``, for exactly the reason ``photoemission.
+    photoemission_available`` is (see its docstring, which documents the
+    observed gap between the two for Galore): a package can be installed
+    and still fail to import -- a NumPy ABI mismatch, a partial or
+    interrupted install, a broken dependency of its own -- and
+    ``find_spec`` never executes the module, so it cannot see any of that
+    and returns non-``None`` regardless. With ``find_spec``, ``spec info``
+    reported ``[OK] phonopy <version>`` for such an install and the real
+    error only surfaced later, raw, from inside whichever technique the
+    user then tried to run.
+    """
+    return _phonopy_import_error() is None
+
+
+def _phonopy_broken_error(exc: ImportError, requirement: str) -> ImportError:
+    """The "installed but won't import" message, shared with ``raman.py``
+    -- as distinct from the "not installed" case, which gets an install
+    command instead (a reinstall is the fix here, not an install)."""
+    return ImportError(
+        f"Phonopy is required for {requirement}, and is installed, but "
+        f"failed to import:\n"
+        f"  {type(exc).__name__}: {exc}\n"
+        "That is a problem with this environment's Phonopy install (or one "
+        "of Phonopy's own dependencies) rather than with "
+        "doped-spectroscopy -- a NumPy ABI mismatch after upgrading NumPy, "
+        "and a partial/interrupted install, are the usual causes. Try "
+        "reinstalling it:\n"
+        '  pip install --force-reinstall "doped-spectroscopy[phonons]"'
+    )
 
 
 def _require_phonopy() -> None:
-    if not phonopy_available():
-        raise ImportError(
-            "Phonopy is required for the IR displacement/force workflow but "
-            "was not found. Install it with:\n"
-            '  pip install "doped-spectroscopy[phonons]"'
-        )
+    exc = _phonopy_import_error()
+    if exc is None:
+        return
+    if getattr(exc, "name", None) != "phonopy":
+        # Phonopy itself imported far enough to start executing; something
+        # *it* imports is what failed. Not a missing extra.
+        raise _phonopy_broken_error(exc, "the IR displacement/force workflow") from exc
+    raise ImportError(
+        "Phonopy is required for the IR displacement/force workflow but "
+        "was not found. Install it with:\n"
+        '  pip install "doped-spectroscopy[phonons]"'
+    ) from exc
 
 
 def ir_spectrum_from_arrays(

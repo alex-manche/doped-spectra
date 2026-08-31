@@ -296,3 +296,94 @@ def test_pin_against_real_outcar(tmp_path):
     silent = ~active
     assert silent.sum() == 186
     np.testing.assert_allclose(spectrum.intensities[silent], 0.0, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# phonopy_available: present on disk is not the same as importable
+# ---------------------------------------------------------------------------
+
+
+def _make_phonopy_import_fail(monkeypatch, exc: ImportError) -> None:
+    """Force the next real ``import phonopy`` to raise ``exc``, while leaving
+    Phonopy genuinely present on disk (so ``find_spec`` still finds it) --
+    the exact situation the old ``find_spec``-based check could not see.
+    Mirrors tests/test_photoemission.py's galore eviction helpers.
+    """
+    import builtins
+    import sys
+
+    for name in [n for n in sys.modules if n == "phonopy" or n.startswith("phonopy.")]:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "phonopy" or name.startswith("phonopy."):
+            raise exc
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+
+def test_phonopy_available_is_false_when_installed_but_unimportable(monkeypatch):
+    """Regression: ``phonopy_available`` used to be ``importlib.util.
+    find_spec("phonopy") is not None``, which never executes the module --
+    so an installed-but-broken Phonopy (NumPy ABI break after a NumPy
+    upgrade, partial install) reported available, ``spec info`` printed
+    ``[OK] phonopy <version>``, and the real error only surfaced later, raw,
+    from inside whichever technique the user then ran.
+    """
+    import importlib.util
+
+    from doped_spectroscopy import ir
+
+    # Precondition: Phonopy really is on disk, so find_spec would say yes.
+    assert importlib.util.find_spec("phonopy") is not None
+
+    _make_phonopy_import_fail(
+        monkeypatch, ImportError("numpy.core.multiarray failed to import", name="numpy")
+    )
+    assert ir.phonopy_available() is False
+
+
+def test_require_phonopy_separates_broken_from_missing(monkeypatch):
+    """The two states need different advice: a broken install needs
+    reinstalling, a missing one needs installing. Both must chain the
+    original cause rather than swallowing it."""
+    from doped_spectroscopy import ir
+
+    _make_phonopy_import_fail(
+        monkeypatch, ImportError("numpy.core.multiarray failed to import", name="numpy")
+    )
+    with pytest.raises(ImportError, match="installed, but failed to import") as excinfo:
+        ir._require_phonopy()
+    assert "force-reinstall" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, ImportError)
+
+
+def test_require_phonopy_missing_still_gives_the_install_command(monkeypatch):
+    from doped_spectroscopy import ir
+
+    _make_phonopy_import_fail(
+        monkeypatch, ModuleNotFoundError("No module named 'phonopy'", name="phonopy")
+    )
+    with pytest.raises(ImportError, match=r'pip install "doped-spectroscopy\[phonons\]"') as excinfo:
+        ir._require_phonopy()
+    assert "force-reinstall" not in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
+
+
+def test_raman_require_phonopy_shares_the_broken_diagnosis(monkeypatch):
+    """raman.py has its own _require_phonopy with its own not-found message;
+    the broken case must be diagnosed identically (shared
+    ir._phonopy_broken_error), naming the Raman workflow."""
+    from doped_spectroscopy import raman
+
+    _make_phonopy_import_fail(
+        monkeypatch, ImportError("numpy.core.multiarray failed to import", name="numpy")
+    )
+    with pytest.raises(ImportError, match="installed, but failed to import") as excinfo:
+        raman._require_phonopy()
+    message = str(excinfo.value)
+    assert "Raman disk workflow" in message
+    assert "force-reinstall" in message

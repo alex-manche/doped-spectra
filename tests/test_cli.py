@@ -808,7 +808,12 @@ def test_info_prints_the_extras_install_command_for_a_missing_dependency(monkeyp
     """
     from doped_spectroscopy import ir
 
-    monkeypatch.setattr(ir, "phonopy_available", lambda: False)
+    # Patched at the shared helper, which drives both phonopy_available()
+    # and _require_phonopy() -- see ir._phonopy_import_error.
+    monkeypatch.setattr(
+        ir, "_phonopy_import_error",
+        lambda: ModuleNotFoundError("No module named 'phonopy'", name="phonopy"),
+    )
     assert cli.main(["info"]) == 0
     out = capsys.readouterr().out
     assert 'pip install "doped-spectroscopy[phonons]"' in out
