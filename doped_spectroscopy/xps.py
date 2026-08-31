@@ -625,6 +625,13 @@ def parse_xps_calculation(
     md = {
         "technique": "XPS",
         "xps_manifest_path": str(manifest_path),
+        # Surfaced from the manifest so callers that want the per-site
+        # distance table (shifts_vs_distance) can recover the defect
+        # position the calculation was set up around, instead of relying on
+        # the per-entry `distance_to_defect` values -- which are only
+        # populated when generate_xps_calculation itself was given
+        # defect_frac_coords, and are the manifest's, not recomputed here.
+        "defect_frac_coords": manifest["provenance"].get("defect_frac_coords"),
         **(metadata or {}),
     }
     return XPSResult(method=method, sites=sites, structure=structure, metadata=md)

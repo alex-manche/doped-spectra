@@ -621,7 +621,7 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
         reference = xps.parse_xps_calculation(args.reference, structure=structure)
 
     levels = sorted({site.level for site in result.sites})
-    positions, intensities, site_info = [], [], []
+    positions, intensities = [], []
     for level in levels:
         shifts = xps.core_level_shifts(
             result, reference, level, reference_radius=args.reference_radius,
@@ -632,25 +632,68 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
                 continue
             positions.append(shifts[site.index])
             intensities.append(site.multiplicity)
-            site_info.append({"site_index": site.index, "species": site.species, "level": level, "distance_to_defect": site.distance_to_defect})
 
     spectrum = Spectrum(
         positions=positions, intensities=intensities, kind="xps", units="eV", is_stick=True,
         metadata={"technique": "XPS", "quantity": "core_level_shift"},
     )
+    # Built before anything is written, so an unusable --rows-output
+    # combination fails with its own message instead of leaving a spectrum
+    # JSON behind and *then* erroring out.
+    rows = _xps_distance_rows(args, result, reference, structure, levels) if args.rows_output else None
+
     output = args.output or str(Path(args.dir) / "xps_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output} ({spectrum.positions.size} (site, level) shifts)")
 
-    if args.rows_output:
-        rows = [
-            {"site_index": info["site_index"], "species": info["species"], "level": info["level"], "distance_ang": info["distance_to_defect"], "shift_eV": shift}
-            for info, shift in zip(site_info, positions)
-            if info["distance_to_defect"] is not None
-        ]
+    if rows is not None:
         _write_rows_json(rows, args.rows_output)
         print(f"Wrote {args.rows_output} ({len(rows)} rows)")
     return 0
+
+
+def _xps_distance_rows(args, result, reference, structure, levels: list[str]) -> list[dict]:
+    """Per-site (distance, shift) rows for every parsed level, computed
+    geometrically via ``xps.shifts_vs_distance``.
+
+    Deliberately *not* built from the manifest's per-entry
+    ``distance_to_defect``: those are only populated when ``generate_xps_
+    calculation`` itself was given ``--defect-frac-coords``, so filtering
+    on them silently wrote an empty table (``Wrote rows.json (0 rows)``,
+    exit 0) for any calculation set up without them -- and the follow-up
+    ``xps plot --mode distance`` then died with ``No rows given``. The
+    structure and defect position available at parse time are enough to
+    compute the distances directly, which is what ``nmr parse`` already
+    does via ``nmr.shifts_vs_distance``.
+    """
+    from . import xps
+
+    # --structure if given, else the POSCAR parse_xps_calculation read from
+    # the calculation directory; --defect-frac-coords if given, else the
+    # position recorded in the manifest at setup time.
+    rows_structure = structure if structure is not None else result.structure
+    frac_coords = args.defect_frac_coords
+    if frac_coords is None:
+        frac_coords = result.metadata.get("defect_frac_coords")
+    if rows_structure is None or frac_coords is None:
+        raise CLIError(
+            "--rows-output needs a structure and a defect position: pass "
+            "--structure (or parse a directory that still has its POSCAR) "
+            "and --defect-frac-coords (or set the calculation up with them)"
+        )
+
+    rows: list[dict] = []
+    for level in levels:
+        rows.extend(
+            xps.shifts_vs_distance(
+                result, rows_structure, frac_coords, level,
+                # reference is result itself in the internal-referencing
+                # case; shifts_vs_distance spells that as reference=None.
+                reference=reference if reference is not result else None,
+                reference_radius=args.reference_radius,
+            )
+        )
+    return rows
 
 
 def _cmd_xps_plot(args: argparse.Namespace) -> int:

@@ -517,3 +517,103 @@ def test_nmr_parse_does_not_apply_defect_structure_to_bulk_reference(
     assert len(data["positions"]) == 63
 
 
+def test_xps_rows_output_computes_distances_when_setup_had_none(vcd_contcar, tmp_path):
+    """``--rows-output`` must build its distance table from the structure
+    and defect position given at *parse* time, not from the manifest's
+    per-entry ``distance_to_defect``.
+
+    Regression: those manifest values are only populated when ``xps setup``
+    itself was given ``--defect-frac-coords`` (as it is *not* here), so the
+    rows were filtered down to nothing -- ``Wrote rows.json (0 rows)`` and
+    exit 0, with the follow-up ``xps plot --mode distance`` then failing on
+    ``No rows given``.
+    """
+    output_dir = tmp_path / "xps_out"
+    # Deliberately no --defect-frac-coords: nothing records distances.
+    assert cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(output_dir)]) == 0
+
+    structure = Structure.from_file(vcd_contcar)
+    _write_fake_xps_outcar(output_dir / "OUTCAR", len(structure))
+
+    rows_path = output_dir / "rows.json"
+    rc = cli.main(
+        [
+            "xps", "parse", "--dir", str(output_dir), "--structure", str(vcd_contcar),
+            "--defect-frac-coords", "0", "0", "0", "--rows-output", str(rows_path),
+        ]
+    )
+    assert rc == 0
+
+    rows = json.loads(rows_path.read_text())
+    assert len(rows) > 0
+    assert all(row["distance_ang"] is not None for row in rows)
+    assert set(rows[0]) >= {"site_index", "species", "level", "distance_ang", "shift_eV"}
+
+    # The whole point of the table: it must actually plot.
+    figure_path = tmp_path / "xps_distance.png"
+    assert cli.main(["xps", "plot", "--mode", "distance", "--input", str(rows_path), "--output", str(figure_path)]) == 0
+    assert figure_path.exists()
+
+
+def test_xps_rows_output_without_a_defect_position_errors_before_writing(vcd_contcar, tmp_path):
+    """When neither the parse flags nor the manifest carry a defect
+    position, ``--rows-output`` is impossible -- it must say so and write
+    nothing at all, rather than emitting an empty table (the old
+    behaviour) or leaving the spectrum JSON behind and erroring afterwards.
+    """
+    output_dir = tmp_path / "xps_out"
+    assert cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(output_dir)]) == 0
+
+    structure = Structure.from_file(vcd_contcar)
+    _write_fake_xps_outcar(output_dir / "OUTCAR", len(structure))
+
+    bulk_dir = tmp_path / "bulk_xps"
+    assert cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(bulk_dir)]) == 0
+    _write_fake_xps_outcar(bulk_dir / "OUTCAR", len(structure))
+
+    spectrum_path = output_dir / "xps_spectrum.json"
+    rows_path = output_dir / "rows.json"
+    rc = cli.main(
+        [
+            "xps", "parse", "--dir", str(output_dir), "--reference", str(bulk_dir),
+            "--output", str(spectrum_path), "--rows-output", str(rows_path),
+        ]
+    )
+    assert rc == 2
+    assert not rows_path.exists()
+    assert not spectrum_path.exists()  # fails before any output is written
+
+
+def test_xps_rows_output_falls_back_to_the_manifest_defect_position(vcd_contcar, tmp_path):
+    """The path the old manifest-based implementation did handle stays
+    working: distances recorded at setup time are still usable when parse
+    is given an external ``--reference`` and no ``--defect-frac-coords``.
+    """
+    output_dir = tmp_path / "xps_out"
+    assert cli.main(
+        [
+            "xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(output_dir),
+            "--defect-frac-coords", "0", "0", "0",
+        ]
+    ) == 0
+
+    structure = Structure.from_file(vcd_contcar)
+    _write_fake_xps_outcar(output_dir / "OUTCAR", len(structure))
+
+    bulk_dir = tmp_path / "bulk_xps"
+    assert cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(bulk_dir)]) == 0
+    _write_fake_xps_outcar(bulk_dir / "OUTCAR", len(structure))
+
+    rows_path = output_dir / "rows.json"
+    rc = cli.main(
+        [
+            "xps", "parse", "--dir", str(output_dir), "--reference", str(bulk_dir),
+            "--rows-output", str(rows_path),
+        ]
+    )
+    assert rc == 0
+    rows = json.loads(rows_path.read_text())
+    assert len(rows) > 0
+    assert all(row["distance_ang"] is not None for row in rows)
+
+
