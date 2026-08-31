@@ -507,9 +507,16 @@ def _cmd_nmr_parse(args: argparse.Namespace) -> int:
     structure = _read_structure(args.structure) if args.structure else None
     result = nmr.parse_nmr_calculation(args.dir, structure=structure)
 
-    if args.defect_frac_coords is not None:
-        reference = result
-    else:
+    # An explicit --reference selects the referencing mode and wins when
+    # --defect-frac-coords is given too. The two flags are not alternatives:
+    # a defect position is needed for the --rows-output distance table in
+    # *either* mode, so letting --defect-frac-coords decide meant the bulk
+    # directory the user explicitly asked for was silently never opened, and
+    # an externally-referenced distance table was unreachable. Passing
+    # --defect-frac-coords alongside --reference is harmless: nmr_shifts
+    # ignores it (and reference_radius) whenever `reference is not result`,
+    # so it only feeds the geometry below.
+    if args.reference:
         # structure=None deliberately: `structure` is the *defect* supercell
         # (see --structure's help), while args.reference is a separate *bulk*
         # directory. Passing it here would override parse_nmr_calculation's
@@ -518,6 +525,8 @@ def _cmd_nmr_parse(args: argparse.Namespace) -> int:
         # different site count -- silently mislabelling every reference
         # species, so nmr_shifts' per-species means would mix elements.
         reference = nmr.parse_nmr_calculation(args.reference, structure=None)
+    else:
+        reference = result
 
     spectrum = nmr.nmr_stick_spectrum(
         result, reference=reference, reference_radius=args.reference_radius,
@@ -567,9 +576,9 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
     )
     parse.add_argument("--dir", required=True, help="generate_nmr_calculation output directory")
     parse.add_argument("--structure", default=None, help="The defect supercell structure")
-    parse.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Internal referencing (preferred, see nmr.nmr_shifts's docstring)")
-    parse.add_argument("--reference", default=None, help="A separate bulk calculation directory, if not using --defect-frac-coords")
-    parse.add_argument("--reference-radius", type=float, default=6.0, help="Internal-referencing radius (Angstrom)")
+    parse.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Defect position: selects internal referencing (preferred, see nmr.nmr_shifts's docstring) unless --reference is also given, and supplies the geometry for --rows-output in either mode")
+    parse.add_argument("--reference", default=None, help="A separate bulk calculation directory; takes precedence over --defect-frac-coords for referencing")
+    parse.add_argument("--reference-radius", type=float, default=6.0, help="Internal-referencing radius (Angstrom); ignored when --reference is given")
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/nmr_spectrum.json)")
     parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON (needs --structure and --defect-frac-coords), for 'plot --mode distance'")
     parse.set_defaults(func=_cmd_nmr_parse)
@@ -615,15 +624,19 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
     structure = _read_structure(args.structure) if args.structure else None
     result = xps.parse_xps_calculation(args.dir, levels=args.levels, structure=structure)
 
-    if args.defect_frac_coords is not None:
-        reference = result
-    else:
+    # An explicit --reference wins over --defect-frac-coords -- see nmr
+    # parse's identical block for why (core_level_shifts ignores
+    # defect_frac_coords/reference_radius whenever `reference is not result`,
+    # exactly as nmr_shifts does, so the two flags compose).
+    if args.reference:
         # structure=None deliberately: `structure` is the *defect* supercell,
         # while args.reference is a separate *bulk* directory with its own
         # POSCAR. Forwarding it here defeated the POSCAR-hash integrity check
         # (guaranteed mismatch warning on every external-reference run) and
         # would supply species labels from the wrong cell.
         reference = xps.parse_xps_calculation(args.reference, structure=None)
+    else:
+        reference = result
 
     levels = sorted({site.level for site in result.sites})
     positions, intensities = [], []
@@ -732,8 +745,8 @@ def _add_xps_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--dir", required=True, help="generate_xps_calculation output directory")
     parse.add_argument("--structure", default=None)
     parse.add_argument("--levels", nargs="+", default=None, help="AO labels to keep (default: every level present)")
-    parse.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None)
-    parse.add_argument("--reference", default=None, help="A separate bulk calculation directory, if not using --defect-frac-coords")
+    parse.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Defect position: selects internal referencing unless --reference is also given, and supplies the geometry for --rows-output in either mode")
+    parse.add_argument("--reference", default=None, help="A separate bulk calculation directory; takes precedence over --defect-frac-coords for referencing")
     parse.add_argument("--reference-radius", type=float, default=6.0)
     parse.add_argument("--output", default=None)
     parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON, for 'plot --mode distance'")

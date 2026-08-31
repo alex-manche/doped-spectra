@@ -360,7 +360,7 @@ def test_argparse_usage_error_exits_via_system_exit():
 # ---------------------------------------------------------------------------
 
 
-def _write_fake_xps_outcar(path, natoms: int) -> None:
+def _write_fake_xps_outcar(path, natoms: int, eigenvalue: float = -11.9) -> None:
     header = (
         " vasp.6.4.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
         " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
@@ -369,7 +369,7 @@ def _write_fake_xps_outcar(path, natoms: int) -> None:
     )
     lines = [" the core state eigenenergies are"]
     for i in range(1, natoms + 1):
-        lines.append(f"      {i}- 3d   -11.9000")
+        lines.append(f"      {i}- 3d   {eigenvalue:.4f}")
     lines.append(" E-fermi :   0.1302     XC(G=0):  -7.9677    alpha+bet : -5.0607")
     path.write_text(header + "\n".join(lines) + "\n")
 
@@ -447,7 +447,7 @@ def test_spectrum_json_round_trip(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _write_fake_lchimag_outcar(path, natoms: int) -> None:
+def _write_fake_lchimag_outcar(path, natoms: int, constant_iso: float | None = None) -> None:
     """Minimal LCHIMAG OUTCAR: one isotropic CSA block per ion, in the real
     layout (mirrors tests/test_nmr.py's own builder, which is the version
     confirmed against tests/data/CdTe_bulk_LCHIMAG_OUTCAR)."""
@@ -468,7 +468,9 @@ def _write_fake_lchimag_outcar(path, natoms: int) -> None:
         " --------------------------------------------------------------------------",
     ]
     for i in range(1, natoms + 1):
-        iso = 100.0 + i
+        # Per-ion by default (so sites are distinguishable); a constant when
+        # this OUTCAR stands in for a uniform bulk reference.
+        iso = 100.0 + i if constant_iso is None else constant_iso
         lines.append(f"   {i}     1    {iso:.4f}      0.0000      0.0000        {iso:.4f}      0.0000      0.0000")
         lines.append(f"         2       0.0000   {iso:.4f}      0.0000          0.0000   {iso:.4f}      0.0000")
         lines.append(f"         3       0.0000      0.0000   {iso:.4f}           0.0000      0.0000   {iso:.4f}")
@@ -651,3 +653,114 @@ def test_xps_parse_does_not_apply_defect_structure_to_bulk_reference(
     assert hash_warnings == []
 
 
+def test_nmr_parse_uses_an_explicit_reference_even_with_defect_frac_coords(
+    vcd_contcar, tmp_path
+):
+    """``--reference`` selects the referencing mode and must win when
+    ``--defect-frac-coords`` is passed too.
+
+    Regression: ``--defect-frac-coords`` used to decide unconditionally, so
+    the bulk directory was never opened and the user silently got
+    self-referenced shifts while believing they had referenced against a
+    real bulk calculation. Pinned by value, not by absence of an error: the
+    bulk OUTCAR here is a uniform 500 ppm, far from the defect cell's own
+    101-163 ppm, so bulk-referenced and self-referenced shifts cannot be
+    confused.
+    """
+    structure = Structure.from_file(vcd_contcar)
+
+    defect_dir = tmp_path / "defect_nmr"
+    assert cli.main(["nmr", "setup", "--structure", str(vcd_contcar), "--output-dir", str(defect_dir)]) == 0
+    _write_fake_lchimag_outcar(defect_dir / "OUTCAR", len(structure))
+
+    bulk_dir = tmp_path / "bulk_nmr"
+    assert cli.main(["nmr", "setup", "--structure", str(vcd_contcar), "--output-dir", str(bulk_dir)]) == 0
+    _write_fake_lchimag_outcar(bulk_dir / "OUTCAR", len(structure), constant_iso=500.0)
+
+    external = tmp_path / "external.json"
+    rc = cli.main(
+        [
+            "nmr", "parse", "--dir", str(defect_dir), "--structure", str(vcd_contcar),
+            "--defect-frac-coords", "0", "0", "0", "--reference", str(bulk_dir),
+            "--output", str(external),
+        ]
+    )
+    assert rc == 0
+    external_positions = json.loads(external.read_text())["positions"]
+    # delta = sigma_ref - sigma_iso = 500 - (101..163), so every shift is large.
+    assert min(external_positions) > 300
+
+    # Same directory, no --reference: self-referencing, shifts near zero.
+    internal = tmp_path / "internal.json"
+    rc = cli.main(
+        [
+            "nmr", "parse", "--dir", str(defect_dir), "--structure", str(vcd_contcar),
+            "--defect-frac-coords", "0", "0", "0", "--output", str(internal),
+        ]
+    )
+    assert rc == 0
+    internal_positions = json.loads(internal.read_text())["positions"]
+    assert max(abs(p) for p in internal_positions) < 300
+
+
+def test_xps_parse_uses_an_explicit_reference_even_with_defect_frac_coords(
+    vcd_contcar, tmp_path
+):
+    """``--reference`` wins over ``--defect-frac-coords`` for xps too --
+    pinned by value: the bulk OUTCAR's 20.0 eV binding energy against the
+    defect cell's 11.9 eV gives a -8.1 eV shift on every site, where
+    self-referencing (the old behaviour) gives exactly zero.
+    """
+    structure = Structure.from_file(vcd_contcar)
+
+    defect_dir = tmp_path / "defect_xps"
+    assert cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(defect_dir)]) == 0
+    _write_fake_xps_outcar(defect_dir / "OUTCAR", len(structure))
+
+    bulk_dir = tmp_path / "bulk_xps"
+    assert cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(bulk_dir)]) == 0
+    _write_fake_xps_outcar(bulk_dir / "OUTCAR", len(structure), eigenvalue=-20.0)
+
+    spectrum_path = tmp_path / "xps_spectrum.json"
+    rc = cli.main(
+        [
+            "xps", "parse", "--dir", str(defect_dir), "--structure", str(vcd_contcar),
+            "--defect-frac-coords", "0", "0", "0", "--reference", str(bulk_dir),
+            "--output", str(spectrum_path),
+        ]
+    )
+    assert rc == 0
+    positions = json.loads(spectrum_path.read_text())["positions"]
+    assert positions
+    assert all(abs(p - (-8.1)) < 1e-6 for p in positions)
+
+
+def test_xps_external_reference_distance_table_is_reachable(vcd_contcar, tmp_path):
+    """The combination finding 4 made impossible: an externally-referenced
+    distance table. --reference now selects the referencing mode while
+    --defect-frac-coords supplies the geometry, so both compose.
+    """
+    structure = Structure.from_file(vcd_contcar)
+
+    defect_dir = tmp_path / "defect_xps"
+    assert cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(defect_dir)]) == 0
+    _write_fake_xps_outcar(defect_dir / "OUTCAR", len(structure))
+
+    bulk_dir = tmp_path / "bulk_xps"
+    assert cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(bulk_dir)]) == 0
+    _write_fake_xps_outcar(bulk_dir / "OUTCAR", len(structure), eigenvalue=-20.0)
+
+    rows_path = tmp_path / "rows.json"
+    rc = cli.main(
+        [
+            "xps", "parse", "--dir", str(defect_dir), "--structure", str(vcd_contcar),
+            "--defect-frac-coords", "0", "0", "0", "--reference", str(bulk_dir),
+            "--rows-output", str(rows_path),
+        ]
+    )
+    assert rc == 0
+    rows = json.loads(rows_path.read_text())
+    assert len(rows) > 0
+    assert all(row["distance_ang"] is not None for row in rows)
+    # Bulk-referenced, not self-referenced (which would be 0.0 throughout).
+    assert all(abs(row["shift_eV"] - (-8.1)) < 1e-6 for row in rows)
