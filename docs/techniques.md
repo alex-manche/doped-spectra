@@ -1,0 +1,169 @@
+# Technique status
+
+Moved here from the README so the README itself stays a one-page overview.
+This is the full per-technique detail: what's wired up, what's pinned
+against real VASP output, and what's still open.
+
+| Technique | VASP route | Module | Status |
+|-----------|------------|--------|--------|
+| IR | Phonopy phonons + LEPSILON Born charges | `ir.py` | setup (`generate_ir_calculation`, now also writing `ir_manifest.yaml` for `vasp_binary` provenance) + parse (`parse_force_sets`/`parse_born_charges`/`gamma_point_ir_spectrum`) wired; **pinned against a real VASP 6.6.0 calculation** (`tests/data/CdTe_bulk_IR/`, CdTe bulk 64 atoms) — Z*(Cd) = +2.335 (isotropic), eps_inf = 8.72, exactly one triply-degenerate IR-active mode (139.3 cm⁻¹, intensity 2.92) with the other 186 modes exactly IR-silent (zinc-blende T2 selection rule); `parse_born_charges` gained an `OUTCAR` fallback (`pymatgen.io.vasp.outputs.Outcar.read_lepsilon()`) alongside its original `vasprun.xml` path, since the real fixture ships an `OUTCAR` for the Born-charges step |
+| Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`geometry.sites_within`, plus **mode-character analysis** (`phonons.mode_character`/`rank_modes_by_character`/`geometry.find_shortest_pair`, `raman.character_filter`) — see below for why frequency/localisation alone aren't enough; needs pinning against a real VASP 6.6.x `vasprun.xml` (same status IR was in before the fixture above) |
+| NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; **shielding (LCHIMAG) parsing is pinned against a real VASP 6.6.0 `OUTCAR`** (`tests/data/CdTe_bulk_LCHIMAG_OUTCAR`, CdTe bulk 64 atoms) via a hand-rolled parser of VASP's own "CSA tensor" block — this replaced pymatgen's `Outcar.read_chemical_shielding()`, which crashes (`IndexError`) against real output; EFG (LEFG) still goes through pymatgen and is **still unverified against real output** (no real LEFG `OUTCAR` available yet — see `nmr.py`'s module docstring) |
+| XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0**, and a real `ICORELEVEL=2` `OUTCAR` (`tests/data/CdTe_bulk_XAS_TeK_OUTCAR`) confirmed the parser reads real output cleanly but also surfaced a real bug: left at VASP's ground-state-default `NBANDS`, the spectrum was 998/1000 exactly zero (too few empty conduction-band states) — `generate_xas_calculation` now defaults `NBANDS` generously via `resolve_nbands` (shared with `optical.py`, not duplicated) and warns on a Gamma-only k-mesh too, both documented in the module docstring; see `tests/data/README.md` for the fixture's full story and what's still *not* pinned (real spectrum values, since this specific fixture's spectrum isn't physically meaningful) |
+| XPS | Core-level eigenvalues: `ICORELEVEL=1` (initial-state, one cheap calc) or `ICORELEVEL=2` (final-state, core-hole per site) | `xps.py` | setup (`generate_xps_calculation`) + parse (`parse_xps_calculation` -> `XPSResult`) wired for both routes; the `final_state` route *calls* `xas.generate_xas_calculation` directly rather than re-implementing the supercell-core-hole machinery (site enumeration, split-absorber `POSCAR`/`POTCAR`, distance truncation) a second time. Built around **core-level shifts**, not absolute binding energies (`core_level_shifts`/`shifts_vs_distance` + `plotting.plot_core_level_shifts`) — see below and `xps.py`'s module docstring part 1; also **written and tested against VASP 6.6.0**, and `ICORELEVEL=1` (initial-state) is now **pinned against a real OUTCAR** (`tests/data/CdTe_bulk_ICORELEVEL1_OUTCAR`: identical core levels across every site of a species, Cd 3d = 387.5652 eV, Te 3d = 551.7828 eV) — `ICORELEVEL=2` (final-state) is not yet separately pinned |
+| UV-Vis / EELS | Frequency-dependent dielectric function (`LOPTICS`) | `optical.py` | setup (`generate_optical_calculation`, `NBANDS`/k-mesh treated as convergence parameters, not cosmetic defaults — see below) + parse (`parse_optical_calculation` -> `DielectricFunction`) wired; absorption coefficient/reflectivity/EELS loss function (`absorption_coefficient`/`reflectivity`/`energy_loss_function`) all derived from the same parsed tensor via `dielectric.py` (shared with `xas.py`'s SCH intensities, not duplicated); the deliverable is **sub-gap absorption** from defect in-gap states (`subgap_absorption` + `plotting.plot_subgap_absorption`) — independent-particle approximation only, no excitons (BSE not implemented, see `optical.py`'s module docstring part 6); **written and tested against VASP 6.6.0** |
+| Photoemission (valence band, UPS/XPS/HAXPES) | Projected DOS (`LORBIT=11`) weighted by photoionisation cross-sections via [Galore](https://github.com/SMTG-UCL/galore) (Scanlon Materials Theory Group) | `photoemission.py` | setup (`generate_pdos_calculation`, required dense k-mesh, `ISMEAR=-5`→`0` fallback on a Gamma-only mesh) + parse (`photoemission_spectrum`, delegating to `galore.process_pdos` — called directly, not reimplemented) wired for all three regimes (`REGIMES`: UPS `"he2"`, XPS `"alka"`, HAXPES `"yeh_haxpes"` or an arbitrary keV via the Scofield fit); the deliverable is **`compare_bulk_defect_pdos`** (bulk-vs-defect overlay + in-gap excess weight, mirroring `optical.subgap_absorption`'s excess-vs-bulk pattern) plus an atom-subset projection (`atom_subset_photoemission_spectrum`, e.g. a defect's own dimer atoms — composed from pymatgen's per-site DOS + Galore's own broadening/weighting primitives, since Galore's own file-reading shortcut only groups by whole element, see `photoemission.py`'s module docstring part 4); plotting via `plotting.plot_photoemission_comparison`/`plot_photoemission_regimes`. **`occupied_only=True` (default)** truncates the DOS to the occupied side (before broadening/weighting, not after — see the module docstring) since UPS/XPS/HAXPES can never show unoccupied states — a real bug caught on Na4Fe3(PO4)2(P2O7) (PBE+U gap 3.0 eV), where the naive spectrum's dominant peak was an empty, in-gap minority-spin Fe 3d state; invisible on CdTe's own narrow ~0.7 eV gap, which is why it went unnoticed there. A related, separate pitfall on the same system: semi-core POTCARs (`_pv`/`_sv`) can leave enormous-cross-section semi-core states (e.g. Fe 3p) dominating the whole spectrum — `occupied_only` doesn't catch this (they're occupied, just implausibly deep), so an explicit `xmin`/`xmax` window is needed (`spec photoemission parse --xmin ... --xmax ...`); a heuristic warning fires when no `xmin` is given and suspiciously deep density is present. **Not the same physics as XPS above** — that module is core levels, this one is the valence band under a given photon source (see `photoemission.py`'s module docstring part 0 and `xps.py`'s cross-reference). Galore is an **optional** dependency (`pip install "doped-spectroscopy[photoemission]"`) and is **GPL v3, not MIT** — never vendored, only imported at runtime if installed (see `photoemission.py`'s module docstring part 1); citation: Jackson, A. J. et al., Galore, https://github.com/SMTG-UCL/galore; cross-sections from Yeh, J.J. and Lindau, I. (1985), *At. Data Nucl. Data Tables* 32, 1-155, and J. H. Scofield (1973), LLNL Report UCRL-51326. No `tests/data/` fixture has a usable PDOS `vasprun.xml` yet — see the named TODO in `tests/test_photoemission.py` |
+| Automated bulk-vs-defect analysis (no manual `fwhm`/`xlim` tuning) | — (post-processing layer over every technique above) | `report.py` / `windows.py` | `analyse_defect(bulk_dirs, defect_dirs, defect_frac_coords, output_dir, ...)` parses whatever technique directories are actually given (any subset of `ir`/`raman`/`nmr`/`xps`/`xas`/`optical`/`photoemission` — a missing one is skipped, not an error, so it works identically whether all seven or just one is available) and writes `{technique}_overview.png` + `{technique}_zoom_<n>.png` figures plus a `summary.md` (windows found, their score, and up to 5 dominant lines per window with atomic assignment — species/site index/distance-to-defect — where available). The two pieces of judgement this removes from the caller: **`windows.interesting_windows(spectrum, reference=None, threshold=0.05, ...)`** finds the regions actually worth looking at — a connected-region bulk-vs-defect difference above `threshold` when a reference `Spectrum` is given (`ir`/`raman`/`optical`/`photoemission`, none of which have a cross-supercell energy-zero problem), or IQR-outlier peak detection on the spectrum's own peaks otherwise (`nmr`/`xps`, whose *internal* referencing already produces a shift spectrum with no separate bulk `Spectrum` to diff against — see `report.py`'s module docstring for exactly which technique gets which method and why, including why `xas` deliberately never gets the bulk-diff method even if a bulk directory is given); and **`windows.default_broadening_fwhm(spectrum)`** picks a technique-appropriate broadening width from the spectrum's own peak spacing/spread (a fraction of the median nearest-neighbour spacing or the position spread, whichever is smaller, clipped to a per-technique physically-reasonable instrumental range) instead of one hardcoded number that happens to suit XPS (`~0.15 eV`) or NMR (`~200 ppm`) but not the other. Photoluminescence is out of scope (it compares ground/excited states of the *same* defect, not a bulk/defect pair — call `plotting.plot_configuration_coordinate_diagram` directly). Both functions are independently public/testable; validated on synthetic known-answer cases (a single line moved in an otherwise-identical massif → exactly one window, centred on it) and on scenarios built to match real, previously hand-identified v_Cd(0)/CdTe results (Te 3d XPS shoulders at -0.47/+0.53 eV, NMR dimer shifts at +18000/-25000 ppm, the 153.6 cm⁻¹ Raman mode) |
+| Photoluminescence (1D configuration-coordinate model) | Static-energy points along the ground↔excited linear path (`doped.utils.configurations.get_path_structures`, extrapolation included) → parabolic PES fits → 1D Franck-Condon lineshape | `photoluminescence.py` | physics core (`delta_Q` — delegates to `doped.utils.configurations.get_dQ`, a hard dependency, not reimplemented; `huang_rhys_factor`/`relaxation_energy`; `effective_frequency` — a `numpy.polyfit` parabola fit, verified to reproduce `nonrad.ccd.get_omega_from_PES` exactly) wired; setup/parse (`generate_cc_calculation` + `parse_cc_calculation`, the latter flagging a branch whose harmonic fit residual is large relative to one vibrational quantum) wired; the PL lineshape (`pl_spectrum`) implements the standard single-effective-mode, harmonic, linearly-coupled Franck-Condon progression, **including the exact closed-form finite-temperature thermal generating function** (Bessel-function based, not the cheaper `S·coth` broadening-only approximation) for "population of initial vibrational levels, Boltzmann distribution" — verified numerically (Σ weights = 1 at every T; T→0 limit reproduces the plain Poissonian formula); plotting via `plotting.plot_configuration_coordinate_diagram` (the canonical two-parabola figure) and `plotting.plot_pl_spectrum`. **`nonrad` (MIT, `pip install nonrad`) was investigated but deliberately not made a runtime dependency** — its `ccd.py` utilities are small, easily-reproduced (and reproduced-and-verified here) functions; its genuinely hard-to-reproduce value (electron-phonon coupling, non-radiative capture *rates*) is out of scope for this module by design — see `photoluminescence.py`'s module docstring part 0. **Limits, stated explicitly**: 1D/single-effective-mode/harmonic — breaks down for strongly anharmonic or multi-mode-coupled defects, for which `CarrierCapture.jl` (not reimplemented) is the appropriate tool; a real, published example of exactly this failure mode is cited directly (Kavanagh et al., *ACS Energy Lett.* 6, 1533 (2021), CdTe's own V_Cd metastable Te-dimer↔tetrahedral transformation). No non-radiative capture rates are computed (use `nonrad`/`CarrierCapture.jl` directly). Validation against Kavanagh et al.'s Zenodo CC-diagram data (DOI [10.5281/zenodo.4541602](https://doi.org/10.5281/zenodo.4541602)) is a named TODO — checked directly: not already present anywhere in this environment, and the archive is 4.8 GB, not fetched here; citations: Alkauskas, Yan & Van de Walle, *Phys. Rev. B* 90, 075202 (2014); Alkauskas et al., *New J. Phys.* 16, 073026 (2014); Turiansky et al. (`nonrad`), *Comput. Phys. Commun.* 267, 108056 (2021); Kim, Park & Walsh (`CarrierCapture.jl`), https://github.com/WMD-group/CarrierCapture.jl |
+
+## NMR: two first-rank routes, not a primary/secondary split
+
+Which route applies depends on the nucleus, not on maturity: **CdTe**
+itself (¹¹³Cd, ¹²⁵Te — both spin-1/2) has no quadrupole moment at all, so
+the shielding route (LCHIMAG) is the *only* one that ever applies to the
+host lattice; **CdTe:Cl** (³⁵Cl, spin-3/2, substituting on the Te site) is
+quadrupolar, so the EFG route (LEFG) applies there instead, and is a
+defect-only signal by symmetry — a perfect zinc-blende site sits on a T_d
+point, which forces the EFG tensor to vanish exactly, so any nonzero EFG
+at/near a Cl_Te is directly a measure of how much the local defect
+environment (e.g. pairing with a Cd vacancy into the compensated
+"A-center", V_Cd-Cl_Te) breaks that symmetry. See `nmr.py`'s module
+docstring for the full picture, and `nmr.QUAD_EFG_MOMENTS`/
+`nmr.quad_efg_for` for the quadrupole-moment lookup (Cl plus a couple of
+common III-V-adjacent dopants) the EFG route needs.
+
+**NMR shielding parsing is now pinned against real VASP 6.6.0 output, not
+just synthetic/regex-matched fixtures.** A real LCHIMAG `OUTCAR`
+(`tests/data/CdTe_bulk_LCHIMAG_OUTCAR`) showed that pymatgen's
+`Outcar.read_chemical_shielding()` doesn't match actual VASP output at all
+— it expects a "valence only" sub-table that isn't there, and
+`Outcar.__init__` calls it unconditionally the moment it sees `LCHIMAG=T`,
+so even constructing `Outcar()` on a real shielding OUTCAR used to crash.
+`nmr.py` now parses VASP's own "CSA tensor (J. Mason...)" block directly as
+text instead. Two things worth knowing if you use this: (1) VASP reports
+**both** an EXCLUDING-G=0 and an INCLUDING-G=0 convention side by side for
+every site — `NMRResult`/`NMRSiteResult` expose both explicitly (default:
+including G=0), and `nmr_shifts` refuses to reference two results that used
+different conventions, since the G=0 term is a sample-shape-dependent
+additive constant that only cancels when both sides agree; (2) EFG (LEFG)
+parsing still goes through pymatgen and is *not* similarly verified — no
+real LEFG `OUTCAR` was available to check whether `read_nmr_efg` has the
+same class of bug, so treat it as unverified until one is added under
+`tests/data/`. See `nmr.py`'s module docstring for the full story.
+
+## XAS: version scope and NBANDS/k-mesh
+
+XAS's `ICORELEVEL=2` tags (`CLNT`/`CLN`/`CLL`/`CLZ`, `CH_LSPEC`/`CH_SIGMA`/
+`CH_NEDOS`/`CH_AMPLIFICATION`) were checked against the VASP wiki and are
+believed correct for **6.6.0**, which `xas.py` was written and tested
+against; they were *not* separately re-checked against a 6.6.1 changelog,
+so treat 6.6.1 (or later) as unverified until someone runs it and checks
+back against `xas.py`'s module docstring ("What's confirmed vs not").
+
+**XAS needs a generous NBANDS and a real k-mesh, for the same reason
+UV-Vis/EELS does.** An X-ray absorption spectrum is the matrix element into
+*empty* conduction-band states — leaving `NBANDS` at VASP's ground-state
+default silently starves it exactly the way `LOPTICS` does (see UV-Vis/EELS
+below), which is what a real `ICORELEVEL=2` `OUTCAR`
+(`tests/data/CdTe_bulk_XAS_TeK_OUTCAR`) demonstrated directly: left at the
+default (`NBANDS=346` for `NELECT=577`, only ~57 unoccupied bands), the
+spectrum came back 998/1000 exactly zero. `xas.resolve_nbands` (shared with
+`optical.generate_optical_calculation`, not duplicated) now computes a
+generous default the same way for both, and `generate_xas_calculation`
+warns if the k-mesh in use resolves to a single Gamma point too — see
+`tests/data/README.md` for the full fixture story.
+
+## Which VASP binary a calculation needs is now derivable, not guessed
+
+`vasp_binary.vasp_binary_for(kpoints, incar)` returns `"vasp_gam"` for a
+single Gamma-centered k-point (~2x faster, ~half the memory of `vasp_std`
+at that same point — real-valued vs. complex wavefunctions), `"vasp_ncl"`
+if `LSORBIT`/`LNONCOLLINEAR` is set, else `"vasp_std"`; every technique's
+`generate_*_calculation` records the result as `vasp_binary` in its own
+manifest (`ir_manifest.yaml`'s two steps get one each) so a submission
+script can read it straight out rather than defaulting to `vasp_std`
+everywhere and paying the `vasp_gam` penalty on every Gamma-only
+calculation, which is most of them in this package. Only the binary
+*name* is returned — no install path is assumed, since that varies by HPC
+site.
+
+## Sorting Raman-candidate modes by frequency is not enough
+
+You have to project onto the atomic motif you actually care about.
+Motivated by a real result on neutral v_Cd in CdTe: the Te-Te dimer's
+stretch mode sits at 153.6 cm⁻¹ with 89% of the mode's weight on the two
+dimer atoms, while the *highest*-frequency modes nearby (173.5, 167.3
+cm⁻¹) turn out to be carried by Cd atoms 5.4 Å from the defect — picking
+the top few modes by frequency would pick exactly the wrong ones.
+`phonons.mode_character(eigendisplacement, structure, atom_indices)`
+decomposes a chosen pair's *relative* motion (`u_b - u_a`) into components
+parallel (`stretch`) and perpendicular (`bend`) to the equilibrium bond
+axis, each a genuine fraction in `[0, 1]` of the pair's own relative-motion
+norm (`stretch + bend == 1` whenever there's any relative motion at all;
+both `0` for a rigid translation, where there's none to decompose) —
+`weight` is `phonons.localization_ratio`, reused, not reimplemented.
+`phonons.rank_modes_by_character` sweeps *every* mode (not just a
+frequency-sorted top-N) and sorts by whichever character component
+matters; `geometry.find_shortest_pair` auto-detects a candidate dimer
+(`find_shortest_pair(structure, species="Te")`) instead of requiring its
+site indices by hand. `raman.character_filter` turns this into a
+ready-made `mode_filter` for `raman.generate_raman_displacements`/
+`generate_raman_calculation` — the thing that actually makes Raman
+tractable on a low-symmetry defect cell: out of 186+ modes, target the ones
+that carry the defect rather than trying (or guessing which) to do them all.
+
+This is exactly the case `examples/02_mode_character.ipynb` walks through
+interactively.
+
+## Getting Gamma-point frequencies/eigendisplacements from a `Phonopy` object
+
+One call, not a hand-rolled conversion. `phonons.
+gamma_eigendisplacements(phonon)` returns `(freqs_cm1, eigendisplacements)`
+already in the units/shape every consumer above expects (cm⁻¹, `(nmodes,
+natoms, 3)` real mass-weighted) — built on `phonons.
+frequencies_and_eigenvectors_at_q` (Phonopy's modern `run_qpoints
+(with_eigenvectors=True)`, falling back to the now-deprecated
+`get_frequencies_with_eigenvectors` only for a Phonopy install too old to
+have `run_qpoints`). Skipping the THz→cm⁻¹ step by hand is a real, silent
+failure mode — `character_filter`'s `freq_range` and `generate_raman_
+displacements`/`generate_raman_calculation`'s default frequency filter all
+test against cm⁻¹, so THz values (~33x smaller) can silently retain zero
+modes with no error; a warning now fires whenever a frequency array's
+maximum looks implausibly low for a solid's Gamma-point optical branches.
+
+## XPS reports shifts, not absolute binding energies, on purpose
+
+A periodic-cell calculation has no vacuum level, and PAW core-level
+eigenvalues aren't the same kind of well-defined observable a measured
+XPS binding energy is — so `xps.py`'s raw `binding_energy_eV` numbers are
+*not* comparable to a literature/experimental XPS table for any element,
+full stop. What's physically meaningful (between sites, or between
+supercells once aligned via `xas.core_level_shift_from_outcar` — reused,
+not reimplemented) is the **core-level shift**, and the whole module is
+built around that: `core_level_shifts`/`shifts_vs_distance` +
+`plotting.plot_core_level_shifts` are the actual deliverable, the same way
+`nmr.py` is built around `nmr_shifts` rather than raw `sigma_iso`. See
+`xps.py`'s module docstring (parts 1, 4 and 5) for the full reasoning and
+for what this module explicitly does *not* attempt to reproduce
+(photoionisation cross-sections, Shirley background, spin-orbit
+splitting — no simulated XPS lineshape is claimed).
+
+## UV-Vis/EELS needs a real k-mesh and a lot of empty bands
+
+Unlike every other module here. `optical.py`'s `generate_optical_calculation`
+deliberately breaks from this package's usual Gamma-only/occupied-bands
+defaults: optical absorption converges far more slowly with k-point
+density than a total-energy calculation, and `LOPTICS` needs "roughly
+doubled or tripled" `NBANDS` (VASP wiki) since unoccupied conduction
+states carry the whole spectrum — `kpoints` is a required argument (no
+silent Gamma-only fallback) and `nbands` is either computed generously
+from the POTCAR's electron count or checked against a too-low floor with
+a warning, never silently accepted as-is. The scientific payoff is
+**sub-gap absorption**: a defect state inside the (PBE-underestimated, see
+`optical.py`'s module docstring part 5) gap shows up as parasitic
+below-gap absorption, directly relevant to CdTe as a photovoltaic
+absorber (`subgap_absorption`/`plotting.plot_subgap_absorption`).
+Independent-particle/RPA only (`LOPTICS`) — no excitons, no local-field
+effects; VASP's `ALGO=BSE`/`ALGO=TDHF` would add those but are
+deliberately not implemented, only documented as future work (`optical.py`
+part 6).

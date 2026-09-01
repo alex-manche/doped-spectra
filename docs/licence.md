@@ -1,0 +1,31 @@
+# Licence
+
+Moved here from the README so the README itself stays a one-page overview.
+
+This package is MIT throughout, to stay compatible with a possible upstream
+contribution to doped. Phonopy-Spectroscopy (Skelton group) is also MIT, so
+its Raman finite-difference maths (displacement generation, activity-tensor
+derivative, scalar averaging) is **vendored**, not installed as a separate
+dependency: see [`../doped_spectroscopy/_vendored/spectroscopy/`
+](../doped_spectroscopy/_vendored/spectroscopy/), with the original licence
+text in [`../doped_spectroscopy/_vendored/LICENSE`
+](../doped_spectroscopy/_vendored/LICENSE) and full provenance (origin repo,
+commit hash, exactly what was and wasn't vendored and why, modifications
+made) in [`../doped_spectroscopy/_vendored/README.md`
+](../doped_spectroscopy/_vendored/README.md). Every vendored file also
+carries its own attribution header. Vendoring MIT code this way doesn't
+change doped-spectroscopy's own licence — it stays MIT.
+
+[Galore](https://github.com/SMTG-UCL/galore) (also Scanlon Materials
+Theory Group, used by `photoemission.py`) is **GPL v3, not MIT** —
+despite the shared research lineage with Phonopy-Spectroscopy above, it
+is *not* vendored: it's an optional runtime dependency only (the
+`"photoemission"` extra, `pip install "doped-spectroscopy[photoemission]"`),
+imported lazily and never bundled with this package, which is the normal,
+licence-compatible way to combine an MIT package with an optional GPL
+tool — see `photoemission.py`'s module docstring part 1 for the full
+reasoning. Citation: A. J. Jackson et al., *Galore*,
+https://github.com/SMTG-UCL/galore; photoionisation cross-sections from
+Yeh, J.J. and Lindau, I. (1985), *Atomic Data and Nuclear Data Tables*
+32, 1-155, and J. H. Scofield (1973), Lawrence Livermore National
+Laboratory Report No. UCRL-51326.

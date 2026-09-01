@@ -129,13 +129,28 @@ photoemission = [
 # runtime dependency of doped-spectroscopy itself, only of its test suite,
 # hence here rather than a user-facing extra. >=1.2.0 is the only version
 # actually checked against (also the current latest on PyPI).
-tests = ["pytest>=7.0", "pytest-cov>=4.0", "nonrad>=1.2.0", "pillow>=9.0"]
+# nbformat/nbclient/ipykernel: only used by tests/test_notebooks.py to
+# actually *execute* examples/*.ipynb in CI (registering a throwaway
+# kernelspec and running each notebook end to end) -- not something any
+# notebook itself imports, hence here rather than the "notebooks" extra
+# below, which is what a notebook's own cells import.
+tests = [
+    "pytest>=7.0", "pytest-cov>=4.0", "nonrad>=1.2.0", "pillow>=9.0",
+    "nbformat>=5.0", "nbclient>=0.8", "ipykernel>=6.0",
+]
+# ipywidgets: only used by examples/01_explore_spectrum.ipynb and
+# examples/02_mode_character.ipynb for their sliders/dropdowns -- every
+# notebook degrades to a static, non-interactive run (one plot with
+# default parameters, no widget) if this isn't installed, so it is never
+# required to execute a notebook end to end, only to get the interactive
+# version of two of them.
+notebooks = ["ipywidgets>=8.0"]
 # Convenience extra for the canonical "everything" install this project's
 # README points at (full test matrix, every optional dependency) -- one
 # name to remember instead of listing every extra by hand, and the single
 # thing DOPED_SPEC_REQUIRE_ALL_EXTRAS=1 (tests/conftest.py) checks was
 # actually installed.
-all = ["doped-spectroscopy[phonons,photoemission,tests]"]
+all = ["doped-spectroscopy[phonons,photoemission,tests,notebooks]"]
 
 [project.scripts]
 # One executable, `spec`, not one script per technique (`spec-ir`, `spec-

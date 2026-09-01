@@ -9,6 +9,7 @@ dist/
 venv/
 .idea/
 .vscode/
+.ipynb_checkpoints/
 # VASP outputs (keep small test fixtures in tests/data only)
 WAVECAR
 CHGCAR
@@ -20,3 +21,6 @@ OUTCAR
 
 # Real VASP outputs kept as test fixtures
 !tests/data/**
+
+# Graphify
+graphify-out/

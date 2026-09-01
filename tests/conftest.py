@@ -5,7 +5,10 @@
 By default, a missing optional dependency (Phonopy, the ``phonons``
 extra; Galore, the ``photoemission`` extra; ``nonrad``, a test-only
 cross-check dependency -- see ``photoluminescence.py``'s module docstring
-part 0) makes just the tests that need it skip
+part 0; ``ipywidgets`` -- the ``notebooks`` extra used by
+``examples/*.ipynb`` -- and ``nbformat``/``nbclient``/``ipykernel``,
+test-only dependencies that execute those notebooks, see
+``tests/test_notebooks.py``) makes just the tests that need it skip
 (``pytest.importorskip``/``pytest.mark.skipif``, scattered across the
 affected test files), so the suite is still useful in a partial
 environment (e.g. a laptop with no ``phonons``/``photoemission`` extras
@@ -68,6 +71,13 @@ def pytest_configure(config: pytest.Config) -> None:
             "nonrad (test-only cross-check dependency for "
             "photoluminescence.py, see its module docstring part 0)"
         )
+
+    if importlib.util.find_spec("ipywidgets") is None:
+        missing.append("ipywidgets (the 'notebooks' extra, examples/*.ipynb)")
+
+    for module_name in ("nbformat", "nbclient", "ipykernel"):
+        if importlib.util.find_spec(module_name) is None:
+            missing.append(f"{module_name} (test-only, executes examples/*.ipynb -- see tests/test_notebooks.py)")
 
     if missing:
         pytest.exit(
