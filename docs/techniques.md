@@ -1,8 +1,9 @@
 # Technique status
 
-Moved here from the README so the README itself stays a one-page overview.
-This is the full per-technique detail: what's wired up, what's pinned
-against real VASP output, and what's still open.
+The README has a condensed, one-line-per-technique version of the table
+below for a quick overview. This is the full per-technique detail: what's
+wired up, what's pinned against real VASP output, and what's still open
+-- plus the deep-dive notes further down that don't fit either table.
 
 | Technique | VASP route | Module | Status |
 |-----------|------------|--------|--------|

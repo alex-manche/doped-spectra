@@ -138,12 +138,21 @@ tests = [
     "pytest>=7.0", "pytest-cov>=4.0", "nonrad>=1.2.0", "pillow>=9.0",
     "nbformat>=5.0", "nbclient>=0.8", "ipykernel>=6.0",
 ]
-# ipywidgets: only used by examples/01_explore_spectrum.ipynb and
-# examples/02_mode_character.ipynb for their sliders/dropdowns -- every
-# notebook degrades to a static, non-interactive run (one plot with
-# default parameters, no widget) if this isn't installed, so it is never
-# required to execute a notebook end to end, only to get the interactive
-# version of two of them.
+# ipywidgets: only used by examples/01_explore_spectrum.ipynb,
+# examples/02_mode_character.ipynb and examples/03_automated_report.ipynb
+# for their sliders/dropdowns -- every notebook degrades to a static,
+# non-interactive run (one plot with default parameters, no widget) if
+# this isn't installed, so it is never required to execute a notebook end
+# to end, only to get the interactive version of some of them.
+#
+# Deliberately does NOT include a Jupyter frontend (jupyterlab/notebook)
+# -- that is what *opens* a .ipynb file at all, as opposed to what a
+# notebook's own cells import once it's open, and plenty of ways to open
+# one already exist without this package choosing one for you (VS Code's
+# own notebook support, an existing JupyterLab/Jupyter Notebook install,
+# `jupyter nbconvert --execute`, ...). If you don't already have one:
+#   pip install jupyterlab
+# see examples/README.md.
 notebooks = ["ipywidgets>=8.0"]
 # Convenience extra for the canonical "everything" install this project's
 # README points at (full test matrix, every optional dependency) -- one
