@@ -1,6 +1,6 @@
-"""Tests of doped_spectroscopy.phonons's mode-selection metrics
+"""Tests of doped_spectra.phonons's mode-selection metrics
 (participation_ratio, localization_ratio, mode_character,
-rank_modes_by_character) and doped_spectroscopy.geometry's generic
+rank_modes_by_character) and doped_spectra.geometry's generic
 defect-geometry helpers (find_shortest_pair, sites_within, distance_table
 -- nmr.py/xps.py's shifts_vs_distance both delegate to the latter) --
 deliberately does not need Phonopy (only NumPy/pymatgen) *except* for the
@@ -17,8 +17,8 @@ import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
 
-from doped_spectroscopy.geometry import distance_table, find_shortest_pair, sites_within
-from doped_spectroscopy.phonons import (
+from doped_spectra.geometry import distance_table, find_shortest_pair, sites_within
+from doped_spectra.phonons import (
     localization_ratio,
     mode_character,
     participation_ratio,
@@ -334,8 +334,8 @@ def test_mode_character_real_ir_data_smoke(tmp_path):
 
     import shutil
 
-    from doped_spectroscopy.ir import THZ_TO_CM1, parse_force_sets
-    from doped_spectroscopy.phonons import phonopy_to_pmg
+    from doped_spectra.ir import THZ_TO_CM1, parse_force_sets
+    from doped_spectra.phonons import phonopy_to_pmg
 
     # parse_force_sets writes a FORCE_SETS file into whatever directory
     # it's given -- work on a copy so the shared tests/data/ fixture is

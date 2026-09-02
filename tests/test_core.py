@@ -3,8 +3,8 @@ import warnings
 import numpy as np
 import pytest
 
-from doped_spectroscopy.core import Spectrum
-from doped_spectroscopy.ir import ir_spectrum_from_arrays
+from doped_spectra.core import Spectrum
+from doped_spectra.ir import ir_spectrum_from_arrays
 
 
 def test_spectrum_shape_mismatch():

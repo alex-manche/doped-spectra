@@ -1,4 +1,4 @@
-"""Tests for doped_spectroscopy.photoluminescence -- the 1D configuration-
+"""Tests for doped_spectra.photoluminescence -- the 1D configuration-
 coordinate model (CCM). See that module's docstring part 0 for exactly
 what is delegated to doped.utils.configurations vs. cross-checked against
 nonrad vs. implemented directly here, and part 5 for the (4.8 GB, not
@@ -23,8 +23,8 @@ from pymatgen.io.vasp.inputs import Kpoints
 
 yaml = pytest.importorskip("yaml")
 
-import doped_spectroscopy.photoluminescence as pl  # noqa: E402
-from doped_spectroscopy.core import Spectrum  # noqa: E402
+import doped_spectra.photoluminescence as pl  # noqa: E402
+from doped_spectra.core import Spectrum  # noqa: E402
 
 requires_nonrad = pytest.mark.skipif(not pl.nonrad_available(), reason="nonrad not installed")
 
@@ -344,7 +344,7 @@ def test_generate_cc_calculation_rejects_bad_q_range(tmp_path, cdte):
 def test_generate_cc_calculation_accepts_potcar_already_at_destination(tmp_path, cdte):
     """Regression coverage for the same class of bug fixed package-wide:
     potcar_path already inside output_dir must not raise
-    shutil.SameFileError (doped_spectroscopy._files.copy_potcar_if_needed)."""
+    shutil.SameFileError (doped_spectra._files.copy_potcar_if_needed)."""
     excited = cdte.copy()
     excited.translate_sites([0], [0.01, 0.0, 0.0], frac_coords=True)
     output_dir = tmp_path / "cc"
@@ -436,7 +436,7 @@ def test_plot_configuration_coordinate_diagram_smoke():
     import matplotlib
 
     matplotlib.use("Agg")
-    from doped_spectroscopy.plotting import plot_configuration_coordinate_diagram
+    from doped_spectra.plotting import plot_configuration_coordinate_diagram
 
     Q_g, E_g = _synthetic_parabola(0.05, 0.0, 0.0)
     Q_e, E_e = _synthetic_parabola(0.045, 1.5, 2.0)
@@ -458,7 +458,7 @@ def test_plot_pl_spectrum_smoke():
     import matplotlib
 
     matplotlib.use("Agg")
-    from doped_spectroscopy.plotting import plot_pl_spectrum
+    from doped_spectra.plotting import plot_pl_spectrum
 
     spec = pl.pl_spectrum(E_ZPL=2.0, huang_rhys=1.5, effective_frequency_eV=0.04, temperature=150.0)
     ax = plot_pl_spectrum(spec)
@@ -470,7 +470,7 @@ def test_plot_pl_spectrum_skips_vibronic_lines_without_metadata():
     import matplotlib
 
     matplotlib.use("Agg")
-    from doped_spectroscopy.plotting import plot_pl_spectrum
+    from doped_spectra.plotting import plot_pl_spectrum
 
     e = np.linspace(1.0, 3.0, 100)
     spec = Spectrum(positions=e, intensities=np.exp(-((e - 2.0) ** 2)), kind="pl", units="eV", is_stick=False)

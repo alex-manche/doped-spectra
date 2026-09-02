@@ -1,4 +1,4 @@
-"""Tests of doped_spectroscopy.raman, the wrappers around the vendored
+"""Tests of doped_spectra.raman, the wrappers around the vendored
 Phonopy-Spectroscopy maths (see tests/test_vendored_spectroscopy.py for
 tests of the vendored code directly).
 
@@ -19,7 +19,7 @@ from pymatgen.core import Lattice, Structure
 
 phonopy = pytest.importorskip("phonopy")
 
-from doped_spectroscopy.raman import (  # noqa: E402
+from doped_spectra.raman import (  # noqa: E402
     character_filter,
     collect_dielectric_tensors,
     generate_raman_displacements,

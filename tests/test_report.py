@@ -1,4 +1,4 @@
-"""Tests for doped_spectroscopy.report.analyse_defect -- the no-manual-
+"""Tests for doped_spectra.report.analyse_defect -- the no-manual-
 tuning, run-on-whatever's-available orchestration layer built on
 windows.interesting_windows.
 
@@ -19,8 +19,8 @@ from pymatgen.core import Lattice, Structure
 
 yaml = pytest.importorskip("yaml")
 
-from doped_spectroscopy.report import TechniqueResult, analyse_defect  # noqa: E402
-from doped_spectroscopy.xps import generate_xps_calculation  # noqa: E402
+from doped_spectra.report import TechniqueResult, analyse_defect  # noqa: E402
+from doped_spectra.xps import generate_xps_calculation  # noqa: E402
 
 _MINIMAL_OUTCAR_HEADER = """ vasp.6.4.0 complex
 
@@ -211,7 +211,7 @@ def test_max_zooms_caps_figures_and_windows(cdte_64, tmp_path):
 
 def test_technique_result_is_a_plain_dataclass():
     # Public per module docstring's own documented return contract.
-    from doped_spectroscopy.core import Spectrum
+    from doped_spectra.core import Spectrum
 
     spectrum = Spectrum(positions=[1.0], intensities=[1.0], kind="xps", units="eV", is_stick=True)
     result = TechniqueResult(kind="xps", spectrum=spectrum)
@@ -228,7 +228,7 @@ def _write_nmr_calculation(structure, output_dir: Path) -> Path:
     """A full generate_nmr_calculation round trip with a synthetic LCHIMAG
     OUTCAR -- one isotropic CSA block per ion, own copy of the builder per
     this file's stated convention (see the module docstring)."""
-    from doped_spectroscopy.nmr import generate_nmr_calculation
+    from doped_spectra.nmr import generate_nmr_calculation
 
     generate_nmr_calculation(structure, output_dir, calc_type="shielding")
     lines = [

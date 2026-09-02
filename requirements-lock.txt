@@ -1,4 +1,4 @@
-# Exact, known-good dependency snapshot for doped-spectroscopy's FULL test
+# Exact, known-good dependency snapshot for doped-spectra's FULL test
 # matrix -- every extra installed (phonons, photoemission, tests), i.e. the
 # environment `pip install -e ".[all]"` should produce, pinned to the exact
 # versions the full test suite was verified against (375 passed, 6 skipped,
@@ -8,7 +8,7 @@
 # machines (e.g. a laptop vs. an HPC cluster like BlueBEAR), not the
 # package's own install requirements -- those stay the flexible, minimum-
 # version bounds in pyproject.toml (dependencies / optional-dependencies),
-# since doped-spectroscopy is a library meant to install alongside other
+# since doped-spectra is a library meant to install alongside other
 # packages with their own requirements, and a hard-pinned lock file there
 # would fight that rather than help it. This file is the complementary
 # tool for the one thing pyproject.toml's flexible bounds can't guarantee:
@@ -21,7 +21,7 @@
 # Regenerate after deliberately updating a dependency (not routinely --
 # this file is a snapshot, not the thing that decides what's installable):
 #   pip install -e ".[all]" --force-reinstall
-#   pip freeze | grep -v "^doped-spectroscopy" > requirements-lock.txt
+#   pip freeze | grep -v "^doped-spectra" > requirements-lock.txt
 #
 # To reproduce this exact environment (recommended for CI):
 #   pip install -r requirements-lock.txt

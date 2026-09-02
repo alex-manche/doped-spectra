@@ -31,7 +31,7 @@ from pymatgen.core import Lattice, Structure
 
 yaml = pytest.importorskip("yaml")
 
-from doped_spectroscopy.nmr import (  # noqa: E402
+from doped_spectra.nmr import (  # noqa: E402
     QUAD_EFG_MOMENTS,
     NMRResult,
     NMRSiteResult,
@@ -465,7 +465,7 @@ def test_efg_user_quad_moment_overrides_and_matches_formula(tmp_path):
     assert cd.c_q_mhz is None  # Cd not in quad_efg_moments, and no VASP table
     assert cl.quadrupole_moment_mb == pytest.approx(-81.7)
 
-    from doped_spectroscopy.nmr import _cq_from_vzz
+    from doped_spectra.nmr import _cq_from_vzz
 
     assert cl.c_q_mhz == pytest.approx(_cq_from_vzz(cl.v_zz, -81.7))
 

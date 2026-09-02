@@ -1,4 +1,4 @@
-"""Tests for doped_spectroscopy.windows -- interesting_windows and
+"""Tests for doped_spectra.windows -- interesting_windows and
 default_broadening_fwhm, the two pieces of manual judgement
 report.analyse_defect needs removed before it can scan an arbitrary
 bulk/defect pair with no prior knowledge of where the interesting physics
@@ -18,8 +18,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from doped_spectroscopy.core import Spectrum
-from doped_spectroscopy.windows import default_broadening_fwhm, interesting_windows
+from doped_spectra.core import Spectrum
+from doped_spectra.windows import default_broadening_fwhm, interesting_windows
 
 
 def _spectrum(positions, intensities, kind="xps", units="eV", is_stick=True):
@@ -214,7 +214,7 @@ def test_default_broadening_fwhm_within_bounds(kind, unit):
 
     fwhm = default_broadening_fwhm(spectrum)
 
-    from doped_spectroscopy.windows import _FWHM_BOUNDS
+    from doped_spectra.windows import _FWHM_BOUNDS
 
     lo, hi = _FWHM_BOUNDS[kind]
     assert lo <= fwhm <= hi
@@ -231,7 +231,7 @@ def test_default_broadening_fwhm_scales_with_close_lines():
 
 
 def test_default_broadening_fwhm_single_peak_falls_back_to_floor():
-    from doped_spectroscopy.windows import _FWHM_BOUNDS
+    from doped_spectra.windows import _FWHM_BOUNDS
 
     spectrum = _spectrum([100.0], [1.0], kind="ir", units="cm-1")
     assert default_broadening_fwhm(spectrum) == _FWHM_BOUNDS["ir"][0]

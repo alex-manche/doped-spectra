@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import argparse
 
-from doped_spectroscopy.ir import gamma_point_ir_spectrum
+from doped_spectra.ir import gamma_point_ir_spectrum
 
 
 def main() -> None:

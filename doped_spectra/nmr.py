@@ -460,7 +460,7 @@ def generate_nmr_calculation(
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
-            "generated_by": "doped_spectroscopy.nmr.generate_nmr_calculation",
+            "generated_by": "doped_spectra.nmr.generate_nmr_calculation",
             "calc_type": calc_type,
             "poscar_sha256": poscar_sha256(structure),
             "quad_efg": list(quad_efg) if quad_efg is not None else None,

@@ -20,7 +20,7 @@ without a specific verified requirement behind it. `pymatgen` and
 `galore[vasp]` deliberately have **no upper bound**: pinning one is a
 losing game against packages whose own eager/broken code (not this
 package's) can break on the *next* release either way -- see
-`doped_spectroscopy/_outcar.py`'s and `photoemission.py`'s module
+`doped_spectra/_outcar.py`'s and `photoemission.py`'s module
 docstrings for two real examples, and how this package routes around each
 instead of chasing a moving version target.
 

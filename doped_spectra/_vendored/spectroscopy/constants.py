@@ -3,8 +3,8 @@
 # Phonopy-Spectroscopy), file lib/spectroscopy/constants.py,
 # commit 316fbf4f45e2f8d134acf67374de905c705d7db7.
 # Copyright (c) 2017 Jonathan M. Skelton. MIT License -- see
-# doped_spectroscopy/_vendored/LICENSE for the full text and
-# doped_spectroscopy/_vendored/README.md for the list of modifications
+# doped_spectra/_vendored/LICENSE for the full text and
+# doped_spectra/_vendored/README.md for the list of modifications
 # (imports adapted to relative imports; no logic changes).
 # ---------------------------------------------------------------------------
 

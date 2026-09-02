@@ -346,7 +346,7 @@ def generate_optical_calculation(
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
-            "generated_by": "doped_spectroscopy.optical.generate_optical_calculation",
+            "generated_by": "doped_spectra.optical.generate_optical_calculation",
             "poscar_sha256": poscar_sha256(structure),
             "nbands": nbands,
             "nbands_recommended": recommended_nbands,

@@ -3,14 +3,14 @@ requires = ["setuptools>=64", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "doped-spectroscopy"
+name = "doped-spectra"
 version = "0.0.1"
 description = "Simulated spectroscopy (IR, Raman, NMR, XAS) of doped/defective solids from VASP, built on top of doped"
 readme = "README.md"
 requires-python = ">=3.10"
 # NOTE (licence): Phonopy-Spectroscopy (Skelton group) is MIT, same as
 # this package. The Raman finite-difference maths it provides is vendored
-# under doped_spectroscopy/_vendored/spectroscopy/ (see the LICENSE and
+# under doped_spectra/_vendored/spectroscopy/ (see the LICENSE and
 # README.md there for origin/commit/attribution) rather than kept as an
 # external dependency -- no licence conflict, so no extra install step for
 # raman.py beyond the "phonons" extra below.
@@ -40,7 +40,7 @@ dependencies = [
     # the kind of undeclared-transitive-dependency fragility the rest of
     # this list exists to avoid (a future pymatgen release dropping its
     # own scipy dependency, or an unusually minimal pymatgen install,
-    # would silently break `import doped_spectroscopy.photoluminescence`
+    # would silently break `import doped_spectra.photoluminescence`
     # with no warning from this package's own metadata).
     "scipy>=1.10",
     # No upper bound, deliberately -- checked directly (not assumed) while
@@ -49,7 +49,7 @@ dependencies = [
     # even as of the current latest release, 2026.5.4 at the time of this
     # check -- this is not a hypothetical future regression), which broke
     # every OUTCAR reader in this package that only ever wanted one
-    # unrelated block. The fix is in doped_spectroscopy._outcar (bypasses
+    # unrelated block. The fix is in doped_spectra._outcar (bypasses
     # Outcar.__init__'s eager parse entirely, see its module docstring),
     # not a pymatgen version pin -- a pin would still break the moment
     # pymatgen's __init__ requires yet another field, since every version
@@ -86,7 +86,7 @@ phonons = ["phonopy>=2.20"]
 # or redistributes Galore's source, and photoemission.py degrades to a
 # clean ImportError-guarded skip if it isn't installed, same pattern as
 # the "phonons" extra for Phonopy) rather than a core dependency, so
-# doped-spectroscopy itself stays MIT throughout -- see photoemission.py's
+# doped-spectra itself stays MIT throughout -- see photoemission.py's
 # module docstring for the full reasoning. `galore[vasp]`, not bare
 # `galore`, because Galore's own vasprun.xml reading needs pymatgen, which
 # is an optional extra on Galore's side (already a hard dependency here,
@@ -98,7 +98,7 @@ phonons = ["phonopy>=2.20"]
 # floor left over from early development).
 photoemission = [
     "galore[vasp]>=0.9.2",
-    # A real, currently-live bug in Galore (not doped-spectroscopy): its
+    # A real, currently-live bug in Galore (not doped-spectra): its
     # cross_sections.py still does `from pkg_resources import
     # resource_filename` as of 0.9.2, the latest PyPI release --
     # `pkg_resources` is shipped by setuptools, not guaranteed present in
@@ -126,7 +126,7 @@ photoemission = [
 ]
 # nonrad: MIT, cross-checks photoluminescence.py's own maths against
 # nonrad.ccd's formulas (see that module's docstring part 0) -- never a
-# runtime dependency of doped-spectroscopy itself, only of its test suite,
+# runtime dependency of doped-spectra itself, only of its test suite,
 # hence here rather than a user-facing extra. >=1.2.0 is the only version
 # actually checked against (also the current latest on PyPI).
 # nbformat/nbclient/ipykernel: only used by tests/test_notebooks.py to
@@ -159,25 +159,25 @@ notebooks = ["ipywidgets>=8.0"]
 # name to remember instead of listing every extra by hand, and the single
 # thing DOPED_SPEC_REQUIRE_ALL_EXTRAS=1 (tests/conftest.py) checks was
 # actually installed.
-all = ["doped-spectroscopy[phonons,photoemission,tests,notebooks]"]
+all = ["doped-spectra[phonons,photoemission,tests,notebooks]"]
 
 [project.scripts]
 # One executable, `spec`, not one script per technique (`spec-ir`, `spec-
 # raman`, ...) -- a single console_scripts entry point means one place
 # for `--help`, one place shell completion can hook into, and the
 # technique/stage structure (`spec ir setup`, `spec ir parse`, ...) is the
-# CLI's own subcommand tree (doped_spectroscopy/cli.py), not eight
+# CLI's own subcommand tree (doped_spectra/cli.py), not eight
 # separate installed binaries to keep in sync.
-spec = "doped_spectroscopy.cli:main"
+spec = "doped_spectra.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["doped_spectroscopy*"]
+include = ["doped_spectra*"]
 
 [tool.setuptools.package-data]
 # MIT attribution/provenance files for the vendored code (see
-# doped_spectroscopy/_vendored/README.md) -- not .py, so they need an
+# doped_spectra/_vendored/README.md) -- not .py, so they need an
 # explicit include to ship in built distributions.
-"doped_spectroscopy._vendored" = ["LICENSE", "README.md"]
+"doped_spectra._vendored" = ["LICENSE", "README.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

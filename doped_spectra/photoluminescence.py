@@ -357,7 +357,7 @@ def _require_doped() -> None:
         except PackageNotFoundError:
             installed = "not installed"
         raise ImportError(
-            "doped_spectroscopy.photoluminescence needs doped>=3.2.1 for "
+            "doped_spectra.photoluminescence needs doped>=3.2.1 for "
             "doped.utils.configurations.get_dQ/orient_s2_like_s1/"
             f"get_path_structures -- installed doped version: {installed}. "
             'Upgrade with:\n  pip install "doped>=3.2.1"'
@@ -900,7 +900,7 @@ def generate_cc_calculation(
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
-            "generated_by": "doped_spectroscopy.photoluminescence.generate_cc_calculation",
+            "generated_by": "doped_spectra.photoluminescence.generate_cc_calculation",
             "ground_poscar_sha256": poscar_sha256(ground_structure),
             "excited_poscar_sha256": poscar_sha256(excited_structure),
             "delta_Q_amu_sqrt_angstrom": full_delta_Q,

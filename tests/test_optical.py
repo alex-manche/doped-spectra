@@ -1,4 +1,4 @@
-"""Round-trip and formula-validation tests for doped_spectroscopy.optical,
+"""Round-trip and formula-validation tests for doped_spectra.optical,
 mirroring tests/test_xas.py's synthetic-OUTCAR strategy and tests/
 test_xps.py's non-duplication check.
 
@@ -25,11 +25,11 @@ from pymatgen.io.vasp.inputs import Kpoints
 
 yaml = pytest.importorskip("yaml")
 
-import doped_spectroscopy.optical as optical_module  # noqa: E402
-import doped_spectroscopy.xas as xas_module  # noqa: E402
-from doped_spectroscopy.core import Spectrum  # noqa: E402
-from doped_spectroscopy.inputs import optical_incar  # noqa: E402
-from doped_spectroscopy.optical import (  # noqa: E402
+import doped_spectra.optical as optical_module  # noqa: E402
+import doped_spectra.xas as xas_module  # noqa: E402
+from doped_spectra.core import Spectrum  # noqa: E402
+from doped_spectra.inputs import optical_incar  # noqa: E402
+from doped_spectra.optical import (  # noqa: E402
     DielectricFunction,
     absorption_coefficient,
     energy_loss_function,
@@ -439,7 +439,7 @@ def test_xas_and_optical_share_the_same_dielectric_parser(monkeypatch):
     its own namespace with `from .dielectric import ...`) were replaced
     by the same patch and get called through it.
     """
-    import doped_spectroscopy.dielectric as dielectric_module
+    import doped_spectra.dielectric as dielectric_module
 
     calls = []
     real = dielectric_module.read_frequency_dependent_dielectric_function

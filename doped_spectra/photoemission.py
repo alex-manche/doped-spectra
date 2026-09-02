@@ -45,7 +45,7 @@ comparison). Consequently Galore is:
 
 - **never vendored** -- no Galore source lives in this repository;
 - an **optional** runtime dependency (the ``"photoemission"`` extra,
-  ``pip install "doped-spectroscopy[photoemission]"``, i.e.
+  ``pip install "doped-spectra[photoemission]"``, i.e.
   ``galore[vasp]``), imported lazily (``photoemission_available()``/
   ``_require_galore()``, mirroring ``ir.py``'s ``phonopy_available()``/
   ``_require_phonopy()`` for the same reason -- an optional GPL runtime
@@ -421,7 +421,7 @@ def photoemission_available() -> bool:
     non-``None`` (the ``galore`` package *is* on disk; ``find_spec`` never
     executes it, so it can't see this). See ``_require_galore`` for the
     actionable message this specific failure gets, and its own comment for
-    why this is a Galore bug, not a doped-spectroscopy one."""
+    why this is a Galore bug, not a doped-spectra one."""
     try:
         import galore  # noqa: F401
     except ImportError:
@@ -451,7 +451,7 @@ def _require_galore() -> None:
                 "this environment -- Galore's own cross_sections.py still "
                 "does `from pkg_resources import resource_filename` as of "
                 "its latest PyPI release (0.9.2). This is a bug in Galore, "
-                "not doped-spectroscopy: already fixed on Galore's master "
+                "not doped-spectra: already fixed on Galore's master "
                 "branch (switched to importlib.resources) but not yet "
                 "released to PyPI. Two workarounds:\n"
                 '  1. pip install "setuptools<81" in this environment '
@@ -465,8 +465,8 @@ def _require_galore() -> None:
         raise ImportError(
             "Galore is required for valence-band photoemission simulation "
             "but was not found. Install it with:\n"
-            '  pip install "doped-spectroscopy[photoemission]"\n'
-            "Note: Galore is GPL v3 (not MIT, unlike doped-spectroscopy "
+            '  pip install "doped-spectra[photoemission]"\n'
+            "Note: Galore is GPL v3 (not MIT, unlike doped-spectra "
             "itself) -- see photoemission.py's module docstring, part 1, "
             "before installing if that matters for your project."
         ) from exc
@@ -568,7 +568,7 @@ def generate_pdos_calculation(
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
-            "generated_by": "doped_spectroscopy.photoemission.generate_pdos_calculation",
+            "generated_by": "doped_spectra.photoemission.generate_pdos_calculation",
             "poscar_sha256": poscar_sha256(structure),
             "nbands": nbands,
             "nbands_recommended": recommended_nbands,

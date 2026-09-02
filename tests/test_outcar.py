@@ -1,4 +1,4 @@
-"""Tests for doped_spectroscopy._outcar.load_outcar_for_reading -- the
+"""Tests for doped_spectra._outcar.load_outcar_for_reading -- the
 shared bypass of pymatgen's Outcar.__init__ eager parse, used everywhere
 this package reads one specific OUTCAR block (dielectric.py, xas.py's
 core_level_shift_from_outcar, xps.py's core-state-eigen reads, nmr.py's
@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 from pymatgen.io.vasp.outputs import Outcar
 
-from doped_spectroscopy._outcar import load_outcar_for_reading
+from doped_spectra._outcar import load_outcar_for_reading
 
 # No "total plane-waves NPLWV=" line anywhere below -- see the module
 # docstring for why that's the point, not an oversight.

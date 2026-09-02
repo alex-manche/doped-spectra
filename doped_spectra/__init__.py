@@ -1,4 +1,4 @@
-"""doped-spectroscopy: simulated IR/Raman/NMR/XAS/XPS/UV-Vis-EELS/valence-
+"""doped-spectra: simulated IR/Raman/NMR/XAS/XPS/UV-Vis-EELS/valence-
 band photoemission (UPS/XPS/HAXPES via Galore) of doped solids (VASP
 6.6+), built to interoperate with doped
 (https://github.com/SMTG-Bham/doped)."""

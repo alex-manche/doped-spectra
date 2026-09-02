@@ -52,7 +52,7 @@ from .core import Spectrum, SpectrumKind
 # plot_configuration_coordinate_diagram below -- the only function here
 # that needs it -- mirroring the nmr.py/xps.py/xas.py deferred imports
 # elsewhere in this module. It used to be a top-level import, which meant
-# `import doped_spectroscopy` (via __init__.py -> plotting.py ->
+# `import doped_spectra` (via __init__.py -> plotting.py ->
 # photoluminescence.py -> pymatgen.io.vasp -> h5py) paid photoluminescence's
 # whole import chain just for one function's one call, regardless of
 # whether photoluminescence was ever used.

@@ -4,7 +4,7 @@
 [Phonopy-Spectroscopy](https://github.com/skelton-group/Phonopy-Spectroscopy)
 (Skelton group), included under the terms of its MIT licence (see `LICENSE`
 in this directory — verbatim upstream copyright/licence text). Both that
-project and `doped-spectroscopy` are MIT, so vendoring keeps this whole repo
+project and `doped-spectra` are MIT, so vendoring keeps this whole repo
 MIT throughout; nothing here imposes a stricter licence on the rest of the
 package.
 
@@ -15,7 +15,7 @@ package.
 
 ## What's vendored, and why
 
-Only the pieces `doped_spectroscopy.raman` actually wraps, per the
+Only the pieces `doped_spectra.raman` actually wraps, per the
 dependency graph below (checked with `check_deps.py` against
 `lib/spectroscopy` before vendoring — `constants`/`ir`/`units` have no
 internal dependencies; `utilities` depends only on `constants`; `raman`'s
@@ -29,14 +29,14 @@ is empty):
 | `constants.py` | yes | Leaf module (`ZERO_TOLERANCE`, unit-conversion factors, irrep activity tables); `raman.py` and `utilities.py` both need it. |
 | `units.py` | yes | Leaf module; frequency-unit conversion helpers. Not currently imported by the vendored `raman.py`/`ir.py`, but small, self-contained, and explicitly in scope — kept for parity with upstream and for future use (e.g. reporting Raman shifts in non-cm⁻¹ units). |
 | `utilities.py` | yes | Structure/eigenvector helpers (`eigenvectors_to_eigendisplacements`, `rotate_tensors`, fractional/Cartesian conversions, ...) that `raman.py` needs. |
-| `ir.py` | yes | Explicitly in scope (`calculate_ir_intensity`). Not currently called by `doped_spectroscopy.raman` or `doped_spectroscopy.ir` (the latter has its own NumPy `einsum` implementation, `ir_spectrum_from_arrays`) — vendored for completeness/parity per the vendoring brief, not because anything wires to it yet. |
+| `ir.py` | yes | Explicitly in scope (`calculate_ir_intensity`). Not currently called by `doped_spectra.raman` or `doped_spectra.ir` (the latter has its own NumPy `einsum` implementation, `ir_spectrum_from_arrays`) — vendored for completeness/parity per the vendoring brief, not because anything wires to it yet. |
 
 **Explicit decision on `units.py`/`ir.py` (revisited during the architectural
 audit that also produced `geometry.py`/`vasp_electrons.py`/`_manifest.py`):
 kept, not deleted.** Both are unused by any *other* module in this package
 today (`units.py`: no importer at all; `ir.py`: exercised only by its own
 `tests/test_vendored_spectroscopy.py::test_ir_calculate_ir_intensity_
-translation_is_silent`, not by `doped_spectroscopy.ir`/`doped_spectroscopy.
+translation_is_silent`, not by `doped_spectra.ir`/`doped_spectra.
 raman`) — that's dead code by the usual standard, and worth calling out
 explicitly rather than leaving the reader to wonder whether it was noticed.
 The reason it stays anyway: both are leaf modules with no internal
@@ -48,21 +48,21 @@ cost of keeping them is close to zero, while deleting them would mean
 re-vendoring from scratch (re-checking the dependency graph, re-applying the
 import adaptations, re-attributing) if `ir.py`'s `calculate_ir_intensity`
 or `units.py`'s conversions are ever wanted later (e.g. cross-checking
-`doped_spectroscopy.ir.ir_spectrum_from_arrays`'s own NumPy implementation
+`doped_spectra.ir.ir_spectrum_from_arrays`'s own NumPy implementation
 against upstream's, or reporting Raman shifts in non-cm⁻¹ units). If that
 balance changes -- upstream diverges enough that re-vendoring later would be
 its own project anyway, or the unused-code cost stops feeling negligible --
 delete both files (and their test cases) and note that reversal here rather
 than re-opening this question from scratch.
-| `raman.py` | yes | Core of what `doped_spectroscopy.raman` wraps: `generate_displaced_structures`, `calculate_raman_activity_tensor`, `scalar_average_raman_activity_tensor`. |
-| `spectrum.py` | **no** | Compared against `doped_spectroscopy.core.Spectrum` before deciding (see below) and deliberately left out. |
+| `raman.py` | yes | Core of what `doped_spectra.raman` wraps: `generate_displaced_structures`, `calculate_raman_activity_tensor`, `scalar_average_raman_activity_tensor`. |
+| `spectrum.py` | **no** | Compared against `doped_spectra.core.Spectrum` before deciding (see below) and deliberately left out. |
 | `interfaces/vasp_interface.py` | **no** | Considered for its LEPSILON-parsing logic (`parse_outcar`'s `epsilon_static` branch) and deliberately left out. |
-| `cli/`, `plotting.py`, `text_export.py`, `yaml_export.py` | **no** | Runtime/CLI/plotting/export layer (`cli/runtime.py` pulls in the rest of `cli/`); `doped_spectroscopy` has its own plotting (`plotting.py`) and doesn't need a second one, and nothing here consumes text/YAML export. |
+| `cli/`, `plotting.py`, `text_export.py`, `yaml_export.py` | **no** | Runtime/CLI/plotting/export layer (`cli/runtime.py` pulls in the rest of `cli/`); `doped_spectra` has its own plotting (`plotting.py`) and doesn't need a second one, and nothing here consumes text/YAML export. |
 
 ### Why not `spectrum.py`
 
 `spectrum.py` (`gaussian`, `lorentzian`, `simulate_spectrum`) and
-`doped_spectroscopy.core.Spectrum.broadened` both turn a stick spectrum into
+`doped_spectra.core.Spectrum.broadened` both turn a stick spectrum into
 a broadened curve, but they're not equivalent:
 
 - `simulate_spectrum` supports **per-mode linewidths** (a list, one per
@@ -74,13 +74,13 @@ a broadened curve, but they're not equivalent:
   separate instrument-convolution stage.
 
 So `core.py` does *not* fully cover `spectrum.py` — but nothing in the
-vendored `raman.py`/`ir.py` (nor `doped_spectroscopy.raman`, per the
+vendored `raman.py`/`ir.py` (nor `doped_spectra.raman`, per the
 `raman_spectrum` design here) actually calls `simulate_spectrum`:
 `raman_spectrum` returns a stick `core.Spectrum` (positions/intensities +
 full tensors in `metadata`), and broadening is left to the caller via
 `Spectrum.broadened`, same as IR. Vendoring `spectrum.py` today would add a
 second, unused, parallel way to broaden a spectrum next to the one
-`doped_spectroscopy.core.Spectrum` already provides and that the rest of the
+`doped_spectra.core.Spectrum` already provides and that the rest of the
 package is built around — the same reasoning that excludes `plotting.py`.
 If per-mode linewidths / instrument convolution turn out to be needed,
 extending `core.Spectrum.broadened` directly (not importing a second
@@ -107,7 +107,7 @@ its `dielectric_tensor` covers case (1) with an equally permissive regex
 FUNCTION`/density-density handling anywhere in `Outcar`.
 
 That said, this codebase doesn't actually need either the vendored parser
-or `pymatgen.Outcar` here: `doped_spectroscopy.ir.parse_born_charges`
+or `pymatgen.Outcar` here: `doped_spectra.ir.parse_born_charges`
 already parses the LEPSILON `epsilon` tensor from `vasprun.xml` (not
 OUTCAR) via `phonopy.interface.vasp.VasprunxmlExpat`, and that's the
 convention this package uses everywhere else for VASP outputs (pymatgen is
@@ -119,7 +119,7 @@ via a vendored or pymatgen parser) alongside it.
 **Consequence**: the density-density (`LOPTICS`) fallback is not supported
 by `collect_dielectric_tensors` — only calculations that write the standard
 `epsilon` varray to `vasprun.xml` (i.e. `LEPSILON=.TRUE.`, matching
-`raman_dielectric_incar` in `doped_spectroscopy/inputs.py`) are. This is
+`raman_dielectric_incar` in `doped_spectra/inputs.py`) are. This is
 noted in `collect_dielectric_tensors`'s docstring.
 
 ## Modifications from upstream

@@ -562,7 +562,7 @@ def generate_xas_calculation(
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
-            "generated_by": "doped_spectroscopy.xas.generate_xas_calculation",
+            "generated_by": "doped_spectra.xas.generate_xas_calculation",
             "absorber_species": absorber_species,
             "edge": edge,
             "cl_z": cl_z,

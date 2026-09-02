@@ -28,7 +28,7 @@ pytest.importorskip("ipykernel")
 from nbclient import NotebookClient  # noqa: E402
 
 _EXAMPLES_DIR = Path(__file__).parent.parent / "examples"
-_KERNEL_NAME = "doped-spectroscopy-nbtest"
+_KERNEL_NAME = "doped-spectra-nbtest"
 
 # examples/CdTe/walkthrough.ipynb is deliberately excluded: per its own
 # Section 3 ("Why the rest of this section shows code without executing

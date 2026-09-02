@@ -1,4 +1,4 @@
-"""Direct tests of doped_spectroscopy.inputs's INCAR builders -- currently
+"""Direct tests of doped_spectra.inputs's INCAR builders -- currently
 just the NCORE=1 PEAD constraint on born_charges_incar/raman_dielectric_incar
 (everything else is exercised indirectly via ir.py/raman.py/nmr.py's own
 generate_*_calculation tests).
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from doped_spectroscopy.inputs import born_charges_incar, raman_dielectric_incar
+from doped_spectra.inputs import born_charges_incar, raman_dielectric_incar
 
 
 def test_born_charges_incar_forces_ncore_1_by_default():

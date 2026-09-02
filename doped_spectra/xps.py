@@ -297,7 +297,7 @@ def _generate_initial_state(
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
-            "generated_by": "doped_spectroscopy.xps.generate_xps_calculation",
+            "generated_by": "doped_spectra.xps.generate_xps_calculation",
             "method": "initial_state",
             "species": species_list,
             "poscar_sha256": poscar_sha256(structure),
@@ -377,7 +377,7 @@ def _generate_final_state(
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
-            "generated_by": "doped_spectroscopy.xps.generate_xps_calculation",
+            "generated_by": "doped_spectra.xps.generate_xps_calculation",
             "method": "final_state",
             "absorber_species": absorber_species,
             "level": level,

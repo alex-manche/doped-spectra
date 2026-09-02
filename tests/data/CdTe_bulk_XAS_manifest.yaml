@@ -1,6 +1,6 @@
 schema_version: 1
 provenance:
-  generated_by: doped_spectroscopy.xas.generate_xas_calculation
+  generated_by: doped_spectra.xas.generate_xas_calculation
   absorber_species: Te
   edge: K
   cl_z: 1.0

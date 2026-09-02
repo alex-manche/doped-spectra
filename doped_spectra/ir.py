@@ -112,10 +112,10 @@ def _phonopy_broken_error(exc: ImportError, requirement: str) -> ImportError:
         f"  {type(exc).__name__}: {exc}\n"
         "That is a problem with this environment's Phonopy install (or one "
         "of Phonopy's own dependencies) rather than with "
-        "doped-spectroscopy -- a NumPy ABI mismatch after upgrading NumPy, "
+        "doped-spectra -- a NumPy ABI mismatch after upgrading NumPy, "
         "and a partial/interrupted install, are the usual causes. Try "
         "reinstalling it:\n"
-        '  pip install --force-reinstall "doped-spectroscopy[phonons]"'
+        '  pip install --force-reinstall "doped-spectra[phonons]"'
     )
 
 
@@ -130,7 +130,7 @@ def _require_phonopy() -> None:
     raise ImportError(
         "Phonopy is required for the IR displacement/force workflow but "
         "was not found. Install it with:\n"
-        '  pip install "doped-spectroscopy[phonons]"'
+        '  pip install "doped-spectra[phonons]"'
     ) from exc
 
 
@@ -241,7 +241,7 @@ def generate_ir_calculation(
     the *dataset* manifest here is Phonopy's own ``phonopy_disp.yaml`` (an
     opaque, Phonopy-owned format ``parse_force_sets`` reloads via
     ``phonopy.load()`` -- not something to add arbitrary custom fields
-    into). ``ir_manifest.yaml`` is a small, separate, doped-spectroscopy-
+    into). ``ir_manifest.yaml`` is a small, separate, doped-spectra-
     owned file that exists purely to carry this package's own provenance
     (currently just ``vasp_binary`` for each of the two INCAR/KPOINTS
     combinations actually written -- displacements and born_charges share
@@ -328,7 +328,7 @@ def generate_ir_calculation(
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
-            "generated_by": "doped_spectroscopy.ir.generate_ir_calculation",
+            "generated_by": "doped_spectra.ir.generate_ir_calculation",
             "displacements_vasp_binary": vasp_binary_for(kpts, incar),
             "born_charges_vasp_binary": vasp_binary_for(kpts, born_incar),
         },

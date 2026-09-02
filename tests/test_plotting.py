@@ -1,4 +1,4 @@
-"""Tests of doped_spectroscopy.plotting and _doped_style: every function
+"""Tests of doped_spectra.plotting and _doped_style: every function
 returns a matplotlib object, accepts ax=/axes=, honours style_file=/
 filename=, and keeps working when doped can't be imported (simulated via a
 monkeypatched builtins.__import__ -- doped IS installed in this dev/test
@@ -42,7 +42,7 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from pymatgen.core import Lattice, Structure
 
-from doped_spectroscopy._doped_style import (
+from doped_spectra._doped_style import (
     BULK_COLOR,
     bulk_defect_colors,
     format_defect_name,
@@ -51,8 +51,8 @@ from doped_spectroscopy._doped_style import (
     get_linestyles,
     styled_plot,
 )
-from doped_spectroscopy.core import Spectrum
-from doped_spectroscopy.plotting import (
+from doped_spectra.core import Spectrum
+from doped_spectra.plotting import (
     plot_comparison,
     plot_core_level_shifts,
     plot_mode_character,
@@ -69,7 +69,7 @@ _REAL_ICORELEVEL1_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_ICORELEVE
 @pytest.fixture
 def no_doped(monkeypatch):
     """Simulate doped not being importable -- every ``import doped``/
-    ``from doped... import ...`` inside doped_spectroscopy raises
+    ``from doped... import ...`` inside doped_spectra raises
     ImportError, exactly as it would in an environment where doped isn't
     installed (doped IS installed in this dev environment, so this is the
     only way to exercise that path)."""
@@ -562,7 +562,7 @@ def test_shift_vs_distance_functions_share_implementation():
     # docstring) -- checked structurally via their source, not by name.
     import inspect
 
-    import doped_spectroscopy.plotting as plotting_module
+    import doped_spectra.plotting as plotting_module
 
     src_nmr = inspect.getsource(plotting_module.plot_shifts_vs_distance)
     src_xps = inspect.getsource(plotting_module.plot_core_level_shifts)
@@ -786,7 +786,7 @@ def test_plot_shifts_vs_distance_real_data_two_species_panels(cdte_64):
     ``plot_shifts_vs_distance(nmr_result, structure, defect_frac_coords)``
     on a real, fully-populated (64-site) NMRResult -- must give exactly
     2 panels (Cd, Te), never 64 (one per site)."""
-    from doped_spectroscopy.nmr import parse_nmr_calculation
+    from doped_spectra.nmr import parse_nmr_calculation
 
     tmp = Path(tempfile.mkdtemp())
     shutil.copy(_REAL_LCHIMAG_OUTCAR, tmp / "OUTCAR")
@@ -810,7 +810,7 @@ def test_plot_core_level_shifts_real_data_two_species_panels(cdte_64):
     exactly 2 panels (Cd 3d, Te 3d), never 63/64 (one per site)."""
     from pymatgen.io.vasp.outputs import Outcar
 
-    from doped_spectroscopy.xps import XPSResult, XPSSiteResult
+    from doped_spectra.xps import XPSResult, XPSSiteResult
 
     eigs = Outcar(_REAL_ICORELEVEL1_OUTCAR).read_core_state_eigen()
     assert len(eigs) == 64
@@ -845,7 +845,7 @@ def test_plot_shifts_vs_distance_rejects_non_nmrresult():
 
 
 def test_plot_shifts_vs_distance_result_requires_structure_and_defect_coords():
-    from doped_spectroscopy.nmr import NMRResult
+    from doped_spectra.nmr import NMRResult
 
     with pytest.raises(ValueError, match="structure"):
         plot_shifts_vs_distance(NMRResult(calc_type="shielding", sites=[]))
@@ -859,14 +859,14 @@ def test_plot_core_level_shifts_rejects_non_xpsresult():
 
 
 def test_plot_core_level_shifts_result_requires_structure_defect_coords_and_level():
-    from doped_spectroscopy.xps import XPSResult
+    from doped_spectra.xps import XPSResult
 
     with pytest.raises(ValueError, match="level"):
         plot_core_level_shifts(XPSResult(method="initial_state", sites=[]))
 
 
 def test_plot_core_level_shifts_accepts_multiple_levels(cdte_64):
-    from doped_spectroscopy.xps import XPSResult, XPSSiteResult
+    from doped_spectra.xps import XPSResult, XPSSiteResult
 
     species = [site.specie.symbol for site in cdte_64]
     sites = []

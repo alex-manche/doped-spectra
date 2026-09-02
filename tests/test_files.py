@@ -1,4 +1,4 @@
-"""Tests for doped_spectroscopy._files -- copy_potcar_if_needed (the shared
+"""Tests for doped_spectra._files -- copy_potcar_if_needed (the shared
 same-file guard used by every ``generate_*_calculation`` that copies a
 POTCAR) and poscar_sha256 (the shared best-effort integrity-check hash used
 by every ``generate_*_calculation`` that records a POSCAR hash in its own
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pymatgen.core import Lattice, Structure
 
-from doped_spectroscopy._files import copy_potcar_if_needed, poscar_sha256
+from doped_spectra._files import copy_potcar_if_needed, poscar_sha256
 
 
 def test_copies_when_different_files(tmp_path):

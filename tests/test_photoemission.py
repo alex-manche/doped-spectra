@@ -1,8 +1,8 @@
-"""Round-trip and behaviour tests for doped_spectroscopy.photoemission.
+"""Round-trip and behaviour tests for doped_spectra.photoemission.
 
 Galore itself (GPL v3, optional -- see photoemission.py's module
 docstring part 1) is imported lazily inside photoemission.py, never at
-module import time, so ``import doped_spectroscopy.photoemission`` must
+module import time, so ``import doped_spectra.photoemission`` must
 never fail even when Galore isn't installed --
 test_import_without_galore checks this directly, and
 test_require_galore_raises_when_absent simulates absence by evicting
@@ -55,8 +55,8 @@ from pymatgen.io.vasp.inputs import Kpoints
 
 yaml = pytest.importorskip("yaml")
 
-import doped_spectroscopy.photoemission as pe  # noqa: E402
-from doped_spectroscopy.core import Spectrum  # noqa: E402
+import doped_spectra.photoemission as pe  # noqa: E402
+from doped_spectra.core import Spectrum  # noqa: E402
 
 # photoemission_available() actually attempts `import galore` (see its own
 # docstring for why find_spec alone isn't reliable here) -- reused for the
@@ -276,7 +276,7 @@ def test_import_without_galore_never_raises():
     file's own successful collection proves the plain import works), but
     checked explicitly and independently of whether Galore happens to be
     installed in this environment."""
-    import doped_spectroscopy.photoemission  # noqa: F401
+    import doped_spectra.photoemission  # noqa: F401
 
 
 def test_photoemission_available_reflects_environment():
@@ -373,7 +373,7 @@ def test_generate_pdos_calculation_accepts_potcar_already_at_destination(tmp_pat
     """Regression test: a natural way to call generate_pdos_calculation is
     to have already placed the POTCAR directly at output_dir/POTCAR before
     calling -- src and dst then resolve to the same file, which used to
-    raise shutil.SameFileError (see doped_spectroscopy._files.
+    raise shutil.SameFileError (see doped_spectra._files.
     copy_potcar_if_needed, now used here instead of a bare shutil.copy)."""
     output_dir = tmp_path / "pdos"
     output_dir.mkdir()
@@ -735,7 +735,7 @@ def test_plot_photoemission_comparison_smoke(monkeypatch, cdte):
     import matplotlib
 
     matplotlib.use("Agg")
-    from doped_spectroscopy.plotting import plot_photoemission_comparison
+    from doped_spectra.plotting import plot_photoemission_comparison
 
     dos = _synthetic_complete_dos(cdte)
     monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
@@ -753,7 +753,7 @@ def test_plot_photoemission_regimes_smoke(monkeypatch, cdte):
     import matplotlib
 
     matplotlib.use("Agg")
-    from doped_spectroscopy.plotting import plot_photoemission_regimes
+    from doped_spectra.plotting import plot_photoemission_regimes
 
     dos = _synthetic_complete_dos(cdte)
     monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))

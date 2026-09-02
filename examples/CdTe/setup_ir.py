@@ -30,7 +30,7 @@ from pathlib import Path
 
 from pymatgen.core import Structure
 
-from doped_spectroscopy.ir import generate_ir_calculation
+from doped_spectra.ir import generate_ir_calculation
 
 
 def _find_structure_file(relaxed_dir: Path) -> Path:

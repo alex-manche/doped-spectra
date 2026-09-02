@@ -4,7 +4,7 @@ Spectroscopy).
 VASP has no direct Raman-tensor output; the standard route is:
 
 1. Gamma-point phonons of the (defect) supercell -> eigendisplacements (the
-   same ones ``doped_spectroscopy.ir.gamma_point_ir_spectrum`` computes --
+   same ones ``doped_spectra.ir.gamma_point_ir_spectrum`` computes --
    reuse them rather than redoing the finite-displacement/force-constant
    step for a second time).
 2. For each Raman-candidate mode, displace the structure by +/-step along
@@ -19,7 +19,7 @@ VASP has no direct Raman-tensor output; the standard route is:
 The maths for steps 2-3 is vendored from Phonopy-Spectroscopy (MIT; see
 ``_vendored/README.md`` for provenance and what was and wasn't brought in)
 rather than kept as an external dependency -- both projects are MIT, so this
-doesn't change doped-spectroscopy's licence. This module is a thin,
+doesn't change doped-spectra's licence. This module is a thin,
 pymatgen/``core.Spectrum``-flavoured wrapper around it; the vendored code
 itself is untouched apart from relative imports.
 
@@ -46,7 +46,7 @@ result), the eigendisplacements passed in must come from a Gamma-point
 diagonalisation with an **explicit** non-analytic-term ``q_direction`` --
 evaluating exactly at q=[0,0,0] with no direction given makes Phonopy
 silently fall back to the non-NAC (TO-like) result regardless of
-``nac_params`` (see ``doped_spectroscopy.ir.gamma_point_ir_spectrum``'s
+``nac_params`` (see ``doped_spectra.ir.gamma_point_ir_spectrum``'s
 docstring for the same caveat on the IR side). In a low-symmetry defect
 cell this matters more than in the pristine cell: symmetry no longer
 guarantees LO-TO splitting is negligible or that it decouples cleanly from
@@ -59,8 +59,8 @@ A low-symmetry defect cell can have hundreds of modes; doing full
 +/-step LEPSILON calculations for every one is normally intractable
 (2 supercell dielectric-tensor calculations per mode). ``mode_filter`` is
 the hook for cutting that down -- typically a frequency window combined
-with a defect-localisation cut via ``doped_spectroscopy.phonons.
-localization_ratio``/``doped_spectroscopy.geometry.sites_within``; see
+with a defect-localisation cut via ``doped_spectra.phonons.
+localization_ratio``/``doped_spectra.geometry.sites_within``; see
 ``generate_raman_displacements``'s
 docstring for a worked example. There's no built-in default beyond
 dropping non-positive (acoustic/imaginary) frequencies -- the localisation
@@ -73,7 +73,7 @@ sits at 153.6 cm^-1 (89% of its weight on the two dimer atoms), while the
 *highest*-frequency modes nearby (173.5, 167.3 cm^-1) turn out to be
 carried by Cd atoms 5.4 Angstrom from the defect -- ranking by frequency
 picks exactly the wrong modes. ``character_filter`` builds a ``mode_filter``
-from ``doped_spectroscopy.phonons.mode_character`` instead, so a defect
+from ``doped_spectra.phonons.mode_character`` instead, so a defect
 motif (typically a bonded pair, e.g. via ``geometry.find_shortest_pair``)
 can be targeted directly rather than hoping frequency correlates with it;
 see ``character_filter``'s docstring for a worked example.
@@ -118,7 +118,7 @@ _NORMAL_COORDINATE_CONVENTION = (
     "original_cartesian + (step_multiple * step) * eigendisplacement, where "
     "eigendisplacement is assumed MASS-WEIGHTED (phonopy eigenvector "
     "components divided by sqrt(atomic mass in amu), as produced by "
-    "doped_spectroscopy.ir.gamma_point_ir_spectrum / "
+    "doped_spectra.ir.gamma_point_ir_spectrum / "
     "_vendored.spectroscopy.utilities.eigenvectors_to_eigendisplacements). "
     "'step' therefore has units of the normal-mode coordinate Q "
     "(amu^1/2 * Angstrom), NOT a pure Cartesian Angstrom offset -- pass "
@@ -148,9 +148,9 @@ def _require_phonopy() -> None:
         "Phonopy is required for the Raman disk workflow -- to parse "
         "the LEPSILON vasprun.xml outputs (collect_dielectric_tensors) "
         "-- but was not found. Install it with:\n"
-        '  pip install "doped-spectroscopy[phonons]"\n'
+        '  pip install "doped-spectra[phonons]"\n'
         "(PyYAML, used to read/write raman_manifest.yaml, is already "
-        "a core dependency of doped-spectroscopy itself -- not "
+        "a core dependency of doped-spectra itself -- not "
         "something Phonopy pulls in transitively.)"
     ) from exc
 
@@ -188,7 +188,7 @@ def character_filter(
 ) -> Callable[[int, float], bool]:
     """Build a ``mode_filter`` (the ``callable(mode_index, frequency_cm1)
     -> bool`` that ``generate_raman_displacements``/``generate_raman_
-    calculation`` expect) from ``doped_spectroscopy.phonons.
+    calculation`` expect) from ``doped_spectra.phonons.
     mode_character`` -- the natural filter for this module, and the answer
     to "frequency alone doesn't tell you which modes carry the defect" (see
     the module docstring): this targets a chosen atomic motif (typically a
@@ -241,7 +241,7 @@ def character_filter(
     rather than picking the top few modes by frequency (which, for this
     real system, would pick the *wrong* ones -- see the module docstring)::
 
-        from doped_spectroscopy.geometry import find_shortest_pair
+        from doped_spectra.geometry import find_shortest_pair
 
         dimer_i, dimer_j, _ = find_shortest_pair(structure, species="Te")
 
@@ -295,7 +295,7 @@ def generate_raman_displacements(
     freqs_cm1
         (nmodes,) Gamma-point frequencies in **cm^-1**, not Phonopy's
         native THz (imaginary as negative) -- same convention as
-        ``doped_spectroscopy.ir``. Getting this wrong is a real, silent
+        ``doped_spectra.ir``. Getting this wrong is a real, silent
         failure mode: ``mode_filter``'s default (and any frequency-window
         ``mode_filter``, e.g. ``character_filter``'s ``freq_range``) tests
         against ``freq_cm1``, so THz values (~33x smaller) silently retain
@@ -351,8 +351,8 @@ def generate_raman_displacements(
     practical filter this is meant for -- doing every mode is normally
     intractable, see the module docstring)::
 
-        from doped_spectroscopy.geometry import sites_within
-        from doped_spectroscopy.phonons import localization_ratio
+        from doped_spectra.geometry import sites_within
+        from doped_spectra.phonons import localization_ratio
 
         defect_indices = sites_within(structure, defect_frac_coords, radius=5.0)
 
@@ -406,7 +406,7 @@ def _read_epsilon(vasprun_path: str | Path) -> np.ndarray:
     """Parse the electronic dielectric tensor from a LEPSILON
     ``vasprun.xml``.
 
-    Deliberately reuses the same parser as ``doped_spectroscopy.ir.
+    Deliberately reuses the same parser as ``doped_spectra.ir.
     parse_born_charges`` (``phonopy.interface.vasp.VasprunxmlExpat``,
     reading the ``epsilon`` varray) rather than a vendored/pymatgen OUTCAR
     parser -- see ``_vendored/README.md`` ("Why not interfaces/
@@ -464,7 +464,7 @@ def collect_dielectric_tensors(
     Returns
     -------
     (3, 3) Raman activity tensor for this mode. Scalar-average with
-    ``doped_spectroscopy._vendored.spectroscopy.raman.
+    ``doped_spectra._vendored.spectroscopy.raman.
     scalar_average_raman_activity_tensor`` for a powder intensity (this is
     what ``raman_spectrum`` does), or keep the full tensor for
     polarised/oriented work.
@@ -685,7 +685,7 @@ def generate_raman_calculation(
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
-            "generated_by": "doped_spectroscopy.raman.generate_raman_calculation",
+            "generated_by": "doped_spectra.raman.generate_raman_calculation",
             "phonopy_disp_yaml": str(phonopy_disp_yaml) if phonopy_disp_yaml else None,
             "cell_volume_ang3": float(structure.volume),
             "poscar_sha256": poscar_sha256(structure),

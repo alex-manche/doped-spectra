@@ -1,4 +1,4 @@
-# doped-spectroscopy
+# doped-spectra
 
 Simulated spectroscopy (IR, Raman, NMR, XAS, XPS, UV-Vis/EELS, valence-band
 photoemission, photoluminescence) of doped/defective solids from VASP

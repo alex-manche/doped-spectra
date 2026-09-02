@@ -6,21 +6,21 @@ This package is MIT throughout, to stay compatible with a possible upstream
 contribution to doped. Phonopy-Spectroscopy (Skelton group) is also MIT, so
 its Raman finite-difference maths (displacement generation, activity-tensor
 derivative, scalar averaging) is **vendored**, not installed as a separate
-dependency: see [`../doped_spectroscopy/_vendored/spectroscopy/`
-](../doped_spectroscopy/_vendored/spectroscopy/), with the original licence
-text in [`../doped_spectroscopy/_vendored/LICENSE`
-](../doped_spectroscopy/_vendored/LICENSE) and full provenance (origin repo,
+dependency: see [`../doped_spectra/_vendored/spectroscopy/`
+](../doped_spectra/_vendored/spectroscopy/), with the original licence
+text in [`../doped_spectra/_vendored/LICENSE`
+](../doped_spectra/_vendored/LICENSE) and full provenance (origin repo,
 commit hash, exactly what was and wasn't vendored and why, modifications
-made) in [`../doped_spectroscopy/_vendored/README.md`
-](../doped_spectroscopy/_vendored/README.md). Every vendored file also
+made) in [`../doped_spectra/_vendored/README.md`
+](../doped_spectra/_vendored/README.md). Every vendored file also
 carries its own attribution header. Vendoring MIT code this way doesn't
-change doped-spectroscopy's own licence — it stays MIT.
+change doped-spectra's own licence — it stays MIT.
 
 [Galore](https://github.com/SMTG-UCL/galore) (also Scanlon Materials
 Theory Group, used by `photoemission.py`) is **GPL v3, not MIT** —
 despite the shared research lineage with Phonopy-Spectroscopy above, it
 is *not* vendored: it's an optional runtime dependency only (the
-`"photoemission"` extra, `pip install "doped-spectroscopy[photoemission]"`),
+`"photoemission"` extra, `pip install "doped-spectra[photoemission]"`),
 imported lazily and never bundled with this package, which is the normal,
 licence-compatible way to combine an MIT package with an optional GPL
 tool — see `photoemission.py`'s module docstring part 1 for the full

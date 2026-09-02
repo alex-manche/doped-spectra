@@ -102,7 +102,7 @@ def raman_dielectric_incar(user_incar_settings: dict | None = None) -> Incar:
     finite-difference Raman workflow (d(eps)/dQ along each eigendisplacement).
 
     Displaced POSCARs should be generated with the Phonopy-Spectroscopy
-    ``raman_disp`` machinery (see ``doped_spectroscopy.raman``).
+    ``raman_disp`` machinery (see ``doped_spectra.raman``).
 
     Inherits ``born_charges_incar``'s ``NCORE=1`` PEAD constraint (see its
     docstring) since this just calls that function.

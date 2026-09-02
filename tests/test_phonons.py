@@ -14,7 +14,7 @@ from pymatgen.core import Lattice, Structure
 
 phonopy = pytest.importorskip("phonopy")
 
-from doped_spectroscopy.phonons import (  # noqa: E402
+from doped_spectra.phonons import (  # noqa: E402
     THZ_TO_CM1,
     frequencies_and_eigenvectors_at_q,
     gamma_eigendisplacements,
@@ -105,7 +105,7 @@ def phonon_with_force_constants(cdte, tmp_path):
     ``ir.generate_ir_calculation``/``parse_force_sets`` and small random
     (unphysical, but non-trivial) forces, exactly the object
     ``frequencies_and_eigenvectors_at_q`` is meant to be called on."""
-    from doped_spectroscopy.ir import generate_ir_calculation, parse_force_sets
+    from doped_spectra.ir import generate_ir_calculation, parse_force_sets
 
     rng = np.random.default_rng(0)
     info = generate_ir_calculation(cdte, tmp_path / "ir", distance=0.01)
@@ -217,14 +217,14 @@ def test_gamma_eigendisplacements_frequencies_are_cm1_scale_not_thz(phonon_with_
 
 
 def test_warn_if_looks_like_thz_fires_below_threshold():
-    from doped_spectroscopy.phonons import _warn_if_looks_like_thz
+    from doped_spectra.phonons import _warn_if_looks_like_thz
 
     with pytest.warns(UserWarning, match="THz"):
         _warn_if_looks_like_thz(np.array([1.0, 5.0, 8.0]), "test context")
 
 
 def test_warn_if_looks_like_thz_silent_above_threshold():
-    from doped_spectroscopy.phonons import _warn_if_looks_like_thz
+    from doped_spectra.phonons import _warn_if_looks_like_thz
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
@@ -232,7 +232,7 @@ def test_warn_if_looks_like_thz_silent_above_threshold():
 
 
 def test_warn_if_looks_like_thz_ignores_non_finite():
-    from doped_spectroscopy.phonons import _warn_if_looks_like_thz
+    from doped_spectra.phonons import _warn_if_looks_like_thz
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
@@ -242,7 +242,7 @@ def test_warn_if_looks_like_thz_ignores_non_finite():
 def test_gamma_eigendisplacements_output_does_not_trip_thz_check(phonon_with_force_constants):
     # gamma_eigendisplacements' own output must never itself trip
     # phonons._warn_if_looks_like_thz -- it already returns cm^-1.
-    from doped_spectroscopy.phonons import _warn_if_looks_like_thz
+    from doped_spectra.phonons import _warn_if_looks_like_thz
 
     freqs_cm1, _ = gamma_eigendisplacements(phonon_with_force_constants)
     with warnings.catch_warnings():

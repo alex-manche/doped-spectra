@@ -1,4 +1,4 @@
-"""Tests for doped_spectroscopy.cli -- the single `spec` executable.
+"""Tests for doped_spectra.cli -- the single `spec` executable.
 
 Deliberately does not shell out to the installed `spec` script (slow, and
 depends on how the test environment was installed) -- every test calls
@@ -22,7 +22,7 @@ import json
 import pytest
 from pymatgen.core import Lattice, Structure
 
-from doped_spectroscopy import cli
+from doped_spectra import cli
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -315,8 +315,8 @@ def test_photoemission_parse_forwards_xmin_xmax_and_broadening(tmp_path, monkeyp
     about argument *forwarding*, not photoemission's own parsing logic
     (covered by test_photoemission.py).
     """
-    from doped_spectroscopy import photoemission
-    from doped_spectroscopy.core import Spectrum
+    from doped_spectra import photoemission
+    from doped_spectra.core import Spectrum
 
     captured = {}
 
@@ -445,8 +445,8 @@ def test_pl_parse_forwards_n_max_xmin_xmax_and_broadening(tmp_path, monkeypatch)
     *forwarding*, not the configuration-coordinate fitting logic (covered
     by test_photoluminescence.py).
     """
-    from doped_spectroscopy import photoluminescence as pl
-    from doped_spectroscopy.core import Spectrum
+    from doped_spectra import photoluminescence as pl
+    from doped_spectra.core import Spectrum
 
     fake_cc_result = {
         "ground": {"effective_frequency_eV": 0.02, "anharmonic": False},
@@ -487,7 +487,7 @@ def test_info_command_exits_zero_and_names_every_extra(capsys):
     rc = cli.main(["info"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "doped-spectroscopy" in out
+    assert "doped-spectra" in out
     assert "phonopy" in out
     assert "galore" in out
     assert "pip install" in out
@@ -591,7 +591,7 @@ def test_xps_end_to_end_via_cli_only(vcd_contcar, tmp_path):
 
 
 def test_spectrum_json_round_trip(tmp_path):
-    from doped_spectroscopy.core import Spectrum
+    from doped_spectra.core import Spectrum
 
     spectrum = Spectrum(
         positions=[1.0, 2.0, 3.0], intensities=[0.1, 0.2, 0.3], kind="ir", units="cm-1",
@@ -974,7 +974,7 @@ def test_info_prints_the_extras_install_command_for_a_missing_dependency(monkeyp
     footer, which is what made the pre-existing test pass straight through
     the truncation bug.
     """
-    from doped_spectroscopy import ir
+    from doped_spectra import ir
 
     # Patched at the shared helper, which drives both phonopy_available()
     # and _require_phonopy() -- see ir._phonopy_import_error.
@@ -984,7 +984,7 @@ def test_info_prints_the_extras_install_command_for_a_missing_dependency(monkeyp
     )
     assert cli.main(["info"]) == 0
     out = capsys.readouterr().out
-    assert 'pip install "doped-spectroscopy[phonons]"' in out
+    assert 'pip install "doped-spectra[phonons]"' in out
 
 
 # ---------------------------------------------------------------------------
@@ -994,7 +994,7 @@ def test_info_prints_the_extras_install_command_for_a_missing_dependency(monkeyp
 
 def _write_xas_spectrum_json(path, aligned: bool = False):
     """A dense (non-stick) XAS curve, as `spec xas parse` writes."""
-    from doped_spectroscopy.core import Spectrum
+    from doped_spectra.core import Spectrum
 
     energies = [5000.0 + 0.5 * i for i in range(200)]
     intensities = [float(i % 17) for i in range(200)]

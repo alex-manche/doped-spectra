@@ -40,8 +40,8 @@ yaml = pytest.importorskip("yaml")
 _REAL_XAS_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_XAS_TeK_OUTCAR"
 _REAL_XAS_MANIFEST = Path(__file__).parent / "data" / "CdTe_bulk_XAS_manifest.yaml"
 
-from doped_spectroscopy.inputs import xas_sch_incar  # noqa: E402
-from doped_spectroscopy.xas import (  # noqa: E402
+from doped_spectra.inputs import xas_sch_incar  # noqa: E402
+from doped_spectra.xas import (  # noqa: E402
     align_spectra,
     core_level_shift_from_outcar,
     generate_xas_calculation,
@@ -576,7 +576,7 @@ def test_core_level_shift_from_outcar_out_of_range(tmp_path):
 
 
 def test_align_spectra_stamps_metadata_and_shifts(cdte, fake_potcar_path, tmp_path):
-    from doped_spectroscopy.core import Spectrum
+    from doped_spectra.core import Spectrum
 
     e = np.linspace(0.0, 10.0, 5)
     s_bulk = Spectrum(e, np.ones_like(e), kind="xas", units="eV", is_stick=False)
@@ -597,7 +597,7 @@ def test_align_spectra_stamps_metadata_and_shifts(cdte, fake_potcar_path, tmp_pa
 
 
 def test_align_spectra_missing_shift_raises():
-    from doped_spectroscopy.core import Spectrum
+    from doped_spectra.core import Spectrum
 
     s = Spectrum(np.array([1.0]), np.array([1.0]), kind="xas", units="eV", is_stick=False)
     with pytest.raises(ValueError, match="a"):
@@ -605,7 +605,7 @@ def test_align_spectra_missing_shift_raises():
 
 
 def test_require_aligned_warns_on_unaligned_and_silent_when_aligned():
-    from doped_spectroscopy.core import Spectrum
+    from doped_spectra.core import Spectrum
 
     s_unaligned = Spectrum(np.array([1.0]), np.array([1.0]), kind="xas", units="eV", is_stick=False)
     with pytest.warns(UserWarning, match="not on a common energy scale|alignment"):
@@ -623,8 +623,8 @@ def test_require_aligned_warns_on_unaligned_and_silent_when_aligned():
 
 
 def test_plot_xas_comparison_refuses_silent_unaligned_comparison():
-    from doped_spectroscopy.core import Spectrum
-    from doped_spectroscopy.plotting import plot_xas_comparison
+    from doped_spectra.core import Spectrum
+    from doped_spectra.plotting import plot_xas_comparison
 
     e = np.linspace(0, 10, 5)
     s_unaligned = Spectrum(e, np.ones_like(e), kind="xas", units="eV", is_stick=False)

@@ -1303,7 +1303,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
     from .ir import _require_phonopy
     from .photoemission import _require_galore
 
-    print(f"doped-spectroscopy {__version__}")
+    print(f"doped-spectra {__version__}")
     print()
     print(_dependency_status("phonopy", "phonopy", _require_phonopy))
     print(_dependency_status("galore", "galore", _require_galore))
@@ -1339,7 +1339,7 @@ _TECHNIQUE_BUILDERS = (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="spec", description="doped-spectroscopy command-line interface -- see 'spec info' first if something isn't working."
+        prog="spec", description="doped-spectra command-line interface -- see 'spec info' first if something isn't working."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

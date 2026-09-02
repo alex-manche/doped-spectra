@@ -19,7 +19,7 @@ from pymatgen.core import Lattice, Structure
 phonopy = pytest.importorskip("phonopy")
 yaml = pytest.importorskip("yaml")
 
-from doped_spectroscopy.raman import (  # noqa: E402
+from doped_spectra.raman import (  # noqa: E402
     generate_raman_calculation,
     parse_raman_calculation,
 )
@@ -142,7 +142,7 @@ def test_round_trip_setup_fake_vasprun_parse(cdte, small_modes, tmp_path):
 
     # Cross-check against the finite-difference formula directly, same as
     # tests/test_raman.py's collect_dielectric_tensors test.
-    from doped_spectroscopy._vendored.spectroscopy.raman import (
+    from doped_spectra._vendored.spectroscopy.raman import (
         scalar_average_raman_activity_tensor,
     )
 
@@ -160,7 +160,7 @@ def test_round_trip_matches_manual_dirs(cdte, small_modes, tmp_path):
     # collect_dielectric_tensors/raman_spectrum by hand (tests/test_raman.py)
     # would get -- the manifest is a bookkeeping convenience, not a
     # different code path.
-    from doped_spectroscopy.raman import raman_spectrum
+    from doped_spectra.raman import raman_spectrum
 
     freqs, eigendisplacements = small_modes
     rng = np.random.default_rng(3)

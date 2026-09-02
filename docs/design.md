@@ -61,9 +61,9 @@ table this plots) — see also `examples/02_mode_character.ipynb` for the
 interactive version:
 
 ```python
-from doped_spectroscopy.geometry import find_shortest_pair
-from doped_spectroscopy.phonons import gamma_eigendisplacements, rank_modes_by_character
-from doped_spectroscopy.plotting import plot_mode_character
+from doped_spectra.geometry import find_shortest_pair
+from doped_spectra.phonons import gamma_eigendisplacements, rank_modes_by_character
+from doped_spectra.plotting import plot_mode_character
 
 # gamma_eigendisplacements does the Phonopy raw-eigenvector -> mass-weighted
 # real eigendisplacement conversion AND the THz -> cm^-1 unit conversion in

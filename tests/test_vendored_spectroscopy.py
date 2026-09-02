@@ -1,11 +1,11 @@
-"""Tests of the vendored Phonopy-Spectroscopy code itself (doped_spectroscopy.
-_vendored.spectroscopy), independent of doped_spectroscopy.raman's wrappers.
+"""Tests of the vendored Phonopy-Spectroscopy code itself (doped_spectra.
+_vendored.spectroscopy), independent of doped_spectra.raman's wrappers.
 
 These exist to (a) pin the numeric behaviour of the vendored maths against
 known values, so a future re-vendor (see _vendored/README.md) that silently
 changes behaviour gets caught, and (b) guard the relative-import adaptation
 described there -- that vendored code resolves entirely within
-doped_spectroscopy._vendored.spectroscopy and never accidentally binds to a
+doped_spectra._vendored.spectroscopy and never accidentally binds to a
 real, separately-installed "spectroscopy" (Phonopy-Spectroscopy) package.
 """
 
@@ -16,7 +16,7 @@ import sys
 import numpy as np
 import pytest
 
-from doped_spectroscopy._vendored.spectroscopy import (
+from doped_spectra._vendored.spectroscopy import (
     constants,
     ir,
     raman,
@@ -29,7 +29,7 @@ def test_no_absolute_spectroscopy_import():
     # If a relative import in the vendored code were ever reverted to an
     # absolute `from spectroscopy import ...`/`import spectroscopy`, and a
     # real Phonopy-Spectroscopy happened to be installed alongside (it is
-    # *not* a dependency of doped-spectroscopy), that import would silently
+    # *not* a dependency of doped-spectra), that import would silently
     # bind to the wrong package instead of raising -- this would only be
     # caught by behavioural drift, not an ImportError. Since nothing here
     # is meant to ever import a top-level "spectroscopy" module, the
@@ -108,7 +108,7 @@ def test_constants_and_units_smoke():
 
 def test_ir_calculate_ir_intensity_translation_is_silent():
     # Rigid translation with acoustic-sum-rule-obeying Born charges (same
-    # physical case as doped_spectroscopy/tests/test_core.py's IR check)
+    # physical case as doped_spectra/tests/test_core.py's IR check)
     # must give zero intensity.
     disp = [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
     bec = [np.eye(3), -np.eye(3)]

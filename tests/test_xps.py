@@ -26,9 +26,9 @@ from pymatgen.core import Lattice, Structure
 
 yaml = pytest.importorskip("yaml")
 
-import doped_spectroscopy.xps as xps_module  # noqa: E402
-from doped_spectroscopy.inputs import xps_initial_state_incar  # noqa: E402
-from doped_spectroscopy.xps import (  # noqa: E402
+import doped_spectra.xps as xps_module  # noqa: E402
+from doped_spectra.inputs import xps_initial_state_incar  # noqa: E402
+from doped_spectra.xps import (  # noqa: E402
     XPSResult,
     XPSSiteResult,
     core_level_shifts,
@@ -224,7 +224,7 @@ def test_generate_xps_final_state_actually_calls_xas_generate_xas_calculation(
     # No private absorber-splitting helpers reimplemented in xps.py itself.
     for helper in ("_species_blocks", "_split_potcar_blocks", "write_absorber_poscar", "write_absorber_potcar"):
         assert not hasattr(xps_module, helper) or getattr(xps_module, helper) is getattr(
-            __import__("doped_spectroscopy.xas", fromlist=["x"]), helper, object()
+            __import__("doped_spectra.xas", fromlist=["x"]), helper, object()
         ), f"xps.py appears to define its own {helper} instead of reusing xas.py's"
 
 

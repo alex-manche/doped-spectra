@@ -1,11 +1,11 @@
-"""Tests for doped_spectroscopy.vasp_binary: is_single_gamma_kpoint /
+"""Tests for doped_spectra.vasp_binary: is_single_gamma_kpoint /
 vasp_binary_for."""
 
 from __future__ import annotations
 
 from pymatgen.io.vasp.inputs import Incar, Kpoints
 
-from doped_spectroscopy.vasp_binary import is_single_gamma_kpoint, vasp_binary_for
+from doped_spectra.vasp_binary import is_single_gamma_kpoint, vasp_binary_for
 
 
 def test_is_single_gamma_kpoint_true_for_default_gamma_automatic():

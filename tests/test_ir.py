@@ -26,7 +26,7 @@ from pymatgen.core import Lattice, Structure
 phonopy = pytest.importorskip("phonopy")
 yaml = pytest.importorskip("yaml")
 
-from doped_spectroscopy.ir import (  # noqa: E402
+from doped_spectra.ir import (  # noqa: E402
     gamma_point_ir_spectrum,
     generate_ir_calculation,
     parse_born_charges,
@@ -113,7 +113,7 @@ def test_generate_ir_calculation_accepts_potcar_already_at_born_dir(cdte, tmp_pa
     directory by hand before calling), potcar_path and that destination
     resolve to the same file, which used to raise shutil.SameFileError on
     the born_charges copy specifically (the displacement-dir copies were
-    always fine, different destinations) -- see doped_spectroscopy._files.
+    always fine, different destinations) -- see doped_spectra._files.
     copy_potcar_if_needed, now used at both call sites in ir.py."""
     out = tmp_path / "ir"
     born_dir = out / "born_charges"
@@ -335,7 +335,7 @@ def test_phonopy_available_is_false_when_installed_but_unimportable(monkeypatch)
     """
     import importlib.util
 
-    from doped_spectroscopy import ir
+    from doped_spectra import ir
 
     # Precondition: Phonopy really is on disk, so find_spec would say yes.
     assert importlib.util.find_spec("phonopy") is not None
@@ -350,7 +350,7 @@ def test_require_phonopy_separates_broken_from_missing(monkeypatch):
     """The two states need different advice: a broken install needs
     reinstalling, a missing one needs installing. Both must chain the
     original cause rather than swallowing it."""
-    from doped_spectroscopy import ir
+    from doped_spectra import ir
 
     _make_phonopy_import_fail(
         monkeypatch, ImportError("numpy.core.multiarray failed to import", name="numpy")
@@ -362,12 +362,12 @@ def test_require_phonopy_separates_broken_from_missing(monkeypatch):
 
 
 def test_require_phonopy_missing_still_gives_the_install_command(monkeypatch):
-    from doped_spectroscopy import ir
+    from doped_spectra import ir
 
     _make_phonopy_import_fail(
         monkeypatch, ModuleNotFoundError("No module named 'phonopy'", name="phonopy")
     )
-    with pytest.raises(ImportError, match=r'pip install "doped-spectroscopy\[phonons\]"') as excinfo:
+    with pytest.raises(ImportError, match=r'pip install "doped-spectra\[phonons\]"') as excinfo:
         ir._require_phonopy()
     assert "force-reinstall" not in str(excinfo.value)
     assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
@@ -377,7 +377,7 @@ def test_raman_require_phonopy_shares_the_broken_diagnosis(monkeypatch):
     """raman.py has its own _require_phonopy with its own not-found message;
     the broken case must be diagnosed identically (shared
     ir._phonopy_broken_error), naming the Raman workflow."""
-    from doped_spectroscopy import raman
+    from doped_spectra import raman
 
     _make_phonopy_import_fail(
         monkeypatch, ImportError("numpy.core.multiarray failed to import", name="numpy")
