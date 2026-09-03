@@ -733,14 +733,27 @@ def generate_xas_calculation(
             entry["n_cluster_atoms"] = int(site_info[idx]["n_cluster_atoms"])
         return entry
 
+    # Written *before* the loop, not when the loop happens to reach it:
+    # every truncated-out site's entry points at the representative's
+    # directory, so that directory has to be known by the time the first
+    # such entry is built. Writing it inside the loop meant any far site
+    # ordered before the representative recorded `dir: null` (the
+    # representative is the highest-*multiplicity* far site, which is not
+    # necessarily the lowest-indexed one), and parse_xas_calculation then
+    # died on `root / None` with "unsupported operand type(s) for /:
+    # 'PosixPath' and 'NoneType'". Reproduced on a v_Cd 2x2x2 CdTe cell
+    # with the vacancy at site 3 and max_radius=3.0: far sites [31, 32,
+    # 34] with multiplicities 4/12/12, representative 32, so site 31's
+    # entry was built first and got nothing to point at.
+    if representative_idx is not None:
+        written_dirs[representative_idx] = _write_site(representative_idx)
+
     for idx, mult in sites:
         idx, mult = int(idx), int(mult)  # defend the yaml.safe_dump below against numpy scalars
         if far_indices is not None and idx in far_indices:
-            if idx == representative_idx:
-                written_dirs[idx] = _write_site(idx)
             entries.append(
                 _entry(
-                    idx, mult, written_dirs.get(representative_idx),
+                    idx, mult, written_dirs[representative_idx],
                     is_representative=idx == representative_idx,
                 )
             )
@@ -896,6 +909,24 @@ def parse_xas_calculation(
             "'feff')"
         )
 
+    # A manifest written by a version that had the "far site ordered
+    # before its representative" bug (see generate_xas_calculation) records
+    # `dir: null` for those entries, which used to surface here as a bare
+    # `unsupported operand type(s) for /: 'PosixPath' and 'NoneType'` from
+    # `root / dir_name`. Say what actually happened and what fixes it,
+    # rather than letting the TypeError out.
+    null_dirs = [e["site_index"] for e in manifest["entries"] if e.get("dir") is None]
+    if null_dirs:
+        raise ValueError(
+            f"{manifest_path} has no directory recorded for site(s) "
+            f"{null_dirs} -- it was written by a version of "
+            "generate_xas_calculation that could record a null 'dir' for a "
+            "truncated-out site ordered before its representative. The "
+            "calculations themselves are fine; re-run generate_xas_calculation "
+            "(same arguments) to rewrite the manifest, or set those entries' "
+            "'dir' to the representative's directory by hand."
+        )
+
     dir_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     def _spectrum_for_dir(dir_name: str) -> tuple[np.ndarray, np.ndarray]:
@@ -908,6 +939,19 @@ def parse_xas_calculation(
                     raise FileNotFoundError(outcar_path)
                 dir_cache[dir_name] = _isotropic_imaginary_spectrum(outcar_path)
         return dir_cache[dir_name]
+
+    # Whether this directory is a defect calculation *as far as the
+    # manifest actually knows* -- i.e. whether a defect position (or a
+    # truncation radius around one) was recorded at setup. Deliberately
+    # not a guess from the structure: a defect supercell set up without
+    # defect_frac_coords is indistinguishable from a bulk one here, so
+    # this says "the manifest recorded a defect", not "this is/isn't a
+    # defect". Consumers that label a plot use it instead of assuming
+    # every spectrum is a defect one (see cli.py's `spec xas plot`).
+    is_defect_calculation = (
+        manifest["provenance"].get("defect_frac_coords") is not None
+        or manifest["provenance"].get("max_radius") is not None
+    )
 
     # FEFF's absolute energy scale needs no cross-calculation alignment;
     # VASP's core-level-referenced one does. Stamped here (rather than
@@ -937,6 +981,7 @@ def parse_xas_calculation(
         md = {
             "technique": "XAS",
             "backend": backend,
+            "is_defect_calculation": is_defect_calculation,
             "site_index": entry["site_index"],
             "species": entry["species"],
             "multiplicity": entry["multiplicity"],
@@ -974,6 +1019,7 @@ def parse_xas_calculation(
         metadata={
             "technique": "XAS",
             "backend": backend,
+            "is_defect_calculation": is_defect_calculation,
             "absorber_species": manifest["provenance"]["absorber_species"],
             "edge": manifest["provenance"]["edge"],
             "n_sites": len(indices),

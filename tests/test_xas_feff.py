@@ -203,6 +203,29 @@ def test_read_xmu_says_which_file_is_missing(cdte, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def _write_fake_dielectric_outcar(path: Path, npts: int = 21) -> None:
+    """A minimal VASP OUTCAR carrying just the block
+    ``dielectric.read_frequency_dependent_dielectric_function`` reads --
+    own copy, matching tests/test_xas.py's builder, so the VASP half of
+    the cross-backend tests below needs nothing from that file."""
+    energies = np.linspace(31800.0, 31850.0, npts)
+    imag = 0.5 + 0.4 * np.sin((energies - 31810.0) / 8.0)
+    lines = [
+        " frequency dependent      IMAGINARY DIELECTRIC FUNCTION (independent particle, no local field effects)",
+        "------------------------------------------------------",
+        "    E(ev)      X         Y         Z         XY        YZ        ZX",
+    ]
+    lines += [f"  {e:.4f}   {y:.4f}   {y:.4f}   {y:.4f}   0.0000   0.0000   0.0000" for e, y in zip(energies, imag)]
+    lines += [
+        "------------------------------------------------------",
+        " frequency dependent      REAL DIELECTRIC FUNCTION (independent particle, no local field effects)",
+        "    E(ev)      X         Y         Z         XY        YZ        ZX",
+    ]
+    lines += [f"  {e:.4f}   1.0000   1.0000   1.0000   0.0000   0.0000   0.0000" for e in energies]
+    lines.append("------------------------------------------------------")
+    path.write_text("\n".join(lines) + "\n")
+
+
 def _run_fake_feff(xas_dir: Path) -> None:
     for site_dir in sorted(p for p in xas_dir.iterdir() if p.is_dir()):
         _write_fake_xmu(site_dir)
@@ -452,6 +475,234 @@ def test_cli_feff_round_trip_autodetects_the_backend_on_parse(vcd, tmp_path):
     assert data["is_stick"] is False
     assert data["metadata"]["backend"] == "feff"
     assert data["metadata"]["aligned"] is True
+
+
+# ---------------------------------------------------------------------------
+# Regression: `dir: null` for a truncated-out site, and the `spec xas plot
+# --bulk` comparison that tripped over it
+# ---------------------------------------------------------------------------
+
+
+def _vacancy_at(cdte, site_index):
+    """A 2x2x2 supercell with ``site_index`` removed, plus the fractional
+    coordinates it used to sit at."""
+    structure = cdte.copy()
+    structure.make_supercell([2, 2, 2])
+    coords = [float(c) for c in structure[site_index].frac_coords]
+    structure.remove_sites([site_index])
+    return structure, coords
+
+
+@pytest.mark.parametrize("backend_kwargs", [{"backend": "feff", "cluster_radius": 4.0}, {"backend": "vasp"}])
+def test_truncated_site_ordered_before_its_representative_gets_a_dir(
+    cdte, fake_potcar, tmp_path, backend_kwargs
+):
+    """Regression, both backends: the representative is the highest
+    -*multiplicity* far site, not the lowest-indexed one, so a far site
+    could be written into the manifest before the representative's
+    directory existed -- recording ``dir: null``, which parse then hit as
+    ``root / None`` ("unsupported operand type(s) for /: 'PosixPath' and
+    'NoneType'").
+
+    This exact configuration (vacancy at site 3, max_radius=3.0) produces
+    far sites [31, 32, 34] with multiplicities 4/12/12: site 31 is built
+    first, the representative is 32.
+    """
+    structure, coords = _vacancy_at(cdte, 3)
+    kwargs = dict(backend_kwargs)
+    potcar = None if kwargs.get("backend") == "feff" else fake_potcar
+
+    info = generate_xas_calculation(
+        structure, potcar, "Te", tmp_path / "xas",
+        defect_frac_coords=coords, max_radius=3.0, **kwargs
+    )
+
+    assert [e for e in info["entries"] if not e["is_representative"]], (
+        "fixture no longer truncates anything -- this regression needs a shared representative"
+    )
+    assert all(e["dir"] is not None for e in info["entries"])
+    # And every recorded directory actually exists on disk.
+    for entry in info["entries"]:
+        assert (tmp_path / "xas" / entry["dir"]).is_dir()
+
+
+def test_parse_explains_a_manifest_with_a_null_dir(tmp_path):
+    """Directories written by the buggy version are still on people's
+    disks: parse must say what happened, not raise a bare TypeError."""
+    root = tmp_path / "xas"
+    root.mkdir()
+    (root / "xas_manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "provenance": {"backend": "feff", "absorber_species": "Te", "edge": "K"},
+                "entries": [
+                    {
+                        "site_index": 31, "species": "Te", "multiplicity": 4, "dir": None,
+                        "is_representative": False, "shares_dir_with": 32,
+                    }
+                ],
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="no directory recorded for site"):
+        parse_xas_calculation(root)
+
+
+@pytest.mark.parametrize("backend", ["feff", "vasp"])
+def test_cli_plot_bulk_comparison_on_both_backends(cdte, fake_potcar, tmp_path, backend, monkeypatch):
+    """`spec xas plot --input defect.json --bulk bulk.json` end to end:
+    the reported failure. Runs on both backends, since the manifest bug
+    behind it was backend-independent."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from doped_spectra import cli
+
+    defect_structure, coords = _vacancy_at(cdte, 3)
+    common = {"cluster_radius": 4.0} if backend == "feff" else {}
+    potcar = None if backend == "feff" else fake_potcar
+
+    # bulk: no defect coords recorded at all; defect: truncated, which is
+    # what produced a shared representative (and the null dir).
+    generate_xas_calculation(cdte, potcar, "Te", tmp_path / "bulk", backend=backend, **common)
+    generate_xas_calculation(
+        defect_structure, potcar, "Te", tmp_path / "defect", backend=backend,
+        defect_frac_coords=coords, max_radius=3.0, **common
+    )
+
+    for run in ("bulk", "defect"):
+        for site_dir in sorted(p for p in (tmp_path / run).iterdir() if p.is_dir()):
+            if backend == "feff":
+                _write_fake_xmu(site_dir)
+            else:
+                _write_fake_dielectric_outcar(site_dir / "OUTCAR")
+        assert cli.main(["xas", "parse", "--dir", str(tmp_path / run),
+                         "--output", str(tmp_path / f"{run}.json")]) == 0
+
+    rc = cli.main(
+        [
+            "xas", "plot", "--input", str(tmp_path / "defect.json"),
+            "--bulk", str(tmp_path / "bulk.json"), "--output", str(tmp_path / "cmp.png"),
+        ]
+    )
+    assert rc == 0
+    assert (tmp_path / "cmp.png").exists()
+
+
+# ---------------------------------------------------------------------------
+# Legend labels (bug 2): what the manifest recorded, not a blanket "defect"
+# ---------------------------------------------------------------------------
+
+
+def _labels_of_last_figure():
+    import matplotlib.pyplot as plt
+
+    legend = plt.gcf().axes[0].get_legend()
+    return [text.get_text() for text in legend.get_texts()]
+
+
+def test_bulk_only_plot_is_not_labelled_defect(cdte, tmp_path):
+    """A bulk calculation (no defect_frac_coords, no max_radius in the
+    manifest) used to be labelled "defect" in the legend -- straight into
+    a figure caption."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from doped_spectra import cli
+
+    generate_xas_calculation(cdte, None, "Te", tmp_path / "bulk", backend="feff", cluster_radius=4.0)
+    for site_dir in sorted(p for p in (tmp_path / "bulk").iterdir() if p.is_dir()):
+        _write_fake_xmu(site_dir)
+    cli.main(["xas", "parse", "--dir", str(tmp_path / "bulk"), "--output", str(tmp_path / "bulk.json")])
+
+    plt.close("all")
+    assert cli.main(["xas", "plot", "--input", str(tmp_path / "bulk.json"),
+                     "--output", str(tmp_path / "bulk.png")]) == 0
+    labels = _labels_of_last_figure()
+    assert "defect" not in labels
+    # ... and what it says instead is true and useful: the absorber/edge
+    # the manifest does know.
+    assert labels == ["Te K"]
+
+
+def test_defect_plot_is_still_labelled_defect(cdte, tmp_path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from doped_spectra import cli
+
+    structure, coords = _vacancy_at(cdte, 3)
+    generate_xas_calculation(
+        structure, None, "Te", tmp_path / "defect", backend="feff", cluster_radius=4.0,
+        defect_frac_coords=coords, max_radius=3.0,
+    )
+    for site_dir in sorted(p for p in (tmp_path / "defect").iterdir() if p.is_dir()):
+        _write_fake_xmu(site_dir)
+    cli.main(["xas", "parse", "--dir", str(tmp_path / "defect"), "--output", str(tmp_path / "d.json")])
+
+    plt.close("all")
+    assert cli.main(["xas", "plot", "--input", str(tmp_path / "d.json"),
+                     "--output", str(tmp_path / "d.png")]) == 0
+    assert _labels_of_last_figure() == ["defect"]
+
+
+def test_labels_are_overridable_for_a_publication_figure(cdte, tmp_path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from doped_spectra import cli
+
+    structure, coords = _vacancy_at(cdte, 3)
+    generate_xas_calculation(cdte, None, "Te", tmp_path / "bulk", backend="feff", cluster_radius=4.0)
+    generate_xas_calculation(
+        structure, None, "Te", tmp_path / "defect", backend="feff", cluster_radius=4.0,
+        defect_frac_coords=coords, max_radius=3.0,
+    )
+    for run in ("bulk", "defect"):
+        for site_dir in sorted(p for p in (tmp_path / run).iterdir() if p.is_dir()):
+            _write_fake_xmu(site_dir)
+        cli.main(["xas", "parse", "--dir", str(tmp_path / run), "--output", str(tmp_path / f"{run}.json")])
+
+    plt.close("all")
+    rc = cli.main(
+        [
+            "xas", "plot", "--input", str(tmp_path / "defect.json"),
+            "--bulk", str(tmp_path / "bulk.json"),
+            "--label", "v$_{Cd}^0$", "--bulk-label", "CdTe bulk",
+            "--output", str(tmp_path / "pub.png"),
+        ]
+    )
+    assert rc == 0
+    assert sorted(_labels_of_last_figure()) == sorted(["CdTe bulk", "v$_{Cd}^0$"])
+
+
+def test_two_bulk_spectra_keep_two_distinct_traces(cdte, tmp_path):
+    """Both sides deriving the same default label would collapse the two
+    traces into one dict key -- the second silently replacing the first."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from doped_spectra import cli
+
+    generate_xas_calculation(cdte, None, "Te", tmp_path / "bulk", backend="feff", cluster_radius=4.0)
+    for site_dir in sorted(p for p in (tmp_path / "bulk").iterdir() if p.is_dir()):
+        _write_fake_xmu(site_dir)
+    cli.main(["xas", "parse", "--dir", str(tmp_path / "bulk"), "--output", str(tmp_path / "b.json")])
+
+    plt.close("all")
+    rc = cli.main(["xas", "plot", "--input", str(tmp_path / "b.json"), "--bulk", str(tmp_path / "b.json"),
+                   "--output", str(tmp_path / "two.png")])
+    assert rc == 0
+    assert len(_labels_of_last_figure()) == 2
 
 
 def test_corehole_choices_match_what_feff_accepts():

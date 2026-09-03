@@ -327,6 +327,12 @@ def _add_common_plot_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output", required=True, help="Figure file to write (e.g. spectrum.png)")
     parser.add_argument("--fwhm", type=float, default=None, help="Broadening width; default: derived from the data (windows.default_broadening_fwhm)")
     parser.add_argument("--xlim", type=float, nargs=2, metavar=("MIN", "MAX"), default=None, help="Explicit x-axis window")
+    parser.add_argument(
+        "--label", default=None,
+        help="Legend label for --input's trace. Default: 'defect' for most techniques; "
+             "for xas, derived from what the manifest actually recorded (see 'spec xas plot')",
+    )
+    parser.add_argument("--bulk-label", default=None, help="Legend label for --bulk's trace (default: 'bulk')")
     parser.add_argument("--verbose", action="store_true", help="Show the auto-derived fwhm, if used")
 
 
@@ -335,11 +341,12 @@ def _cmd_plot_generic(args: argparse.Namespace) -> int:
     from .windows import default_broadening_fwhm
 
     spectrum = _read_spectrum_json(args.input)
-    spectra = {"defect": spectrum}
+    label = args.label or "defect"
+    spectra = {label: spectrum}
     bulk_label = None
     if args.bulk:
-        spectra = {"bulk": _read_spectrum_json(args.bulk), "defect": spectrum}
-        bulk_label = "bulk"
+        bulk_label = args.bulk_label or "bulk"
+        spectra = {bulk_label: _read_spectrum_json(args.bulk), label: spectrum}
 
     fwhm = args.fwhm
     if fwhm is None and spectrum.is_stick:
@@ -926,6 +933,33 @@ def _cmd_xas_parse(args: argparse.Namespace) -> int:
     return 0
 
 
+def _xas_default_label(spectrum: Spectrum, fallback: str | None = None) -> str:
+    """Legend label for an XAS spectrum, from what its manifest actually
+    recorded -- never the blanket ``"defect"`` this used to hardcode.
+
+    ``parse_xas_calculation`` stamps ``metadata["is_defect_calculation"]``
+    with whether a defect position/truncation radius was recorded at
+    setup, which is a fact about the manifest rather than a guess about
+    the structure. A bulk reference calculation (neither recorded) was
+    still being labelled ``"defect"`` in the legend, which is exactly the
+    kind of thing that reaches a figure caption unnoticed -- so:
+
+    - defect recorded -> ``"defect"``;
+    - not recorded -> ``fallback`` if given, else the absorber/edge the
+      manifest *does* know (``"Te K"``), else ``"spectrum"``. Informative
+      and true either way; ``--label``/``--bulk-label`` override both.
+    """
+    metadata = spectrum.metadata or {}
+    if metadata.get("is_defect_calculation"):
+        return "defect"
+    if fallback is not None:
+        return fallback
+    species, edge = metadata.get("absorber_species"), metadata.get("edge")
+    if species and edge:
+        return f"{species} {edge}"
+    return species or "spectrum"
+
+
 def _cmd_xas_plot(args: argparse.Namespace) -> int:
     """XAS plots go through ``plotting.plot_xas_comparison``, not the
     generic ``plot_comparison`` path every other technique uses.
@@ -963,11 +997,16 @@ def _cmd_xas_plot(args: argparse.Namespace) -> int:
         )
 
     spectrum = _read_spectrum_json(args.input)
-    spectra = {"defect": spectrum}
+    label = args.label or _xas_default_label(spectrum)
+    spectra = {label: spectrum}
     bulk_label = None
     if args.bulk:
-        spectra = {"bulk": _read_spectrum_json(args.bulk), "defect": spectrum}
-        bulk_label = "bulk"
+        bulk_spectrum = _read_spectrum_json(args.bulk)
+        bulk_label = args.bulk_label or _xas_default_label(bulk_spectrum, fallback="bulk")
+        if bulk_label == label:
+            # Same dict key would silently drop one of the two traces.
+            bulk_label = f"{bulk_label} (--bulk)"
+        spectra = {bulk_label: bulk_spectrum, label: spectrum}
 
     kwargs: dict = {"bulk_label": bulk_label}
     if args.xlim is not None:

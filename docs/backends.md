@@ -6,6 +6,29 @@ Status: **the FEFF/XAS recommendation below is now implemented**
 feff`, `examples/feff_bluebear_submit.sh`, `tests/test_xas_feff.py`).
 Everything else here remains research only, unimplemented.
 
+End to end, comparing a defect against a bulk reference:
+
+```bash
+spec xas setup --structure vCd0_CONTCAR --absorber-species Te \
+    --backend feff --cluster-radius 8.0 --output-dir vCd0/xas \
+    --defect-frac-coords 0 0 0 --max-radius 6.0
+spec xas setup --structure bulk_CONTCAR --absorber-species Te \
+    --backend feff --cluster-radius 8.0 --output-dir bulk/xas
+#  ... examples/feff_bluebear_submit.sh on each ...
+spec xas parse --dir vCd0/xas --output vCd0.json    # backend read from the manifest
+spec xas parse --dir bulk/xas --output bulk.json
+spec xas plot --input vCd0.json --bulk bulk.json --output cmp.png \
+    --label 'v$_{Cd}^0$' --bulk-label 'CdTe bulk'   # both optional
+```
+
+`--label`/`--bulk-label` exist because the legend's default is derived
+rather than assumed: `parse_xas_calculation` records whether the manifest
+actually had a defect position/truncation radius
+(`metadata["is_defect_calculation"]`), and `spec xas plot` labels a trace
+`"defect"` only when it did -- a bulk reference plotted on its own falls
+back to what the manifest does know (`"Te K"`) rather than being labelled
+`"defect"` into a figure caption.
+
 Two things changed against the plan in section 3 while implementing it,
 both deliberate:
 
