@@ -1,6 +1,34 @@
 # External-code backends: what's worth integrating, and where
 
-Status: **research only, nothing implemented**. This surveys specialised
+Status: **the FEFF/XAS recommendation below is now implemented**
+(`xas.generate_xas_calculation`/`parse_xas_calculation`'s
+``backend="feff"``, the mechanics in `_feff.py`, `spec xas setup --backend
+feff`, `examples/feff_bluebear_submit.sh`, `tests/test_xas_feff.py`).
+Everything else here remains research only, unimplemented.
+
+Two things changed against the plan in section 3 while implementing it,
+both deliberate:
+
+- **No `schema_version` bump.** `backend` was added to the manifest as a
+  purely *additive* field, read back with `.get("backend", "vasp")`.
+  `_manifest.read_manifest` checks `schema_version` for strict equality,
+  so bumping it would have made every existing directory unreadable --
+  including this repo's own real `tests/data/CdTe_bulk_XAS_manifest.yaml`
+  fixture -- to express a change that costs old readers nothing (a
+  manifest without the field is unambiguously VASP-backed, since FEFF
+  support did not exist when any such manifest was written).
+- **The alignment follow-on turned out to be simpler than feared.**
+  Section 3 flagged that `align_spectra`'s shift-computing helper
+  (`core_level_shift_from_outcar`) is VASP-specific and would need a FEFF
+  equivalent. It doesn't: FEFF's `xmu.dat` energies are already absolute,
+  so there is no shift to compute -- `parse_xas_calculation` stamps FEFF
+  spectra `aligned=True`/`alignment_method="feff_absolute"` and
+  `require_aligned` (unchanged) simply stops warning. What *would* still
+  need work is the opposite direction: `report._adapt_xas` deliberately
+  never diffs XAS against a bulk directory *because* VASP spectra are
+  unaligned, and that conservatism is now unnecessarily strict for the
+  FEFF backend -- a real follow-up, left alone here since this round was
+  scoped to "change nothing downstream". This surveys specialised
 codes that could complement VASP for the techniques in this package,
 with FEFF (XAS) assessed in depth since it's the most immediately
 actionable. See `docs/xas-diagnosis.md` for the parallel VASP-side

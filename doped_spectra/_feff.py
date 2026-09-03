@@ -1,0 +1,365 @@
+"""FEFF-specific input writing and ``xmu.dat`` parsing -- the mechanics
+behind ``xas.py``'s ``backend="feff"``, kept out of ``xas.py`` itself the
+same way ``_outcar.py``/``_manifest.py``/``_files.py`` keep their own
+cross-cutting mechanics out of the technique modules.
+
+Everything *technique*-level (which sites are inequivalent, distance
+truncation, the manifest, multiplicity weighting, the returned
+``Spectrum``) stays in ``xas.py`` and is shared by both backends -- only
+"write this one absorber's input files" and "read this one directory's
+spectrum back" differ per backend, and that is all this module does.
+
+Why FEFF is not just "VASP with different tags"
+-----------------------------------------------
+**FEFF computes a finite real-space cluster, not a periodic supercell.**
+``pymatgen.io.feff.inputs.Atoms``/``Potential`` take whatever ``Structure``
+they are given and cut a sphere of ``cluster_radius`` around the chosen
+absorber (``Structure.get_neighbors``), writing every neighbour inside it
+as an explicit atom of a non-periodic cluster with the absorber at the
+origin. Three consequences worth stating explicitly, because they are
+exactly the things that make this backend worth having alongside the VASP
+one:
+
+1. **There is no core-hole periodic-image problem at all.** VASP's
+   ``ICORELEVEL=2`` route puts one core hole in a periodic cell, so every
+   image of that cell also has a core hole, and the supercell has to be
+   grown until those images stop interacting (see ``xas.py``'s module
+   docstring). A finite cluster has no images to interact with: the
+   convergence parameter becomes ``cluster_radius`` (how much real
+   scattering environment is included), which is both cheaper to sweep
+   and conceptually separate from the size of the periodic cell the
+   structure came from.
+2. **The relaxed defect supercell is still the right input.** The cluster
+   is cut from *that* geometry, so the distorted bond lengths around the
+   defect (a Te-Te dimer, say) are what FEFF actually sees. Feeding a
+   pristine primitive cell instead would silently throw away the whole
+   defect signal. The one thing to watch is the opposite of VASP's
+   problem: a ``cluster_radius`` larger than the supercell's own
+   periodicity starts pulling in the *defect's* own periodic images, so
+   the same "grow it until the spectrum stops changing" convergence check
+   applies, just to a radius rather than a k-mesh.
+3. **No POTCAR, no NBANDS, no k-mesh.** FEFF builds its own muffin-tin
+   potentials from atomic numbers, and its energy grid comes from the
+   ``XANES``/``EXAFS`` card, not from how many empty bands a plane-wave
+   calculation converged. The "spectrum came out empty because NBANDS/
+   CH_NEDOS were wrong for a deep edge" failure mode documented in
+   ``docs/xas-diagnosis.md`` has no analogue here.
+
+Tag values verified against FEFF's own source, not guessed
+----------------------------------------------------------
+``COREHOLE`` and ``SCF`` are the two physical choices this module exposes
+that FEFF validates itself, so both were checked directly against
+``src/RDINP/rdinp.f90`` in the FEFF10 distribution
+(``github.com/times-software/feff10``) rather than inferred from
+tutorials:
+
+- ``COREHOLE`` accepts **``NONE``/``RPA``/``FSR``** and nothing else
+  (``rdinp.f90``: ``call wlog('Invalid COREHOLE option - choose NONE,
+  RPA, or FSR.')`` followed by ``stop``). ``FSR`` is the default
+  (final-state rule, full unscreened core hole -- the closest analogue
+  to VASP's XCH); ``RPA`` screens the core hole in the random-phase
+  approximation (nearer in spirit to VASP's FCH, and reported to behave
+  better where FSR overestimates the core-hole strength); ``NONE``
+  removes the core hole entirely (an initial-state-like calculation).
+  **``"NOHOLE"`` is accepted by this module as an alias for ``NONE``**
+  and translated before it reaches ``feff.inp`` -- writing ``COREHOLE
+  NOHOLE`` verbatim would make FEFF ``stop`` on startup, which is a
+  miserable way to discover a typo after queueing a cluster job.
+- ``SCF``'s first value is the self-consistency cluster radius
+  (``rdinp.f90``: ``SCF rfms [lfms nscmt ca1 nmix ecv icoul]``), which is
+  what ``scf_radius`` overrides; the remaining fields keep the Materials
+  Project defaults (``0 30 .2 1`` -- 30 iterations, 0.2 mixing).
+
+Absolute energies (and why alignment differs from the VASP backend)
+-------------------------------------------------------------------
+``xmu.dat``'s first column is an **absolute** photon energy in eV, on
+FEFF's own internally-calibrated scale (its second column is the same
+grid relative to the calculated Fermi level). Two FEFF runs of the same
+edge -- a bulk cluster and a defect cluster, say -- therefore already
+share an energy scale, which is exactly what VASP's ``ICORELEVEL=2``
+output does *not* give (see ``xas.py``'s "Energy alignment" section:
+those are referenced to each calculation's own core level and need an
+explicit mean-electrostatic-potential alignment before any comparison).
+``xas.parse_xas_calculation`` records this by stamping FEFF spectra
+``metadata["aligned"] = True`` with ``alignment_method="feff_absolute"``,
+so ``require_aligned`` (unchanged) stops warning about a comparison that
+is genuinely already meaningful.
+
+The honest caveat, which that stamp does *not* claim to fix: FEFF's
+absolute edge position carries its own systematic error against
+experiment (typically a few eV, from the muffin-tin/self-energy
+approximations), so comparing a FEFF spectrum to a *measured* one may
+still want a rigid shift. What the stamp asserts is only the thing that
+matters for this package's actual deliverable -- FEFF-vs-FEFF, bulk vs
+defect, same edge, same settings -- not agreement with a beamline.
+
+Running FEFF
+------------
+This module only writes inputs and reads outputs; it never runs FEFF
+(same contract as every VASP technique here). FEFF is a separate,
+independently licensed binary -- see ``docs/backends.md`` for the licence
+situation and ``examples/feff_bluebear_submit.sh`` for a worked
+Apptainer/SLURM invocation of the form::
+
+    apptainer exec --bind "$PWD:/work" feff10.sif \\
+        bash -c 'cd /work && /opt/feff10/bin/feff'
+
+run once per ``site-*`` directory (FEFF reads ``feff.inp`` from the
+current directory and writes ``xmu.dat`` beside it).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+
+__all__ = [
+    "COREHOLE_CHOICES",
+    "SPECTRUM_CHOICES",
+    "normalise_corehole",
+    "write_feff_input",
+    "read_xmu_spectrum",
+]
+
+# What FEFF itself accepts, plus this module's own "NOHOLE" alias for
+# NONE -- see the module docstring's verified-against-rdinp.f90 note.
+COREHOLE_CHOICES = ("FSR", "RPA", "NONE", "NOHOLE")
+
+# Which pymatgen input set (and therefore which FEFF card) drives the
+# energy grid: XANES for near-edge structure (the defect-fingerprinting
+# case this package cares about), EXAFS for the extended oscillations
+# used to fit local bond lengths.
+SPECTRUM_CHOICES = ("XANES", "EXAFS")
+
+
+def normalise_corehole(corehole: str) -> str:
+    """Validate a ``corehole`` choice and return the string FEFF actually
+    accepts (``"NOHOLE"`` -> ``"NONE"``, see the module docstring).
+
+    Raises eagerly, in Python, rather than letting FEFF ``stop`` on an
+    invalid card after the job has already been queued.
+    """
+    value = str(corehole).strip().upper()
+    if value not in COREHOLE_CHOICES:
+        raise ValueError(
+            f"corehole must be one of {list(COREHOLE_CHOICES)} (FEFF itself "
+            f"accepts NONE/RPA/FSR; NOHOLE is accepted here as an alias for "
+            f"NONE), got {corehole!r}"
+        )
+    return "NONE" if value == "NOHOLE" else value
+
+
+def write_feff_input(
+    structure,
+    absorbing_site_index: int,
+    output_dir: str | Path,
+    *,
+    edge: str = "K",
+    cluster_radius: float = 10.0,
+    corehole: str = "FSR",
+    exchange: Sequence[float] | None = None,
+    scf_radius: float | None = None,
+    spectrum: str = "XANES",
+    user_tags: dict | None = None,
+) -> dict:
+    """Write ``feff.inp`` (plus pymatgen's separate ``HEADER``/
+    ``PARAMETERS``/``POTENTIALS``/``ATOMS`` files) for one absorbing site
+    into ``output_dir``.
+
+    Delegates entirely to ``pymatgen.io.feff.sets.MPXANESSet``/
+    ``MPEXAFSSet`` -- deliberately *not* a hand-rolled ``feff.inp``
+    writer: those classes already handle the cluster cut
+    (``inputs.Atoms``), the unique-potential (``ipot``) table
+    (``inputs.Potential``), and the Materials Project's own tuned defaults
+    for everything this function doesn't expose (``CONTROL``/``PRINT``/
+    ``S02``/``FMS``/``LDOS``, and the ``XANES``/``EXAFS`` card's own grid
+    parameters).
+
+    Parameters
+    ----------
+    structure
+        The relaxed (defect) supercell -- the cluster is cut from this, so
+        it must be the geometry whose local environment matters, not a
+        pristine reference cell (module docstring, point 2).
+    absorbing_site_index
+        Site index into ``structure`` of the absorber. A plain index, not
+        the species-block gymnastics VASP's ``CLNT`` needs -- pymatgen
+        isolates the absorber internally when it builds the cluster, so
+        ``xas.write_absorber_poscar``/``write_absorber_potcar`` have no
+        FEFF equivalent and none is needed.
+    edge
+        X-ray edge in FEFF's own notation (``"K"``, ``"L1"``, ``"L2"``,
+        ``"L3"``, ``"M1"``, ...). Note this is **not** identical to the
+        ``edge`` strings ``inputs.xas_sch_incar`` takes for VASP: VASP
+        cannot split spin-orbit sublevels for ``CLL``, so that function
+        takes combined labels (``"L23"``, ``"M45"``), while FEFF does
+        distinguish ``L2``/``L3``. Passed through as given rather than
+        translated, so a FEFF-specific edge like ``"L3"`` stays available
+        -- ``xas.generate_xas_calculation`` documents the overlap.
+    cluster_radius
+        Radius (Angstrom) of the cluster cut around the absorber -- the
+        backend's main convergence parameter (module docstring, point 1).
+        Default 10.0, matching ``MPXANESSet``/``MPEXAFSSet``'s own.
+    corehole
+        ``"FSR"`` (default) / ``"RPA"`` / ``"NONE"`` (or ``"NOHOLE"``, an
+        alias) -- a physical choice, see the module docstring.
+    exchange
+        Replacement values for FEFF's ``EXCHANGE`` card as a sequence,
+        e.g. ``(0, 0.0, 0.0, 2)`` (the Materials Project default:
+        ``ixc=0``, Hedin-Lundqvist self-energy, no real/imaginary shift).
+        ``None`` (default) keeps that default. Exposed because it has no
+        VASP-backend analogue at all -- the SCH route gets whatever the
+        ground-state XC functional gives, with no separate knob for the
+        excited-state self-energy.
+    scf_radius
+        Overrides the first field of the ``SCF`` card (the
+        self-consistency cluster radius, Angstrom; MP default 4.5),
+        leaving its remaining fields alone. ``None`` keeps the default.
+    spectrum
+        ``"XANES"`` (default) or ``"EXAFS"`` -- selects the input set and
+        hence which FEFF card sets the energy grid.
+    user_tags
+        Free-form ``{TAG: value}`` overrides merged last, the escape hatch
+        for any FEFF card this function doesn't expose (same role
+        ``incar_settings`` plays for the VASP backend). **Not validated**
+        here beyond pymatgen's own non-exhaustive tag list, so a typo
+        reaches ``feff.inp`` -- deliberate, since FEFF has far more cards
+        than are worth enumerating, but it does mean this is the one
+        parameter that can produce an input FEFF rejects.
+
+    Returns
+    -------
+    dict with ``cluster_radius``, ``n_cluster_atoms`` (how many atoms the
+    radius actually pulled in, including the absorber -- the number worth
+    watching when sweeping the radius, since cost scales with it),
+    ``corehole`` (as written to ``feff.inp``, i.e. post-alias), ``edge``,
+    ``spectrum``, and ``tags`` (the fully-merged card dict actually
+    written, for the manifest's provenance).
+    """
+    from pymatgen.io.feff.sets import MPEXAFSSet, MPXANESSet
+
+    spectrum_key = str(spectrum).strip().upper()
+    if spectrum_key not in SPECTRUM_CHOICES:
+        raise ValueError(f"spectrum must be one of {list(SPECTRUM_CHOICES)}, got {spectrum!r}")
+    if not 0 <= absorbing_site_index < len(structure):
+        raise IndexError(
+            f"absorbing_site_index {absorbing_site_index} out of range for a "
+            f"{len(structure)}-site structure"
+        )
+    if cluster_radius <= 0:
+        raise ValueError(f"cluster_radius must be positive, got {cluster_radius}")
+
+    set_class = MPXANESSet if spectrum_key == "XANES" else MPEXAFSSet
+
+    overrides: dict = {"COREHOLE": normalise_corehole(corehole)}
+    if exchange is not None:
+        overrides["EXCHANGE"] = list(exchange)
+    if scf_radius is not None:
+        # Keep every SCF field except the radius at the input set's own
+        # default rather than re-typing them here (they are convergence
+        # machinery, not a physical choice this backend exposes).
+        #
+        # The default arrives as a *string* ("4.5 0 30 .2 1"), not a list:
+        # pymatgen loads MPXANESSet.yaml with plain yaml.safe_load and its
+        # `Tags` dict is populated via dict.update, which (for a dict
+        # subclass) bypasses the `__setitem__` that would have run
+        # `Tags.proc_val` and tokenised it. Splitting on whitespace is
+        # therefore mandatory -- `list("4.5 0 30 .2 1")` silently yields
+        # one entry per *character*, which reaches feff.inp as the
+        # unparseable "SCF 4.0 . 5   0   3 0   . 2   1" (found exactly
+        # that way, in a round-trip check, not in review).
+        default_scf = set_class.CONFIG.get("SCF", "4.5 0 30 .2 1")
+        fields = default_scf.split() if isinstance(default_scf, str) else [str(v) for v in default_scf]
+        fields[0] = f"{float(scf_radius):g}"
+        overrides["SCF"] = " ".join(fields)
+    overrides.update(user_tags or {})
+
+    input_set = set_class(
+        absorbing_site_index,
+        structure,
+        edge=edge,
+        radius=float(cluster_radius),
+        user_tag_settings=overrides,
+    )
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    input_set.write_input(str(output_dir))
+
+    return {
+        "cluster_radius": float(cluster_radius),
+        "n_cluster_atoms": len(input_set.atoms.cluster),
+        "corehole": overrides["COREHOLE"],
+        "edge": edge,
+        "spectrum": spectrum_key,
+        "tags": {k: v for k, v in input_set.tags.items()},
+    }
+
+
+def read_xmu_spectrum(
+    site_dir: str | Path,
+    xmu_name: str = "xmu.dat",
+    feff_inp_name: str = "feff.inp",
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(energies_eV, mu)`` from a finished FEFF run's ``xmu.dat``, via
+    ``pymatgen.io.feff.outputs.Xmu``.
+
+    Which of ``xmu.dat``'s six columns, and why
+    -------------------------------------------
+    ``Xmu`` exposes all of them: ``energies`` (column 1, absolute photon
+    energy in eV), ``relative_energies`` (column 2, the same grid minus
+    FEFF's calculated Fermi level), ``wavenumber`` (column 3, k in
+    Angstrom^-1), ``mu`` (column 4), ``mu0`` (column 5) and ``chi``
+    (column 6). This returns **``energies`` and ``mu``**:
+
+    - ``mu`` is the total absorption coefficient -- the actual physical
+      observable a measured XAS spectrum is, and the one whose *shape*
+      carries the near-edge (XANES) structure this package compares
+      between bulk and defect. It plays the same role for this backend
+      that the isotropically-averaged imaginary dielectric function plays
+      for the VASP one, so the returned ``Spectrum`` means the same thing
+      either way.
+    - ``mu0`` is the smooth embedded-atom background: by construction it
+      carries no structural information (it is what ``chi`` is measured
+      *against*), so it is not a spectrum to compare.
+    - ``chi`` is the normalised fine structure, ``(mu - mu0)/mu0``-like,
+      i.e. background-*subtracted*. It is the right quantity for EXAFS
+      shell fitting, but it is not "the spectrum": subtracting the
+      background discards the edge shape itself, and a ``Spectrum`` of
+      ``chi`` would be silently incomparable to a VASP-backend one.
+      Callers who want it should read ``Xmu`` directly (this module
+      deliberately does not stuff extra arrays into ``Spectrum.metadata``,
+      which the CLI round-trips through JSON).
+    - ``energies``, not ``relative_energies``: the absolute scale is the
+      whole reason FEFF spectra need no cross-calculation alignment
+      (module docstring), and Fermi-relative energies would throw exactly
+      that away.
+
+    ``Xmu.from_file`` needs ``feff.inp`` alongside ``xmu.dat`` (it reads
+    the edge/absorber/structure back out of the input file's pymatgen
+    -written header). Both are present in a directory written by
+    ``write_feff_input``, and requiring both is a free consistency check
+    that this really is one of *our* FEFF directories rather than a
+    stray data file.
+    """
+    from pymatgen.io.feff.outputs import Xmu
+
+    site_dir = Path(site_dir)
+    xmu_path = site_dir / xmu_name
+    feff_inp_path = site_dir / feff_inp_name
+    if not xmu_path.exists():
+        raise FileNotFoundError(
+            f"{xmu_path} not found -- run FEFF in this directory first "
+            "(see examples/feff_bluebear_submit.sh)"
+        )
+    if not feff_inp_path.exists():
+        raise FileNotFoundError(
+            f"{feff_inp_path} not found -- pymatgen's Xmu parser reads the "
+            "edge/absorber back out of feff.inp, so it must sit alongside "
+            f"{xmu_name}"
+        )
+
+    xmu = Xmu.from_file(str(xmu_path), str(feff_inp_path))
+    return np.asarray(xmu.energies, dtype=float), np.asarray(xmu.mu, dtype=float)

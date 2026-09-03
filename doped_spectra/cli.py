@@ -236,9 +236,18 @@ def _print_dry_run_tree(tmp_root: Path, display_root: str) -> None:
     # excited) would otherwise only ever show whichever sorts first,
     # silently hiding a genuinely different second INCAR (and any
     # override that only applies to it) from the dry run entirely.
-    incar_paths = [p for p in paths if p.name == "INCAR"]
+    #
+    # "PARAMETERS" is the FEFF backend's equivalent (`spec xas setup
+    # --backend feff`): the card block that `--corehole`/`--scf-radius`/
+    # `--exchange`/`--feff-tag` actually land in, and therefore the one
+    # file worth seeing in full for exactly the same reason. `feff.inp`
+    # itself is deliberately *not* shown -- it is the concatenation of
+    # HEADER+PARAMETERS+POTENTIALS+ATOMS, so for a defect supercell it
+    # runs to hundreds of atom lines that would bury the handful of
+    # settings the dry run exists to confirm.
+    settings_paths = [p for p in paths if p.name in ("INCAR", "PARAMETERS")]
     seen_content: dict[str, Path] = {}
-    for path in incar_paths:
+    for path in settings_paths:
         seen_content.setdefault(path.read_text(), path)
     for content, representative in seen_content.items():
         print(f"\n{display_root}/{representative.relative_to(tmp_root)}:")
@@ -823,10 +832,62 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
     from . import xas
 
     structure = _read_structure(args.structure)
+
+    if args.backend == "feff":
+        # Every VASP-only flag is rejected rather than ignored, matching
+        # generate_xas_calculation's own contract (a silently unused
+        # physical setting is how a spectrum ends up wrong with nothing
+        # warning about it). --kpoints is not checked here because
+        # _add_common_setup_args always supplies a default for it.
+        vasp_only = {
+            "--potcar": args.potcar,
+            "--nbands": args.nbands,
+            "--incar/--encut/--ispin": _incar_overrides_with_shortcuts(args) or None,
+        }
+        given = sorted(flag for flag, value in vasp_only.items() if value)
+        if args.cl_z != 1.0:
+            given.append("--cl-z")
+        if args.method != "xch":
+            given.append("--method")
+        if given:
+            raise CLIError(
+                f"--backend feff does not use {', '.join(sorted(given))} "
+                "(VASP-only flags) -- FEFF builds its own potentials from "
+                "atomic numbers and sets its energy grid from the XANES/EXAFS "
+                "card, so there is no POTCAR, NBANDS or INCAR in the picture"
+            )
+
+        def _setup_feff(output_dir: Path) -> dict:
+            return xas.generate_xas_calculation(
+                structure, None, args.absorber_species, output_dir, edge=args.edge,
+                defect_frac_coords=args.defect_frac_coords, max_radius=args.max_radius,
+                backend="feff", cluster_radius=args.cluster_radius, corehole=args.corehole,
+                exchange=args.exchange, scf_radius=args.scf_radius,
+                feff_spectrum=args.feff_spectrum,
+                feff_tags=_parse_incar_overrides(args.feff_tag) or None,
+            )
+
+        return _run_setup(args, _setup_feff)
+
     kpoints = _parse_kpoints(args.kpoints)
     incar_settings = _incar_overrides_with_shortcuts(args)
     if not args.potcar:
         raise CLIError("xas setup requires --potcar (needed to split out the absorber species)")
+
+    feff_only = {
+        "--cluster-radius": args.cluster_radius is not None,
+        "--corehole": args.corehole != "FSR",
+        "--exchange": args.exchange is not None,
+        "--scf-radius": args.scf_radius is not None,
+        "--feff-spectrum": args.feff_spectrum != "XANES",
+        "--feff-tag": bool(args.feff_tag),
+    }
+    given_feff = sorted(flag for flag, was_given in feff_only.items() if was_given)
+    if given_feff:
+        raise CLIError(
+            f"--backend vasp does not use {', '.join(given_feff)} "
+            "(FEFF-only flags) -- pass --backend feff to use them"
+        )
 
     def _setup(output_dir: Path) -> dict:
         return xas.generate_xas_calculation(
@@ -846,11 +907,22 @@ def _cmd_xas_parse(args: argparse.Namespace) -> int:
     output = args.output or str(Path(args.dir) / "xas_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output}")
-    _vprint(
-        args,
-        "(not aligned against a bulk calculation -- see xas.align_spectra/"
-        "plotting.plot_xas_comparison for a proper cross-supercell comparison)",
-    )
+    # Backend-dependent, and not cosmetically so: a FEFF spectrum really
+    # is already on an absolute energy scale, so telling the user to go
+    # align it would be wrong (see xas.py's "Two backends" section).
+    if spectrum.metadata.get("aligned"):
+        _vprint(
+            args,
+            f"({spectrum.metadata.get('backend', 'vasp')} backend: energies are already "
+            "absolute, no cross-calculation alignment needed -- but FEFF's absolute edge "
+            "position still carries its own systematic error vs. experiment)",
+        )
+    else:
+        _vprint(
+            args,
+            "(not aligned against a bulk calculation -- see xas.align_spectra/"
+            "plotting.plot_xas_comparison for a proper cross-supercell comparison)",
+        )
     return 0
 
 
@@ -874,8 +946,12 @@ def _cmd_xas_plot(args: argparse.Namespace) -> int:
 
     The CLI has no alignment step of its own (``xas.align_spectra`` is
     Python-API only), so the warning is expected on a plain ``spec xas
-    parse`` -> ``spec xas plot`` run -- which is the point: that comparison
-    genuinely isn't meaningful yet.
+    parse`` -> ``spec xas plot`` run of a **VASP** calculation -- which is
+    the point: that comparison genuinely isn't meaningful yet. A FEFF
+    -backed spectrum (``--backend feff`` at setup) is parsed already
+    stamped as aligned, because ``xmu.dat``'s energies really are absolute
+    (see ``xas.py``'s "Two backends"), so it plots without the warning and
+    without needing an alignment step that would have nothing to do.
     """
     from . import plotting
 
@@ -906,19 +982,65 @@ def _add_xas_parser(techniques: argparse._SubParsersAction) -> None:
     xas_parser = techniques.add_parser("xas", help="X-ray absorption (supercell core-hole, ICORELEVEL=2)")
     stages = xas_parser.add_subparsers(dest="stage", required=True)
 
-    setup = stages.add_parser("setup", help="Write the split-absorber ICORELEVEL=2 VASP inputs")
+    setup = stages.add_parser(
+        "setup",
+        help="Write the split-absorber ICORELEVEL=2 VASP inputs, or (--backend feff) a FEFF cluster input",
+    )
     _add_common_setup_args(setup)
+    setup.add_argument(
+        "--backend", choices=("vasp", "feff"), default="vasp",
+        help="'vasp' (default): supercell core-hole, ICORELEVEL=2. 'feff': a finite "
+             "real-space cluster around each absorber -- no POTCAR/NBANDS/k-mesh, and "
+             "no core-hole periodic images to converge away (see docs/backends.md)",
+    )
     setup.add_argument("--absorber-species", required=True)
-    setup.add_argument("--edge", default="K", help="X-ray edge, e.g. K, L1, L23, M45 (default: K)")
-    setup.add_argument("--cl-z", type=float, default=1.0)
-    setup.add_argument("--method", choices=("xch", "fch"), default="xch")
+    setup.add_argument(
+        "--edge", default="K",
+        help="X-ray edge (default: K). VASP takes combined spin-orbit labels "
+             "(K, L1, L23, M45); FEFF distinguishes L2/L3",
+    )
+    setup.add_argument("--cl-z", type=float, default=1.0, help="VASP backend only: core-hole charge")
+    setup.add_argument("--method", choices=("xch", "fch"), default="xch", help="VASP backend only")
     setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None)
     setup.add_argument("--max-radius", type=float, default=None)
-    setup.add_argument("--nbands", type=int, default=None, help="Default: a generous estimate from the neutral electron count (see vasp_electrons.resolve_nbands)")
+    setup.add_argument("--nbands", type=int, default=None, help="VASP backend only. Default: a generous estimate from the neutral electron count (see vasp_electrons.resolve_nbands)")
+    setup.add_argument(
+        "--cluster-radius", type=float, default=None,
+        help="FEFF backend only: radius (Angstrom) of the cluster cut around each "
+             "absorber -- this backend's main convergence parameter (default: 10.0)",
+    )
+    setup.add_argument(
+        "--corehole", default="FSR", choices=("FSR", "RPA", "NONE", "NOHOLE"),
+        help="FEFF backend only: core-hole treatment -- FSR (default, final-state rule, "
+             "full core hole), RPA (screened), NONE/NOHOLE (no core hole)",
+    )
+    setup.add_argument(
+        "--exchange", type=float, nargs="+", default=None, metavar="V",
+        help="FEFF backend only: replaces FEFF's EXCHANGE card, e.g. --exchange 0 0.0 0.0 2 "
+             "(the default: Hedin-Lundqvist self-energy)",
+    )
+    setup.add_argument(
+        "--scf-radius", type=float, default=None,
+        help="FEFF backend only: self-consistency cluster radius (Angstrom), the first "
+             "field of FEFF's SCF card (default: 4.5)",
+    )
+    setup.add_argument(
+        "--feff-spectrum", default="XANES", choices=("XANES", "EXAFS"),
+        help="FEFF backend only: which FEFF card sets the energy grid (default: XANES)",
+    )
+    setup.add_argument(
+        "--feff-tag", action="append", metavar="TAG=VALUE",
+        help="FEFF backend only: extra feff.inp card, repeatable -- the FEFF-side "
+             "equivalent of --incar (e.g. --feff-tag FMS=9.0)",
+    )
     setup.set_defaults(func=_cmd_xas_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
-    parse.add_argument("--dir", required=True, help="generate_xas_calculation output directory")
+    parse.add_argument(
+        "--dir", required=True,
+        help="generate_xas_calculation output directory -- the backend is read back from "
+             "its manifest, so there is no --backend flag here",
+    )
     parse.add_argument("--output", default=None)
     parse.add_argument("--verbose", action="store_true")
     parse.set_defaults(func=_cmd_xas_parse)

@@ -422,6 +422,57 @@ def test_xas_setup_dry_run_requires_potcar(cdte_contcar, tmp_path):
     assert rc == 2  # CLIError: xas needs --potcar even to dry-run (splits the absorber out of it)
 
 
+def test_xas_setup_feff_backend_dry_run(cdte_contcar, tmp_path, capsys):
+    """--backend feff needs no --potcar at all (FEFF builds its own
+    potentials), and the dry run shows FEFF's own card block the way it
+    shows an INCAR for the VASP backend."""
+    output_dir = tmp_path / "feff_out"
+    rc = cli.main(
+        [
+            "xas", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+            "--backend", "feff", "--cluster-radius", "5.0", "--corehole", "RPA",
+            "--output-dir", str(output_dir), "--dry-run",
+        ]
+    )
+    assert rc == 0
+    _assert_dir_empty_or_absent(output_dir)
+
+    out = capsys.readouterr().out
+    assert "feff.inp" in out
+    assert "COREHOLE RPA" in out  # the physical choice is visible in the dry run
+    assert "INCAR" not in out  # ... and no VASP inputs are written at all
+
+
+def test_xas_setup_feff_backend_rejects_vasp_only_flags(cdte_contcar, tmp_path):
+    rc = cli.main(
+        [
+            "xas", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+            "--backend", "feff", "--potcar", str(cdte_contcar),
+            "--output-dir", str(tmp_path / "out"), "--dry-run",
+        ]
+    )
+    assert rc == 2  # CLIError, not a silently ignored flag
+
+
+def test_xas_setup_vasp_backend_rejects_feff_only_flags(cdte_contcar, tmp_path):
+    rc = cli.main(
+        [
+            "xas", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+            "--potcar", str(cdte_contcar), "--cluster-radius", "5.0",
+            "--output-dir", str(tmp_path / "out"), "--dry-run",
+        ]
+    )
+    assert rc == 2
+
+
+def test_xas_parse_has_no_backend_flag(cdte_contcar):
+    """The backend is recorded in the manifest, so `parse` reads it back
+    rather than taking a flag that could contradict the directory."""
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["xas", "parse", "--dir", "somewhere", "--backend", "feff"])
+
+
 def test_pl_setup_dry_run(cdte_contcar, tmp_path):
     output_dir = tmp_path / "pl_out"
     rc = cli.main(

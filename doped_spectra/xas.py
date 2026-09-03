@@ -1,9 +1,59 @@
-"""XAS via the supercell core-hole (SCH) method (``ICORELEVEL=2``), on the
-same setup/parse contract as ``ir.py``/``nmr.py``.
+"""XAS via VASP's supercell core-hole (SCH) method (``ICORELEVEL=2``) or
+FEFF's real-space multiple scattering, on the same setup/parse contract as
+``ir.py``/``nmr.py``.
 
 Target systems: CdTe bulk and v_Cd, Te and Cd K-edges. **Written and tested
 against VASP 6.6.0** -- see "What's confirmed vs not" below before trusting
 this against 6.6.1 or later.
+
+Two backends
+------------
+``generate_xas_calculation``/``parse_xas_calculation`` both take
+``backend="vasp"`` (default, unchanged behaviour) or ``backend="feff"``.
+Everything *technique*-level is shared: which sites are inequivalent
+(``inequivalent_absorber_sites``), distance truncation, one directory per
+site, the manifest, multiplicity weighting, and the returned ``Spectrum``
+(``kind="xas"``, ``units="eV"``, ``is_stick=False``) -- so nothing
+downstream (``windows.py``/``report.py``/``plotting.py``) knows or cares
+which code produced a spectrum. Only "write this absorber's input files"
+and "read this directory's spectrum back" differ, and those live in
+``_feff.py`` for the FEFF side (see there for the FEFF specifics,
+including tag values verified against FEFF's own ``rdinp.f90``).
+
+Which to use, stated as the physics rather than a preference:
+
+- **VASP (``ICORELEVEL=2``)**: the same plane-wave, periodic,
+  self-consistent framework as every other technique in this package, so
+  the absorber sees exactly the charge density the rest of the package
+  computed. Its cost is that a core hole in a periodic cell also exists
+  in every image of that cell, so the supercell must be big enough for
+  those images not to interact -- and its energy grid/window depends on
+  ``NBANDS``/``CH_NEDOS``, which for a deep edge is its own hazard
+  (``docs/xas-diagnosis.md``).
+- **FEFF**: cuts a *finite cluster* around the absorber, so there are no
+  periodic images of the core hole at all, and no POTCAR/NBANDS/k-mesh
+  in the picture -- the convergence parameter becomes the cluster radius.
+  The trade-off is the method itself: muffin-tin potentials and a
+  multiple-scattering expansion rather than a full plane-wave SCF.
+
+Because these are genuinely different approximations to the same
+observable, agreement between them is real evidence and disagreement is a
+real warning -- which is the point of having both rather than picking one
+(see ``docs/backends.md``).
+
+**Energy alignment differs between the two, and this matters.** VASP's
+SCH output is referenced to each calculation's own core level, so two
+spectra are *not* comparable until explicitly aligned (see "Energy
+alignment" below -- ``align_spectra``, and ``require_aligned``'s warning).
+FEFF's ``xmu.dat`` is on an absolute, internally-calibrated energy scale,
+so two FEFF runs of the same edge already share one: ``parse_xas_
+calculation`` stamps FEFF spectra ``metadata["aligned"] = True``
+(``alignment_method="feff_absolute"``) so ``require_aligned`` -- itself
+unchanged -- stops warning about a comparison that is already meaningful.
+The caveat that stamp does not claim to fix: FEFF's absolute edge position
+has its own few-eV systematic error against *experiment*; it is
+FEFF-vs-FEFF (bulk vs defect, same edge, same settings) that needs no
+shift. See ``_feff.py``'s module docstring.
 
 For a defective supercell, the measured spectrum is a weighted sum over the
 inequivalent absorbing sites -- near-defect sites carry the chemical
@@ -132,6 +182,21 @@ matches the exact table formatting assumed here (see
 1.0, see ``inputs.xas_sch_incar``). Add a real OUTCAR under ``tests/data/``
 to pin all of the above once available, mirroring the vasprun.xml/OUTCAR
 TODOs in ir.py/raman.py/nmr.py.
+
+The same distinction for the **FEFF backend** (see ``_feff.py`` for the
+detail). Confirmed: ``pymatgen.io.feff``'s input/output classes were read
+directly (not recalled) while writing it; ``COREHOLE``'s accepted values
+and ``SCF``'s field order were checked against FEFF10's own
+``src/RDINP/rdinp.f90``, which hard-``stop``s on an invalid ``COREHOLE``
+-- worth catching in Python, and ``normalise_corehole`` does; the full
+generate -> ``xmu.dat`` -> ``Spectrum`` round trip is tested
+(``tests/test_xas_feff.py``) against a synthetic ``xmu.dat`` in the
+six-column format ``Xmu``'s own ``np.loadtxt`` reader expects.
+**Not confirmed**: no real FEFF binary has been run through this yet, so
+nothing here is pinned against real FEFF output (no ``xmu.dat`` fixture
+under ``tests/data/``) -- the same TODO the VASP side has, and the first
+thing to close once ``examples/feff_bluebear_submit.sh`` has been run for
+real.
 """
 
 from __future__ import annotations
@@ -145,6 +210,7 @@ from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
+from ._feff import normalise_corehole, read_xmu_spectrum, write_feff_input
 from ._files import poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
@@ -378,9 +444,27 @@ def write_absorber_potcar(
 
 
 
+def _reject_cross_backend_args(backend: str, offending: dict) -> None:
+    """Raise if any parameter that only means something for the *other*
+    backend was actually given -- fail loudly rather than silently ignore
+    it, the same contract ``inputs.xas_sch_incar`` already applies to
+    ``nelect`` with ``method="xch"``. ``offending`` maps parameter name ->
+    whether it was given."""
+    given = sorted(name for name, was_given in offending.items() if was_given)
+    if given:
+        other = "feff" if backend == "vasp" else "vasp"
+        raise ValueError(
+            f"backend={backend!r} does not use {', '.join(given)} "
+            f"(those are backend={other!r} parameters) -- drop them rather "
+            "than relying on them being ignored, since a silently unused "
+            "physical setting is exactly the kind of thing that makes a "
+            "spectrum wrong in a way nothing warns about"
+        )
+
+
 def generate_xas_calculation(
     structure: Structure,
-    potcar_path: str | Path,
+    potcar_path: str | Path | None,
     absorber_species: str,
     output_dir: str | Path,
     edge: str = "K",
@@ -392,12 +476,19 @@ def generate_xas_calculation(
     nbands: int | None = None,
     incar_settings: dict | None = None,
     kpoints: Kpoints | None = None,
+    backend: str = "vasp",
+    cluster_radius: float | None = None,
+    corehole: str = "FSR",
+    exchange: Sequence[float] | None = None,
+    scf_radius: float | None = None,
+    feff_spectrum: str = "XANES",
+    feff_tags: dict | None = None,
 ) -> dict:
-    """Write one ``ICORELEVEL=2`` VASP calculation per inequivalent
-    ``absorber_species`` site (or per truncation bucket, see the module
-    docstring), plus ``xas_manifest.yaml``.
+    """Write one calculation per inequivalent ``absorber_species`` site (or
+    per truncation bucket, see the module docstring), plus
+    ``xas_manifest.yaml``.
 
-    Layout written under ``output_dir``::
+    Layout written under ``output_dir`` (``backend="vasp"``)::
 
         xas_manifest.yaml
         site-000/{POSCAR,POTCAR,INCAR,KPOINTS}
@@ -405,20 +496,42 @@ def generate_xas_calculation(
         ...                       # one directory per site that actually
                                    # gets its own calculation
 
+    and, for ``backend="feff"`` (same directory naming, so every caller/
+    manifest convention carries over unchanged)::
+
+        xas_manifest.yaml
+        site-000/{feff.inp,HEADER,PARAMETERS,POTENTIALS,ATOMS}
+        site-004/...
+
     Parameters
     ----------
     structure
-        The relaxed (bulk or defect) supercell.
+        The relaxed (bulk or defect) supercell. For ``backend="feff"``
+        this is the structure the cluster is *cut from* -- still the
+        relaxed defect supercell, not a pristine cell (see ``_feff.py``).
     potcar_path
-        A normal POTCAR (one block per element of ``structure``, *not*
-        pre-split) to build each site's split-absorber POTCAR from -- see
-        ``write_absorber_potcar``. Also used to estimate ``nbands`` (below)
-        via ``neutral_nelect``.
+        ``backend="vasp"``: **required** -- a normal POTCAR (one block per
+        element of ``structure``, *not* pre-split) to build each site's
+        split-absorber POTCAR from (see ``write_absorber_potcar``), also
+        used to estimate ``nbands`` (below) via ``neutral_nelect``.
+        ``backend="feff"``: must be ``None`` -- FEFF builds its own
+        muffin-tin potentials from atomic numbers and never reads a
+        POTCAR. It stays a positional parameter (rather than moving after
+        ``output_dir``) purely to keep the existing call signature
+        working; a FEFF call therefore passes ``None`` explicitly, which
+        is deliberately more visible than an ignored argument.
     absorber_species
         Element symbol to enumerate absorber sites for (e.g. ``"Te"``).
-    edge, cl_z, method
-        Forwarded to ``inputs.xas_sch_incar`` -- see there for what each
-        means, especially ``method`` (a physical choice, not a detail).
+    edge
+        Absorption edge. Both backends take it, but their notation is not
+        identical: VASP cannot split spin-orbit sublevels (``inputs.
+        xas_sch_incar`` takes combined labels like ``"L23"``/``"M45"``),
+        while FEFF distinguishes ``"L2"``/``"L3"``. ``"K"`` means the same
+        thing to both.
+    cl_z, method
+        ``backend="vasp"`` only -- forwarded to ``inputs.xas_sch_incar``,
+        see there for what each means, especially ``method`` (a physical
+        choice, not a detail). FEFF's equivalent knob is ``corehole``.
     defect_frac_coords, max_radius
         If both given, sites beyond ``max_radius`` of ``defect_frac_coords``
         share one representative calculation instead of one each -- see
@@ -427,8 +540,20 @@ def generate_xas_calculation(
         anything (pass neither for a bulk reference calculation).
     symprec
         Forwarded to ``inequivalent_absorber_sites``.
+    backend
+        ``"vasp"`` (default, and the only behaviour that existed before
+        this parameter) or ``"feff"``. Recorded in the manifest, so
+        ``parse_xas_calculation`` needs no ``backend`` argument of its own
+        -- it reads back whatever wrote the directory.
+    cluster_radius, corehole, exchange, scf_radius, feff_spectrum, feff_tags
+        ``backend="feff"`` only -- forwarded to ``_feff.write_feff_input``,
+        see there for each (and for why ``corehole``/``scf_radius``'s
+        accepted values were verified against FEFF's own source rather
+        than a tutorial). ``cluster_radius`` defaults to 10.0 Angstrom
+        (``MPXANESSet``'s own default) and is this backend's main
+        convergence parameter.
     nbands
-        Number of bands. If omitted, computed via ``resolve_nbands`` as
+        ``backend="vasp"`` only. Number of bands. If omitted, computed via ``resolve_nbands`` as
         ``ceil(NBANDS_MULTIPLIER * NELECT / 2)`` -- **not** VASP's own
         ground-state default, which is *not* generous enough for an XAS
         spectrum: a real ICORELEVEL=2 run left at VASP's default NBANDS
@@ -441,6 +566,7 @@ def generate_xas_calculation(
         checked against the doubled-occupied floor and a warning (not an
         error) fires if it looks too low.
     incar_settings, kpoints
+        ``backend="vasp"`` only.
         Forwarded to ``inputs.xas_sch_incar``/written verbatim -- default
         Gamma-only KPOINTS, as ``ir.generate_ir_calculation``. **A single
         Gamma k-point limits the number of available transitions the same
@@ -457,9 +583,52 @@ def generate_xas_calculation(
     -------
     dict with keys ``manifest_path``, ``entries`` (the flat list also
     written to the manifest, one dict per *site* -- including truncated-out
-    ones, which point at their representative's directory), ``nbands``
-    (the value actually used).
+    ones, which point at their representative's directory), ``backend``,
+    and -- ``backend="vasp"`` only -- ``nbands`` (the value actually
+    used).
     """
+    if backend not in ("vasp", "feff"):
+        raise ValueError(f"backend must be 'vasp' or 'feff', got {backend!r}")
+
+    if backend == "vasp":
+        if potcar_path is None:
+            raise ValueError(
+                "backend='vasp' requires potcar_path (needed to split the "
+                "absorber into its own POTCAR block and to estimate NBANDS)"
+            )
+        _reject_cross_backend_args(
+            backend,
+            {
+                "cluster_radius": cluster_radius is not None,
+                "corehole": corehole != "FSR",
+                "exchange": exchange is not None,
+                "scf_radius": scf_radius is not None,
+                "feff_spectrum": feff_spectrum != "XANES",
+                "feff_tags": feff_tags is not None,
+            },
+        )
+    else:
+        if potcar_path is not None:
+            raise ValueError(
+                "backend='feff' does not take a potcar_path: FEFF builds its "
+                "own muffin-tin potentials from atomic numbers and never "
+                "reads a POTCAR -- pass None explicitly"
+            )
+        _reject_cross_backend_args(
+            backend,
+            {
+                "cl_z": cl_z != 1.0,
+                "method": method != "xch",
+                "nbands": nbands is not None,
+                "incar_settings": incar_settings is not None,
+                "kpoints": kpoints is not None,
+            },
+        )
+        # MPXANESSet/MPEXAFSSet's own default, resolved here (not left to
+        # _feff.write_feff_input's own default) so the value actually used
+        # is what lands in the manifest's provenance.
+        cluster_radius = 10.0 if cluster_radius is None else float(cluster_radius)
+
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -487,37 +656,54 @@ def generate_xas_calculation(
         return float(d)
 
     nelect = None
-    if method == "fch":
-        nelect = neutral_nelect(structure, potcar_path)
+    recommended_nbands_val = None
+    kpts = None
+    vasp_binary = None
+    if backend == "vasp":
+        if method == "fch":
+            nelect = neutral_nelect(structure, potcar_path)
 
-    nbands, recommended_nbands_val = resolve_nbands(
-        structure, potcar_path, nbands,
-        technique="an ICORELEVEL=2 XAS/XPS-final-state calculation",
-    )
-
-    kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
-    if is_single_gamma_kpoint(kpts):
-        warnings.warn(
-            "generate_xas_calculation: kpoints is a single Gamma point "
-            f"({kpts.kpts[0]}) -- as with NBANDS (see the nbands parameter), "
-            "the Brillouin-zone sampling directly limits how many "
-            "transitions are available to build the spectrum from. This is "
-            "the (backwards-compatible) default, not a requirement -- "
-            "converge against a denser k-mesh, especially if the spectrum "
-            "looks suspiciously sparse/near-zero the way NBANDS-starved "
-            "spectra do (see the nbands parameter's docstring).",
-            stacklevel=2,
+        nbands, recommended_nbands_val = resolve_nbands(
+            structure, potcar_path, nbands,
+            technique="an ICORELEVEL=2 XAS/XPS-final-state calculation",
         )
-    vasp_binary = vasp_binary_for(kpts)
+
+        kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
+        if is_single_gamma_kpoint(kpts):
+            warnings.warn(
+                "generate_xas_calculation: kpoints is a single Gamma point "
+                f"({kpts.kpts[0]}) -- as with NBANDS (see the nbands parameter), "
+                "the Brillouin-zone sampling directly limits how many "
+                "transitions are available to build the spectrum from. This is "
+                "the (backwards-compatible) default, not a requirement -- "
+                "converge against a denser k-mesh, especially if the spectrum "
+                "looks suspiciously sparse/near-zero the way NBANDS-starved "
+                "spectra do (see the nbands parameter's docstring).",
+                stacklevel=2,
+            )
+        vasp_binary = vasp_binary_for(kpts)
+
     width = max(3, len(str(len(sites) - 1)))
 
     entries = []
     written_dirs: dict[int, str] = {}  # site_index actually calculated -> dir name
+    site_info: dict[int, dict] = {}  # site_index -> per-site backend detail
 
     def _write_site(idx: int) -> str:
         d_name = f"site-{idx:0{width}d}"
         d = output_dir / d_name
         d.mkdir(exist_ok=True)
+        if backend == "feff":
+            # No POSCAR/POTCAR splitting: pymatgen isolates the absorber
+            # itself when it cuts the cluster, so `idx` goes in as a plain
+            # site index (see _feff.write_feff_input's docstring).
+            site_info[idx] = write_feff_input(
+                structure, idx, d,
+                edge=edge, cluster_radius=cluster_radius, corehole=corehole,
+                exchange=exchange, scf_radius=scf_radius, spectrum=feff_spectrum,
+                user_tags=feff_tags,
+            )
+            return d_name
         reordered, absorber_idx = make_absorber_structure(structure, idx)
         info = write_absorber_poscar(reordered, absorber_idx, d / "POSCAR")
         write_absorber_potcar(potcar_path, info["blocks"], d / "POTCAR")
@@ -529,54 +715,88 @@ def generate_xas_calculation(
         kpts.write_file(d / "KPOINTS")
         return d_name
 
+    def _entry(idx: int, mult: int, dir_name: str | None, is_representative: bool) -> dict:
+        entry = {
+            "site_index": idx,
+            "species": absorber_species,
+            "multiplicity": mult,
+            "distance_to_defect": _distance(idx),
+            "dir": dir_name,
+            "is_representative": is_representative,
+            "shares_dir_with": None if is_representative else representative_idx,
+        }
+        if backend == "feff" and idx in site_info:
+            # Per-site, not provenance: the same cluster_radius pulls in a
+            # different number of atoms at different sites (a site next to
+            # a vacancy has one fewer neighbour), and that count is what's
+            # worth watching when sweeping the radius.
+            entry["n_cluster_atoms"] = int(site_info[idx]["n_cluster_atoms"])
+        return entry
+
     for idx, mult in sites:
         idx, mult = int(idx), int(mult)  # defend the yaml.safe_dump below against numpy scalars
         if far_indices is not None and idx in far_indices:
             if idx == representative_idx:
                 written_dirs[idx] = _write_site(idx)
             entries.append(
-                {
-                    "site_index": idx,
-                    "species": absorber_species,
-                    "multiplicity": mult,
-                    "distance_to_defect": _distance(idx),
-                    "dir": written_dirs.get(representative_idx),
-                    "is_representative": idx == representative_idx,
-                    "shares_dir_with": None if idx == representative_idx else representative_idx,
-                }
+                _entry(
+                    idx, mult, written_dirs.get(representative_idx),
+                    is_representative=idx == representative_idx,
+                )
             )
         else:
             written_dirs[idx] = _write_site(idx)
-            entries.append(
-                {
-                    "site_index": idx,
-                    "species": absorber_species,
-                    "multiplicity": mult,
-                    "distance_to_defect": _distance(idx),
-                    "dir": written_dirs[idx],
-                    "is_representative": True,
-                    "shares_dir_with": None,
-                }
-            )
+            entries.append(_entry(idx, mult, written_dirs[idx], is_representative=True))
+
+    provenance = {
+        "generated_by": "doped_spectra.xas.generate_xas_calculation",
+        # Additive field, deliberately *without* a schema_version bump: a
+        # reader that predates it treats a manifest as VASP-backed, which
+        # is exactly right (FEFF support didn't exist when any
+        # backend-less manifest was written), and bumping would make
+        # read_manifest's strict equality check reject every existing
+        # directory -- including this repo's own real
+        # tests/data/CdTe_bulk_XAS_manifest.yaml fixture -- for a purely
+        # additive change. parse_xas_calculation reads it back with
+        # .get("backend", "vasp") for the same reason.
+        "backend": backend,
+        "absorber_species": absorber_species,
+        "edge": edge,
+        "poscar_sha256": poscar_sha256(structure),
+        "max_radius": max_radius,
+        "defect_frac_coords": (
+            [float(c) for c in defect_frac_coords] if defect_frac_coords is not None else None
+        ),
+    }
+    if backend == "vasp":
+        provenance.update(
+            {
+                "cl_z": cl_z,
+                "method": method,
+                "nelect_neutral": nelect,
+                "nbands": nbands,
+                "nbands_recommended": recommended_nbands_val,
+                "vasp_binary": vasp_binary,
+            }
+        )
+    else:
+        # Only what FEFF actually used -- VASP-only keys are omitted
+        # rather than written as nulls, so a FEFF manifest can't be
+        # misread as "a VASP run that happened to have no NBANDS".
+        provenance.update(
+            {
+                "cluster_radius": float(cluster_radius),
+                "corehole": normalise_corehole(corehole),
+                "scf_radius": float(scf_radius) if scf_radius is not None else None,
+                "exchange": list(exchange) if exchange is not None else None,
+                "feff_spectrum": str(feff_spectrum).strip().upper(),
+                "feff_tags": dict(feff_tags) if feff_tags else None,
+            }
+        )
 
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
-        "provenance": {
-            "generated_by": "doped_spectra.xas.generate_xas_calculation",
-            "absorber_species": absorber_species,
-            "edge": edge,
-            "cl_z": cl_z,
-            "method": method,
-            "nelect_neutral": nelect,
-            "nbands": nbands,
-            "nbands_recommended": recommended_nbands_val,
-            "poscar_sha256": poscar_sha256(structure),
-            "max_radius": max_radius,
-            "defect_frac_coords": (
-                [float(c) for c in defect_frac_coords] if defect_frac_coords is not None else None
-            ),
-            "vasp_binary": vasp_binary,
-        },
+        "provenance": provenance,
         "entries": entries,
     }
     manifest_path = output_dir / "xas_manifest.yaml"
@@ -585,7 +805,10 @@ def generate_xas_calculation(
     with open(manifest_path, "w") as f:
         yaml.safe_dump(manifest, f, sort_keys=False)
 
-    return {"manifest_path": manifest_path, "entries": entries, "nbands": nbands}
+    result = {"manifest_path": manifest_path, "entries": entries, "backend": backend}
+    if backend == "vasp":
+        result["nbands"] = nbands
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -620,12 +843,20 @@ def parse_xas_calculation(
     """Parse a completed ``generate_xas_calculation`` directory into a
     per-site ``Spectrum`` dict plus the multiplicity-weighted total.
 
+    Which backend wrote the directory is read back from the manifest
+    (``provenance.backend``, defaulting to ``"vasp"`` for a manifest
+    written before that field existed), so there is deliberately no
+    ``backend`` parameter here to get out of sync with the directory's
+    actual contents.
+
     Parameters
     ----------
     root
         Directory containing ``xas_manifest.yaml``.
     outcar_name
-        Filename to look for inside each ``site-*`` directory.
+        ``backend="vasp"`` only: filename to look for inside each
+        ``site-*`` directory. Ignored for FEFF directories, which are read
+        via ``xmu.dat``/``feff.inp`` (see ``_feff.read_xmu_spectrum``).
     metadata
         Merged into every returned ``Spectrum.metadata``.
 
@@ -636,9 +867,16 @@ def parse_xas_calculation(
     representative's ``Spectrum`` with their own ``site_index``/
     ``distance_to_defect`` in ``metadata``, not a separate parse) and
     ``total`` (the multiplicity-weighted sum ``Spectrum``, on the shared
-    energy grid of the first site parsed -- **not yet aligned**, see
-    ``align_spectra``; every returned ``Spectrum`` has
-    ``metadata["aligned"] = False``).
+    energy grid of the first site parsed).
+
+    ``metadata["aligned"]`` on every returned ``Spectrum`` depends on the
+    backend, and this is a real physical difference rather than
+    bookkeeping (see the module docstring's "Two backends"):
+    ``False`` for VASP (``ICORELEVEL=2`` energies are referenced to each
+    calculation's own core level -- use ``align_spectra`` before comparing
+    anything), ``True`` with ``alignment_method="feff_absolute"`` for
+    FEFF (``xmu.dat`` is already on an absolute, internally-calibrated
+    scale, so two FEFF runs of the same edge share one).
     """
     root = Path(root)
     manifest_path = root / "xas_manifest.yaml"
@@ -646,29 +884,66 @@ def parse_xas_calculation(
         manifest_path, _MANIFEST_SCHEMA_VERSION,
         not_found_hint="run generate_xas_calculation first",
     )
+    # .get, not [...]: a manifest written before the backend field existed
+    # is unambiguously VASP-backed (FEFF support did not exist then) -- see
+    # generate_xas_calculation's own note on why this stayed additive
+    # rather than a schema_version bump.
+    backend = manifest["provenance"].get("backend", "vasp")
+    if backend not in ("vasp", "feff"):
+        raise ValueError(
+            f"{manifest_path} records backend={backend!r}, which this version "
+            "of doped-spectra doesn't know how to parse (expected 'vasp' or "
+            "'feff')"
+        )
 
     dir_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     def _spectrum_for_dir(dir_name: str) -> tuple[np.ndarray, np.ndarray]:
         if dir_name not in dir_cache:
-            outcar_path = root / dir_name / outcar_name
-            if not outcar_path.exists():
-                raise FileNotFoundError(outcar_path)
-            dir_cache[dir_name] = _isotropic_imaginary_spectrum(outcar_path)
+            if backend == "feff":
+                dir_cache[dir_name] = read_xmu_spectrum(root / dir_name)
+            else:
+                outcar_path = root / dir_name / outcar_name
+                if not outcar_path.exists():
+                    raise FileNotFoundError(outcar_path)
+                dir_cache[dir_name] = _isotropic_imaginary_spectrum(outcar_path)
         return dir_cache[dir_name]
+
+    # FEFF's absolute energy scale needs no cross-calculation alignment;
+    # VASP's core-level-referenced one does. Stamped here (rather than
+    # left to the caller) so require_aligned -- unchanged, and shared with
+    # plotting.py -- warns about exactly the comparisons that are actually
+    # unsafe. Note what this does *not* claim: FEFF's absolute edge
+    # position still carries its own systematic error against *experiment*
+    # (see _feff.py's module docstring); what's asserted is only that two
+    # FEFF spectra of the same edge are mutually comparable.
+    alignment_md: dict = (
+        {
+            "aligned": True,
+            "alignment_method": "feff_absolute",
+            "alignment_note": (
+                "FEFF xmu.dat energies are already absolute (no shift applied); "
+                "FEFF-vs-FEFF comparisons need no alignment, FEFF-vs-experiment "
+                "may still want a rigid shift"
+            ),
+        }
+        if backend == "feff"
+        else {"aligned": False}
+    )
 
     site_spectra: dict[int, Spectrum] = {}
     for entry in manifest["entries"]:
         energies, intensity = _spectrum_for_dir(entry["dir"])
         md = {
             "technique": "XAS",
+            "backend": backend,
             "site_index": entry["site_index"],
             "species": entry["species"],
             "multiplicity": entry["multiplicity"],
             "distance_to_defect": entry.get("distance_to_defect"),
             "is_representative": entry.get("is_representative", True),
             "shares_dir_with": entry.get("shares_dir_with"),
-            "aligned": False,
+            **alignment_md,
             **(metadata or {}),
         }
         site_spectra[entry["site_index"]] = Spectrum(
@@ -698,11 +973,12 @@ def parse_xas_calculation(
         is_stick=False,  # multiplicity-weighted sum of dense curves
         metadata={
             "technique": "XAS",
+            "backend": backend,
             "absorber_species": manifest["provenance"]["absorber_species"],
             "edge": manifest["provenance"]["edge"],
             "n_sites": len(indices),
             "total_multiplicity": total_multiplicity,
-            "aligned": False,
+            **alignment_md,
             **(metadata or {}),
         },
     )

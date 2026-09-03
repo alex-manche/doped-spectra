@@ -37,6 +37,16 @@ as well.
   actionable validation cell right after it, pre-filled with a small
   example so it runs before you touch anything.
 
+## Scripts
+
+- **[`feff_bluebear_submit.sh`](feff_bluebear_submit.sh)** — runs FEFF10
+  (Apptainer container) once per `site-*/` directory written by
+  `spec xas setup --backend feff`, then tells you the `spec xas parse`
+  command to read the results back. Guards against being pointed at a
+  VASP (`ICORELEVEL=2`) directory by mistake. See
+  [`../docs/backends.md`](../docs/backends.md) for what the FEFF backend
+  does and why it exists alongside the VASP one.
+
 ## `CdTe/`
 
 [`CdTe/walkthrough.ipynb`](CdTe/walkthrough.ipynb) is the deeper,
