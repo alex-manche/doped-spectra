@@ -71,10 +71,18 @@ spec ir parse --dir ir/ --output ir/spectrum.json     # VASP output -> Spectrum 
 spec ir plot --input ir/spectrum.json --output ir.png
 ```
 
-`spec <technique> --help` (`ir`/`raman`/`nmr`/`xps`/`xas`/`optical`/
-`photoemission`/`pl`) lists every stage and flag; `--incar KEY=VALUE`
-(repeatable) forwards any INCAR tag the CLI doesn't have its own flag for;
-`--dry-run` shows exactly what `setup` would write without writing it.
+`spec <technique> --help` (`ir`/`raman`/`nmr`/`xps`/`xas`/`xanes`/`exafs`/
+`optical`/`photoemission`/`pl`) lists every stage and flag; `--incar
+KEY=VALUE` (repeatable) forwards any INCAR tag the CLI doesn't have its own
+flag for; `--dry-run` shows exactly what `setup` would write without writing
+it.
+
+`xanes` and `exafs` are the two X-ray absorption **regions** as their own
+subcommands — different calculations (full multiple scattering vs. a path
+expansion), not two accuracy levels — each with that region's own defaults
+and flags; `xas` remains the generic entry point over both. Running FEFF
+needs the external FEFF binary, which is **not** a pip dependency
+([tutorial section 4](docs/tutorial.md#4-xas-the-feff-backend-and-why-its-worth-installing)).
 
 ## Technique status
 
@@ -83,7 +91,7 @@ spec ir plot --input ir/spectrum.json --output ir.png
 | IR | Phonopy phonons + LEPSILON Born charges | Pinned against real VASP 6.6.0 (Z\*=+2.335, eps_inf=8.72, one 139.3 cm⁻¹ T2 mode) |
 | Raman | Finite-diff d(eps)/dQ, vendored Phonopy-Spectroscopy maths | Wired end-to-end incl. mode-character targeting; not yet pinned against real output |
 | NMR | LCHIMAG shielding, LEFG quadrupolar | Shielding pinned against real VASP 6.6.0; EFG (LEFG) still unverified |
-| XAS / EXAFS | Supercell core-hole (ICORELEVEL=2), **or FEFF** real-space clusters (`--backend feff`), XANES or EXAFS | Both backends wired to one `Spectrum`/manifest contract; EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture's own spectrum is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
+| XAS / EXAFS | Supercell core-hole (ICORELEVEL=2), **or FEFF** real-space clusters (`--backend feff`), XANES or EXAFS | Both backends wired to one `Spectrum`/manifest contract; `spec xanes`/`spec exafs` give each region its own defaults; EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture's own spectrum is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
 | XPS | Core-level shifts (ICORELEVEL=1/2) | Initial-state pinned against a real OUTCAR; final-state untested |
 | UV-Vis / EELS | Frequency-dependent dielectric function (LOPTICS) | Written and tested against VASP 6.6.0 |
 | Photoemission (UPS/XPS/HAXPES) | Projected DOS (LORBIT=11) via Galore | Wired for all three regimes; no real PDOS fixture yet |
@@ -108,6 +116,10 @@ choice): [`docs/techniques.md`](docs/techniques.md).
   is GPL v3): [`docs/licence.md`](docs/licence.md).
 - **EXAFS** (chi(k), the Fourier transform and its conventions, why peaks
   are not bond lengths): [`docs/exafs.md`](docs/exafs.md).
+- **Installing FEFF** (not a pip dependency: source, licence caveat, an
+  Apptainer recipe, and what the CdTe test case actually gains from it):
+  [tutorial section 4
+  ](docs/tutorial.md#4-xas-the-feff-backend-and-why-its-worth-installing).
 - **Roadmap**: [`docs/roadmap.md`](docs/roadmap.md).
 - **Development/testing setup** (dependency policy, lock file, CI):
   [`docs/dev.md`](docs/dev.md).

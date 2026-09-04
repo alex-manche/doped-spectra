@@ -13,7 +13,9 @@ spec info
 
 `spec info` prints, for each optional dependency this package needs for
 some (not all) techniques, whether it's importable right now and — if
-not — *why*, with the fix:
+not — *why*, with the fix. The last entry is the odd one out: **FEFF is
+not a Python package**, so `pip` cannot fix a missing one — see
+[section 4](#4-xas-the-feff-backend-and-why-its-worth-installing).
 
 ```
 doped-spectra 0.0.1
@@ -22,10 +24,19 @@ doped-spectra 0.0.1
 [MISSING] galore (not installed) -- Galore is required for valence-band photoemission simulation but was not found. Install it with:
             pip install "doped-spectra[photoemission]"
           Note: Galore is GPL v3 (not MIT, unlike doped-spectra itself) -- see photoemission.py's module docstring, part 1, before installing if that matters for your project.
+[MISSING] FEFF binary (not on PATH) -- not a pip dependency: an external Fortran code.
+          Source: github.com/times-software/feff10 (check its licence yourself before
+          use -- see docs/backends.md), or a container image (see
+          examples/feff_bluebear_submit.sh for a working Apptainer invocation).
+          Only needed to *run* the FEFF backend: 'spec xanes/exafs setup' and 'parse'
+          need no FEFF binary at all.
 
 Techniques needing phonopy ('phonons' extra): ir, raman
 Techniques needing galore ('photoemission' extra): photoemission
-Always available (core dependencies only): nmr, xps, xas, optical, pl
+Always available (core dependencies only): nmr, xps, xas/xanes/exafs, optical, pl
+  ... but the XAS family's FEFF backend needs the external FEFF binary above
+      to *run* (setup and parse do not); its VASP backend needs no extra code,
+      and is currently problematic -- see docs/xas-diagnosis.md.
 
 Install everything with:  pip install -e ".[all]"
 ```
@@ -200,7 +211,197 @@ want to reproduce a specific figure). Any subset of techniques works —
 --structure vCd0_CONTCAR --output-dir out` on XPS alone is exactly as
 valid as running all seven at once.
 
-## 4. Pitfalls actually hit while developing this package
+## 4. XAS: the FEFF backend, and why it's worth installing
+
+XAS is the one technique here with **two backends**, and they are not two
+accuracy levels of the same calculation:
+
+| | `--backend vasp` | `--backend feff` |
+|---|---|---|
+| Model | periodic supercell, explicit core hole (`ICORELEVEL=2`) | finite real-space cluster, multiple scattering |
+| Core hole | has periodic images, which have to be converged away | no periodic image at all |
+| Needs | POTCAR, NBANDS, a k-mesh | a cluster radius |
+| Energy grid from | how many empty bands converged | FEFF's own `XANES`/`EXAFS` card |
+| Status here | **currently problematic** ([`xas-diagnosis.md`](xas-diagnosis.md)) | the recommended route |
+| EXAFS | not available at all | the only route |
+
+And *within* FEFF there are two spectral **regions**, which are also not
+two accuracy levels — they run different FEFF modules, so each has its
+own subcommand:
+
+```bash
+spec xanes setup ...   # near the edge: full multiple scattering (FMS), mu(E)
+spec exafs setup ...   # far above it:  path expansion (RPATH), chi(k) -> chi(R)
+spec xas   setup ...   # the generic entry point over both (--feff-spectrum)
+```
+
+`spec xanes --help` and `spec exafs --help` both print the full
+distinction; [`exafs.md`](exafs.md) has the physics, and
+[`backends.md`](backends.md) the backend comparison in detail.
+
+### 4.1 FEFF is not a pip dependency
+
+`pip install -e ".[all]"` does **not** get you FEFF. It is an external
+Fortran code with its own build and its own licence question, so it has
+to be installed separately:
+
+- Source: [`github.com/times-software/feff10`
+  ](https://github.com/times-software/feff10) — the TIMES group at
+  SLAC/Stanford, a FEFF-project-affiliated organisation, not a random
+  fork.
+- **Check the licence yourself before using it.** The FEFF project's own
+  download page frames FEFF9/FEFF10 as commercially licensed software
+  (with only the EXAFS-only `FEFF6-lite`/`FEFF8-lite` free outright),
+  while the GitHub repository above carries a permissive BSD-style
+  `LICENSE` file. That discrepancy is real and is *not* resolved by this
+  package — see [`backends.md`, "Licence and availability"
+  ](backends.md#licence-and-availability) for what was actually checked
+  and what still needs confirming. Many academic HPC clusters also have
+  a centrally licensed FEFF module already installed, which sidesteps the
+  question; check that first.
+- Nothing in this package redistributes FEFF, links against it, or needs
+  it to build.
+
+`spec info` reports whether a FEFF binary is on `PATH`, and says as much:
+
+```
+[MISSING] FEFF binary (not on PATH) -- not a pip dependency: an external Fortran code.
+```
+
+### 4.2 Running it from a container (Apptainer/Singularity)
+
+On a shared cluster a container is usually the least painful option: one
+image, no compiler modules to keep straight, and the same binary on your
+laptop as in the batch job. This is the recipe shape behind the image
+[`examples/feff_bluebear_submit.sh`](../examples/feff_bluebear_submit.sh)
+expects — it installs the binaries at `/opt/feff10/bin`, which is that
+script's `FEFF_BIN` default:
+
+```singularity
+# feff10.def -- build with:  apptainer build feff10.sif feff10.def
+Bootstrap: docker
+From: ubuntu:22.04
+
+%post
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        gfortran make git ca-certificates libopenmpi-dev
+    git clone --depth 1 https://github.com/times-software/feff10.git /opt/feff10-src
+    cd /opt/feff10-src
+    # Build per the distribution's own instructions (its Makefile/compiler
+    # configuration is the part that varies between releases -- read the
+    # source tree's README rather than trusting this line), then put the
+    # binaries where FEFF_BIN expects them:
+    make
+    mkdir -p /opt/feff10/bin
+    cp bin/* /opt/feff10/bin/
+
+%environment
+    export PATH=/opt/feff10/bin:$PATH
+```
+
+Then, on BlueBEAR (adapt `FEFF_SIF`/`FEFF_BIN` and the SBATCH header for
+another site — that is why this is a readable script and not a generated
+submission file):
+
+```bash
+module load bear-apps/2022b        # or whatever provides apptainer locally
+export FEFF_SIF=/path/to/feff10.sif
+
+./examples/feff_bluebear_submit.sh vCd0/xanes     # interactively, or
+sbatch  examples/feff_bluebear_submit.sh vCd0/xanes
+```
+
+The script loops over the `site-*/` directories `setup` wrote, runs
+
+```bash
+apptainer exec --bind "$PWD:/work" "$FEFF_SIF" bash -c "cd /work && $FEFF_BIN"
+```
+
+inside each one (FEFF reads `feff.inp` from the working directory and
+writes `xmu.dat` beside it), skips sites that already have output, and
+checks for `xmu.dat` rather than trusting FEFF's exit status — FEFF can
+exit 0 having written no spectrum at all.
+
+### 4.3 Why it's worth the trouble: the CdTe test case
+
+The same v_Cd(0) supercell as section 3, Te K edge, both backends:
+
+**The VASP route gives an empty spectrum.** On the real
+`tests/data/CdTe_bulk_XAS_TeK_OUTCAR` fixture, 998 of the 1000 grid
+points are *exactly* zero and the other two are ~10⁻⁹ — numerical noise.
+This is not a bug in the parser: the grid spans the whole computed
+eigenvalue range (~3.19 eV per point, so at most ~16 points across the
+entire near-edge window), and `NBANDS` reaches only ~19 eV above the
+edge onset instead of the ~50 eV a XANES comparison needs. Full
+diagnosis, with the wiki sources and the convergence matrix it implies:
+[`xas-diagnosis.md`](xas-diagnosis.md).
+
+**FEFF gives a full spectrum on the same structure.** XANES shows real
+near-edge structure at **31900 and 31950 eV** (the Te K edge sits at
+~31.81 keV, so this is ~90–140 eV above it — the window the VASP run
+never reached), and the EXAFS run is usable as an EXAFS measurement
+would be: a **first-shell |χ(R)| peak at 2.55 Å**, which is the Te–Cd
+first shell sitting the expected few tenths of an Ångström below its
+crystallographic 2.81 Å because the scattering phase shift is not removed
+(see [`exafs.md`, "Peaks are not bond lengths"](exafs.md)). Its
+**amplitude scales with the coordination number** — the standard EXAFS
+amplitude relation — so a Te absorber that has lost one of its four Cd
+neighbours to the vacancy shows a directly reduced first-shell peak.
+**That is the vacancy, read straight off the observable**, with no
+alignment step and no supercell-size extrapolation in between.
+
+```bash
+# XANES, defect and bulk, then the comparison
+spec xanes setup --structure vCd0_CONTCAR --absorber-species Te \
+    --cluster-radius 8.0 --output-dir vCd0/xanes \
+    --defect-frac-coords 0 0 0 --max-radius 6.0
+spec xanes setup --structure bulk_CONTCAR --absorber-species Te \
+    --cluster-radius 8.0 --output-dir bulk/xanes
+#  ... examples/feff_bluebear_submit.sh on each ...
+spec xanes parse --dir vCd0/xanes --output vCd0_mu.json
+spec xanes parse --dir bulk/xanes --output bulk_mu.json
+spec xanes plot --input vCd0_mu.json --bulk bulk_mu.json --output xanes.png \
+    --label 'v$_{Cd}^0$' --bulk-label 'CdTe bulk'
+
+# EXAFS: a separate calculation, not a different view of the one above
+spec exafs setup --structure vCd0_CONTCAR --absorber-species Te \
+    --cluster-radius 8.0 --output-dir vCd0/exafs \
+    --defect-frac-coords 0 0 0 --max-radius 6.0
+#  ... run FEFF ...
+spec exafs parse --dir vCd0/exafs --output vCd0_chi.json
+spec exafs plot --mode exafs-r --input vCd0_chi.json --bulk bulk_chi.json \
+    --output chi_r.png --shells-structure vCd0_CONTCAR --shells-site 35
+```
+
+Note the two separate output directories. There is no "both at once"
+run: `FMS` and `RPATH` are different calculations, and a directory set up
+for one region is refused by the other's `parse` rather than quietly
+handing back the wrong quantity.
+
+### 4.4 What still works without FEFF
+
+Most of the module, in fact — the FEFF binary is only needed for the
+middle step:
+
+- `spec xanes setup` / `spec exafs setup` write `feff.inp` and its
+  companion files through `pymatgen.io.feff`. **Pure Python, no FEFF
+  binary.** So preparing inputs on a laptop and running them on a cluster
+  that has FEFF is the normal split, not a workaround.
+- `spec xanes parse` / `spec exafs parse` read `xmu.dat`/`chi.dat`.
+  Also pure Python — anyone's FEFF output parses here.
+- Everything downstream (the Fourier transform, both plot modes,
+  `spec report`) operates on the parsed `Spectrum`.
+- `--backend vasp` needs no FEFF at all, and is still what
+  `spec xas setup` defaults to.
+
+What you *cannot* do without a FEFF binary somewhere is produce a new
+FEFF spectrum — which, given section 4.3, currently means: no usable
+XANES on this system, and no EXAFS at all. So the XAS module without FEFF
+is real but limited, and `spec info` says so up front rather than letting
+you find out at the point of plotting nothing.
+
+## 5. Pitfalls actually hit while developing this package
 
 Moved to its own page, [`pitfalls.md`](pitfalls.md), so it can be linked
 directly without pulling in the whole tutorial — `NCORE` for LEPSILON/PEAD,
@@ -208,7 +409,7 @@ over-parallelisation causing SCF divergence, under-converged `NBANDS`
 silently emptying a spectrum, semi-core POTCARs dominating a photoemission
 spectrum, and Phonopy's THz-vs-cm⁻¹ convention.
 
-## 5. Adapting this to your own material
+## 6. Adapting this to your own material
 
 Everything above is CdTe-specific in its *numbers*, not its *shape*.
 What to actually change:

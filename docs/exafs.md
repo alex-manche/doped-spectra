@@ -9,24 +9,39 @@ literature, and they disagree), and how to run the whole thing.
 End to end, defect against bulk:
 
 ```bash
-spec xas setup --structure vCd0_CONTCAR --absorber-species Te \
-    --backend feff --feff-spectrum EXAFS --cluster-radius 8.0 \
+spec exafs setup --structure vCd0_CONTCAR --absorber-species Te \
+    --cluster-radius 8.0 \
     --output-dir vCd0/exafs --defect-frac-coords 0 0 0 --max-radius 6.0
-spec xas setup --structure bulk_CONTCAR --absorber-species Te \
-    --backend feff --feff-spectrum EXAFS --cluster-radius 8.0 \
-    --output-dir bulk/exafs
+spec exafs setup --structure bulk_CONTCAR --absorber-species Te \
+    --cluster-radius 8.0 --output-dir bulk/exafs
 #  ... examples/feff_bluebear_submit.sh on each ...
-spec xas parse --dir vCd0/exafs --output vCd0_chi.json
-spec xas parse --dir bulk/exafs --output bulk_chi.json
+spec exafs parse --dir vCd0/exafs --output vCd0_chi.json
+spec exafs parse --dir bulk/exafs --output bulk_chi.json
 
-spec xas plot --mode exafs-k --input vCd0_chi.json --bulk bulk_chi.json \
-    --output chi_k.png --k-weight 2
-spec xas plot --mode exafs-r --input vCd0_chi.json --bulk bulk_chi.json \
+spec exafs plot --input vCd0_chi.json --bulk bulk_chi.json \
+    --output chi_k.png --k-weight 2                 # --mode exafs-k, the default
+spec exafs plot --mode exafs-r --input vCd0_chi.json --bulk bulk_chi.json \
     --output chi_r.png --shells-structure vCd0_CONTCAR --shells-site 35
 ```
 
 Nothing downstream of `parse` had to be taught about EXAFS: the result is
 an ordinary `Spectrum`, and `--mode` selects a view of it.
+
+`spec exafs` is this region's own subcommand -- FEFF-only (the VASP
+supercell core-hole route has no path expansion, so no EXAFS), with the
+region fixed, `--mode exafs-k` as its default view, and VASP's flags not
+offered at all. The generic form is unchanged and still equivalent:
+
+```bash
+spec xas setup --backend feff --feff-spectrum EXAFS ...
+spec xas parse --dir vCd0/exafs --output vCd0_chi.json
+spec xas plot  --mode exafs-k --input vCd0_chi.json --output chi_k.png
+```
+
+One difference beyond the defaults: `spec exafs parse` refuses a directory
+that was set up for XANES (and `spec xanes parse` an EXAFS one), instead of
+writing the other quantity into a Spectrum JSON that then looks entirely
+plausible. `spec xas parse`, being generic, still takes either.
 
 ## 1. XANES vs EXAFS: different physics, different FEFF machinery
 

@@ -2,25 +2,42 @@
 
 Status: **the FEFF/XAS recommendation below is now implemented**
 (`xas.generate_xas_calculation`/`parse_xas_calculation`'s
-``backend="feff"``, the mechanics in `_feff.py`, `spec xas setup --backend
-feff`, `examples/feff_bluebear_submit.sh`, `tests/test_xas_feff.py`).
+``backend="feff"``, the mechanics in `_feff.py`, `spec xanes`/`spec exafs`
+and `spec xas setup --backend feff`,
+`examples/feff_bluebear_submit.sh`, `tests/test_xas_feff.py`).
 Everything else here remains research only, unimplemented. The EXAFS
 side of that backend has its own page: [`exafs.md`](exafs.md).
 
 End to end, comparing a defect against a bulk reference:
 
 ```bash
-spec xas setup --structure vCd0_CONTCAR --absorber-species Te \
-    --backend feff --cluster-radius 8.0 --output-dir vCd0/xas \
+spec xanes setup --structure vCd0_CONTCAR --absorber-species Te \
+    --cluster-radius 8.0 --output-dir vCd0/xas \
     --defect-frac-coords 0 0 0 --max-radius 6.0
-spec xas setup --structure bulk_CONTCAR --absorber-species Te \
-    --backend feff --cluster-radius 8.0 --output-dir bulk/xas
+spec xanes setup --structure bulk_CONTCAR --absorber-species Te \
+    --cluster-radius 8.0 --output-dir bulk/xas
 #  ... examples/feff_bluebear_submit.sh on each ...
-spec xas parse --dir vCd0/xas --output vCd0.json    # backend read from the manifest
-spec xas parse --dir bulk/xas --output bulk.json
-spec xas plot --input vCd0.json --bulk bulk.json --output cmp.png \
+spec xanes parse --dir vCd0/xas --output vCd0.json  # backend read from the manifest
+spec xanes parse --dir bulk/xas --output bulk.json
+spec xanes plot --input vCd0.json --bulk bulk.json --output cmp.png \
     --label 'v$_{Cd}^0$' --bulk-label 'CdTe bulk'   # both optional
 ```
+
+`spec xanes` is the near-edge region's own subcommand: it defaults to
+`--backend feff` (the route this page recommends) and fixes the region, so
+the `--backend feff --feff-spectrum XANES` pair above is implied rather
+than typed. The generic form still works unchanged, with `--backend vasp`
+as its default:
+
+```bash
+spec xas setup --structure vCd0_CONTCAR --absorber-species Te \
+    --backend feff --feff-spectrum XANES --cluster-radius 8.0 \
+    --output-dir vCd0/xas --defect-frac-coords 0 0 0 --max-radius 6.0
+```
+
+Installing FEFF itself (not a pip dependency -- source, the licence
+question below, and a container recipe) is [tutorial section 4
+](tutorial.md#4-xas-the-feff-backend-and-why-its-worth-installing).
 
 `--label`/`--bulk-label` exist because the legend's default is derived
 rather than assumed: `parse_xas_calculation` records whether the manifest

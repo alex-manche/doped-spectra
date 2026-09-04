@@ -15,7 +15,16 @@ than reinvented eight times.
     spec info                            # what's installed, what's usable
 
 ``<technique>`` is one of ``ir``/``raman``/``nmr``/``xps``/``xas``/
-``optical``/``photoemission``/``pl``.
+``xanes``/``exafs``/``optical``/``photoemission``/``pl``.
+
+``xas``/``xanes``/``exafs`` are three front doors onto one technique, not
+three implementations of it. ``xanes`` and ``exafs`` are the two spectral
+**regions**, which need genuinely different calculations (full multiple
+scattering vs. a path expansion -- see ``_feff.py``'s "XANES vs EXAFS"
+table), so each presents the defaults and the flags its own region
+actually uses; ``xas`` stays the generic entry point that picks the
+region with ``--feff-spectrum``. All three are built by one function
+(``_add_xas_region_parser``) and run the same three handlers.
 
 Design
 ------
@@ -283,8 +292,17 @@ def _add_common_setup_args(
     *,
     structure_help: str = "Relaxed structure (POSCAR/CONTCAR/CIF/...)",
     kpoints_required: bool = False,
+    include_vasp_flags: bool = True,
 ) -> None:
     """Shared ``setup`` flags.
+
+    ``include_vasp_flags``: ``False`` for a subcommand with no VASP
+    backend to reach at all (``spec exafs setup`` -- the supercell
+    core-hole route has no EXAFS path), which drops ``--potcar``/
+    ``--kpoints``/``--encut``/``--ispin``/``--incar`` from its help
+    rather than offering them and then rejecting them. Their values are
+    still put on the namespace via ``set_defaults``, because the handlers
+    are shared with the subcommands that do have a VASP backend.
 
     ``kpoints_required``: for the two techniques whose underlying
     ``generate_*_calculation`` makes ``kpoints`` a **required** argument with
@@ -299,7 +317,13 @@ def _add_common_setup_args(
     for rather than inherited.
     """
     parser.add_argument("--structure", required=True, help=structure_help)
-    parser.add_argument("--output-dir", default=".", help="Where to write the VASP inputs (default: current directory)")
+    parser.add_argument("--output-dir", default=".", help="Where to write the inputs (default: current directory)")
+    if not include_vasp_flags:
+        parser.set_defaults(potcar=None, kpoints="gamma", encut=None, ispin=None, incar=None)
+        parser.add_argument("--dry-run", action="store_true", help="Show what would be written, without writing it")
+        parser.add_argument("--verbose", action="store_true", help="Show derived defaults as they're resolved")
+        return
+
     parser.add_argument("--potcar", default=None, help="POTCAR to copy verbatim into the output directory")
     if kpoints_required:
         parser.add_argument(
@@ -321,16 +345,26 @@ def _add_common_setup_args(
     parser.add_argument("--verbose", action="store_true", help="Show derived defaults (NBANDS, ...) as they're resolved")
 
 
-def _add_common_plot_args(parser: argparse.ArgumentParser) -> None:
+def _add_common_plot_args(parser: argparse.ArgumentParser, *, include_fwhm: bool = True) -> None:
+    """``include_fwhm``: ``False`` for a subcommand where broadening has no
+    meaning and is therefore not offered (``spec xanes``/``spec exafs``
+    plot -- an already-broadened curve, or a chi(k) whose x axis is not an
+    energy at all; see ``_cmd_xas_plot``). ``spec xas plot`` keeps the
+    flag, and keeps rejecting it *with the explanation*, since that is the
+    command an existing script would be passing it to."""
     parser.add_argument("--input", required=True, help="Spectrum JSON (from 'parse', or 'parse --output')")
     parser.add_argument("--bulk", default=None, help="Optional second Spectrum JSON (bulk/reference) to overlay")
     parser.add_argument("--output", required=True, help="Figure file to write (e.g. spectrum.png)")
-    parser.add_argument("--fwhm", type=float, default=None, help="Broadening width; default: derived from the data (windows.default_broadening_fwhm)")
+    if include_fwhm:
+        parser.add_argument("--fwhm", type=float, default=None, help="Broadening width; default: derived from the data (windows.default_broadening_fwhm)")
+    else:
+        parser.set_defaults(fwhm=None)
     parser.add_argument("--xlim", type=float, nargs=2, metavar=("MIN", "MAX"), default=None, help="Explicit x-axis window")
     parser.add_argument(
         "--label", default=None,
         help="Legend label for --input's trace. Default: 'defect' for most techniques; "
-             "for xas, derived from what the manifest actually recorded (see 'spec xas plot')",
+             "for xas/xanes/exafs, derived from what the manifest actually recorded "
+             "(see 'spec xas plot')",
     )
     parser.add_argument("--bulk-label", default=None, help="Legend label for --bulk's trace (default: 'bulk')")
     parser.add_argument("--verbose", action="store_true", help="Show the auto-derived fwhm, if used")
@@ -857,11 +891,22 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
         if args.method != "xch":
             given.append("--method")
         if given:
+            # `spec xanes setup` defaults to --backend feff while `spec xas
+            # setup` defaults to --backend vasp, so the same --potcar can be
+            # rejected on one and required on the other -- say which default
+            # is in force rather than leaving the user to infer it.
+            note = ""
+            if getattr(args, "default_backend", "vasp") == "feff":
+                note = (
+                    ". This subcommand defaults to --backend feff; pass "
+                    "--backend vasp for the supercell core-hole route those "
+                    "flags belong to"
+                )
             raise CLIError(
                 f"--backend feff does not use {', '.join(sorted(given))} "
                 "(VASP-only flags) -- FEFF builds its own potentials from "
                 "atomic numbers and sets its energy grid from the XANES/EXAFS "
-                "card, so there is no POTCAR, NBANDS or INCAR in the picture"
+                f"card, so there is no POTCAR, NBANDS or INCAR in the picture{note}"
             )
 
         def _setup_feff(output_dir: Path) -> dict:
@@ -911,6 +956,7 @@ def _cmd_xas_parse(args: argparse.Namespace) -> int:
 
     result = xas.parse_xas_calculation(args.dir)
     spectrum = result["total"]
+    _require_matching_region(args, spectrum)
     output = args.output or str(Path(args.dir) / "xas_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output}")
@@ -931,6 +977,38 @@ def _cmd_xas_parse(args: argparse.Namespace) -> int:
             "plotting.plot_xas_comparison for a proper cross-supercell comparison)",
         )
     return 0
+
+
+def _require_matching_region(args: argparse.Namespace, spectrum: Spectrum) -> None:
+    """Refuse ``spec exafs parse`` on a XANES directory, and vice versa.
+
+    ``parse_xas_calculation`` dispatches on the manifest, so it happily
+    reads whichever region the directory was actually set up for -- which
+    is right for ``spec xas parse`` (the generic entry point, and the
+    reason there is no ``--feff-spectrum`` flag on ``parse`` at all). But
+    a user who typed ``spec exafs parse`` has stated which region they
+    think they are holding, and quietly handing them mu(E) instead of
+    chi(k) would send a mislabelled Spectrum JSON downstream, where the
+    only thing standing between it and a plausible-looking figure is
+    ``plot``'s own ``kind`` check. Named regions therefore assert; the
+    generic one (``region=None``) does not.
+    """
+    region = getattr(args, "region", None)
+    if region is None:
+        return
+    expected = "exafs" if region == "EXAFS" else "xas"
+    if spectrum.kind == expected:
+        return
+    other = "xanes" if expected == "exafs" else "exafs"
+    quantity = "chi(k)" if expected == "exafs" else "mu(E)"
+    raise CLIError(
+        f"{args.dir} was not set up for {region}: its manifest gives a "
+        f"kind={spectrum.kind!r} spectrum, not the {quantity} "
+        f"kind={expected!r} this command is for. Parse it with 'spec "
+        f"{other} parse' (or 'spec xas parse', which takes either), or "
+        f"re-run 'spec {region.lower()} setup' -- the two regions need "
+        "different FEFF machinery, so one directory cannot serve both"
+    )
 
 
 def _xas_default_label(spectrum: Spectrum, fallback: str | None = None) -> str:
@@ -1000,6 +1078,11 @@ def _cmd_xas_plot(args: argparse.Namespace) -> int:
         return _cmd_xas_plot_exafs(args)
 
     spectrum = _read_spectrum_json(args.input)
+    # Which backend produced this curve is a fact about the calculation,
+    # recorded at parse -- hence no --backend flag here, and hence worth
+    # printing under --verbose: it decides how much the absolute edge
+    # position can be trusted (see docs/backends.md).
+    _vprint(args, f"({(spectrum.metadata or {}).get('backend', 'vasp')} backend, from the spectrum's own metadata)")
     label = args.label or _xas_default_label(spectrum)
     spectra = {label: spectrum}
     bulk_label = None
@@ -1044,8 +1127,9 @@ def _cmd_xas_plot_exafs(args: argparse.Namespace) -> int:
             raise CLIError(
                 f"--mode {args.mode} needs an EXAFS chi(k) spectrum, but "
                 f"{label!r} has kind={spectrum.kind!r}. Parse a directory set "
-                "up with 'spec xas setup --backend feff --feff-spectrum EXAFS' "
-                "-- a XANES run gives mu(E), which has no k axis to transform."
+                "up with 'spec exafs setup' (or 'spec xas setup --backend feff "
+                "--feff-spectrum EXAFS') -- a XANES run gives mu(E), which has "
+                "no k axis to transform."
             )
 
     k_range = tuple(args.k_range) if args.k_range else (3.0, 15.0)
@@ -1078,117 +1162,358 @@ def _cmd_xas_plot_exafs(args: argparse.Namespace) -> int:
     return 0
 
 
-def _add_xas_parser(techniques: argparse._SubParsersAction) -> None:
-    xas_parser = techniques.add_parser("xas", help="X-ray absorption (supercell core-hole, ICORELEVEL=2)")
+# XANES and EXAFS are two *regions* of one absorption spectrum. The point
+# this text exists to make is that they are not two accuracy levels of one
+# calculation: they need different FEFF machinery (see `_feff.py`'s "XANES
+# vs EXAFS" table), so a run configured for one is wrong -- plausibly,
+# silently wrong -- in the other's region, and there is no third mode that
+# is "both, less accurately". Shown as the epilog of all three front doors
+# and of their `setup` stages, because the mistake is reachable from any
+# of them.
+_XAS_REGION_EPILOG = """\
+XANES and EXAFS are two REGIONS of one absorption spectrum, not two
+accuracy levels of one calculation:
+
+  spec xanes   Near the edge (~50-150 eV above it). The photoelectron is
+               slow, its mean free path is long and multiple scattering is
+               strong, so the scattering problem is solved exactly inside
+               a sphere -- FEFF's FMS card, no path expansion. The
+               observable is mu(E), sensitive to site symmetry, oxidation
+               state and empty-state structure.
+  spec exafs   Far above the edge, out to k ~ 20 A^-1. The photoelectron
+               is fast, its mean free path is short, and single plus
+               few-leg scattering dominates, so the same problem is solved
+               as a path expansion -- FEFF's RPATH card, no FMS -- which
+               also yields the per-path decomposition EXAFS fitting needs.
+               The observable is chi(k), and its Fourier transform
+               chi(R), where distances and coordination numbers live.
+  spec xas     The generic entry point over both regions and both
+               backends, kept for compatibility: it picks the region with
+               --feff-spectrum XANES|EXAFS.
+
+Neither region is an approximation of the other, and no single spectrum
+is the sum of the two -- FMS and RPATH are different physics, not a speed
+knob with the same answer at either end. Run the region you want to look
+at; to prepare both, run both setups into separate output directories.
+
+Backends (--backend, on setup):
+  vasp   A periodic supercell with an explicit core hole (ICORELEVEL=2):
+         periodic images of the core hole to converge away, and currently
+         problematic here -- the real CdTe fixture's spectrum comes out
+         essentially empty (docs/xas-diagnosis.md). No EXAFS route at all.
+  feff   A finite real-space cluster in multiple scattering: no POTCAR,
+         no NBANDS, no k-mesh, and no periodic image of the core hole.
+         Better XANES, and the only route to EXAFS. Needs the FEFF binary
+         to *run* (not a pip dependency -- see 'spec info' and
+         docs/tutorial.md section 4); writing inputs and parsing output
+         work without it.
+
+See docs/backends.md (backends), docs/exafs.md (EXAFS and the Fourier
+transform's conventions), docs/xas-diagnosis.md (the VASP route's
+problem).
+"""
+
+_XAS_REGION_HELP = {
+    None: "X-ray absorption, generic entry point (either region, either backend)",
+    "XANES": "XANES: the near-edge region, mu(E) by full multiple scattering (FMS)",
+    "EXAFS": "EXAFS: far above the edge, chi(k)/chi(R) by path expansion (RPATH), FEFF only",
+}
+
+_XAS_REGION_DESCRIPTION = {
+    None: (
+        "X-ray absorption, generic entry point: pick the spectral region with "
+        "--feff-spectrum XANES|EXAFS and the backend with --backend vasp|feff. "
+        "'spec xanes' and 'spec exafs' run this same code with each region's own "
+        "defaults, flags and help."
+    ),
+    "XANES": (
+        "XANES -- the near-edge region of an absorption spectrum: full multiple "
+        "scattering (FEFF's FMS card) over a short window above the edge, read "
+        "back as mu(E). Defaults to --backend feff, the better of the two routes "
+        "for this region; --backend vasp gives the supercell core-hole "
+        "(ICORELEVEL=2) calculation instead."
+    ),
+    "EXAFS": (
+        "EXAFS -- the region far above the edge: a path expansion (FEFF's RPATH "
+        "card) out to k ~ 20 A^-1, read back as chi(k) and Fourier-transformed to "
+        "chi(R), where first-shell distances and coordination numbers are read. "
+        "FEFF only -- the VASP supercell core-hole route has no EXAFS path."
+    ),
+}
+
+
+def _add_xas_region_parser(
+    techniques: argparse._SubParsersAction, name: str, *, region: str | None
+) -> None:
+    """Build ``spec xas`` (``region=None``), ``spec xanes``
+    (``region="XANES"``) or ``spec exafs`` (``region="EXAFS"``).
+
+    One builder and one set of handlers behind all three subcommands: the
+    regions differ in their **defaults**, in **which flags are worth
+    showing**, and in **help text** -- never in which code runs. The
+    handlers stay region-agnostic and read what they need off the
+    namespace (``feff_spectrum``, ``mode``, and the ``region``/
+    ``default_backend`` markers ``set_defaults`` puts there), so adding a
+    region here cannot fork the physics.
+
+    What each region actually changes, against ``spec xas``:
+
+    - ``--backend``: ``xanes`` defaults to ``feff`` (the better route for
+      this region) with ``vasp`` still available; ``exafs`` accepts only
+      ``feff``, because the supercell core-hole route computes no path
+      expansion and so has no EXAFS to give.
+    - ``--feff-spectrum``: not offered by either -- the subcommand *is*
+      the region.
+    - VASP-only flags (``--potcar``/``--kpoints``/``--incar``/
+      ``--nbands``/``--cl-z``/``--method``): shown by ``xanes``, not shown
+      at all by ``exafs``.
+    - ``plot --mode``: not offered by ``xanes`` (mu(E) is a XANES
+      spectrum's only view); ``exafs`` offers ``exafs-k`` (default) and
+      ``exafs-r``.
+    - ``plot --fwhm``: not offered by either (nothing to broaden);
+      ``spec xas plot`` keeps it, and keeps rejecting it with the reason.
+    - ``parse``: each named region refuses a directory set up for the
+      other, rather than quietly writing the other quantity.
+
+    ``spec xas`` keeps every flag and every default it had, so existing
+    scripts and every documented command line still behave identically.
+    """
+    is_generic = region is None
+    feff_only = region == "EXAFS"
+    default_backend = "vasp" if is_generic else "feff"
+
+    xas_parser = techniques.add_parser(
+        name,
+        help=_XAS_REGION_HELP[region],
+        description=_XAS_REGION_DESCRIPTION[region],
+        epilog=_XAS_REGION_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     stages = xas_parser.add_subparsers(dest="stage", required=True)
+
+    if is_generic:
+        setup_help = "Write the split-absorber ICORELEVEL=2 VASP inputs, or (--backend feff) a FEFF cluster input"
+    elif feff_only:
+        setup_help = "Write the FEFF EXAFS (RPATH) cluster inputs, one directory per inequivalent absorber"
+    else:
+        setup_help = "Write the FEFF XANES (FMS) cluster inputs, or (--backend vasp) the ICORELEVEL=2 VASP inputs"
 
     setup = stages.add_parser(
         "setup",
-        help="Write the split-absorber ICORELEVEL=2 VASP inputs, or (--backend feff) a FEFF cluster input",
+        help=setup_help,
+        description=setup_help,
+        epilog=_XAS_REGION_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    _add_common_setup_args(setup)
+    _add_common_setup_args(setup, include_vasp_flags=not feff_only)
+    if feff_only:
+        setup.add_argument(
+            "--backend", choices=("feff",), default="feff",
+            help="FEFF only -- spelled out rather than implied because the "
+                 "restriction is physical, not an omission: the VASP supercell "
+                 "core-hole route's energy grid comes from how many empty bands "
+                 "converged, not from a k_max, and it computes no path expansion, "
+                 "so it has no EXAFS to give ('spec xas setup --backend vasp "
+                 "--feff-spectrum EXAFS' is rejected there too). FEFF = finite "
+                 "real-space cluster, multiple scattering, no periodic image of "
+                 "the core hole (see docs/backends.md)",
+        )
+    else:
+        setup.add_argument(
+            "--backend", choices=("vasp", "feff"), default=default_backend,
+            help=f"(default: {default_backend}) 'vasp': periodic supercell with an "
+                 "explicit core hole, ICORELEVEL=2 -- periodic images of the hole to "
+                 "converge away, and currently problematic here (docs/xas-diagnosis.md). "
+                 "'feff': a finite real-space cluster in multiple scattering -- no "
+                 "POTCAR/NBANDS/k-mesh, no periodic core-hole image, better XANES, and "
+                 "the only route to EXAFS (see docs/backends.md)",
+        )
     setup.add_argument(
-        "--backend", choices=("vasp", "feff"), default="vasp",
-        help="'vasp' (default): supercell core-hole, ICORELEVEL=2. 'feff': a finite "
-             "real-space cluster around each absorber -- no POTCAR/NBANDS/k-mesh, and "
-             "no core-hole periodic images to converge away (see docs/backends.md)",
+        "--absorber-species", required=True,
+        help="Species of the absorbing atom (e.g. Te) -- one calculation per "
+             "inequivalent site of that species",
     )
-    setup.add_argument("--absorber-species", required=True)
     setup.add_argument(
         "--edge", default="K",
         help="X-ray edge (default: K). VASP takes combined spin-orbit labels "
-             "(K, L1, L23, M45); FEFF distinguishes L2/L3",
+             "(K, L1, L23, M45); FEFF distinguishes L2/L3" if not feff_only else
+             "X-ray edge in FEFF's own notation (default: K; K, L1, L2, L3, M1, ...)",
     )
-    setup.add_argument("--cl-z", type=float, default=1.0, help="VASP backend only: core-hole charge")
-    setup.add_argument("--method", choices=("xch", "fch"), default="xch", help="VASP backend only")
-    setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None)
-    setup.add_argument("--max-radius", type=float, default=None)
-    setup.add_argument("--nbands", type=int, default=None, help="VASP backend only. Default: a generous estimate from the neutral electron count (see vasp_electrons.resolve_nbands)")
+    if feff_only:
+        # No VASP backend reachable from this subcommand, so its flags are
+        # not offered at all rather than offered and then rejected. The
+        # shared handler still reads them off the namespace.
+        setup.set_defaults(cl_z=1.0, method="xch", nbands=None)
+    else:
+        setup.add_argument("--cl-z", type=float, default=1.0, help="VASP backend only: core-hole charge")
+        setup.add_argument("--method", choices=("xch", "fch"), default="xch", help="VASP backend only")
+        setup.add_argument("--nbands", type=int, default=None, help="VASP backend only. Default: a generous estimate from the neutral electron count (see vasp_electrons.resolve_nbands)")
+    setup.add_argument(
+        "--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None,
+        help="Defect position in fractional coordinates of --structure, used with "
+             "--max-radius to skip absorbers too far away to be affected by it",
+    )
+    setup.add_argument(
+        "--max-radius", type=float, default=None,
+        help="Only set up absorbers within this distance (Angstrom) of "
+             "--defect-frac-coords; farther sites are recorded in the manifest but "
+             "not calculated",
+    )
     setup.add_argument(
         "--cluster-radius", type=float, default=None,
-        help="FEFF backend only: radius (Angstrom) of the cluster cut around each "
-             "absorber -- this backend's main convergence parameter (default: 10.0)",
+        help=(
+            "Radius (Angstrom) of the cluster cut around each absorber -- this "
+            "backend's main convergence parameter (default: 10.0, pymatgen's own). "
+            "Every path RPATH sums stays within its own half-path length of the "
+            "absorber, so the default radius exactly matches RPATH's default 10 A "
+            "and a smaller one silently truncates the outer shells EXAFS exists to "
+            "measure; raise the two together (--feff-tag RPATH=12 --cluster-radius 12) "
+            "if you need longer paths"
+            if feff_only else
+            "FEFF backend only: radius (Angstrom) of the cluster cut around each "
+            "absorber -- this backend's main convergence parameter (default: 10.0). "
+            "A XANES run solves the scattering exactly only inside FMS's own radius "
+            "(7.5 A by default), so atoms between that and the cluster edge enter "
+            "through the potentials rather than the FMS matrix"
+        ),
     )
     setup.add_argument(
         "--corehole", default="FSR", choices=("FSR", "RPA", "NONE", "NOHOLE"),
-        help="FEFF backend only: core-hole treatment -- FSR (default, final-state rule, "
-             "full core hole), RPA (screened), NONE/NOHOLE (no core hole)",
+        help=("Core-hole treatment" if feff_only else "FEFF backend only: core-hole treatment")
+             + " -- FSR (default, final-state rule, full core hole), RPA (screened), "
+               "NONE/NOHOLE (no core hole)",
     )
     setup.add_argument(
         "--exchange", type=float, nargs="+", default=None, metavar="V",
-        help="FEFF backend only: replaces FEFF's EXCHANGE card, e.g. --exchange 0 0.0 0.0 2 "
-             "(the default: Hedin-Lundqvist self-energy)",
+        help=("Replaces" if feff_only else "FEFF backend only: replaces")
+             + " FEFF's EXCHANGE card, e.g. --exchange 0 0.0 0.0 2 "
+               "(the default: Hedin-Lundqvist self-energy)",
     )
     setup.add_argument(
         "--scf-radius", type=float, default=None,
-        help="FEFF backend only: self-consistency cluster radius (Angstrom), the first "
-             "field of FEFF's SCF card (default: 4.5)",
+        help=("Self-consistency" if feff_only else "FEFF backend only: self-consistency")
+             + " cluster radius (Angstrom), the first field of FEFF's SCF card "
+               "(default: 4.5)",
     )
-    setup.add_argument(
-        "--feff-spectrum", default="XANES", choices=("XANES", "EXAFS"),
-        help="FEFF backend only: which FEFF card sets the energy grid (default: XANES)",
-    )
+    if is_generic:
+        setup.add_argument(
+            "--feff-spectrum", default="XANES", choices=("XANES", "EXAFS"),
+            help="FEFF backend only: which spectral region to compute, i.e. which "
+                 "FEFF modules run and which card sets the grid -- XANES (default, "
+                 "FMS) or EXAFS (RPATH). 'spec xanes' and 'spec exafs' are the same "
+                 "choice with the rest of each region's defaults attached",
+        )
+    else:
+        # Fixed by which subcommand was typed: this *is* the region.
+        setup.set_defaults(feff_spectrum=region)
     setup.add_argument(
         "--feff-tag", action="append", metavar="TAG=VALUE",
-        help="FEFF backend only: extra feff.inp card, repeatable -- the FEFF-side "
-             "equivalent of --incar (e.g. --feff-tag FMS=9.0)",
+        help=(
+            "Extra feff.inp card, repeatable -- the FEFF-side equivalent of "
+            "--incar. This region's own knobs live here: --feff-tag EXAFS=18 "
+            "(k_max in A^-1, default 20), --feff-tag RPATH=12 (longest half-path "
+            "in A, default 10 -- raise --cluster-radius with it)"
+            if feff_only else
+            "FEFF backend only: extra feff.inp card, repeatable -- the FEFF-side "
+            "equivalent of --incar (e.g. --feff-tag FMS=9.0, the "
+            "full-multiple-scattering radius)"
+        ),
     )
-    setup.set_defaults(func=_cmd_xas_setup)
+    setup.set_defaults(func=_cmd_xas_setup, region=region, default_backend=default_backend)
 
-    parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
+    parse_help = "Parse a completed calculation into a Spectrum JSON"
+    if not is_generic:
+        parse_help += " (refuses a directory set up for the other region)"
+    parse = stages.add_parser("parse", help=parse_help, description=parse_help)
     parse.add_argument(
         "--dir", required=True,
-        help="generate_xas_calculation output directory -- the backend is read back from "
-             "its manifest, so there is no --backend flag here",
+        help="generate_xas_calculation output directory -- the backend *and* the "
+             "spectral region are read back from its manifest, so there is no "
+             "--backend or --feff-spectrum flag here",
     )
-    parse.add_argument("--output", default=None)
-    parse.add_argument("--verbose", action="store_true")
-    parse.set_defaults(func=_cmd_xas_parse)
+    parse.add_argument("--output", default=None, help="Where to write the Spectrum JSON (default: <dir>/xas_spectrum.json)")
+    parse.add_argument(
+        "--verbose", action="store_true",
+        help="Report which backend wrote the directory, and whether its energies "
+             "still need an alignment step",
+    )
+    parse.set_defaults(func=_cmd_xas_parse, region=region)
 
-    plot = stages.add_parser(
-        "plot", help="Plot a Spectrum JSON (optionally vs. a bulk one); XANES mu(E) or EXAFS chi(k)/chi(R)"
-    )
-    plot.add_argument(
-        "--mode", choices=("xas", "exafs-k", "exafs-r"), default="xas",
-        help="'xas' (default): mu(E), the XANES view. 'exafs-k': k^n chi(k). "
-             "'exafs-r': |chi(R)|, the Fourier transform where shell distances "
-             "are read (see docs/exafs.md)",
-    )
-    _add_common_plot_args(plot)
-    plot.add_argument(
-        "--k-weight", type=int, default=2,
-        help="EXAFS modes: the n in k^n chi(k) (default: 2)",
-    )
-    plot.add_argument(
-        "--k-range", type=float, nargs=2, metavar=("KMIN", "KMAX"), default=None,
-        help="EXAFS modes: transform/window range in A^-1 (default: 3 15)",
-    )
-    plot.add_argument(
-        "--window", default="hanning", choices=("hanning", "kaiser", "rect"),
-        help="EXAFS modes: apodisation window (default: hanning, the EXAFS standard)",
-    )
-    plot.add_argument(
-        "--dk", type=float, default=1.0,
-        help="EXAFS modes: width (A^-1) of the window taper at each end (default: 1.0)",
-    )
-    plot.add_argument(
-        "--show-window", action="store_true",
-        help="--mode exafs-k only: shade the transform window over the spectrum",
-    )
-    plot.add_argument(
-        "--shells-structure", default=None,
-        help="--mode exafs-r only: structure file to read crystallographic shell "
-             "distances from, for peak assignment (needs --shells-site)",
-    )
-    plot.add_argument(
-        "--shells-site", type=int, default=None,
-        help="--mode exafs-r only: absorbing site index in --shells-structure",
-    )
-    plot.add_argument(
-        "--shells-rmax", type=float, default=6.0,
-        help="--mode exafs-r only: farthest shell to mark, Angstrom (default: 6.0)",
-    )
-    plot.set_defaults(func=_cmd_xas_plot)
+    if is_generic:
+        plot_help = "Plot a Spectrum JSON (optionally vs. a bulk one); XANES mu(E) or EXAFS chi(k)/chi(R)"
+    elif feff_only:
+        plot_help = "Plot k^n chi(k) (--mode exafs-k, default) or |chi(R)| (--mode exafs-r), optionally vs. a bulk one"
+    else:
+        plot_help = "Plot mu(E) from a Spectrum JSON, optionally against a bulk one"
+    plot = stages.add_parser("plot", help=plot_help, description=plot_help)
+    if is_generic:
+        plot.add_argument(
+            "--mode", choices=("xas", "exafs-k", "exafs-r"), default="xas",
+            help="'xas' (default): mu(E), the XANES view. 'exafs-k': k^n chi(k). "
+                 "'exafs-r': |chi(R)|, the Fourier transform where shell distances "
+                 "are read (see docs/exafs.md)",
+        )
+    elif feff_only:
+        plot.add_argument(
+            "--mode", choices=("exafs-k", "exafs-r"), default="exafs-k",
+            help="'exafs-k' (default): k^n chi(k), what FEFF computed. 'exafs-r': "
+                 "|chi(R)|, its Fourier transform, where shell distances and "
+                 "coordination numbers are read (see docs/exafs.md)",
+        )
+    else:
+        # mu(E) is the only view a XANES spectrum has: no k axis to weight,
+        # nothing to transform. A --mode flag with one choice would only
+        # suggest otherwise.
+        plot.set_defaults(mode="xas")
+    _add_common_plot_args(plot, include_fwhm=is_generic)
+    if is_generic or feff_only:
+        exafs_prefix = "" if feff_only else "EXAFS modes: "
+        plot.add_argument(
+            "--k-weight", type=int, default=2,
+            help=f"{exafs_prefix}the n in k^n chi(k) (default: 2)",
+        )
+        plot.add_argument(
+            "--k-range", type=float, nargs=2, metavar=("KMIN", "KMAX"), default=None,
+            help=f"{exafs_prefix}transform/window range in A^-1 (default: 3 15)",
+        )
+        plot.add_argument(
+            "--window", default="hanning", choices=("hanning", "kaiser", "rect"),
+            help=f"{exafs_prefix}apodisation window (default: hanning, the EXAFS standard)",
+        )
+        plot.add_argument(
+            "--dk", type=float, default=1.0,
+            help=f"{exafs_prefix}width (A^-1) of the window taper at each end (default: 1.0)",
+        )
+        plot.add_argument(
+            "--show-window", action="store_true",
+            help="--mode exafs-k only: shade the transform window over the spectrum",
+        )
+        plot.add_argument(
+            "--shells-structure", default=None,
+            help="--mode exafs-r only: structure file to read crystallographic shell "
+                 "distances from, for peak assignment (needs --shells-site)",
+        )
+        plot.add_argument(
+            "--shells-site", type=int, default=None,
+            help="--mode exafs-r only: absorbing site index in --shells-structure",
+        )
+        plot.add_argument(
+            "--shells-rmax", type=float, default=6.0,
+            help="--mode exafs-r only: farthest shell to mark, Angstrom (default: 6.0)",
+        )
+    plot.set_defaults(func=_cmd_xas_plot, region=region)
+
+
+def _add_xas_parser(techniques: argparse._SubParsersAction) -> None:
+    _add_xas_region_parser(techniques, "xas", region=None)
+
+
+def _add_xanes_parser(techniques: argparse._SubParsersAction) -> None:
+    _add_xas_region_parser(techniques, "xanes", region="XANES")
+
+
+def _add_exafs_parser(techniques: argparse._SubParsersAction) -> None:
+    _add_xas_region_parser(techniques, "exafs", region="EXAFS")
 
 
 # ---------------------------------------------------------------------------
@@ -1561,6 +1886,47 @@ def _dependency_status(display_name: str, import_name: str, require_callable) ->
     return f"[OK]      {display_name} {installed_version}"
 
 
+# FEFF binaries, in the order a machine that has one is likely to name
+# it. Deliberately not "rdinp" or another FEFF *module* name: those exist
+# on a machine with a half-installed FEFF too, and would report as a
+# working backend.
+_FEFF_BINARY_NAMES = ("feff", "feff10", "feff9", "feff8")
+
+
+def _feff_status() -> str:
+    """Whether a FEFF binary is on ``PATH`` -- reported separately from the
+    pip-installable dependencies above because FEFF is not one of them.
+
+    It is an external Fortran code with its own licence question (see
+    ``docs/backends.md``), not a Python package, so
+    ``_dependency_status``'s importlib.metadata/pip-install answer has
+    nothing to say about a missing one. Its absence is also only half
+    -blocking, which the message has to make clear rather than just
+    printing ``[MISSING]``: writing ``feff.inp`` and parsing ``xmu.dat``/
+    ``chi.dat`` is pure pymatgen, so ``setup`` and ``parse`` work fine on
+    a machine with no FEFF -- which is the normal split between a laptop
+    and the cluster that actually runs it.
+    """
+    import shutil
+
+    for candidate in _FEFF_BINARY_NAMES:
+        found = shutil.which(candidate)
+        if found:
+            return f"[OK]      FEFF binary ({candidate}) {found}"
+    return (
+        "[MISSING] FEFF binary (not on PATH) -- not a pip dependency: an external "
+        "Fortran code.\n"
+        "          Source: github.com/times-software/feff10 (check its licence "
+        "yourself before\n"
+        "          use -- see docs/backends.md), or a container image (see\n"
+        "          examples/feff_bluebear_submit.sh for a working Apptainer "
+        "invocation).\n"
+        "          Only needed to *run* the FEFF backend: 'spec xanes/exafs setup' "
+        "and 'parse'\n"
+        "          need no FEFF binary at all."
+    )
+
+
 def _cmd_info(args: argparse.Namespace) -> int:
     from . import __version__
     from .ir import _require_phonopy
@@ -1570,10 +1936,14 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print()
     print(_dependency_status("phonopy", "phonopy", _require_phonopy))
     print(_dependency_status("galore", "galore", _require_galore))
+    print(_feff_status())
     print()
     print("Techniques needing phonopy ('phonons' extra): ir, raman")
     print("Techniques needing galore ('photoemission' extra): photoemission")
-    print("Always available (core dependencies only): nmr, xps, xas, optical, pl")
+    print("Always available (core dependencies only): nmr, xps, xas/xanes/exafs, optical, pl")
+    print("  ... but the XAS family's FEFF backend needs the external FEFF binary above")
+    print("      to *run* (setup and parse do not); its VASP backend needs no extra code,")
+    print("      and is currently problematic -- see docs/xas-diagnosis.md.")
     print()
     print('Install everything with:  pip install -e ".[all]"')
     return 0
@@ -1594,6 +1964,8 @@ _TECHNIQUE_BUILDERS = (
     _add_nmr_parser,
     _add_xps_parser,
     _add_xas_parser,
+    _add_xanes_parser,
+    _add_exafs_parser,
     _add_optical_parser,
     _add_photoemission_parser,
     _add_pl_parser,

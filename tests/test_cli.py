@@ -79,7 +79,8 @@ def _assert_dir_empty_or_absent(path) -> None:
 
 
 @pytest.mark.parametrize(
-    "technique", ["ir", "raman", "nmr", "xps", "xas", "optical", "photoemission", "pl"]
+    "technique",
+    ["ir", "raman", "nmr", "xps", "xas", "xanes", "exafs", "optical", "photoemission", "pl"],
 )
 def test_every_technique_has_setup_parse_plot_stages(technique):
     parser = cli.build_parser()
@@ -1297,3 +1298,212 @@ def test_nmr_rows_output_still_works_with_both_prerequisites(vcd_contcar, tmp_pa
     rows = json.loads(rows_path.read_text())
     assert len(rows) > 0
     assert all(row["distance_ang"] is not None for row in rows)
+
+
+# ---------------------------------------------------------------------------
+# `spec xanes` / `spec exafs`: the two spectral regions as their own
+# subcommands, over the same handlers as `spec xas`
+# ---------------------------------------------------------------------------
+
+
+def test_xanes_and_exafs_reuse_the_xas_handlers():
+    """The whole point of _add_xas_region_parser: three front doors, one
+    implementation. If a region ever grows its own handler, the physics can
+    diverge between `spec xas --feff-spectrum EXAFS` and `spec exafs`."""
+    parser = cli.build_parser()
+    for name in ("xas", "xanes", "exafs"):
+        assert parser.parse_args([name, "parse", "--dir", "d"]).func is cli._cmd_xas_parse
+        assert parser.parse_args(
+            [name, "plot", "--input", "a.json", "--output", "b.png"]
+        ).func is cli._cmd_xas_plot
+    setup_argv = ["setup", "--structure", "S", "--absorber-species", "Te"]
+    for name in ("xanes", "exafs"):
+        assert parser.parse_args([name, *setup_argv]).func is cli._cmd_xas_setup
+
+
+def test_each_region_fixes_its_own_feff_spectrum():
+    """`--feff-spectrum` is not offered by the region subcommands -- the
+    subcommand *is* the region -- but the shared handler still reads it."""
+    parser = cli.build_parser()
+    argv = ["setup", "--structure", "S", "--absorber-species", "Te"]
+    assert parser.parse_args(["xanes", *argv]).feff_spectrum == "XANES"
+    assert parser.parse_args(["exafs", *argv]).feff_spectrum == "EXAFS"
+    # ... and `spec xas` keeps the flag, and its old default.
+    assert parser.parse_args(["xas", *argv]).feff_spectrum == "XANES"
+    for name in ("xanes", "exafs"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([name, *argv, "--feff-spectrum", "EXAFS"])
+
+
+def test_region_default_backends():
+    """`spec xanes` defaults to FEFF (the better route for the near-edge
+    region, and the one that actually produces a spectrum here -- see
+    docs/xas-diagnosis.md) while `spec xas` keeps its historical `vasp`
+    default, so no existing command line changes meaning."""
+    parser = cli.build_parser()
+    argv = ["setup", "--structure", "S", "--absorber-species", "Te"]
+    assert parser.parse_args(["xas", *argv]).backend == "vasp"
+    assert parser.parse_args(["xanes", *argv]).backend == "feff"
+    assert parser.parse_args(["xanes", *argv, "--backend", "vasp"]).backend == "vasp"
+    assert parser.parse_args(["exafs", *argv]).backend == "feff"
+
+
+def test_exafs_setup_has_no_vasp_backend_at_all():
+    """Not a default that could be overridden: the supercell core-hole route
+    computes no path expansion, so there is no EXAFS for it to produce."""
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["exafs", "setup", "--structure", "S", "--absorber-species", "Te",
+             "--backend", "vasp"]
+        )
+
+
+@pytest.mark.parametrize("flag", ["--potcar", "--nbands", "--cl-z", "--method", "--incar", "--kpoints"])
+def test_exafs_setup_does_not_offer_vasp_only_flags(flag):
+    """Shown-and-then-rejected is worse than not shown: `spec exafs setup`
+    has no VASP backend to reach, so its help does not advertise VASP's
+    flags. The shared handler still finds their values on the namespace."""
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["exafs", "setup", "--structure", "S", "--absorber-species", "Te", flag, "X"]
+        )
+    args = parser.parse_args(["exafs", "setup", "--structure", "S", "--absorber-species", "Te"])
+    assert args.potcar is None and args.nbands is None and args.incar is None
+    assert args.cl_z == 1.0 and args.method == "xch"
+
+
+def test_xanes_setup_dry_run_writes_feff_not_vasp_inputs(cdte_contcar, tmp_path, capsys):
+    output_dir = tmp_path / "xanes_out"
+    rc = cli.main(
+        [
+            "xanes", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+            "--cluster-radius", "5.0", "--output-dir", str(output_dir), "--dry-run",
+        ]
+    )
+    assert rc == 0
+    _assert_dir_empty_or_absent(output_dir)
+    out = capsys.readouterr().out
+    assert "feff.inp" in out
+    assert "INCAR" not in out  # no VASP inputs, and no --potcar needed either
+    # The region's own machinery, visible in the dry run: FMS, no RPATH.
+    assert "FMS" in out
+    assert "RPATH" not in out
+
+
+def test_exafs_setup_dry_run_uses_the_path_expansion(cdte_contcar, tmp_path, capsys):
+    """The mirror image, and the reason the two regions are separate
+    commands at all: different cards, i.e. different FEFF modules."""
+    output_dir = tmp_path / "exafs_out"
+    rc = cli.main(
+        [
+            "exafs", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+            "--cluster-radius", "5.0", "--output-dir", str(output_dir), "--dry-run",
+        ]
+    )
+    assert rc == 0
+    _assert_dir_empty_or_absent(output_dir)
+    out = capsys.readouterr().out
+    assert "RPATH" in out
+    assert "EXAFS 20" in out  # k_max, the region's own grid parameter
+    assert "FMS" not in out
+
+
+def test_xanes_setup_says_which_backend_default_is_in_force(cdte_contcar, tmp_path, capsys):
+    """`--potcar` is required by `spec xas setup` and rejected by `spec xanes
+    setup`, purely because their default backends differ -- so the error has
+    to name the default rather than leave the user to infer it."""
+    rc = cli.main(
+        [
+            "xanes", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+            "--potcar", str(cdte_contcar), "--output-dir", str(tmp_path / "out"), "--dry-run",
+        ]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "--backend vasp" in err and "defaults to --backend feff" in err
+
+
+def test_xanes_plot_offers_no_mode_or_fwhm():
+    """mu(E) is a XANES spectrum's only view (no k axis to weight, nothing
+    to transform), and it is already broadened."""
+    parser = cli.build_parser()
+    args = parser.parse_args(["xanes", "plot", "--input", "a.json", "--output", "b.png"])
+    assert args.mode == "xas"
+    assert args.fwhm is None
+    for flag in (["--mode", "exafs-k"], ["--fwhm", "0.5"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["xanes", "plot", "--input", "a.json", "--output", "b.png", *flag])
+
+
+def test_exafs_plot_defaults_to_the_k_space_view():
+    """`spec xas plot` defaults to mu(E), which an EXAFS spectrum does not
+    have; the region command therefore defaults to what it does have."""
+    parser = cli.build_parser()
+    args = parser.parse_args(["exafs", "plot", "--input", "a.json", "--output", "b.png"])
+    assert args.mode == "exafs-k"
+    assert parser.parse_args(
+        ["exafs", "plot", "--mode", "exafs-r", "--input", "a.json", "--output", "b.png"]
+    ).mode == "exafs-r"
+    with pytest.raises(SystemExit):  # mu(E) is not a view of chi(k)
+        parser.parse_args(["exafs", "plot", "--mode", "xas", "--input", "a.json", "--output", "b.png"])
+
+
+def test_xas_plot_keeps_every_flag_and_default_it_had():
+    """The compatibility half of the change: `spec xas` is the generic entry
+    point, so nothing about it moves."""
+    parser = cli.build_parser()
+    args = parser.parse_args(["xas", "plot", "--input", "a.json", "--output", "b.png"])
+    assert args.mode == "xas"
+    assert hasattr(args, "fwhm")  # still offered here, and still rejected with a reason
+    for mode in ("xas", "exafs-k", "exafs-r"):
+        assert parser.parse_args(
+            ["xas", "plot", "--mode", mode, "--input", "a.json", "--output", "b.png"]
+        ).mode == mode
+
+
+def test_region_parse_refuses_the_other_regions_directory(cdte_contcar, tmp_path):
+    """`parse` dispatches on the manifest, so it would happily hand back
+    mu(E) to someone who typed `spec exafs parse`. The Spectrum JSON that
+    produces is mislabelled everywhere downstream, so a named region
+    asserts on what it was given."""
+    import numpy as np
+    from pymatgen.core import Structure
+
+    from doped_spectra.xas import generate_xas_calculation
+
+    structure = Structure.from_file(cdte_contcar)
+    xanes_dir = tmp_path / "xanes_run"
+    generate_xas_calculation(
+        structure, None, "Te", xanes_dir, backend="feff", cluster_radius=5.0,
+        feff_spectrum="XANES",
+    )
+    energies = np.linspace(31800.0, 31900.0, 21)
+    for site_dir in sorted(p for p in xanes_dir.iterdir() if p.is_dir()):
+        np.savetxt(
+            site_dir / "xmu.dat",
+            np.column_stack([
+                energies, energies - 31810.0, np.sqrt(np.abs(energies - 31810.0) * 0.2625),
+                np.ones_like(energies), np.ones_like(energies), np.zeros_like(energies),
+            ]),
+            fmt="%.6f",
+        )
+
+    # The region that matches, and the generic entry point, both work.
+    assert cli.main(["xanes", "parse", "--dir", str(xanes_dir), "--output", str(tmp_path / "a.json")]) == 0
+    assert cli.main(["xas", "parse", "--dir", str(xanes_dir), "--output", str(tmp_path / "b.json")]) == 0
+    # The one that does not, refuses -- and writes nothing.
+    mislabelled = tmp_path / "c.json"
+    assert cli.main(["exafs", "parse", "--dir", str(xanes_dir), "--output", str(mislabelled)]) == 2
+    assert not mislabelled.exists()
+
+
+def test_info_reports_the_feff_binary_as_an_external_dependency(capsys):
+    """FEFF is not pip-installable, so `spec info` -- the "what actually
+    works here" command -- has to say where it comes from and that setup/
+    parse work without it."""
+    assert cli.main(["info"]) == 0
+    out = capsys.readouterr().out
+    assert "FEFF binary" in out
+    assert "not a pip dependency" in out or "[OK]      FEFF binary" in out

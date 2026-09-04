@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Run FEFF10 once per site-*/ directory written by
-#   spec xas setup --backend feff ...
+#   spec xanes setup ...        # near-edge region, FMS
+#   spec exafs setup ...        # far above the edge, RPATH
+#   spec xas   setup --backend feff --feff-spectrum XANES|EXAFS ...
 # (or doped_spectra.xas.generate_xas_calculation(..., backend="feff")).
+# Either region's directories look the same from here -- one feff.inp per
+# site, one xmu.dat per site -- so this script does not need to know which
+# it is holding; the manifest records it, and `parse` reads it back.
 #
 # FEFF reads feff.inp from the *current working directory* and writes
 # xmu.dat beside it, so the only real job here is "cd into each site
@@ -20,9 +25,12 @@
 #   sbatch feff_bluebear_submit.sh <xas-output-dir>     # or as a batch job
 #
 # Then parse the results back with:
-#   spec xas parse --dir <xas-output-dir>
-# (no --backend flag needed: the manifest records which backend wrote the
-# directory, and parse reads it back.)
+#   spec xanes parse --dir <xas-output-dir>     # or `spec exafs parse`
+#   spec xas   parse --dir <xas-output-dir>     # generic: takes either region
+# (no --backend or --feff-spectrum flag needed: the manifest records both,
+# and parse reads them back. The region-specific commands refuse a
+# directory set up for the other region rather than writing the wrong
+# quantity into the Spectrum JSON.)
 
 #SBATCH --job-name=feff-xas
 #SBATCH --ntasks=1
@@ -40,15 +48,16 @@ XAS_DIR="${1:-.}"
 
 if [[ ! -f "$XAS_DIR/xas_manifest.yaml" ]]; then
     echo "error: $XAS_DIR/xas_manifest.yaml not found -- point this at a" >&2
-    echo "       'spec xas setup --backend feff' output directory." >&2
+    echo "       'spec xanes setup' / 'spec exafs setup' (or 'spec xas setup" >&2
+    echo "       --backend feff') output directory." >&2
     exit 2
 fi
 
 if ! grep -q "backend: feff" "$XAS_DIR/xas_manifest.yaml"; then
     echo "error: $XAS_DIR/xas_manifest.yaml does not record backend: feff" >&2
     echo "       -- this looks like a VASP (ICORELEVEL=2) directory, which" >&2
-    echo "       needs VASP, not FEFF. Re-run setup with --backend feff," >&2
-    echo "       or submit it to VASP instead." >&2
+    echo "       needs VASP, not FEFF. Re-run setup with 'spec xanes setup'" >&2
+    echo "       (or --backend feff), or submit it to VASP instead." >&2
     exit 2
 fi
 
@@ -100,4 +109,4 @@ done
 
 echo
 echo "Done. Parse the results with:"
-echo "  spec xas parse --dir $XAS_DIR"
+echo "  spec xas parse --dir $XAS_DIR   # or spec xanes/exafs parse"
