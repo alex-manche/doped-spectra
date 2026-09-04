@@ -351,7 +351,7 @@ post-processing step on top of the existing VASP relaxation.
 
 ### YAMBO / BerkeleyGW (optical excitons) -- likely not needed as an external code at all
 
-The brief's framing ("notre LOPTICS est en particules indépendantes")
+The brief's framing ("our LOPTICS treatment is independent-particle")
 undersells what's already available: **VASP itself implements `ALGO=GW`
 and `ALGO=BSE` natively** (confirmed already in this repo --
 `optical.py`'s own module docstring part 6, checked against the VASP

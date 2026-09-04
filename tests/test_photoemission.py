@@ -597,8 +597,8 @@ def test_compare_bulk_defect_pdos_occupied_only_removes_unoccupied_gap_state(mon
 
 @requires_galore
 def test_photoemission_spectrum_truncation_precedes_broadening(monkeypatch, cdte):
-    """Order-of-operations regression test (module docstring: 'attention
-    a l'ordre des operations'): truncating at E_F must happen BEFORE
+    """Order-of-operations regression test (module docstring: 'Order of
+    operations matters'): truncating at E_F must happen BEFORE
     Gaussian broadening, not after. Broadening a uniform (flat) DOS and
     THEN cropping above E_F would leave the value right at E_F equal to
     the (un-suppressed) full plateau, with a hard discontinuity just
