@@ -5,41 +5,50 @@ utilities are *reused*, not reimplemented, which is what actually gives
 visual consistency when a user puts a ``doped`` transition-level diagram and
 one of this package's spectra side by side in a publication.
 
-Style-application pattern -- reproduced verbatim from ``doped``
+What this module owns, and what it doesn't
+------------------------------------------
+This module owns *how* a style gets applied (``styled_plot``) and the
+``doped`` label/colour helpers reused verbatim below. **What a figure
+looks like** lives in ``_spectra_style.py`` -- the palette, the three
+presets, and the rcParams behind them.
+
+Style-application pattern -- how this differs from ``doped``'s own
 ------------------------------------------------------------------
-Identical in ``doped``'s own ``thermodynamics.py``, ``corrections.py``,
-``utils/displacements.py`` and ``utils/eigenvalues.py`` (read from the
-installed package while writing this, not just described)::
+``doped`` applies its style like this (identical in its
+``thermodynamics.py``, ``corrections.py``, ``utils/displacements.py`` and
+``utils/eigenvalues.py``, read from the installed package)::
 
     style_file = style_file or f"{os.path.dirname(doped.__file__)}/utils/doped.mplstyle"
     plt.style.use(style_file)  # enforce style, as style.context currently doesn't work with jupyter
     with plt.style.context(style_file):
         ...
 
-The double call (``style.use`` then ``style.context``) is deliberate on
-``doped``'s side -- their own comment says it's a Jupyter workaround (as of
-the ``doped`` version installed while writing this, ``style.context`` alone
-doesn't reliably apply in a notebook kernel). Reproduced here exactly as-is
-(``styled_plot`` below), not "fixed" -- the whole point is to match
-``doped``'s actual behaviour, including its quirks, rather than a cleaner
--looking reimplementation that would silently stop matching it the moment
-``doped`` changes (or doesn't).
+This module reproduced that verbatim, double call included, on the
+reasoning that matching ``doped``'s real behaviour mattered more than
+matching a cleaner-looking reimplementation. **That is no longer true of
+the first half of it.** ``plt.style.use`` mutates global rcParams
+permanently, so every plot call left the process restyled -- including a
+user's own, unrelated matplotlib figures for the rest of the session.
+``styled_plot`` now applies the house style through
+``matplotlib.rc_context`` and restores rcParams afterwards; an explicit
+``style_file=`` is still honoured whole, via ``plt.style.context``. The
+Jupyter caveat ``doped``'s comment describes is about *style files*
+specifically; an rcParams dict applied with ``rc_context`` has never had
+it.
 
-Two style families, matching which of ``doped``'s own figure families a
-given plot here is conceptually closest to (``doped`` uses exactly these
-two mplstyle files itself, for exactly this kind of split):
+Two figure families, matching which of ``doped``'s own figure families a
+given plot here is conceptually closest to:
 
-- ``"spectrum"`` -> ``doped.mplstyle``: compact single-column figures
-  (3.5x3.5in, 400 dpi, Montserrat/sans-serif size 9, ticks direction
-  ``in``, ``lines.linewidth=1.25``) -- the family ``doped``'s own
-  formation-energy/eigenvalue plots use, and the natural fit for this
-  package's spectra (IR/Raman/XAS comparisons, sub-gap absorption, mode
-  character).
-- ``"displacement"`` -> ``displacement.mplstyle`` -- the larger, more
-  detailed style ``doped`` uses for its own displacement-analysis figures;
-  used here for shift-vs-distance-to-defect panels (NMR/XPS), which are
-  conceptually the same kind of "how does a quantity change with distance
-  from the defect" plot.
+- ``"spectrum"``: compact single-column figures -- IR/Raman/XAS
+  comparisons, sub-gap absorption, mode character.
+- ``"displacement"``: the wider, multi-panel shift-vs-distance-to-defect
+  plots (NMR/XPS), conceptually the same as ``doped``'s own
+  displacement-analysis figures.
+
+Under the house style these differ only in figure size
+(``_family_overrides``); with ``set_default_preset(use_house_style=
+False)`` they map back to ``doped``'s two mplstyle files exactly as
+before.
 
 Graceful degradation
 ---------------------
@@ -62,8 +71,11 @@ import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
+from ._spectra_style import PALETTE, doped_spectra_style
+
 __all__ = [
     "styled_plot",
+    "set_default_preset",
     "get_colormap",
     "get_linestyles",
     "get_legend_font_size",
@@ -71,19 +83,85 @@ __all__ = [
     "bulk_defect_colors",
     "BULK_COLOR",
     "BULK_LINESTYLE",
+    "MUTED_COLOR",
+    "GRID_COLOR",
 ]
 
 # doped's own bulk-vs-defect convention across its plotting functions: bulk
 # as a black, dashed reference line/curve, defect(s) in colour -- reused
 # here so the same visual grammar applies across every technique in this
 # package too (IR/Raman comparisons, XAS vs-distance, sub-gap absorption).
-BULK_COLOR = "k"
+# Charcoal rather than pure black (see _spectra_style): the reference
+# trace should read as quieter than the coloured data it is being compared
+# against, and pure black on white is the one thing on the page louder than
+# every curve. Same semantic role as before -- referencing code compares
+# against this constant, never a literal "k".
+BULK_COLOR = PALETTE["charcoal"]
 BULK_LINESTYLE = "--"
+
+# Supporting/annotation ink: axis-adjacent hairlines, zero lines, text
+# annotations -- everywhere the code previously used ad hoc greys
+# ("0.3"/"0.4"/"0.7"/"0.85"), so those all move together now.
+MUTED_COLOR = PALETTE["grey"]
+GRID_COLOR = PALETTE["grid"]
 
 _STYLE_FAMILY_FILES = {
     "spectrum": "doped.mplstyle",
     "displacement": "displacement.mplstyle",
 }
+
+# Which preset `styled_plot` applies when the caller gives no style_file.
+# Module-level rather than a parameter on every plot function: the preset
+# is a property of the *output medium* (paper/slide/dark slide), which a
+# user picks once per session or notebook, not per figure.
+_DEFAULT_PRESET = "paper"
+
+# Escape hatch back to doped's own mplstyle files, for anyone who wants
+# their figures to match doped's exactly rather than this package's own
+# (see set_default_preset). Off by default: the house style is what makes
+# these figures publication-ready out of the box, and it deliberately
+# keeps Montserrat and the single-column geometry doped uses, so the two
+# still sit together well.
+_USE_HOUSE_STYLE = True
+
+
+def _family_overrides(family: str) -> dict:
+    """Per-family geometry on top of the preset. ``"displacement"``
+    figures carry one panel per species/level, so they need more room than
+    a single-column spectrum -- the same split doped makes with its two
+    mplstyle files, expressed as a size override rather than a second
+    style definition."""
+    if family != "displacement":
+        return {}
+    from ._spectra_style import _PRESET_SCALE
+
+    base_w, base_h = _PRESET_SCALE[_DEFAULT_PRESET]["figsize"]
+    return {"figure.figsize": (base_w * 1.35, base_h * 1.45)}
+
+
+def set_default_preset(preset: str | None = "paper", *, use_house_style: bool = True) -> None:
+    """Choose which style this package's plotting functions apply by
+    default, for the rest of the session.
+
+    ``preset``: ``"paper"`` (default), ``"presentation"`` or ``"dark"``.
+    ``use_house_style=False``: fall back to ``doped``'s own mplstyle files
+    instead, i.e. exactly the pre-house-style behaviour.
+
+    Note this sets a *default*, it does not apply anything now -- each
+    plotting call still applies the style inside its own context manager
+    and restores rcParams afterwards. To change global rcParams for
+    everything (including your own hand-written matplotlib code), call
+    ``plotting.set_doped_spectra_style`` instead.
+    """
+    global _DEFAULT_PRESET, _USE_HOUSE_STYLE
+
+    if preset is not None:
+        from ._spectra_style import PRESETS
+
+        if preset not in PRESETS:
+            raise ValueError(f"Unknown preset {preset!r}; choose from {list(PRESETS)}")
+        _DEFAULT_PRESET = preset
+    _USE_HOUSE_STYLE = use_house_style
 
 
 def _resolve_style_file(style_file: str | os.PathLike | None, family: str) -> str | None:
@@ -125,12 +203,27 @@ def _figure_of(result) -> Figure:
 
 
 def styled_plot(family: str = "spectrum") -> Callable:
-    """Decorator: apply ``doped``'s own mplstyle around the wrapped
-    plotting function's entire body (see the module docstring for the
-    exact ``style.use``/``style.context`` pattern this reproduces), and
-    save to ``filename`` afterwards if given -- the single place this
-    logic lives, rather than duplicated into every ``plot_*`` function in
-    ``plotting.py``.
+    """Decorator: apply this package's figure style around the wrapped
+    plotting function's entire body, and save to ``filename`` afterwards
+    if given -- the single place this logic lives, rather than duplicated
+    into every ``plot_*`` function in ``plotting.py``.
+
+    Which style, in precedence order:
+
+    1. an explicit ``style_file=`` on the call -- always wins, applied via
+       ``plt.style.context`` exactly as before;
+    2. otherwise this package's own style (``_spectra_style``), at the
+       preset ``set_default_preset`` selects (``"paper"`` unless changed).
+
+    Both are applied through a **context manager**, so nothing leaks: an
+    earlier version reproduced ``doped``'s own ``plt.style.use(...)``
+    -then-``style.context(...)`` double call, whose first half permanently
+    mutated global rcParams on every single plot call -- meaning importing
+    and using this package silently restyled a user's unrelated figures
+    for the rest of the session. The Jupyter workaround that pattern
+    existed for applies to *style files*; the house style is applied as an
+    rcParams dict via ``matplotlib.rc_context``, which has never had that
+    problem.
 
     The wrapped function must declare ``style_file: ... = None`` and
     ``filename: ... = None`` among its parameters (this decorator reads
@@ -141,9 +234,13 @@ def styled_plot(family: str = "spectrum") -> Callable:
     Parameters
     ----------
     family
-        Which of ``doped``'s two style files to use by default when
-        ``style_file`` isn't given -- ``"spectrum"`` (default) or
-        ``"displacement"``, see the module docstring.
+        ``"spectrum"`` (default) or ``"displacement"`` -- which figure
+        family the wrapped function belongs to. With the house style this
+        selects the figure geometry (``"displacement"`` panels are wider
+        and taller, since they carry one subplot per species/level); with
+        an explicit ``style_file=None`` *and* the house style disabled
+        (``use_house_style=False``), it selects which of ``doped``'s own
+        two mplstyle files to fall back to, as before.
     """
 
     def decorator(func: Callable) -> Callable:
@@ -161,13 +258,22 @@ def styled_plot(family: str = "spectrum") -> Callable:
             style_file = bound.arguments.get("style_file")
             filename = bound.arguments.get("filename")
 
-            resolved = _resolve_style_file(style_file, family)
-            if resolved is not None:
-                plt.style.use(resolved)  # enforce style, as style.context currently doesn't work with jupyter
-                with plt.style.context(resolved):
+            if style_file is not None:
+                # A caller-supplied style file always wins, whole and
+                # unmodified -- not merged with the house style, since
+                # "use exactly this mplstyle" is the whole point of asking.
+                with plt.style.context(str(style_file)):
+                    result = func(*args, **kwargs)
+            elif _USE_HOUSE_STYLE:
+                with doped_spectra_style(_DEFAULT_PRESET, **_family_overrides(family)):
                     result = func(*args, **kwargs)
             else:
-                result = func(*args, **kwargs)
+                resolved = _resolve_style_file(None, family)
+                if resolved is not None:
+                    with plt.style.context(resolved):
+                        result = func(*args, **kwargs)
+                else:
+                    result = func(*args, **kwargs)
 
             if filename is not None:
                 # bbox_inches="tight": without it, savefig() clips exactly
@@ -277,17 +383,34 @@ def format_defect_name(label: str) -> str:
 def bulk_defect_colors(n_defects: int, colormap=None) -> tuple[str, list]:
     """The shared bulk/defect colour convention for every technique's
     comparison plots in ``plotting.py``: bulk always ``BULK_COLOR``
-    (black, dashed -- ``BULK_LINESTYLE``), defect(s) drawn from
-    ``get_colormap`` -- so the same visual grammar applies whether it's
-    IR, XAS, or sub-gap absorption being compared, not a different ad hoc
-    colour choice per function.
+    (charcoal, dashed -- ``BULK_LINESTYLE``), defect(s) in colour -- so the
+    same visual grammar applies whether it's IR, XAS, or sub-gap
+    absorption being compared, not a different ad hoc colour choice per
+    function.
+
+    ``colormap=None`` (default) uses this package's colour-blind-safe
+    series palette (``_spectra_style.spectra_palette``) rather than
+    sampling a continuous map. That matters for the actual job here:
+    sampling ``viridis`` at N points gives colours whose *lightness* is
+    what distinguishes them, so two defect traces in the same figure can
+    differ mainly in brightness -- fine for a heatmap, poor for
+    overlaid line traces, and worse again in greyscale print. The
+    palette's hues are chosen to stay distinguishable under the common
+    colour-vision deficiencies *and* when printed grey.
+
+    Passing an explicit ``colormap`` (name or ``Colormap``) keeps the old
+    behaviour exactly -- evenly sampled positions, midpoint for a single
+    defect -- so any caller that wants a continuous map still gets one.
 
     Returns
     -------
-    ``(bulk_color, [defect_color, ...])`` -- ``n_defects`` colours sampled
-    evenly across the resolved colormap (a single colour, the map's
-    midpoint, when ``n_defects == 1``).
+    ``(bulk_color, [defect_color, ...])`` -- ``n_defects`` colours.
     """
+    if colormap is None:
+        from ._spectra_style import spectra_palette
+
+        return BULK_COLOR, spectra_palette(max(n_defects, 1))
+
     cmap = get_colormap(colormap)
     if n_defects <= 1:
         positions = [0.5]

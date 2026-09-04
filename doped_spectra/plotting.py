@@ -1,9 +1,27 @@
 """Comparison plots: pristine vs doped, multi-defect overlays, and the
-mode-character view -- styled to match ``doped``'s own figures (see
-``_doped_style.py`` for the style-application mechanism and the ``doped``
-colour/label utilities reused here) so a ``doped`` transition-level diagram
-and one of this package's spectra read as coming from the same package,
-not a third-party tool bolted on next to it.
+mode-character view.
+
+Figures use this package's own house style (``_spectra_style.py``: a
+colour-blind-safe palette, charcoal-on-white, top/right spines off,
+outward ticks, Montserrat with fallbacks) applied per call through a
+context manager by ``_doped_style.styled_plot`` -- importing this module
+never changes anyone's global matplotlib state, and neither does calling
+a plot function. The style keeps Montserrat and the single-column figure
+geometry ``doped`` uses, so a ``doped`` transition-level diagram and one
+of these spectra still sit together in one paper; ``doped``'s own
+label/colour helpers are reused rather than reimplemented (see
+``_doped_style.py``).
+
+Three presets are available -- ``"paper"`` (default), ``"presentation"``
+and ``"dark"``::
+
+    from doped_spectra.plotting import set_doped_spectra_style, spectra_palette
+
+    set_doped_spectra_style("presentation")   # global, for a session
+    with doped_spectra_style("dark"):         # scoped, self-restoring
+        ...
+    set_default_preset("dark")                # what this module's own
+                                              # plot_* calls should use
 
 Contract every function here follows
 -------------------------------------
@@ -22,10 +40,12 @@ Contract every function here follows
   per-panel title naming what's in that panel (species, species+level,
   ...), which is data identification, not a figure title.
 - The same bulk-vs-defect visual grammar everywhere a plot compares the
-  two: bulk in black/dashed (``_doped_style.BULK_COLOR``/
-  ``BULK_LINESTYLE``), defect(s) in colour from ``_doped_style.
-  get_colormap``/``bulk_defect_colors`` -- not a different ad hoc colour
-  choice per technique.
+  two: bulk/reference in charcoal + dashed (``_doped_style.BULK_COLOR``/
+  ``BULK_LINESTYLE``), defect(s)/calculated in colour from
+  ``bulk_defect_colors`` -- not a different ad hoc colour choice per
+  technique. Supporting ink (zero lines, region fills, annotations) is
+  ``MUTED_COLOR``; region fills are kept at ~0.10 opacity so they mark a
+  region without competing with the curves.
 """
 
 from __future__ import annotations
@@ -40,11 +60,19 @@ from matplotlib.axes import Axes
 from ._doped_style import (
     BULK_COLOR,
     BULK_LINESTYLE,
+    MUTED_COLOR,
     bulk_defect_colors,
     format_defect_name,
     get_colormap,
     get_legend_font_size,
+    set_default_preset,
     styled_plot,
+)
+from ._spectra_style import (
+    PALETTE,
+    doped_spectra_style,
+    set_doped_spectra_style,
+    spectra_palette,
 )
 from .core import Spectrum, SpectrumKind
 
@@ -58,6 +86,13 @@ from .core import Spectrum, SpectrumKind
 # whether photoluminescence was ever used.
 
 __all__ = [
+    # Style API (see _spectra_style.py) -- re-exported here so the one
+    # import a user needs for plotting covers styling too.
+    "set_doped_spectra_style",
+    "doped_spectra_style",
+    "spectra_palette",
+    "set_default_preset",
+    "PALETTE",
     "plot_comparison",
     "plot_shifts_vs_distance",
     "plot_core_level_shifts",
@@ -97,6 +132,75 @@ assert set(get_args(SpectrumKind)) <= set(_XLABELS), (
     f"_XLABELS is missing an entry for: {set(get_args(SpectrumKind)) - set(_XLABELS)} "
     "-- every core.SpectrumKind value needs a label here."
 )
+
+
+def _legend(ax: Axes, *, outside: bool | None = None, n_entries: int | None = None) -> None:
+    """Frameless legend, placed outside the axes when it would otherwise
+    sit on top of the data.
+
+    ``outside=None`` (default) decides from the number of entries: up to
+    four, matplotlib's own ``loc="best"`` reliably finds a gap; past that
+    the legend is large enough that "best" usually means "on top of a
+    curve", so it moves to the right of the axes instead. ``True``/
+    ``False`` force it either way.
+
+    This is a placement decision only -- the entries, their order and
+    their labels are untouched, so anything reading ``ax.get_legend()``
+    sees exactly what it did before.
+    """
+    _, labels = ax.get_legend_handles_labels()
+    if not labels:
+        return
+    if outside is None:
+        outside = (n_entries if n_entries is not None else len(labels)) > 4
+    if outside:
+        ax.legend(
+            frameon=False, fontsize=get_legend_font_size(),
+            loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0,
+        )
+    else:
+        ax.legend(frameon=False, fontsize=get_legend_font_size())
+
+
+def _annotate_applied_shifts(ax: Axes, spectra: dict[str, Spectrum]) -> None:
+    """Note any energy shift that was applied to the spectra being shown,
+    in the corner of the axes.
+
+    A rigid shift is the one manipulation that changes where a peak
+    *appears* without changing the data's shape, so a figure that hides it
+    invites exactly the wrong reading ("these edges coincide") -- see
+    ``xas.align_spectra``. ``Spectrum.shifted`` already records the
+    cumulative shift in ``metadata["shift_applied"]``; this only reports
+    what is there, and stays silent when nothing was shifted (it never
+    infers a shift that isn't recorded).
+    """
+    shifted = {
+        label: float(s.metadata["shift_applied"])
+        for label, s in spectra.items()
+        if s.metadata.get("shift_applied")
+    }
+    if not shifted:
+        return
+    if len(shifted) == 1:
+        (label, delta), = shifted.items()
+        text = f"{label} shifted {delta:+.2f} eV"
+    else:
+        text = "shifted: " + ", ".join(f"{lbl} {d:+.2f} eV" for lbl, d in shifted.items())
+    ax.annotate(
+        text, xy=(0.02, 0.02), xycoords="axes fraction",
+        fontsize=get_legend_font_size() * 0.9, color=MUTED_COLOR, va="bottom", ha="left",
+    )
+
+
+def _annotate_direct(ax: Axes, label: str, x: float, y: float, color) -> None:
+    """Label a trace at its own right-hand end, instead of in a legend --
+    the readable option once several offset spectra are stacked, since it
+    removes the legend-to-curve lookup entirely."""
+    ax.annotate(
+        label, xy=(x, y), xytext=(4, 0), textcoords="offset points",
+        color=color, fontsize=get_legend_font_size(), va="center", ha="left",
+        annotation_clip=False,
+    )
 
 
 def _label(raw: str | None) -> str | None:
@@ -204,6 +308,7 @@ def plot_comparison(
     xlim: tuple[float, float] | None = None,
     bulk_label: str | None = None,
     colormap=None,
+    direct_labels: bool = False,
     ax: Axes | None = None,
     style_file: str | None = None,
     filename: str | None = None,
@@ -294,6 +399,7 @@ def plot_comparison(
     if bulk_label is not None and bulk_label in spectra:
         color_by_label[bulk_label] = BULK_COLOR
 
+    trace_ends: list[tuple[str, float, float, object]] = []
     for i, (label, s) in enumerate(spectra.items()):
         s_ = s.normalised() if normalise else s
         if broaden:
@@ -305,7 +411,12 @@ def plot_comparison(
         base = i * offset
         color = color_by_label[label]
         ls = BULK_LINESTYLE if label == bulk_label else "-"
-        ax.plot(plot_x, y + base, label=_label(label), color=color, ls=ls, zorder=3)
+        # The reference trace is deliberately a touch lighter than the
+        # data it is a reference *for* -- same hierarchy the charcoal
+        # BULK_COLOR gives it, carried into line weight.
+        lw = plt.rcParams["lines.linewidth"] * (0.85 if label == bulk_label else 1.0)
+        ax.plot(plot_x, y + base, label=_label(label), color=color, ls=ls, lw=lw, zorder=3)
+        trace_ends.append((label, plot_x[-1] if len(plot_x) else 0.0, (y[-1] if len(y) else 0.0) + base, color))
         if sticks and broaden:
             # A vertical marker per discrete peak under the broadened
             # line -- meaningless for an already-continuous spectrum
@@ -326,7 +437,14 @@ def plot_comparison(
     if kind == "nmr":
         ax.invert_xaxis()  # NMR convention: delta decreases to the right
     _apply_default_xlim(ax, kind, xlim, spectra)
-    ax.legend(frameon=False, fontsize=get_legend_font_size())
+    if direct_labels:
+        # Label each trace at its own end; no legend at all, so there is
+        # nothing to look up. Only sensible for stacked traces, hence the
+        # explicit opt-in rather than a heuristic default.
+        for label, x_end, y_end, color in trace_ends:
+            _annotate_direct(ax, _label(label) or label, x_end, y_end, color)
+    else:
+        _legend(ax, n_entries=len(spectra))
     return ax
 
 
@@ -488,7 +606,11 @@ def _plot_shift_vs_distance(
             continue
         x = [r["distance_ang"] for r in panel_rows]
         y = [r[value_key] for r in panel_rows]
-        ax.axhline(0.0, color="0.7", lw=0.8, zorder=1)
+        ax.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
+        # Horizontal guides only: these panels are read by *value* (how
+        # far is this site's shift from zero), which is exactly the case
+        # a y-grid helps and an x-grid only adds ink to.
+        ax.grid(axis="y", zorder=0)
         ax.scatter(x, y, s=18, zorder=3)
         ax.set_title(title)
         ax.set_xlabel(r"Distance to defect ($\mathrm{\AA}$)")
@@ -716,7 +838,8 @@ def plot_xas_comparison(
     ax.set_xlabel(_XLABELS.get("xas", "Energy (eV)"))
     ax.set_ylabel("Absorption (arb. units)" if normalise else r"Im($\varepsilon$), isotropic")
     _apply_default_xlim(ax, "xas", xlim, spectra)
-    ax.legend(frameon=False, fontsize=get_legend_font_size())
+    _annotate_applied_shifts(ax, spectra)
+    _legend(ax)
     return ax
 
 
@@ -796,7 +919,7 @@ def plot_xas_vs_distance(
         ax.plot(
             bulk.positions, y, color=BULK_COLOR, lw=2.0, ls=BULK_LINESTYLE, label=_label("bulk"), zorder=3
         )
-        ax.legend(frameon=False, fontsize=get_legend_font_size())
+        _legend(ax)
 
     sm = plt.cm.ScalarMappable(cmap=colormap, norm=plt.Normalize(dmin, dmax))
     cbar = plt.colorbar(sm, ax=ax)
@@ -847,8 +970,15 @@ def plot_subgap_absorption(
 
     _, (defect_color,) = bulk_defect_colors(1)
 
-    ax.axvspan(defect_spectrum.positions.min(), gap_energy, color="0.85", zorder=0, label="sub-gap")
-    ax.axvline(gap_energy, color="0.4", lw=1.0, ls="--", zorder=1)
+    # Fill at 0.10 opacity, not an opaque grey block: the band marks a
+    # *region of interest*, and at full opacity it competes with the two
+    # curves it exists to draw attention to. The dashed edge line is what
+    # actually carries the gap energy; the wash only says "this side".
+    ax.axvspan(
+        defect_spectrum.positions.min(), gap_energy,
+        color=MUTED_COLOR, alpha=0.10, lw=0, zorder=0, label="sub-gap",
+    )
+    ax.axvline(gap_energy, color=MUTED_COLOR, lw=1.0, ls="--", zorder=1)
     ax.plot(
         bulk_spectrum.positions, bulk_spectrum.intensities,
         label=_label(bulk_label), color=BULK_COLOR, ls=BULK_LINESTYLE, lw=1.5, zorder=3,
@@ -860,7 +990,7 @@ def plot_subgap_absorption(
 
     ax.set_xlabel("Energy (eV)")
     ax.set_ylabel(r"$\alpha$ (cm$^{-1}$)")
-    ax.legend(frameon=False, fontsize=get_legend_font_size())
+    _legend(ax)
     return ax
 
 
@@ -955,7 +1085,13 @@ def plot_mode_character(
     if color is None:
         _, (color,) = bulk_defect_colors(1)
 
-    ax.scatter(freqs, y, s=sizes, color=color, alpha=0.8, edgecolors="k", linewidths=0.4, zorder=3)
+    ax.scatter(
+        freqs, y, s=sizes, color=color, alpha=0.85,
+        edgecolors=BULK_COLOR, linewidths=0.4, zorder=3,
+    )
+    # A weight/character axis is read by value against 0 and 1, so
+    # horizontal guides earn their ink here too.
+    ax.grid(axis="y", zorder=0)
 
     ax.set_xlabel(r"Frequency (cm$^{-1}$)")
     ylabels = {
@@ -1069,7 +1205,10 @@ def plot_photoemission_comparison(
     xlabel, flipped = _photoemission_xlabel_and_direction(spectra)
 
     if gap_window is not None:
-        ax.axvspan(gap_window[0], gap_window[1], color="0.85", zorder=0, label="gap window")
+        ax.axvspan(
+            gap_window[0], gap_window[1],
+            color=MUTED_COLOR, alpha=0.10, lw=0, zorder=0, label="gap window",
+        )
 
     for label, s in spectra.items():
         y = s.intensities / s.intensities.max() if normalise and s.intensities.max() > 0 else s.intensities
@@ -1084,7 +1223,7 @@ def plot_photoemission_comparison(
     if flipped:
         ax.invert_xaxis()
     ax.set_ylabel("Weighted PDOS (arb. units)" if normalise else "Weighted PDOS")
-    ax.legend(frameon=False, fontsize=get_legend_font_size())
+    _legend(ax)
     return ax
 
 
@@ -1142,7 +1281,7 @@ def plot_photoemission_regimes(
     if flipped:
         ax.invert_xaxis()
     ax.set_ylabel("Normalised weighted PDOS")
-    ax.legend(frameon=False, fontsize=get_legend_font_size())
+    _legend(ax)
     return ax
 
 
@@ -1244,7 +1383,7 @@ def plot_configuration_coordinate_diagram(
     )
     ax.annotate(
         r"$E_\mathrm{ZPL}$" + f" = {zpl:.3f} eV", xy=(excited["Q0"], zpl / 2),
-        xytext=(5, 0), textcoords="offset points", fontsize=get_legend_font_size(), color="0.3",
+        xytext=(5, 0), textcoords="offset points", fontsize=get_legend_font_size(), color=MUTED_COLOR,
     )
     ax.annotate(
         "", xy=(ground["Q0"], zpl), xytext=(excited["Q0"], zpl),
@@ -1254,7 +1393,7 @@ def plot_configuration_coordinate_diagram(
         r"$\Delta Q$" + f" = {cc_result['delta_Q_amu_sqrt_angstrom']:.2f} amu"
         r"$^{1/2}$Å",
         xy=((ground["Q0"] + excited["Q0"]) / 2, zpl + 0.02 * (e_rel_ground or 1)),
-        ha="center", fontsize=get_legend_font_size(), color="0.3",
+        ha="center", fontsize=get_legend_font_size(), color=MUTED_COLOR,
     )
     ax.annotate(
         r"$E_\mathrm{rel}$" + f" = {e_rel_ground:.3f} eV", xy=(ground["Q0"], e_rel_ground / 2),
@@ -1263,7 +1402,7 @@ def plot_configuration_coordinate_diagram(
 
     ax.set_xlabel(r"$Q$ (amu$^{1/2}$Å)")
     ax.set_ylabel("Energy (eV)")
-    ax.legend(frameon=False, fontsize=get_legend_font_size())
+    _legend(ax)
     return ax
 
 
