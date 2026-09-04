@@ -22,7 +22,7 @@ from typing import Sequence
 import numpy as np
 from pymatgen.core import Structure
 
-__all__ = ["find_shortest_pair", "sites_within", "distance_table"]
+__all__ = ["find_shortest_pair", "sites_within", "distance_table", "neighbour_shells"]
 
 
 def find_shortest_pair(
@@ -185,3 +185,64 @@ def distance_table(
         )
     rows.sort(key=lambda r: r["distance_ang"])
     return rows
+
+
+def neighbour_shells(
+    structure: Structure,
+    site_index: int,
+    r_max: float = 6.0,
+    tol: float = 0.05,
+) -> list[dict]:
+    """Coordination shells around ``site_index``: the distances an EXAFS
+    R-space plot's peaks should be attributed to.
+
+    Periodic images included (``Structure.get_neighbors``), neighbours
+    grouped into shells by distance within ``tol`` and split by species,
+    since two different scatterers at the same distance are two different
+    EXAFS contributions (different backscattering amplitude and phase),
+    not one shell of ``N`` atoms.
+
+    Parameters
+    ----------
+    structure
+        The relaxed structure the FEFF cluster was cut from -- the same
+        one passed to ``xas.generate_xas_calculation``, so the shells
+        reported here are the ones the calculation actually saw.
+    site_index
+        The absorbing site.
+    r_max
+        Farthest shell to report (Angstrom). Beyond ~6 A an EXAFS R-space
+        peak is rarely assignable to a single shell anyway.
+    tol
+        Distances within this (Angstrom) are one shell.
+
+    Returns
+    -------
+    ``[{"distance": float, "species": str, "count": int}, ...]``, sorted
+    by distance. ``count`` is the coordination number of that shell --
+    the quantity an EXAFS fit would return, listed here as what the
+    *structure* says it should be.
+    """
+    if not 0 <= site_index < len(structure):
+        raise IndexError(
+            f"site_index {site_index} out of range for a {len(structure)}-site structure"
+        )
+    if r_max <= 0:
+        raise ValueError(f"r_max must be positive, got {r_max}")
+
+    neighbours = structure.get_neighbors(structure[site_index], r_max)
+    by_species: dict[str, list[float]] = {}
+    for neighbour in neighbours:
+        by_species.setdefault(neighbour.specie.symbol, []).append(float(neighbour.nn_distance))
+
+    shells: list[dict] = []
+    for species, distances in by_species.items():
+        for distance in sorted(distances):
+            if shells and shells[-1]["species"] == species and distance - shells[-1]["distance"] <= tol:
+                # Same shell: keep the first distance as the label and
+                # count the atom (averaging would drift the label away
+                # from any real interatomic distance).
+                shells[-1]["count"] += 1
+                continue
+            shells.append({"distance": distance, "species": species, "count": 1})
+    return sorted(shells, key=lambda shell: shell["distance"])

@@ -42,6 +42,7 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from pymatgen.core import Lattice, Structure
 
+from doped_spectra._spectra_style import style_rcparams
 from doped_spectra._doped_style import (
     BULK_COLOR,
     bulk_defect_colors,
@@ -383,7 +384,10 @@ def test_saved_figure_dimensions_unaffected_by_tight_bbox(character_table, tmp_p
     # 3.5x3.5in) must be untouched, so it never conflicts with the style.
     path = tmp_path / "character.png"
     ax = plot_mode_character(character_table, filename=path)
-    np.testing.assert_allclose(ax.figure.get_size_inches(), [3.5, 3.5])
+    # Against the style's own figsize, not a hardcoded pair: this test is
+    # about bbox_inches="tight" not resizing the Figure object, which is
+    # independent of which style set the size in the first place.
+    np.testing.assert_allclose(ax.figure.get_size_inches(), style_rcparams()["figure.figsize"])
     plt.close(ax.figure)
 
 

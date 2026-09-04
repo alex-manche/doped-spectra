@@ -4,7 +4,8 @@ Status: **the FEFF/XAS recommendation below is now implemented**
 (`xas.generate_xas_calculation`/`parse_xas_calculation`'s
 ``backend="feff"``, the mechanics in `_feff.py`, `spec xas setup --backend
 feff`, `examples/feff_bluebear_submit.sh`, `tests/test_xas_feff.py`).
-Everything else here remains research only, unimplemented.
+Everything else here remains research only, unimplemented. The EXAFS
+side of that backend has its own page: [`exafs.md`](exafs.md).
 
 End to end, comparing a defect against a bulk reference:
 

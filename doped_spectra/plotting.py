@@ -104,6 +104,8 @@ __all__ = [
     "plot_photoemission_regimes",
     "plot_configuration_coordinate_diagram",
     "plot_pl_spectrum",
+    "plot_exafs_k",
+    "plot_exafs_r",
 ]
 
 _XLABELS = {
@@ -119,6 +121,13 @@ _XLABELS = {
     # rather than using this fixed default.
     "photoemission": r"Energy relative to $E_F$ (eV)",
     "pl": "Photon energy (eV)",
+    # "exafs" covers *two* spaces sharing one kind: chi(k) in A^-1 and its
+    # Fourier transform |chi(R)| in A (exafs.fourier_transform). This entry
+    # is the k-space one, since that is what parse_xas_calculation returns;
+    # plot_exafs_r sets the R-space label itself, the same way the
+    # photoemission functions pick their own label per spectrum rather than
+    # relying on a single fixed entry here.
+    "exafs": r"$k$ ($\mathrm{\AA}^{-1}$)",
 }
 # This used to silently drift from core.SpectrumKind (it once had "pl" but
 # was missing "optical", while SpectrumKind had "optical" but was missing
@@ -1470,4 +1479,243 @@ def plot_pl_spectrum(
 
     ax.set_xlabel(_XLABELS.get("pl", "Photon energy (eV)"))
     ax.set_ylabel("PL intensity (arb. units)" if normalise else "PL intensity")
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_exafs_k(
+    spectra: dict[str, Spectrum],
+    k_weight: int = 2,
+    k_range: tuple[float, float] | None = None,
+    xlim: tuple[float, float] | None = None,
+    bulk_label: str | None = None,
+    colormap=None,
+    show_window: bool = False,
+    window: str = "hanning",
+    dk: float = 1.0,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    r"""k-weighted EXAFS: :math:`k^n \chi(k)` against :math:`k`.
+
+    The working view for EXAFS -- the one where you judge data quality,
+    pick the transform range, and see directly whether two structures
+    differ in their oscillation frequency (i.e. in a bond length).
+
+    ``k_weight`` (default 2) multiplies each spectrum by :math:`k^n`
+    before plotting. This is presentation, not manipulation: the EXAFS
+    amplitude falls steeply with k, so without weighting the high-k half
+    of the range is invisible next to the first few inverse angstroms.
+    The weight used is written into the y-axis label, so a figure always
+    says which one it is.
+
+    Parameters
+    ----------
+    spectra
+        ``{label: Spectrum}`` of chi(k) (``kind="exafs"``,
+        ``units="A^-1"``), e.g. ``xas.parse_xas_calculation``'s
+        ``"total"`` for a FEFF EXAFS run.
+    k_weight
+        The :math:`n` in :math:`k^n \chi(k)`.
+    k_range, window, dk
+        The transform range, drawn as a shaded band when
+        ``show_window=True`` -- so a k-space figure can show the window
+        the companion R-space figure was made with, rather than leaving
+        the reader to guess.
+    show_window
+        Draw that band. ``False`` by default: it is context for a paired
+        figure, not something every k-space plot needs.
+    xlim, bulk_label, colormap, ax, style_file, filename
+        As ``plot_comparison``.
+    """
+    if not spectra:
+        raise ValueError("No spectra given")
+    for label, spectrum in spectra.items():
+        if spectrum.kind != "exafs":
+            raise ValueError(
+                f"plot_exafs_k expects chi(k) spectra (kind='exafs'), but "
+                f"{label!r} has kind={spectrum.kind!r}"
+            )
+        if spectrum.units == "A":
+            raise ValueError(
+                f"{label!r} is already in R space (units='A') -- use "
+                "plot_exafs_r for that, or pass the chi(k) spectrum here"
+            )
+
+    if ax is None:
+        _, ax = plt.subplots()
+
+    defect_labels = [lbl for lbl in spectra if lbl != bulk_label]
+    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
+    color_by_label = dict(zip(defect_labels, defect_colors))
+    if bulk_label is not None and bulk_label in spectra:
+        color_by_label[bulk_label] = BULK_COLOR
+
+    if show_window and k_range is not None:
+        from .exafs import k_window
+
+        # The window itself, scaled to the axes rather than the data: it
+        # marks *which k range was transformed*, and giving it a y scale
+        # of its own would invite reading it as another spectrum.
+        k_dense = np.linspace(min(k_range) - 2 * dk, max(k_range) + 2 * dk, 400)
+        ax.fill_between(
+            k_dense, 0, k_window(k_dense, k_range, window, dk),
+            transform=ax.get_xaxis_transform(),
+            color=MUTED_COLOR, alpha=0.10, lw=0, zorder=0,
+            label=f"{window} window",
+        )
+
+    for label, spectrum in spectra.items():
+        k = np.asarray(spectrum.positions, dtype=float)
+        y = np.asarray(spectrum.intensities, dtype=float) * k ** int(k_weight)
+        ls = BULK_LINESTYLE if label == bulk_label else "-"
+        ax.plot(k, y, label=_label(label), color=color_by_label[label], ls=ls, zorder=3)
+
+    ax.set_xlabel(_XLABELS["exafs"])
+    weight = "" if int(k_weight) == 0 else rf"$k^{{{int(k_weight)}}}$"
+    ax.set_ylabel(rf"{weight}$\chi(k)$ ($\mathrm{{\AA}}^{{-{int(k_weight)}}}$)"
+                  if int(k_weight) else r"$\chi(k)$")
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    ax.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
+    _legend(ax, n_entries=len(spectra))
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_exafs_r(
+    spectra: dict[str, Spectrum],
+    k_weight: int = 2,
+    k_range: tuple[float, float] = (3.0, 15.0),
+    window: str = "hanning",
+    dk: float = 1.0,
+    shells: Sequence[dict] | None = None,
+    xlim: tuple[float, float] | None = (0.0, 6.0),
+    bulk_label: str | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    r"""EXAFS in R space: :math:`|\chi(R)|` against :math:`R`.
+
+    The actual EXAFS deliverable -- each coordination shell appears as its
+    own peak, so this is the view in which a first-neighbour contribution
+    present in a defect and absent in the bulk is *visible* rather than
+    inferred.
+
+    Accepts either chi(k) spectra (``units="A^-1"``), which are
+    transformed here with the given ``k_weight``/``k_range``/``window``/
+    ``dk`` via ``exafs.fourier_transform``, or spectra already in R space
+    (``units="A"``), which are plotted as they are. Mixing the two in one
+    call raises rather than silently transforming half of them.
+
+    **Peaks are not bond lengths.** They sit ~0.2-0.5 A below the true
+    distances because the scattering phase shift is not corrected --
+    see ``exafs.fourier_transform``. ``shells`` therefore annotates
+    *crystallographic* distances, and the figure says so.
+
+    Parameters
+    ----------
+    spectra
+        ``{label: Spectrum}``, all in the same space.
+    k_weight, k_range, window, dk
+        Transform parameters, forwarded to ``exafs.fourier_transform``
+        for any chi(k) input. Ignored for input already in R space (the
+        parameters that produced it are in its own metadata).
+    shells
+        Optional ``[{"distance", "species", "count"}, ...]`` from
+        ``geometry.neighbour_shells`` -- drawn as restrained dashed
+        verticals labelled with species and coordination number, for
+        assigning peaks. The phase-shift offset above is annotated
+        alongside them so the two are never read as coincident.
+    xlim
+        Default ``(0, 6)`` A: below ~1 A |chi(R)| is dominated by the
+        background-removal residual rather than by any shell, and beyond
+        ~6 A single peaks stop being assignable. Pass ``None`` for the
+        full transform range.
+    bulk_label, colormap, ax, style_file, filename
+        As ``plot_comparison``.
+    """
+    if not spectra:
+        raise ValueError("No spectra given")
+
+    from .exafs import fourier_transform
+
+    unit_set = {s.units for s in spectra.values()}
+    if len(unit_set) > 1:
+        raise ValueError(
+            f"All spectra must be in the same space, got units {sorted(unit_set)} "
+            "-- transform them all to R first, or pass them all as chi(k)"
+        )
+    for label, spectrum in spectra.items():
+        if spectrum.kind != "exafs":
+            raise ValueError(
+                f"plot_exafs_r expects EXAFS spectra (kind='exafs'), but "
+                f"{label!r} has kind={spectrum.kind!r}"
+            )
+
+    in_r_space = unit_set == {"A"}
+    r_spectra = (
+        spectra
+        if in_r_space
+        else {
+            label: fourier_transform(
+                spectrum, k_weight=k_weight, k_range=k_range, window=window, dk=dk
+            )
+            for label, spectrum in spectra.items()
+        }
+    )
+
+    if ax is None:
+        _, ax = plt.subplots()
+
+    defect_labels = [lbl for lbl in r_spectra if lbl != bulk_label]
+    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
+    color_by_label = dict(zip(defect_labels, defect_colors))
+    if bulk_label is not None and bulk_label in r_spectra:
+        color_by_label[bulk_label] = BULK_COLOR
+
+    for label, spectrum in r_spectra.items():
+        ls = BULK_LINESTYLE if label == bulk_label else "-"
+        ax.plot(
+            spectrum.positions, spectrum.intensities,
+            label=_label(label), color=color_by_label[label], ls=ls, zorder=3,
+        )
+
+    if shells:
+        # Labels alternate between two heights near the axis: shells only
+        # ~0.02 A apart (two species at nearly the same distance is
+        # common, and is exactly the case worth marking) would otherwise
+        # overprint each other into an unreadable blob.
+        for i, shell in enumerate(sorted(shells, key=lambda s: s["distance"])):
+            ax.axvline(shell["distance"], color=MUTED_COLOR, lw=0.8, ls="--", zorder=1)
+            ax.annotate(
+                f"{shell['count']}x{shell['species']}",
+                xy=(shell["distance"], 0.04 + 0.14 * (i % 2)),
+                xycoords=ax.get_xaxis_transform(),
+                xytext=(2, 0), textcoords="offset points",
+                fontsize=get_legend_font_size() * 0.85, color=MUTED_COLOR,
+                va="bottom", ha="left", rotation=90,
+            )
+        ax.annotate(
+            "dashed: crystallographic distances\n"
+            r"(peaks sit $\sim$0.2–0.5 $\mathrm{\AA}$ lower: phase shift not corrected)",
+            xy=(0.5, 1.01), xycoords="axes fraction",
+            fontsize=get_legend_font_size() * 0.8, color=MUTED_COLOR,
+            va="bottom", ha="center",
+        )
+
+    example = next(iter(r_spectra.values()))
+    used_weight = int(example.metadata.get("k_weight", k_weight))
+    ax.set_xlabel(r"$R$ ($\mathrm{\AA}$)")
+    ax.set_ylabel(
+        rf"$|\chi(R)|$ ($\mathrm{{\AA}}^{{-{used_weight + 1}}}$)"
+        if used_weight
+        else r"$|\chi(R)|$ ($\mathrm{\AA}^{-1}$)"
+    )
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    _legend(ax, n_entries=len(r_spectra))
     return ax

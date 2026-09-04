@@ -210,7 +210,7 @@ from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
-from ._feff import normalise_corehole, read_xmu_spectrum, write_feff_input
+from ._feff import chi_source, normalise_corehole, read_chi_spectrum, read_xmu_spectrum, write_feff_input
 from ._files import poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
@@ -927,11 +927,22 @@ def parse_xas_calculation(
             "'dir' to the representative's directory by hand."
         )
 
+    # XANES (mu(E), eV) or EXAFS (chi(k), A^-1)? Recorded at setup, so a
+    # directory says which it is rather than the caller having to
+    # remember -- and the two produce genuinely different Spectrum kinds,
+    # not the same one with a different x range (see exafs.py).
+    feff_spectrum = str(manifest["provenance"].get("feff_spectrum", "XANES")).upper()
+    is_exafs = backend == "feff" and feff_spectrum == "EXAFS"
+    kind = "exafs" if is_exafs else "xas"
+    units = "A^-1" if is_exafs else "eV"
+
     dir_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
     def _spectrum_for_dir(dir_name: str) -> tuple[np.ndarray, np.ndarray]:
         if dir_name not in dir_cache:
-            if backend == "feff":
+            if is_exafs:
+                dir_cache[dir_name] = read_chi_spectrum(root / dir_name)
+            elif backend == "feff":
                 dir_cache[dir_name] = read_xmu_spectrum(root / dir_name)
             else:
                 outcar_path = root / dir_name / outcar_name
@@ -961,8 +972,22 @@ def parse_xas_calculation(
     # position still carries its own systematic error against *experiment*
     # (see _feff.py's module docstring); what's asserted is only that two
     # FEFF spectra of the same edge are mutually comparable.
-    alignment_md: dict = (
-        {
+    if is_exafs:
+        # chi(k)'s abscissa is the photoelectron wavenumber, measured from
+        # each calculation's own edge by construction -- there is no
+        # absolute energy zero to align in the first place, so the
+        # alignment question the VASP backend has simply does not arise.
+        alignment_md: dict = {
+            "aligned": True,
+            "alignment_method": "not_applicable_k_space",
+            "alignment_note": (
+                "chi(k) is a function of photoelectron wavenumber measured from "
+                "the absorption edge, so no cross-calculation energy alignment "
+                "applies"
+            ),
+        }
+    elif backend == "feff":
+        alignment_md = {
             "aligned": True,
             "alignment_method": "feff_absolute",
             "alignment_note": (
@@ -971,15 +996,14 @@ def parse_xas_calculation(
                 "may still want a rigid shift"
             ),
         }
-        if backend == "feff"
-        else {"aligned": False}
-    )
+    else:
+        alignment_md = {"aligned": False}
 
     site_spectra: dict[int, Spectrum] = {}
     for entry in manifest["entries"]:
         energies, intensity = _spectrum_for_dir(entry["dir"])
         md = {
-            "technique": "XAS",
+            "technique": "EXAFS" if is_exafs else "XAS",
             "backend": backend,
             "is_defect_calculation": is_defect_calculation,
             "site_index": entry["site_index"],
@@ -991,9 +1015,17 @@ def parse_xas_calculation(
             **alignment_md,
             **(metadata or {}),
         }
+        if is_exafs:
+            # Which of FEFF's two chi outputs was actually read -- the two
+            # are close but not identical (see _feff.read_chi_spectrum), so
+            # a comparison across directories that used different files
+            # should be visible in the metadata rather than silent.
+            md["chi_source"] = chi_source(root / entry["dir"])
         site_spectra[entry["site_index"]] = Spectrum(
-            positions=energies, intensities=intensity, kind="xas", units="eV",
-            is_stick=False,  # already CH_SIGMA-broadened, dense OUTCAR curve
+            positions=energies, intensities=intensity, kind=kind, units=units,
+            # XANES: a dense CH_SIGMA-broadened curve. EXAFS: chi(k) on
+            # FEFF's own k grid. Neither is a stick spectrum.
+            is_stick=False,
             metadata=md,
         )
 
@@ -1013,17 +1045,29 @@ def parse_xas_calculation(
     total = Spectrum(
         positions=grid,
         intensities=total_intensity / total_multiplicity,
-        kind="xas",
-        units="eV",
+        kind=kind,
+        units=units,
         is_stick=False,  # multiplicity-weighted sum of dense curves
         metadata={
-            "technique": "XAS",
+            "technique": "EXAFS" if is_exafs else "XAS",
             "backend": backend,
             "is_defect_calculation": is_defect_calculation,
             "absorber_species": manifest["provenance"]["absorber_species"],
             "edge": manifest["provenance"]["edge"],
             "n_sites": len(indices),
             "total_multiplicity": total_multiplicity,
+            # Carried onto the total as well as the per-site spectra: the
+            # total is the object a caller actually plots or writes to
+            # JSON, so the provenance of the numbers in it has to travel
+            # with it. A list when the sites disagree, rather than a
+            # single value that would hide the mix.
+            **(
+                {"chi_source": sorted({s.metadata["chi_source"] for s in site_spectra.values()})}
+                if is_exafs and len({s.metadata.get("chi_source") for s in site_spectra.values()}) > 1
+                else {"chi_source": next(iter(site_spectra.values())).metadata["chi_source"]}
+                if is_exafs
+                else {}
+            ),
             **alignment_md,
             **(metadata or {}),
         },

@@ -45,6 +45,44 @@ one:
    CH_NEDOS were wrong for a deep edge" failure mode documented in
    ``docs/xas-diagnosis.md`` has no analogue here.
 
+XANES vs EXAFS: different physics, different FEFF machinery
+------------------------------------------------------------
+``spectrum="XANES"`` and ``spectrum="EXAFS"`` are not two settings of one
+calculation. They select different ``pymatgen.io.feff`` input sets, which
+turn on **different FEFF modules** -- checked by diffing
+``MPXANESSet.yaml`` against ``MPEXAFSSet.yaml`` directly:
+
+===================  ===========================  =========================
+Card                 XANES set                    EXAFS set
+===================  ===========================  =========================
+``XANES`` / ``EXAFS``  ``XANES 3.7 .04 .1``       ``EXAFS 20`` (k_max, A^-1)
+Scattering           ``FMS 7.5 0``                *absent*
+Path expansion       *absent*                     ``RPATH 10`` (A)
+``LDOS``             ``-30. 15. .1``              *absent*
+===================  ===========================  =========================
+
+``FMS`` (full multiple scattering) solves the scattering problem exactly
+within its radius by inverting the full scattering matrix; ``RPATH``
+instead sums a *path expansion* out to the given path length. This is a
+physics choice before it is a performance one:
+
+- Near the edge (XANES) the photoelectron has low kinetic energy, its
+  mean free path is long and multiple scattering is strong, so the path
+  series converges slowly or not at all -- FMS is the right tool and the
+  matrix inversion (cost ~ (number of atoms in the FMS sphere)^3) is what
+  you pay for it.
+- Far above the edge (EXAFS) the photoelectron is fast, the mean free
+  path is short, and single scattering plus a handful of low-order
+  multiple-scattering paths dominates -- the path expansion converges
+  quickly, is far cheaper than FMS over the same cluster, and (unlike
+  FMS) yields the per-path decomposition that EXAFS *fitting* needs.
+
+Practical consequence for this backend: an EXAFS run wants a **larger
+cluster** than a XANES run (the path expansion reaches out to ``RPATH``,
+and shells beyond the FMS radius still contribute) but costs less per
+atom, so ``cluster_radius`` should generally be raised, not lowered, when
+switching to EXAFS.
+
 Tag values verified against FEFF's own source, not guessed
 ----------------------------------------------------------
 ``COREHOLE`` and ``SCF`` are the two physical choices this module exposes
@@ -121,6 +159,8 @@ __all__ = [
     "normalise_corehole",
     "write_feff_input",
     "read_xmu_spectrum",
+    "read_chi_spectrum",
+    "chi_source",
 ]
 
 # What FEFF itself accepts, plus this module's own "NOHOLE" alias for
@@ -218,8 +258,12 @@ def write_feff_input(
         self-consistency cluster radius, Angstrom; MP default 4.5),
         leaving its remaining fields alone. ``None`` keeps the default.
     spectrum
-        ``"XANES"`` (default) or ``"EXAFS"`` -- selects the input set and
-        hence which FEFF card sets the energy grid.
+        ``"XANES"`` (default) or ``"EXAFS"``. Selects the input set, and
+        with it which FEFF modules run: XANES uses full multiple
+        scattering (``FMS``) on an energy grid near the edge; EXAFS uses
+        the path expansion (``RPATH``) out to k_max in A^-1. See the
+        module docstring's "XANES vs EXAFS" table for the full difference
+        and what it means for ``cluster_radius``.
     user_tags
         Free-form ``{TAG: value}`` overrides merged last, the escape hatch
         for any FEFF card this function doesn't expose (same role
@@ -363,3 +407,80 @@ def read_xmu_spectrum(
 
     xmu = Xmu.from_file(str(xmu_path), str(feff_inp_path))
     return np.asarray(xmu.energies, dtype=float), np.asarray(xmu.mu, dtype=float)
+
+
+def read_chi_spectrum(
+    site_dir: str | Path,
+    chi_name: str = "chi.dat",
+    xmu_name: str = "xmu.dat",
+    feff_inp_name: str = "feff.inp",
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(k, chi)`` -- the EXAFS fine structure in A^-1 -- from a finished
+    FEFF EXAFS run.
+
+    Which file, and why
+    -------------------
+    FEFF writes chi in **both** of its output files, and they are not
+    quite the same quantity (verified against FEFF10's own
+    ``src/FF2X/ff2chi.f90``, not inferred from the manual):
+
+    - ``chi.dat``: four columns, ``k (A^-1), chi(k), |chi(k)|, phase``,
+      written directly by the path-expansion module as the sum over
+      scattering paths -- i.e. the EXAFS calculation's actual output,
+      already a function of k.
+    - ``xmu.dat``: the six columns ``read_xmu_spectrum`` uses, whose
+      final column is chi obtained from the *ratio* of the computed
+      absorption to the embedded-atom background, ``mu``/``mu0``, on the
+      energy grid.
+
+    **``chi.dat`` is preferred**, falling back to ``xmu.dat``'s ``k`` and
+    ``chi`` columns when it is absent. Two reasons: it is the quantity
+    the EXAFS path expansion actually computed, with no dependence on how
+    ``mu`` and ``mu0`` were separated; and it needs no assumption about
+    the energy-to-k mapping, since it is tabulated against k already. The
+    fallback matters in practice because ``chi.dat`` only exists if the
+    EXAFS modules ran -- a directory set up for XANES has an ``xmu.dat``
+    and no ``chi.dat``.
+
+    Whichever file is used is recorded by the caller in the returned
+    ``Spectrum``'s metadata (``xas.parse_xas_calculation``), because the
+    two are close but not identical and a comparison between spectra read
+    from different files should be visible rather than silent.
+    """
+    site_dir = Path(site_dir)
+    chi_path = site_dir / chi_name
+
+    if chi_path.exists():
+        data = np.loadtxt(chi_path)
+        if data.ndim != 2 or data.shape[1] < 2:
+            raise ValueError(
+                f"{chi_path} does not look like a FEFF chi.dat "
+                f"(expected at least 2 columns 'k chi', got shape {data.shape})"
+            )
+        return np.asarray(data[:, 0], dtype=float), np.asarray(data[:, 1], dtype=float)
+
+    # Fallback: xmu.dat's own k (column 3) and chi (column 6). Xmu exposes
+    # both directly, so this reuses the same parser the XANES path uses.
+    from pymatgen.io.feff.outputs import Xmu
+
+    xmu_path = site_dir / xmu_name
+    feff_inp_path = site_dir / feff_inp_name
+    if not xmu_path.exists():
+        raise FileNotFoundError(
+            f"Neither {chi_path} nor {xmu_path} found -- run FEFF in this "
+            "directory first (see examples/feff_bluebear_submit.sh)"
+        )
+    if not feff_inp_path.exists():
+        raise FileNotFoundError(
+            f"{feff_inp_path} not found -- pymatgen's Xmu parser reads the "
+            f"edge/absorber back out of feff.inp, so it must sit alongside {xmu_name}"
+        )
+    xmu = Xmu.from_file(str(xmu_path), str(feff_inp_path))
+    return np.asarray(xmu.wavenumber, dtype=float), np.asarray(xmu.chi, dtype=float)
+
+
+def chi_source(site_dir: str | Path, chi_name: str = "chi.dat") -> str:
+    """Which file ``read_chi_spectrum`` will read for this directory --
+    ``"chi.dat"`` or ``"xmu.dat"`` -- so the caller can record it in the
+    spectrum's metadata without duplicating the preference logic."""
+    return chi_name if (Path(site_dir) / chi_name).exists() else "xmu.dat"

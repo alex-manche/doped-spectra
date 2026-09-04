@@ -47,6 +47,13 @@ as well.
   [`../docs/backends.md`](../docs/backends.md) for what the FEFF backend
   does and why it exists alongside the VASP one.
 
+- **[`style_gallery.py`](style_gallery.py)** — regenerates
+  [`style_figures/`](style_figures): the palette card, a single spectrum,
+  experimental-vs-calculated, transition sticks, an offset stack with
+  direct labels, a before/after style comparison, and the three presets.
+  All from real data already in this repository. See
+  [`../docs/plotting.md`](../docs/plotting.md).
+
 ## `CdTe/`
 
 [`CdTe/walkthrough.ipynb`](CdTe/walkthrough.ipynb) is the deeper,

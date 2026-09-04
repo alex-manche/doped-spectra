@@ -996,6 +996,9 @@ def _cmd_xas_plot(args: argparse.Namespace) -> int:
             "docstring), so broadening it again would double-smear it"
         )
 
+    if args.mode in ("exafs-k", "exafs-r"):
+        return _cmd_xas_plot_exafs(args)
+
     spectrum = _read_spectrum_json(args.input)
     label = args.label or _xas_default_label(spectrum)
     spectra = {label: spectrum}
@@ -1013,6 +1016,64 @@ def _cmd_xas_plot(args: argparse.Namespace) -> int:
         kwargs["xlim"] = tuple(args.xlim)
 
     plotting.plot_xas_comparison(spectra, filename=args.output, **kwargs)
+    print(f"Wrote {args.output}")
+    return 0
+
+
+def _cmd_xas_plot_exafs(args: argparse.Namespace) -> int:
+    """``spec xas plot --mode exafs-k|exafs-r``.
+
+    Split out of ``_cmd_xas_plot`` rather than branching inside it: the
+    EXAFS views take a different quantity (chi(k), not mu(E)), a
+    different set of options (k-weighting and the transform window), and
+    -- for the R view -- an optional structure to read shell distances
+    from. Sharing one function would have meant a body that is mostly
+    two disjoint halves.
+    """
+    from . import plotting
+
+    spectra = {args.label or "defect": _read_spectrum_json(args.input)}
+    if args.bulk:
+        bulk_label = args.bulk_label or "bulk"
+        spectra = {bulk_label: _read_spectrum_json(args.bulk), **spectra}
+    else:
+        bulk_label = None
+
+    for label, spectrum in spectra.items():
+        if spectrum.kind != "exafs":
+            raise CLIError(
+                f"--mode {args.mode} needs an EXAFS chi(k) spectrum, but "
+                f"{label!r} has kind={spectrum.kind!r}. Parse a directory set "
+                "up with 'spec xas setup --backend feff --feff-spectrum EXAFS' "
+                "-- a XANES run gives mu(E), which has no k axis to transform."
+            )
+
+    k_range = tuple(args.k_range) if args.k_range else (3.0, 15.0)
+    common = {
+        "bulk_label": bulk_label,
+        "k_weight": args.k_weight,
+        "k_range": k_range,
+        "window": args.window,
+        "dk": args.dk,
+    }
+    if args.xlim is not None:
+        common["xlim"] = tuple(args.xlim)
+
+    if args.mode == "exafs-k":
+        plotting.plot_exafs_k(spectra, show_window=args.show_window, filename=args.output, **common)
+    else:
+        shells = None
+        if args.shells_structure:
+            if args.shells_site is None:
+                raise CLIError("--shells-structure needs --shells-site (the absorbing site index)")
+            from .geometry import neighbour_shells
+
+            shells = neighbour_shells(
+                _read_structure(args.shells_structure), args.shells_site, r_max=args.shells_rmax
+            )
+            _vprint(args, f"({len(shells)} coordination shell(s) within {args.shells_rmax} A)")
+        plotting.plot_exafs_r(spectra, shells=shells, filename=args.output, **common)
+
     print(f"Wrote {args.output}")
     return 0
 
@@ -1084,8 +1145,49 @@ def _add_xas_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--verbose", action="store_true")
     parse.set_defaults(func=_cmd_xas_parse)
 
-    plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
+    plot = stages.add_parser(
+        "plot", help="Plot a Spectrum JSON (optionally vs. a bulk one); XANES mu(E) or EXAFS chi(k)/chi(R)"
+    )
+    plot.add_argument(
+        "--mode", choices=("xas", "exafs-k", "exafs-r"), default="xas",
+        help="'xas' (default): mu(E), the XANES view. 'exafs-k': k^n chi(k). "
+             "'exafs-r': |chi(R)|, the Fourier transform where shell distances "
+             "are read (see docs/exafs.md)",
+    )
     _add_common_plot_args(plot)
+    plot.add_argument(
+        "--k-weight", type=int, default=2,
+        help="EXAFS modes: the n in k^n chi(k) (default: 2)",
+    )
+    plot.add_argument(
+        "--k-range", type=float, nargs=2, metavar=("KMIN", "KMAX"), default=None,
+        help="EXAFS modes: transform/window range in A^-1 (default: 3 15)",
+    )
+    plot.add_argument(
+        "--window", default="hanning", choices=("hanning", "kaiser", "rect"),
+        help="EXAFS modes: apodisation window (default: hanning, the EXAFS standard)",
+    )
+    plot.add_argument(
+        "--dk", type=float, default=1.0,
+        help="EXAFS modes: width (A^-1) of the window taper at each end (default: 1.0)",
+    )
+    plot.add_argument(
+        "--show-window", action="store_true",
+        help="--mode exafs-k only: shade the transform window over the spectrum",
+    )
+    plot.add_argument(
+        "--shells-structure", default=None,
+        help="--mode exafs-r only: structure file to read crystallographic shell "
+             "distances from, for peak assignment (needs --shells-site)",
+    )
+    plot.add_argument(
+        "--shells-site", type=int, default=None,
+        help="--mode exafs-r only: absorbing site index in --shells-structure",
+    )
+    plot.add_argument(
+        "--shells-rmax", type=float, default=6.0,
+        help="--mode exafs-r only: farthest shell to mark, Angstrom (default: 6.0)",
+    )
     plot.set_defaults(func=_cmd_xas_plot)
 
 

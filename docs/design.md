@@ -21,26 +21,36 @@ JSON) -> `plot` (Spectrum JSON -> a figure).
 
 ## Figures
 
-`plotting.py` is styled to match `doped`'s own figures, so a `doped`
-transition-level diagram and one of this package's spectra read as coming
-from the same package, not a third-party tool bolted on next to it (see
-`_doped_style.py`'s module docstring for the full mechanism):
+**See [`plotting.md`](plotting.md) for the figure style itself** -- the
+palette, the three presets (`paper`/`presentation`/`dark`), the
+spectroscopy conventions, and the public entry points
+(`set_doped_spectra_style`, `doped_spectra_style`, `spectra_palette`).
+This section covers how that style interoperates with `doped`'s own.
 
-- The exact style-application pattern `doped` itself uses (identical in
-  `thermodynamics.py`/`corrections.py`/`utils/displacements.py`/`utils/
-  eigenvalues.py`) — `plt.style.use(style_file)` followed by `with plt.
-  style.context(style_file):`, a deliberate double call that's `doped`'s
-  own documented Jupyter workaround, reproduced as-is rather than "fixed"
-  — applied via a single decorator (`_doped_style.styled_plot`), not
-  duplicated into every `plot_*` function. Every function takes
-  `style_file=None` (same docstring as `doped`: *"Path to a mplstyle file
-  to use for the plot. If None (default), uses the default doped style"*)
-  and `filename=None` (saves the figure there if given).
-- Two style families, matching which of `doped`'s own two mplstyle files a
-  plot is conceptually closest to: `doped.mplstyle` (compact 3.5x3.5in
-  spectra — IR/Raman/NMR/XAS comparisons, sub-gap absorption, mode
-  character) and `displacement.mplstyle` (`doped`'s own displacement
-  -analysis style, used here for the shift-vs-distance-to-defect panels).
+`plotting.py` keeps Montserrat and the single-column figure geometry
+`doped` uses, and reuses `doped`'s label/colour utilities, so a `doped`
+transition-level diagram and one of this package's spectra still read as
+coming from the same toolchain rather than a third-party tool bolted on
+next to it (see `_doped_style.py`'s module docstring for the full
+mechanism):
+
+- A single decorator (`_doped_style.styled_plot`) applies the style
+  around every `plot_*` function, rather than the logic being duplicated
+  into each one. Every function takes `style_file=None` (an explicit
+  mplstyle path, which always wins) and `filename=None` (saves the figure
+  there if given). This originally reproduced `doped`'s own
+  `plt.style.use(style_file)`-then-`with plt.style.context(style_file):`
+  double call verbatim, including the permanent global mutation in its
+  first half; it now applies the house style through
+  `matplotlib.rc_context` instead, so a plot call leaves rcParams exactly
+  as it found them (see `plotting.md`, "Global state").
+- Two figure families, matching which of `doped`'s own two mplstyle files
+  a plot is conceptually closest to: compact single-column spectra
+  (IR/Raman/NMR/XAS comparisons, sub-gap absorption, mode character) and
+  the wider multi-panel shift-vs-distance-to-defect plots. Under the house
+  style these differ only in figure size; `set_default_preset(
+  use_house_style=False)` maps them back to `doped.mplstyle` and
+  `displacement.mplstyle` exactly as before.
 - `doped.utils.plotting`'s own `get_colormap`/`get_linestyles`/
   `get_legend_font_size`/`format_defect_name` are reused as-is (not
   reimplemented) — `format_defect_name` in particular for every
