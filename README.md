@@ -11,47 +11,37 @@ parse the outputs, and compare pristine vs. doped spectra. Each technique
 is its own module with the same `setup` -> `parse` -> `plot` shape, wired
 identically whether called from Python, the `spec` CLI, or a notebook.
 
-Four of those techniques on the same real result — neutral v$_{Cd}^0$ in
-CdTe, a cadmium vacancy whose two under-coordinated Te neighbours relax
-into a **Te-Te dimer** (see the box below for all five):
+Two real results, straight out of the pipeline — a neutral cadmium
+vacancy v$_{Cd}^0$ in CdTe (its two under-coordinated Te neighbours relax
+into a **Te-Te dimer**), and a second, unrelated material to show the
+package is not built around one system:
 
-<table>
-<tr>
-<td width="50%">
-<img src="examples/CdTe/cdte_figures/vCd0_mode_character.png" width="100%">
-<sub>Mode character: the Te-Te dimer stretch (153.6 cm⁻¹, 89% of the mode's weight on the two dimer atoms) stands out from ~186 other Gamma-point modes.</sub>
-</td>
-<td width="50%">
-<img src="examples/CdTe/cdte_figures/vCd0_xps_shifts.png" width="100%">
-<sub>XPS core-level shift vs. distance to the vacancy: the two dimer Te atoms sit roughly ±0.5 eV either side of the bulk line.</sub>
-</td>
-</tr>
-<tr>
-<td width="50%">
-<img src="examples/CdTe/cdte_figures/vCd0_nmr_shifts.png" width="100%">
-<sub>NMR shift vs. distance: the dimer sites are ~42,000 ppm outliers against an otherwise flat, bulk-like background.</sub>
-</td>
-<td width="50%">
-<img src="examples/CdTe/cdte_figures/vCd0_raman.png" width="100%">
-<sub>Raman: the same 153.6 cm⁻¹ mode that's almost silent in IR dominates here — IR/Raman complementarity for a homopolar bond.</sub>
-</td>
-</tr>
-</table>
+<p align="center"><img src="assets/spectra/ir_raman_vCd0.png" width="100%"><br><sub><b>IR and Raman, the same frequency window.</b> Bulk CdTe puts all of its IR activity on one triply-degenerate mode at 139.3 cm⁻¹, the other 186 exactly silent (a T<sub>d</sub> selection rule). The defect's Te-Te dimer stretch at 153.6 cm⁻¹ instead dominates the Raman spectrum — a homopolar bond barely moves the dipole, but strongly modulates the polarizability.</sub></p>
 
-### What this actually gives you: v$_{Cd}^0$, one defect, five spectroscopies
+<p align="center"><img src="assets/spectra/photoemission_Na4Fe3PO4_2P2O7.png" width="58%"><br><sub><b>Valence-band photoemission of Na₄Fe₃(PO₄)₂(P₂O₇), Al Kα.</b> One <code>LORBIT=11</code> calculation, weighted by photoionisation cross-sections: occupied Fe 3d at 0.71 eV binding energy carries the whole spectrum, with the O 2p / P valence band spread over 3-12 eV beneath it.</sub></p>
+
+Both are regenerated from real calculation output by
+[`examples/readme_gallery.py`](examples/readme_gallery.py) (provenance,
+and what is not shipped here, in
+[`assets/spectra/README.md`](assets/spectra/README.md)). The **analysis**
+views — mode character, XPS/NMR shift-vs-distance — are unreadable
+without their explanation, so they sit with it in
+[`examples/CdTe/walkthrough.ipynb`](examples/CdTe/walkthrough.ipynb)
+instead of here.
+
+### One defect, five spectroscopies
 
 - **IR**: no new peak — bulk's one triply-degenerate active mode (total
-  intensity 8.76) redistributes onto ~180 defect modes (8.08 total,
-  conserved to ~8%), a symmetry-breaking signature, not a new line.
-- **Raman**: the Te-Te dimer stretch at **153.6 cm⁻¹** dominates (89% of
-  that mode's weight on the two dimer atoms) and is IR-silent.
-- **XPS**: the two dimer Te atoms shift **+0.53 / -0.47 eV** off the bulk
-  3d line — a chemical shift, not a whole new peak.
-- **NMR**: the dimer sites diverge by a combined **~42,000 ppm** shift
-  contrast, against every far site sitting within a few hundred ppm of
-  zero.
-- **Photoemission**: the dimer's dangling-bond state sits occupied
-  **inside the band gap** — invisible in the bulk PDOS at that energy.
+  intensity 8.76) redistributes over ~180 defect modes (8.08, conserved to
+  ~8%): symmetry breaking, not a new line.
+- **Raman**: the Te-Te dimer stretch at **153.6 cm⁻¹** dominates, 89% of that
+  mode's weight sitting on the two dimer atoms, and is IR-silent.
+- **XPS**: the two dimer Te atoms shift **+0.53 / -0.47 eV** off the bulk 3d
+  line — a chemical shift, not a whole new peak.
+- **NMR**: the dimer sites diverge by a combined **~42,000 ppm**, against
+  every far-from-defect site within a few hundred ppm of zero.
+- **Photoemission**: the dimer's dangling-bond state sits occupied **inside
+  the band gap** — invisible in the bulk PDOS at that energy.
 
 ## Install
 
@@ -84,6 +74,37 @@ and flags; `xas` remains the generic entry point over both. Running FEFF
 needs the external FEFF binary, which is **not** a pip dependency
 ([tutorial section 4](docs/tutorial.md#4-xas-the-feff-backend-and-why-its-worth-installing)).
 
+## How it fits together
+
+The flow (you supply the structures and the compute; this package writes
+the inputs and reads the outputs), then where that lives in the code:
+
+```
+relaxed bulk + defect supercells (doped, ShakeNBreak, or your own relaxation)
+  └─▶ spec <technique> setup  ─▶  VASP inputs, or feff.inp — plus a manifest
+        └─▶ [ you run VASP / FEFF on your own cluster — never this package ]
+              └─▶ spec <technique> parse  ─▶  core.Spectrum (JSON)
+                    ├─▶ spec <technique> plot   one figure, house style
+                    └─▶ spec report             all techniques ─▶ summary.md
+
+doped_spectra/                    one flat package, grouped below by role
+├── core.py            Spectrum: positions / intensities / kind / units / metadata
+├── cli.py             the single `spec` executable over everything here
+├── per technique — all the same shape: generate_*_calculation, parse_*_calculation
+│   ├── ir.py raman.py            Phonopy phonons + Born charges; d(eps)/dQ
+│   ├── nmr.py xps.py             LCHIMAG / LEFG; core-level shifts (ICORELEVEL)
+│   ├── xas.py + _feff.py         XANES/EXAFS — VASP core hole | FEFF cluster
+│   ├── exafs.py                  chi(k) ─▶ |chi(R)|, IFEFFIT-convention transform
+│   ├── optical.py                LOPTICS dielectric function, sub-gap absorption
+│   ├── photoemission.py          LORBIT=11 PDOS × Galore cross-sections
+│   └── photoluminescence.py      1D configuration-coordinate model
+└── shared, so the techniques cannot drift apart
+    ├── inputs.py _manifest.py    every INCAR written; setup ─▶ parse handoff
+    ├── geometry.py phonons.py    neighbour shells; which atoms a mode lives on
+    ├── windows.py plotting.py    where the differences are; one house style
+    └── report.py                 every technique at once ─▶ figures + summary.md
+```
+
 ## Technique status
 
 | Technique | VASP route | Status |
@@ -94,7 +115,7 @@ needs the external FEFF binary, which is **not** a pip dependency
 | XAS / EXAFS | Supercell core-hole (ICORELEVEL=2), **or FEFF** real-space clusters (`--backend feff`), XANES or EXAFS | Both backends wired to one `Spectrum`/manifest contract; `spec xanes`/`spec exafs` give each region its own defaults; EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture's own spectrum is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
 | XPS | Core-level shifts (ICORELEVEL=1/2) | Initial-state pinned against a real OUTCAR; final-state untested |
 | UV-Vis / EELS | Frequency-dependent dielectric function (LOPTICS) | Written and tested against VASP 6.6.0 |
-| Photoemission (UPS/XPS/HAXPES) | Projected DOS (LORBIT=11) via Galore | Wired for all three regimes; no real PDOS fixture yet |
+| Photoemission (UPS/XPS/HAXPES) | Projected DOS (LORBIT=11) via Galore | Wired for all three regimes; run against a real Na₄Fe₃(PO₄)₂(P₂O₇) `LORBIT=11` calculation (the gallery figure above, which is what surfaced the unoccupied-side and semi-core POTCAR pitfalls), though no PDOS fixture is small enough to ship in-repo |
 | Automated bulk-vs-defect analysis | Post-processing layer over every technique above | Validated on synthetic + real-matching (v$_{Cd}^0$) scenarios |
 | Photoluminescence | 1D configuration-coordinate model | Wired; 1D/single-mode/harmonic limits stated explicitly |
 
