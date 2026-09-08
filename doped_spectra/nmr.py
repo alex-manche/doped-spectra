@@ -187,6 +187,7 @@ from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
 from ._files import copy_potcar_if_needed, poscar_sha256
+from ._magres import MAGRES_FILENAME, magres_available, read_magres_shielding
 from ._manifest import read_manifest
 from .core import Spectrum
 from .geometry import distance_table, sites_within
@@ -214,6 +215,30 @@ __all__ = [
 ]
 
 _MANIFEST_SCHEMA_VERSION = 1
+
+# The VASP release whose chemical-shielding OUTCAR layout _parse_csa_block
+# is pinned against (tests/data/CdTe_bulk_LCHIMAG_OUTCAR). 6.6.0's own
+# changelog entry -- "Updated chemical shieldings output in OUTCAR (cf.
+# LNMRLEG = .TRUE.)" -- is why the version matters at all: the block this
+# module reads is the *new* format, and an older OUTCAR is a layout this
+# parser has never been checked against.
+_SHIELDING_PINNED_VASP_VERSION = (6, 6, 0)
+
+# How far two sources for the same site's sigma_iso may differ before the
+# parse is refused. They are the same number computed by the same run, so
+# any real disagreement means one of them is being read wrongly (an atom
+# ordering permutation, a G=0 convention mismatch, a unit slip) -- 0.05
+# ppm is comfortably above VASP's own 4-decimal printing in the OUTCAR
+# and far below any physically meaningful shielding difference.
+_MAGRES_CROSSCHECK_TOL_PPM = 0.05
+
+# LNMRLEG=.TRUE. restores VASP's pre-6.6.0 NMR output format, in which
+# (per its wiki page) "the chemical shift (the negative of the chemical
+# shielding) is always printed" -- i.e. the sign convention this module's
+# parser deliberately does *not* apply (see the module docstring's
+# iso_shield note). No legacy-format OUTCAR exists here to pin that
+# against, so it is refused rather than guessed at.
+_LNMRLEG_RE = re.compile(r"LNMRLEG\s*=\s*\.?([TF])", re.IGNORECASE)
 
 # CODATA 2018 (SI-exact) constants -- see _cq_from_vzz.
 _ELEMENTARY_CHARGE_C = 1.602176634e-19
@@ -770,6 +795,284 @@ def _parse_efg_sites(
     return sites
 
 
+def _refuse_legacy_shielding_output(outcar_text: str, outcar_path: Path) -> None:
+    """Refuse an OUTCAR written with ``LNMRLEG=.TRUE.``.
+
+    That tag (new in 6.6.0, default ``.FALSE.``) restores the pre-6.6.0
+    NMR output format, whose wiki description states that "the chemical
+    shift (the negative of the chemical shielding) is always printed".
+    This module's parser reads the 6.6.0 block's ``iso_shield`` column
+    and applies **no** sign flip -- deliberately, and confirmed against
+    the real fixture (see the module docstring). Reading a legacy block
+    with it would therefore return every shielding with the wrong sign:
+    a silent, physically plausible, entirely wrong result, and the exact
+    failure mode this package refuses to leave to chance.
+
+    Refused rather than handled because there is no legacy-format OUTCAR
+    here to pin a second parser against -- the same standard the EFG
+    path is held to. Re-run without ``LNMRLEG``, or read the
+    ``NMRCAR.magres`` file instead (``shielding_source="magres"``),
+    which the legacy switch does not affect.
+    """
+    match = _LNMRLEG_RE.search(outcar_text)
+    if match is None or not match.group(1).upper().startswith("T"):
+        return
+    raise ValueError(
+        f"{outcar_path} was written with LNMRLEG=.TRUE., i.e. VASP's "
+        "pre-6.6.0 NMR output format, in which the printed quantity is "
+        "the chemical *shift* (the negative of the shielding) rather "
+        "than the iso_shield column this parser reads -- so every value "
+        "would come back sign-flipped. Refusing rather than guessing at "
+        "a format no fixture here pins. Re-run without LNMRLEG, or pass "
+        f'shielding_source="magres" to read {MAGRES_FILENAME} instead '
+        "(unaffected by that tag)."
+    )
+
+
+def _warn_if_unpinned_vasp_version(vasp_version: str | None, outcar_path: Path) -> None:
+    """Warn when a shielding OUTCAR predates the release this parser is
+    pinned against (see ``_SHIELDING_PINNED_VASP_VERSION``).
+
+    A warning, not a refusal: the "CSA tensor (J. Mason...)" block has
+    existed for many releases, ``_parse_csa_block`` validates the header
+    and column layout it actually finds (and raises if they don't
+    match), and refusing outright would make every pre-6.6.0 OUTCAR
+    unreadable to guard against a difference that may not exist in this
+    particular block. What is *not* acceptable is being silent about it.
+    """
+    if vasp_version is None:
+        return
+    try:
+        parsed = tuple(int(part) for part in vasp_version.split(".")[:3])
+    except ValueError:
+        return
+    if parsed >= _SHIELDING_PINNED_VASP_VERSION:
+        return
+    pinned = ".".join(str(part) for part in _SHIELDING_PINNED_VASP_VERSION)
+    warnings.warn(
+        f"{outcar_path} was written by VASP {vasp_version}, but this "
+        f"module's chemical-shielding parser is pinned against {pinned} "
+        f"output (whose changelog records 'Updated chemical shieldings "
+        "output in OUTCAR'). The block's own header and column layout "
+        "are still checked before anything is read, so a genuinely "
+        "different layout raises rather than misparses -- but the values "
+        "have not been verified against this version. Cross-check "
+        f"against {MAGRES_FILENAME} if you have one.",
+        stacklevel=3,
+    )
+
+
+def _sites_from_magres(magres_data: dict, species: list[str] | None) -> list[NMRSiteResult]:
+    """Magres tensors -> ``NMRSiteResult``s, INCLUDING-G=0 convention.
+
+    Only the plain-named fields are filled; ``*_excl_g0`` stay ``None``.
+    That is the point rather than an omission: the Magres file carries
+    one convention (the wiki: "here it [the macroscopic susceptibility]
+    is included in the chemical shielding"), and the two-convention
+    shape has to survive in the model or ``nmr_shifts``'s refusal to mix
+    conventions across a reference quietly becomes dead code. Half-
+    populated and honest beats collapsed into one number.
+
+    ``span``/``skew``/``anisotropy``/``asymmetry`` are also left
+    ``None``: they are VASP's own summary of the tensor, absent from a
+    Magres file, and deriving them here would mean picking a tensor
+    convention -- which is its own piece of work, with its own tests,
+    and is not smuggled into a parsing change.
+    """
+    tensors = magres_data["cs_tensor_ppm"]
+    isos = magres_data["sigma_iso_ppm"]
+    magres_species = magres_data["species"]
+
+    if species is not None:
+        if len(species) != len(magres_species):
+            raise ValueError(
+                f"{MAGRES_FILENAME} has {len(magres_species)} atoms but the "
+                f"structure has {len(species)} -- refusing to guess which "
+                "sites correspond."
+            )
+        mismatched = [
+            (index, expected, found)
+            for index, (expected, found) in enumerate(zip(species, magres_species))
+            if expected != found
+        ]
+        if mismatched:
+            index, expected, found = mismatched[0]
+            raise ValueError(
+                f"{MAGRES_FILENAME}'s atom order does not match the "
+                f"structure's: site {index} is {expected!r} in the "
+                f"structure and {found!r} in the Magres file "
+                f"({len(mismatched)} site(s) differ). Magres indexes atoms "
+                "per species rather than globally, so a permuted list is a "
+                "real possibility -- refusing rather than silently putting "
+                "one atom's shielding on another's site, which nothing "
+                "downstream would catch."
+            )
+
+    return [
+        NMRSiteResult(
+            index=index,
+            species=(species[index] if species is not None else magres_species[index]),
+            sigma_iso_ppm=float(isos[index]),
+            cs_tensor_ppm=np.asarray(tensors[index], dtype=float),
+        )
+        for index in range(len(magres_species))
+    ]
+
+
+def _crosscheck_shielding_sources(
+    outcar_sites: list[NMRSiteResult], magres_data: dict, outcar_path: Path
+) -> None:
+    """Raise if the OUTCAR block and the Magres file disagree.
+
+    This is what makes the (otherwise unpinned) Magres path trustworthy
+    on any real run that has both files: they are the same quantity from
+    the same calculation, so a disagreement is not a tolerance question,
+    it is one of them being read wrongly -- a permuted atom order, a G=0
+    convention mismatch, a unit slip. Rather than pick a winner, refuse
+    and say which site is worst.
+    """
+    magres_isos = magres_data["sigma_iso_ppm"]
+    if len(magres_isos) != len(outcar_sites):
+        raise ValueError(
+            f"{MAGRES_FILENAME} has {len(magres_isos)} atoms but "
+            f"{outcar_path}'s CSA block has {len(outcar_sites)} -- these are "
+            "not two views of the same calculation."
+        )
+    deltas = np.array(
+        [
+            abs((site.sigma_iso_ppm or 0.0) - float(magres_iso))
+            for site, magres_iso in zip(outcar_sites, magres_isos)
+        ]
+    )
+    worst = int(np.argmax(deltas))
+    if deltas[worst] > _MAGRES_CROSSCHECK_TOL_PPM:
+        raise ValueError(
+            f"{outcar_path}'s CSA block and {MAGRES_FILENAME} disagree on "
+            f"sigma_iso: site {worst} is "
+            f"{outcar_sites[worst].sigma_iso_ppm:.4f} ppm in the OUTCAR and "
+            f"{float(magres_isos[worst]):.4f} ppm in the Magres file "
+            f"(difference {deltas[worst]:.4f} ppm, tolerance "
+            f"{_MAGRES_CROSSCHECK_TOL_PPM}). Both claim to be the same "
+            "run's INCLUDING-G=0 shielding, so one is being read wrongly "
+            "-- most likely an atom-order permutation or a convention "
+            "mismatch. Refusing to pick one."
+        )
+
+
+def _read_shielding(
+    root: Path,
+    outcar_text: str,
+    outcar_path: Path,
+    species: list[str] | None,
+    vasp_version: str | None,
+    preference: str,
+) -> tuple[list[NMRSiteResult], str, dict]:
+    """``(sites, source, provenance)`` for a shielding calculation.
+
+    ``preference`` (``parse_nmr_calculation``'s ``shielding_source``):
+
+    - ``"auto"`` (default): read the **OUTCAR** when its CSA block is
+      there, and use ``NMRCAR.magres`` to *verify* it when both are
+      present. This is deliberately not "prefer Magres" -- see the
+      docstring note below -- and falls back to Magres when the OUTCAR
+      block is unusable.
+    - ``"outcar"`` / ``"magres"``: force one, and fail if it is not
+      available.
+
+    **Why the OUTCAR wins a tie**, against the obvious argument that a
+    standard versioned format beats grepping an OUTCAR: the OUTCAR
+    parser here is pinned against real VASP 6.6.0 output, the Magres
+    reader is not pinned against anything (no real ``NMRCAR.magres``
+    exists in this project yet -- see ``_magres.py``), and the Magres
+    file carries strictly *less*: one G=0 convention instead of two, and
+    no span/skew. Preferring it by default would mean trading a verified
+    parser and a richer result for an unverified one. Using it as a
+    cross-check instead keeps every advantage of the standard format --
+    it catches exactly the errors a second source can catch -- while the
+    first real Magres file that disagrees with an OUTCAR raises instead
+    of quietly winning. ``shielding_source="magres"`` is one argument
+    away for anyone who wants the other policy.
+    """
+    if preference not in ("auto", "outcar", "magres"):
+        raise ValueError(
+            f'shielding_source must be "auto", "outcar" or "magres", got '
+            f"{preference!r}"
+        )
+
+    magres_path = root / MAGRES_FILENAME
+    have_magres = magres_path.exists()
+    have_csa = _CSA_HEADER_RE.search(outcar_text) is not None
+
+    if preference == "magres":
+        if not have_magres:
+            raise FileNotFoundError(
+                f'shielding_source="magres" but {magres_path} does not exist '
+                "(VASP writes it for a shielding run as of 6.6.0, with "
+                "LNMRCAR=T, its default)."
+            )
+        magres_data = read_magres_shielding(magres_path)
+        return (
+            _sites_from_magres(magres_data, species),
+            "magres",
+            {"magres_version": magres_data["magres_version"], "magres_units": magres_data["units"]},
+        )
+
+    if preference == "outcar" or have_csa:
+        _refuse_legacy_shielding_output(outcar_text, outcar_path)
+        _warn_if_unpinned_vasp_version(vasp_version, outcar_path)
+        sites = _parse_shielding_sites(outcar_text, species)
+        if preference == "outcar" or not have_magres:
+            return sites, "outcar", {}
+        if not magres_available():
+            warnings.warn(
+                f"{magres_path} is present but ASE is not installed, so it "
+                "could not be used to cross-check the OUTCAR's shielding "
+                'block. Install it with: pip install "doped-spectra[magres]" '
+                "-- the OUTCAR values are returned either way, and "
+                "metadata['shielding_source'] records that no cross-check "
+                "ran.",
+                stacklevel=3,
+            )
+            return sites, "outcar", {"magres_crosscheck": "skipped (ASE not installed)"}
+        magres_data = read_magres_shielding(magres_path)
+        _crosscheck_shielding_sources(sites, magres_data, outcar_path)
+        return (
+            sites,
+            "outcar+magres",
+            {
+                "magres_version": magres_data["magres_version"],
+                "magres_units": magres_data["units"],
+                "magres_crosscheck": (
+                    f"agreed within {_MAGRES_CROSSCHECK_TOL_PPM} ppm on "
+                    f"{len(sites)} site(s)"
+                ),
+            },
+        )
+
+    # No usable CSA block. Magres is the fallback, not a silent one: the
+    # source ends up in the returned metadata either way.
+    if have_magres and magres_available():
+        _refuse_legacy_shielding_output(outcar_text, outcar_path)
+        magres_data = read_magres_shielding(magres_path)
+        warnings.warn(
+            f"{outcar_path} has no readable CSA tensor block; reading the "
+            f"shielding from {magres_path} instead. span/skew and the "
+            "EXCLUDING-G=0 convention are not in a Magres file, so those "
+            "fields stay None (see _magres.py).",
+            stacklevel=3,
+        )
+        return (
+            _sites_from_magres(magres_data, species),
+            "magres",
+            {"magres_version": magres_data["magres_version"], "magres_units": magres_data["units"]},
+        )
+
+    # Nothing readable: let the OUTCAR parser raise its own, more
+    # specific error about the missing/malformed block.
+    _refuse_legacy_shielding_output(outcar_text, outcar_path)
+    return _parse_shielding_sites(outcar_text, species), "outcar", {}
+
+
 def parse_nmr_calculation(
     root: str | Path,
     structure: Structure | None = None,
@@ -781,6 +1084,7 @@ def parse_nmr_calculation(
     local_moment_threshold_mu_b: float = DEFAULT_LOCAL_MOMENT_THRESHOLD_MU_B,
     vasprun_name: str | None = None,
     backend: str = "vasp",
+    shielding_source: str = "auto",
 ) -> NMRResult:
     """Parse a finished LCHIMAG or LEFG calculation into an ``NMRResult``.
 
@@ -819,6 +1123,16 @@ def parse_nmr_calculation(
         a much larger file to parse, and the OUTCAR-only answer is
         already sufficient in the common case (it only ever downgrades
         validity, never blocks -- see nmr_validity.py).
+    shielding_source
+        Where a ``calc_type="shielding"`` result is read from:
+        ``"auto"`` (default) reads the OUTCAR's CSA block and uses
+        ``NMRCAR.magres`` to cross-check it when both are present,
+        falling back to the Magres file if the OUTCAR block is unusable;
+        ``"outcar"`` or ``"magres"`` force one. Which was actually used
+        ends up in ``metadata["shielding_source"]``. See ``_read_
+        shielding``'s docstring for why the OUTCAR wins a tie despite
+        Magres being the standard format, and ``_magres.py`` for the
+        optional ASE dependency the Magres path needs.
     backend
         Which code produced this output. Only ``"vasp"`` exists today;
         the compatibility table is keyed by it because neither VASP nor
@@ -840,6 +1154,14 @@ def parse_nmr_calculation(
     -------
     NMRResult
     """
+    if shielding_source not in ("auto", "outcar", "magres"):
+        # Checked before anything is read: an argument this function
+        # cannot honour should not depend on which files happen to exist.
+        raise ValueError(
+            'shielding_source must be "auto", "outcar" or "magres", got '
+            f"{shielding_source!r}"
+        )
+
     root = Path(root)
     outcar_path = root / outcar_name
     if not outcar_path.exists():
@@ -883,6 +1205,14 @@ def parse_nmr_calculation(
             calc_type = "shielding"
         elif "NMR quadrupolar parameters" in outcar_text or "Electric field gradients" in outcar_text:
             calc_type = "efg"
+        elif (root / MAGRES_FILENAME).exists():
+            # No readable OUTCAR block, but VASP 6.6.0 wrote its Magres
+            # file: that is a shielding (or EFG) run whose OUTCAR block
+            # this parser cannot use, not an unrecognised directory. Let
+            # _read_shielding decide what it can do with it -- it reads
+            # the Magres file and says so, rather than this raising as if
+            # nothing NMR-related had been found.
+            calc_type = "shielding"
         else:
             raise ValueError(
                 f"{outcar_path} has neither LCHIMAG nor LEFG output (no "
@@ -915,13 +1245,27 @@ def parse_nmr_calculation(
     species = [site.specie.symbol for site in structure] if structure is not None else None
 
     if calc_type == "shielding":
-        # Hand-rolled parser (see module docstring) -- pymatgen is not
-        # used at all on this path.
-        sites = _parse_shielding_sites(outcar_text, species)
+        # Hand-rolled parser for the OUTCAR block (see module docstring)
+        # -- pymatgen is not used at all on this path; the Magres path
+        # goes through ASE's own reader (see _magres.py).
+        sites, source, magres_provenance = _read_shielding(
+            root,
+            outcar_text,
+            outcar_path,
+            species,
+            classification.vasp_version,
+            shielding_source,
+        )
+        # "including" whichever source was used: the OUTCAR's primary
+        # column and the Magres file's ms tensor are the same convention
+        # (see _sites_from_magres), so nmr_shifts's cross-reference check
+        # stays meaningful either way.
         g0_convention = "including"
         g0_tensor = _parse_g0_contribution_tensor(outcar_text)
         core_shielding = _parse_core_shielding_table(outcar_text)
-        extra_md = {"core_shielding_ppm": core_shielding} if core_shielding else {}
+        extra_md = {"shielding_source": source, **magres_provenance}
+        if core_shielding:
+            extra_md["core_shielding_ppm"] = core_shielding
     elif calc_type == "efg":
         # EFG still goes through pymatgen's Outcar.read_nmr_efg_tensor --
         # kept as-is, risk of the same class of bug documented but
@@ -965,6 +1309,12 @@ def parse_nmr_calculation(
     md = {
         "technique": "NMR",
         "nmr_manifest_path": str(manifest_path) if manifest is not None else None,
+        # Provenance of the *parse*, not of the validity check: which
+        # binary wrote this output decides which output layout was read
+        # (see _warn_if_unpinned_vasp_version and LNMRLEG), so it belongs
+        # at the top level rather than only inside nmr_validity's
+        # evidence.
+        "vasp_version": classification.vasp_version,
         "nmr_validity": {
             "validity": validity,
             "observable": observable.value,

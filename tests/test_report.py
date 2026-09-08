@@ -22,7 +22,7 @@ yaml = pytest.importorskip("yaml")
 from doped_spectra.report import TechniqueResult, analyse_defect  # noqa: E402
 from doped_spectra.xps import generate_xps_calculation  # noqa: E402
 
-_MINIMAL_OUTCAR_HEADER = """ vasp.6.4.0 complex
+_MINIMAL_OUTCAR_HEADER = """ vasp.6.6.0 complex
 
  executed on             LinuxIFC date 2024.01.01  00:00:00
 

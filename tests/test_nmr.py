@@ -59,7 +59,7 @@ _REAL_TE_SIGMA_ISO_PPM = -35384.8817
 # Synthetic OUTCAR block builders
 # ---------------------------------------------------------------------------
 
-_MINIMAL_HEADER = """ vasp.6.4.0 complex
+_MINIMAL_HEADER = """ vasp.6.6.0 complex
 
  executed on             LinuxIFC date 2024.01.01  00:00:00
 

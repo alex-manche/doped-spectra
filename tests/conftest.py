@@ -3,7 +3,7 @@
 ``DOPED_SPEC_REQUIRE_ALL_EXTRAS`` -- for CI
 --------------------------------------------
 By default, a missing optional dependency (Phonopy, the ``phonons``
-extra; Galore, the ``photoemission`` extra; ``nonrad``, a test-only
+extra; Galore, the ``photoemission`` extra; ASE, the ``magres`` extra; ``nonrad``, a test-only
 cross-check dependency -- see ``photoluminescence.py``'s module docstring
 part 0; ``ipywidgets`` -- the ``notebooks`` extra used by
 ``examples/*.ipynb`` -- and ``nbformat``/``nbclient``/``ipykernel``,
@@ -70,6 +70,12 @@ def pytest_configure(config: pytest.Config) -> None:
         missing.append(
             "nonrad (test-only cross-check dependency for "
             "photoluminescence.py, see its module docstring part 0)"
+        )
+
+    if importlib.util.find_spec("ase.io.magres") is None:
+        missing.append(
+            "ase (the 'magres' extra, reads VASP 6.6.0's NMRCAR.magres -- "
+            "see _magres.py)"
         )
 
     if importlib.util.find_spec("ipywidgets") is None:
