@@ -234,12 +234,42 @@ _MANIFEST_SCHEMA_VERSION = 1
 _SHIELDING_PINNED_VASP_VERSION = (6, 6, 0)
 
 # How far two sources for the same site's sigma_iso may differ before the
-# parse is refused. They are the same number computed by the same run, so
-# any real disagreement means one of them is being read wrongly (an atom
-# ordering permutation, a G=0 convention mismatch, a unit slip) -- 0.05
-# ppm is comfortably above VASP's own 4-decimal printing in the OUTCAR
-# and far below any physically meaningful shielding difference.
-_MAGRES_CROSSCHECK_TOL_PPM = 0.05
+# parse is refused. They are the same number from the same run, so a real
+# disagreement means one of them is being read wrongly (an atom-order
+# permutation, a G=0 convention mismatch, a unit slip).
+#
+# Scale-aware, not a flat absolute: `max(floor, relative * |sigma_iso|)`.
+# The floor alone would be wrong for a heavy nucleus. Three sources of
+# difference, only one of which is bounded absolutely:
+#
+# - the OUTCAR prints sigma_iso to 4 decimals, i.e. +-5e-5 ppm whatever
+#   the magnitude -- absolute, and tiny;
+# - ASE's Magres writer uses `str(float)`, i.e. lossless (checked
+#   directly by round-tripping -35384.8817123456 through it);
+# - **VASP's own NMRCAR.magres writer precision is unknown here** -- no
+#   real one exists in this project yet. If it writes significant
+#   figures rather than fixed decimals (a Fortran "E"/"G" format), its
+#   rounding error is proportional to the value, and on a 125Te
+#   shielding of ~-35000 ppm a flat 0.05 ppm would then be *below the
+#   printing noise* and refuse a perfectly consistent pair.
+#
+# A false refusal there is the worst kind: it teaches the reflex of
+# passing shielding_source="outcar" to make the error go away, which
+# switches the cross-check off permanently. 1e-5 relative is still far
+# tighter than every failure mode this guard exists for (an atom
+# permutation on the CdTe fixture is ~39000 ppm, a G=0 convention
+# mismatch ~822 ppm, a unit slip a factor of 1e6).
+_MAGRES_CROSSCHECK_FLOOR_PPM = 0.05
+_MAGRES_CROSSCHECK_RELATIVE = 1e-5
+
+
+def _crosscheck_tolerance_ppm(sigma_iso_ppm: float) -> float:
+    """Tolerance for comparing two sources' ``sigma_iso`` at this
+    magnitude -- see ``_MAGRES_CROSSCHECK_FLOOR_PPM``."""
+    return max(
+        _MAGRES_CROSSCHECK_FLOOR_PPM,
+        _MAGRES_CROSSCHECK_RELATIVE * abs(float(sigma_iso_ppm)),
+    )
 
 # LNMRLEG=.TRUE. restores VASP's pre-6.6.0 NMR output format, in which
 # (per its wiki page) "the chemical shift (the negative of the chemical
@@ -1345,15 +1375,23 @@ def _crosscheck_shielding_sources(
             for site, magres_iso in zip(outcar_sites, magres_isos)
         ]
     )
-    worst = int(np.argmax(deltas))
-    if deltas[worst] > _MAGRES_CROSSCHECK_TOL_PPM:
+    tolerances = np.array(
+        [_crosscheck_tolerance_ppm(site.sigma_iso_ppm or 0.0) for site in outcar_sites]
+    )
+    # Ranked by how far each site exceeds *its own* tolerance, so the
+    # site named is the worst offender rather than merely the largest
+    # shielding.
+    excess = deltas - tolerances
+    worst = int(np.argmax(excess))
+    if excess[worst] > 0.0:
         raise ValueError(
             f"{outcar_path}'s CSA block and {MAGRES_FILENAME} disagree on "
             f"sigma_iso: site {worst} is "
             f"{outcar_sites[worst].sigma_iso_ppm:.4f} ppm in the OUTCAR and "
             f"{float(magres_isos[worst]):.4f} ppm in the Magres file "
-            f"(difference {deltas[worst]:.4f} ppm, tolerance "
-            f"{_MAGRES_CROSSCHECK_TOL_PPM}). Both claim to be the same "
+            f"(difference {deltas[worst]:.4g} ppm, tolerance "
+            f"{tolerances[worst]:.4g} ppm at this magnitude -- see "
+            "nmr._crosscheck_tolerance_ppm). Both claim to be the same "
             "run's INCLUDING-G=0 shielding, so one is being read wrongly "
             "-- most likely an atom-order permutation or a convention "
             "mismatch. Refusing to pick one."
@@ -1393,6 +1431,14 @@ def _read_shielding(
     first real Magres file that disagrees with an OUTCAR raises instead
     of quietly winning. ``shielding_source="magres"`` is one argument
     away for anyone who wants the other policy.
+
+    **Reopening condition**, stated so this does not calcify: the moment
+    a real ``NMRCAR.magres`` is pinned under ``tests/data/`` (see
+    ``_magres.py``'s TODO), the argument above loses its main premise --
+    both sources would then be pinned, and preferring the standard,
+    versioned, single-convention format becomes the better default. What
+    would still have to be settled first is span/skew, which a Magres
+    file does not carry.
     """
     if preference not in ("auto", "outcar", "magres"):
         raise ValueError(
@@ -1444,8 +1490,9 @@ def _read_shielding(
                 "magres_version": magres_data["magres_version"],
                 "magres_units": magres_data["units"],
                 "magres_crosscheck": (
-                    f"agreed within {_MAGRES_CROSSCHECK_TOL_PPM} ppm on "
-                    f"{len(sites)} site(s)"
+                    f"agreed on {len(sites)} site(s), within "
+                    f"max({_MAGRES_CROSSCHECK_FLOOR_PPM} ppm, "
+                    f"{_MAGRES_CROSSCHECK_RELATIVE:g}*|sigma_iso|) each"
                 ),
             },
         )

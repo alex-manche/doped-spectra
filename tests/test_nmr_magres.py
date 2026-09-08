@@ -133,7 +133,7 @@ def test_auto_crosschecks_the_outcar_against_a_matching_magres(tmp_path):
     result = parse_nmr_calculation(directory)
 
     assert result.metadata["shielding_source"] == "outcar+magres"
-    assert "agreed within" in result.metadata["magres_crosscheck"]
+    assert "agreed on 64 site(s)" in result.metadata["magres_crosscheck"]
     assert result.sites[0].sigma_iso_ppm == pytest.approx(_REAL_CD_SIGMA_ISO_PPM)
     # The OUTCAR path still fills both conventions and the summary
     # fields -- using Magres as a check costs nothing.
@@ -162,6 +162,48 @@ def test_crosscheck_tolerates_printing_precision(tmp_path):
 
     result = parse_nmr_calculation(directory)
     assert result.metadata["shielding_source"] == "outcar+magres"
+
+
+def test_crosscheck_tolerance_scales_with_the_shielding(tmp_path):
+    """A flat absolute tolerance is wrong for a heavy nucleus: VASP's own
+    NMRCAR.magres printing precision is unknown here, and a
+    significant-figure format would put its rounding *above* a 0.05 ppm
+    floor on the -35385 ppm 125Te shielding in this fixture. A false
+    refusal there teaches the reflex of switching the cross-check off,
+    which is worse than no cross-check.
+
+    0.2 ppm on Te (|sigma| ~ 35385, tolerance ~ 0.354) is inside its
+    tolerance; the same 0.2 ppm on Cd (|sigma| ~ 3514, tolerance = the
+    0.05 floor) is not."""
+    from doped_spectra.nmr import _crosscheck_tolerance_ppm
+
+    assert _crosscheck_tolerance_ppm(_REAL_TE_SIGMA_ISO_PPM) == pytest.approx(0.3538, abs=1e-3)
+    assert _crosscheck_tolerance_ppm(_REAL_CD_SIGMA_ISO_PPM) == pytest.approx(0.05)
+    assert _crosscheck_tolerance_ppm(0.0) == pytest.approx(0.05)  # floor, never zero
+
+    directory, species, isos = _real_cdte_dir(tmp_path)
+    perturbed = [iso + (0.2 if symbol == "Te" else 0.0) for symbol, iso in zip(species, isos)]
+    _write_magres(directory / MAGRES_FILENAME, species, perturbed)
+    assert parse_nmr_calculation(directory).metadata["shielding_source"] == "outcar+magres"
+
+    perturbed = [iso + (0.2 if symbol == "Cd" else 0.0) for symbol, iso in zip(species, isos)]
+    _write_magres(directory / MAGRES_FILENAME, species, perturbed)
+    with pytest.raises(ValueError, match="disagree on sigma_iso"):
+        parse_nmr_calculation(directory)
+
+
+def test_crosscheck_names_the_worst_offender_not_the_largest_shielding(tmp_path):
+    """Ranked by how far each site exceeds *its own* tolerance: a small
+    absolute disagreement on Cd must be reported ahead of a larger, but
+    within-tolerance, one on Te."""
+    directory, species, isos = _real_cdte_dir(tmp_path)
+    perturbed = list(isos)
+    perturbed[0] += 0.5  # Cd, site 0: well past its 0.05 ppm floor
+    perturbed[40] += 0.3  # Te, site 40: inside its ~0.354 ppm tolerance
+    _write_magres(directory / MAGRES_FILENAME, species, perturbed)
+
+    with pytest.raises(ValueError, match="site 0 is"):
+        parse_nmr_calculation(directory)
 
 
 def test_atom_count_mismatch_between_sources_is_refused(tmp_path):
