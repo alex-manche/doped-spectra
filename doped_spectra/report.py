@@ -124,8 +124,10 @@ def _adapt_raman(bulk_dir, defect_dir, structure, defect_frac_coords, reference_
 
 def _adapt_nmr(bulk_dir, defect_dir, structure, defect_frac_coords, reference_radius) -> TechniqueResult:
     from . import nmr
+    from .nmr_validity import VALIDITY_FORCED, worst_validity
 
     defect_result = nmr.parse_nmr_calculation(defect_dir, structure=structure)
+    bulk_result = None
     if defect_frac_coords is not None:
         deltas = nmr.nmr_shifts(
             defect_result, reference=defect_result,
@@ -145,6 +147,36 @@ def _adapt_nmr(bulk_dir, defect_dir, structure, defect_frac_coords, reference_ra
             "nmr needs either defect_frac_coords (preferred -- internal "
             "referencing, see nmr.nmr_shifts's own docstring for why) or "
             "a bulk directory in bulk_dirs['nmr']"
+        )
+
+    # A guard that raises in parse_nmr_calculation but that this path
+    # walks around is worth nothing, so the automated report refuses a
+    # force=True result outright rather than propagating it: this is the
+    # "I don't know where to look yet" entry point, it writes figures and
+    # a summary.md that outlive the session, and a physically unvalidated
+    # NMR trace sitting among them is exactly the accident nmr_validity.py
+    # exists to prevent. analyse_defect turns this into a recorded skip
+    # with the reason attached (it deliberately never lets one technique's
+    # failure abort the rest), so the report still gets made -- minus the
+    # one trace that should not be in it.
+    #
+    # Same shape as nmr_shifts's refusal to mix two G=0 conventions: the
+    # result is available to anyone who calls the API directly and has
+    # read the warning, and unavailable to the path that would present it
+    # as just another figure.
+    validity = defect_result.validity
+    if bulk_result is not None:
+        validity = worst_validity(validity, bulk_result.validity)
+    if validity == VALIDITY_FORCED:
+        raise ValueError(
+            "nmr result is marked validity='forced': the physical-validity "
+            "check in nmr_validity.check_observable was overridden with "
+            "force=True, so this observable is not meaningful for the "
+            "system the calculation converged to (see the parse-time "
+            "warning, and metadata['nmr_validity']). Refusing to put it in "
+            "an automated report -- call nmr.parse_nmr_calculation/"
+            "nmr_stick_spectrum directly if you need the unvalidated "
+            "numbers."
         )
 
     # Not nmr.nmr_stick_spectrum directly: that drops the NaN (unavailable-

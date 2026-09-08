@@ -191,6 +191,14 @@ from ._manifest import read_manifest
 from .core import Spectrum
 from .geometry import distance_table, sites_within
 from .inputs import nmr_efg_incar, nmr_shielding_incar
+from .nmr_validity import (
+    DEFAULT_LOCAL_MOMENT_THRESHOLD_MU_B,
+    VALIDITY_UNVERIFIED,
+    NMRObservable,
+    check_observable,
+    classify_calculation,
+    worst_validity,
+)
 from .vasp_binary import vasp_binary_for
 
 __all__ = [
@@ -373,6 +381,18 @@ class NMRResult:
     # (ppm), i.e. INCLUDING - EXCLUDING for every site -- diagnostic only,
     # not consumed elsewhere in this module. None if not parsed/available.
     g0_tensor_ppm: np.ndarray | None = None
+
+    # Whether this observable is physically meaningful for the system the
+    # calculation actually converged to -- see nmr_validity.py, whose
+    # ``check_observable`` produces this token, and the full detection
+    # detail in ``metadata["nmr_validity"]``. One of
+    # nmr_validity.VALIDITY_VALIDATED / _UNVERIFIED / _FORCED.
+    #
+    # The default is UNVERIFIED, not VALIDATED: a hand-built or synthetic
+    # NMRResult (tests, a caller assembling sites itself) has been through
+    # no check at all, and "unverified" is exactly what that means.
+    # ``parse_nmr_calculation`` always sets it explicitly.
+    validity: str = VALIDITY_UNVERIFIED
 
     def sigma_iso_ppm(self) -> np.ndarray:
         """(natoms,) sigma_iso per site, NaN where unavailable."""
@@ -756,6 +776,11 @@ def parse_nmr_calculation(
     outcar_name: str = "OUTCAR",
     quad_efg_moments: dict[str, float] | None = None,
     metadata: dict | None = None,
+    *,
+    force: bool = False,
+    local_moment_threshold_mu_b: float = DEFAULT_LOCAL_MOMENT_THRESHOLD_MU_B,
+    vasprun_name: str | None = None,
+    backend: str = "vasp",
 ) -> NMRResult:
     """Parse a finished LCHIMAG or LEFG calculation into an ``NMRResult``.
 
@@ -775,6 +800,31 @@ def parse_nmr_calculation(
         The structure the calculation was run on, for species labels and
         the integrity check. If omitted, read from ``root/POSCAR`` when
         present; per-site ``species`` stays ``None`` otherwise.
+    force
+        Bypass the physical-validity check (``nmr_validity.
+        check_observable``) that refuses e.g. a chemical shielding read
+        off a spin-polarised calculation. Warns loudly and marks the
+        result ``validity="forced"``, which propagates into
+        ``metadata["nmr_validity"]``, into any ``Spectrum`` built from it,
+        and is refused outright by ``report.analyse_defect``. Never
+        silent.
+    local_moment_threshold_mu_b
+        Per-site |moment| (Bohr magnetons) above which a site counts as
+        magnetic, forwarded to ``nmr_validity.classify_calculation``.
+        Lower it deliberately for a weakly spin-polarised defect state.
+    vasprun_name
+        Optional filename (e.g. ``"vasprun.xml"``) under ``root``, used
+        *only* to settle metallicity from the band gap rather than from
+        the OUTCAR's occupations. Opt-in rather than auto-detected: it is
+        a much larger file to parse, and the OUTCAR-only answer is
+        already sufficient in the common case (it only ever downgrades
+        validity, never blocks -- see nmr_validity.py).
+    backend
+        Which code produced this output. Only ``"vasp"`` exists today;
+        the compatibility table is keyed by it because neither VASP nor
+        QE-GIPAW refuses an orbital shielding on a magnetic system, so a
+        second backend must add its own rows rather than inherit a
+        guarantee that does not exist (nmr_validity.py's docstring).
     quad_efg_moments
         Only used for ``calc_type="efg"``: ``{species: Q_mb}`` to compute
         ``NMRSiteResult.c_q_mhz`` from the parsed ``v_zz`` (via
@@ -839,6 +889,29 @@ def parse_nmr_calculation(
                 "'CSA tensor' block and no EFG table found)"
             )
 
+    # The validity check goes here: after calc_type is known (it decides
+    # *which* observable is being claimed) and strictly before any site
+    # is parsed, so that no code path can return a sigma_iso for a system
+    # whose unpaired electrons make it the wrong quantity. Failing here
+    # also means the expensive parse never runs on a calculation whose
+    # result would have to be thrown away.
+    observable = (
+        NMRObservable.SHIELDING if calc_type == "shielding" else NMRObservable.EFG
+    )
+    classification = classify_calculation(
+        outcar_path,
+        structure,
+        local_moment_threshold_mu_b=local_moment_threshold_mu_b,
+        vasprun_path=(root / vasprun_name) if vasprun_name else None,
+    )
+    validity = check_observable(
+        observable,
+        classification,
+        backend=backend,
+        force=force,
+        caller=f"parse_nmr_calculation({root})",
+    )
+
     species = [site.specie.symbol for site in structure] if structure is not None else None
 
     if calc_type == "shielding":
@@ -892,6 +965,12 @@ def parse_nmr_calculation(
     md = {
         "technique": "NMR",
         "nmr_manifest_path": str(manifest_path) if manifest is not None else None,
+        "nmr_validity": {
+            "validity": validity,
+            "observable": observable.value,
+            "backend": backend,
+            **classification.as_metadata(),
+        },
         **extra_md,
         **(metadata or {}),
     }
@@ -902,6 +981,7 @@ def parse_nmr_calculation(
         metadata=md,
         g0_convention=g0_convention,
         g0_tensor_ppm=g0_tensor,
+        validity=validity,
     )
 
 
@@ -1119,10 +1199,23 @@ def nmr_stick_spectrum(
     sigma_ref = (
         float(reference) if not isinstance(reference, NMRResult) else None
     )
+    # The spectrum inherits the *worst* validity of everything that went
+    # into it, not the caller's own: a shift is referenced against a
+    # second calculation, and a forced reference taints the difference
+    # just as thoroughly as a forced defect result would (see
+    # nmr_validity.worst_validity). Written into the Spectrum's metadata
+    # so it survives into the spectrum file, where a later reader would
+    # otherwise have no way to tell a paramagnetic-forced curve from an
+    # orbital-shielding one.
+    validity = result.validity
+    if isinstance(reference, NMRResult):
+        validity = worst_validity(validity, reference.validity)
     md = {
         "technique": "NMR",
         "calc_type": result.calc_type,
         "sigma_ref_ppm": sigma_ref,
+        "validity": validity,
+        "system_class": (result.metadata or {}).get("nmr_validity", {}).get("system_class"),
         **(metadata or {}),
     }
     return Spectrum(

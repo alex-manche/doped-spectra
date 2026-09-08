@@ -68,6 +68,14 @@ _MINIMAL_HEADER = """ vasp.6.4.0 complex
  total plane-waves  NPLWV =     100000
 
  IBRION =     -1
+   ISPIN  =      1    spin polarized calculation?
+   LNONCOLLINEAR =      F non collinear calculations
+   LSORBIT =      F    spin-orbit coupling
+
+  band No.  band energies     occupation
+      1      -5.0000      2.00000
+      2       5.0000      0.00000
+
 """
 
 
