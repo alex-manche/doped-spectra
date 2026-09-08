@@ -36,13 +36,13 @@ that converged to M = 0 rather than dividing by it.
 ## Run it
 
 ```bash
-# 1. Inputs. --gamma-h has no default: this package ships no table of
-#    gyromagnetic ratios (nmr.GYROMAGNETIC_RATIOS_MHZ_PER_T is empty
-#    until one is sourced), and a placeholder would rescale every printed
-#    MHz. The invariance check does not depend on the value — it is a
-#    common factor — only the absolute cross-check does.
-python generate_inputs.py --gamma-h <gamma/2pi for 1H, MHz/T> \
-    --output-dir sz_convention_out --potcar /path/to/H/POTCAR
+# 1. Inputs. --gamma-h defaults to CODATA's free-proton value via
+#    scipy (1H is a bare proton, so its ratio is a fundamental constant
+#    rather than a nuclear-data-table entry) and is printed with its
+#    source. The invariance check does not depend on the value at all —
+#    it is a common factor — only the absolute cross-check does.
+python generate_inputs.py --output-dir sz_convention_out \
+    --potcar /path/to/H/POTCAR
 
 # 2. Run VASP in sz_convention_out/one_h and sz_convention_out/two_h.
 #    Minutes each: 1-2 atoms, Gamma only, no U, no hybrid.

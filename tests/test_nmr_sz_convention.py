@@ -271,9 +271,7 @@ def test_generated_inputs_fix_the_moment_and_declare_ferromagnetic(tmp_path):
     H 10 A apart converge just as readily to M = 0."""
     import yaml
 
-    rc = generate_inputs.main(
-        ["--gamma-h", "42.577", "--output-dir", str(tmp_path / "out")]
-    )
+    rc = generate_inputs.main(["--output-dir", str(tmp_path / "out")])
     assert rc == 0
 
     for name, expected_nupdown in (("one_h", 1), ("two_h", 2)):
@@ -282,18 +280,34 @@ def test_generated_inputs_fix_the_moment_and_declare_ferromagnetic(tmp_path):
         assert f"NUPDOWN = {expected_nupdown}" in incar
         assert "LHYPERFINE = True" in incar
         assert "ISPIN = 2" in incar
-        assert "NGYROMAG = 42.577" in incar
+        assert "NGYROMAG = 42.5774" in incar  # CODATA default
 
         provenance = yaml.safe_load((directory / "nmr_manifest.yaml").read_text())["provenance"]
         assert provenance["calc_type"] == "hyperfine"
         assert provenance["magnetic_order"] == "FM"
 
 
-def test_gamma_h_has_no_default(tmp_path):
-    """This package ships no gyromagnetic-ratio table, and a placeholder
-    would rescale every printed MHz."""
-    with pytest.raises(SystemExit):
-        generate_inputs.main(["--output-dir", str(tmp_path / "out")])
+def test_gamma_h_defaults_to_codata(tmp_path, capsys):
+    """1H is a bare proton, so its ratio is a fundamental constant --
+    requiring it on the command line put a hand-entered number into the
+    one experiment whose purpose is to remove hand-entered numbers.
+
+    The value is printed with its provenance, and remains overridable."""
+    from doped_spectra.nmr import proton_gyromagnetic_ratio_mhz_per_t
+
+    assert generate_inputs.main(["--output-dir", str(tmp_path / "default")]) == 0
+    out = capsys.readouterr().out
+    assert f"gamma(1H)/2pi = {proton_gyromagnetic_ratio_mhz_per_t()}" in out
+    assert "CODATA, via scipy.constants" in out
+
+    incar = (tmp_path / "default" / "one_h" / "INCAR").read_text()
+    assert f"NGYROMAG = {proton_gyromagnetic_ratio_mhz_per_t()}" in incar
+
+    assert generate_inputs.main(
+        ["--gamma-h", "42.5", "--output-dir", str(tmp_path / "override")]
+    ) == 0
+    assert "supplied on the command line" in capsys.readouterr().out
+    assert "NGYROMAG = 42.5" in (tmp_path / "override" / "one_h" / "INCAR").read_text()
 
 
 # ---------------------------------------------------------------------------

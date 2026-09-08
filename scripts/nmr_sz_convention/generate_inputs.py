@@ -34,19 +34,25 @@ is touched by running this.
 
 Usage
 -----
-    python generate_inputs.py --gamma-h 42.577 --output-dir sz_convention_out
+    python generate_inputs.py --output-dir sz_convention_out
 
-``--gamma-h`` has no default **on purpose**: this package ships no table
-of gyromagnetic ratios (``nmr.GYROMAGNETIC_RATIOS_MHZ_PER_T`` is empty
-until one is sourced -- see its comment), and a plausible-looking
-placeholder would rescale every printed MHz. Supply gamma/2pi for 1H in
-MHz/T from whatever compilation you cite, or derive it from a sourced
-nuclear moment with ``nmr.gyromagnetic_ratio_from_moment(mu, I)``.
+``--gamma-h`` **defaults to CODATA's own value** for the free proton
+(``nmr.proton_gyromagnetic_ratio_mhz_per_t``, i.e.
+``scipy.constants.physical_constants``), and stays an override.
 
-Note the invariance test itself is **independent of that value**: it is a
-common multiplicative factor in both cells, so it cancels in the ratio.
-It matters only for the secondary, absolute cross-check against the
-~1420 MHz hydrogen splitting (``analyse.py``).
+It used to be required, on the grounds that this package sources no
+gyromagnetic ratios. That was the wrong call for *this* nucleus: 1H is a
+bare proton, so its ratio is a fundamental constant rather than a
+nuclear-data-table entry, and making a human type it into an experiment
+whose entire purpose is to eliminate bookkeeping errors is exactly the
+data-entry point that experiment exists to remove. (It is not a
+precedent: CODATA says nothing about 23Na, 31P, 113Cd or 125Te, which
+remain absent from the table until a compilation is read.)
+
+Note the invariance test itself is **independent of the value** anyway:
+it is a common multiplicative factor in both cells, so it cancels in the
+ratio. It matters only for the secondary, absolute cross-check against
+the ~1420 MHz hydrogen splitting (``analyse.py``).
 
 Needs a real H POTCAR, which this script never fabricates (POTCARs are
 licensed VASP data). Pass ``--potcar`` to have it copied into both
@@ -60,7 +66,11 @@ from pathlib import Path
 
 from pymatgen.core import Lattice, Structure
 
-from doped_spectra.nmr import generate_nmr_calculation, ngyromag_for
+from doped_spectra.nmr import (
+    generate_nmr_calculation,
+    ngyromag_for,
+    proton_gyromagnetic_ratio_mhz_per_t,
+)
 
 # One H at a box corner, then two at opposite ends of a box doubled along
 # x. 10 A is comfortably beyond any 1s overlap, and doubling only one
@@ -84,10 +94,12 @@ def build_cells(box: float) -> dict[str, Structure]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--gamma-h", type=float, required=True,
-        help="gamma/2pi for 1H in MHz/T (no default -- see this script's "
-             "docstring). The invariance check does not depend on it; the "
-             "absolute ~1420 MHz cross-check does.",
+        "--gamma-h", type=float, default=None,
+        help="gamma/2pi for 1H in MHz/T. Defaults to CODATA's free-proton "
+             "value via scipy (see this script's docstring); override only "
+             "to reproduce someone else's number. The invariance check does "
+             "not depend on it at all; the absolute ~1420 MHz cross-check "
+             "does.",
     )
     parser.add_argument("--output-dir", default="sz_convention_out")
     parser.add_argument("--box", type=float, default=DEFAULT_BOX_ANGSTROM, help="box edge, Angstrom")
@@ -101,6 +113,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--potcar", default=None, help="real H POTCAR, copied into both directories")
     args = parser.parse_args(argv)
 
+    # Resolved here rather than as an argparse default so the source is
+    # printed with the value: an experiment about bookkeeping should say
+    # where its one input number came from.
+    gamma_h = args.gamma_h
+    if gamma_h is None:
+        gamma_h = proton_gyromagnetic_ratio_mhz_per_t()
+        print(f"gamma(1H)/2pi = {gamma_h} MHz/T  (CODATA, via scipy.constants)")
+    else:
+        print(f"gamma(1H)/2pi = {gamma_h} MHz/T  (supplied on the command line)")
+
     output_dir = Path(args.output_dir)
     written = []
     for name, structure in build_cells(args.box).items():
@@ -109,7 +131,10 @@ def main(argv: list[str] | None = None) -> int:
             structure,
             output_dir / name,
             calc_type="hyperfine",
-            ngyromag=ngyromag_for(structure, {"H": args.gamma_h}),
+            # Via the table (which now carries 1H from CODATA) rather
+            # than an inline override, so the ordering helper and the
+            # sourced entry are both exercised.
+            ngyromag=ngyromag_for(structure, {"H": gamma_h}),
             magnetic_order="FM",
             incar_settings={
                 "ENCUT": args.encut,

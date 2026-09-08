@@ -252,12 +252,52 @@ def test_ngyromag_refuses_to_invent_a_missing_ratio(fe2p):
         ngyromag_for(fe2p, {"Fe": 1.3758})
 
 
-def test_the_shipped_ratio_table_is_empty():
-    """Pinned deliberately: if a future commit populates it, that commit
-    has to change this test and say where the values came from."""
-    from doped_spectra.nmr import GYROMAGNETIC_RATIOS_MHZ_PER_T
+def test_the_shipped_ratio_table_holds_only_codata_sourced_hydrogen():
+    """The guard doing its job: this test previously pinned the table as
+    *empty*, on the rule that whichever commit populated it had to change
+    this test and say where the values came from. This is that commit,
+    and the answer is CODATA -- 1H is a bare proton, so its gyromagnetic
+    ratio is a fundamental constant rather than a nuclear-data-table
+    entry.
 
-    assert GYROMAGNETIC_RATIOS_MHZ_PER_T == {}
+    The four isotopes that actually need a compilation are asserted
+    *absent*, so nothing can drift in beside 1H without landing here."""
+    from scipy.constants import physical_constants
+
+    from doped_spectra.nmr import (
+        GYROMAGNETIC_RATIOS_MHZ_PER_T,
+        proton_gyromagnetic_ratio_mhz_per_t,
+    )
+
+    assert set(GYROMAGNETIC_RATIOS_MHZ_PER_T) == {"H"}
+    assert GYROMAGNETIC_RATIOS_MHZ_PER_T["H"] == pytest.approx(
+        physical_constants["proton gyromag. ratio in MHz/T"][0]
+    )
+    assert GYROMAGNETIC_RATIOS_MHZ_PER_T["H"] == pytest.approx(42.577478461)
+    # ... and emphatically NOT the shielded-proton value (a proton in
+    # water, 42.576385 MHz/T), which differs in the fifth digit.
+    assert GYROMAGNETIC_RATIOS_MHZ_PER_T["H"] != pytest.approx(
+        physical_constants["shielded proton gyromag. ratio in MHz/T"][0]
+    )
+    assert proton_gyromagnetic_ratio_mhz_per_t() == GYROMAGNETIC_RATIOS_MHZ_PER_T["H"]
+
+    for species in ("Na", "P", "Cd", "Te", "Fe"):
+        assert species not in GYROMAGNETIC_RATIOS_MHZ_PER_T
+
+
+def test_hydrogen_needs_no_supplied_ratio():
+    """The usability consequence, and the reason this entry is worth
+    having: the <S_z> experiment's inputs generate with no hand-entered
+    number at all."""
+    from pymatgen.core import Lattice as _Lattice
+    from pymatgen.core import Structure as _Structure
+
+    from doped_spectra.nmr import proton_gyromagnetic_ratio_mhz_per_t
+
+    single_h = _Structure(_Lattice.cubic(10.0), ["H"], [[0.0, 0.0, 0.0]])
+    assert ngyromag_for(single_h) == pytest.approx(
+        [proton_gyromagnetic_ratio_mhz_per_t()]
+    )
 
 
 def test_gyromagnetic_ratio_from_moment_uses_codata():

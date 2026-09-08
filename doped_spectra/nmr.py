@@ -211,6 +211,7 @@ from .vasp_binary import vasp_binary_with_reason
 __all__ = [
     "QUAD_EFG_MOMENTS",
     "GYROMAGNETIC_RATIOS_MHZ_PER_T",
+    "proton_gyromagnetic_ratio_mhz_per_t",
     "gyromagnetic_ratio_from_moment",
     "ngyromag_for",
     "quad_efg_for",
@@ -335,8 +336,73 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
 }
 
 
+# scipy's key for the *free* proton gyromagnetic ratio, in MHz/T. Tried
+# in order because the name has changed more than once (CODATA renamed
+# "gyromagn." -> "gyromag.", and "over 2 pi" -> "in MHz/T"), and this
+# package supports a range of scipy versions.
+#
+# The **shielded** proton value (`shielded proton gyromag. ratio ...`,
+# 42.576385 MHz/T) is deliberately absent from this list and must never
+# be substituted: it is a proton in a spherical sample of water at
+# 25 C, i.e. a shielded nucleus in a specific chemical environment, not
+# the bare 1H nucleus NGYROMAG wants. The two differ in the fifth
+# significant figure -- small enough to pass unnoticed, wrong for the
+# same reason a shielding is not a shift.
+_PROTON_GAMMA_SCIPY_KEYS = (
+    "proton gyromag. ratio in MHz/T",
+    "proton gyromag. ratio over 2 pi",
+    "proton gyromagn. ratio over 2 pi",
+)
+
+
+def proton_gyromagnetic_ratio_mhz_per_t() -> float:
+    """``gamma/2pi`` for **1H** in MHz/T, from CODATA via
+    ``scipy.constants``.
+
+    1H is the one nucleus this package can source without a nuclear-data
+    compilation: CODATA itself carries the proton gyromagnetic ratio, and
+    1H *is* a bare proton (99.98% abundant, no isotope ambiguity). That
+    is why ``GYROMAGNETIC_RATIOS_MHZ_PER_T`` has exactly one entry and
+    why that entry is computed here rather than written as a literal --
+    the value tracks whichever CODATA release the installed scipy
+    carries, and its provenance is a function call rather than a comment.
+
+    It is emphatically **not** a precedent for the rest of the table:
+    CODATA has nothing to say about 23Na, 31P, 113Cd or 125Te, which
+    still need a nuclear-moment compilation (see
+    ``GYROMAGNETIC_RATIOS_MHZ_PER_T``'s TODO).
+
+    Raises
+    ------
+    NotImplementedError
+        If none of the known scipy key spellings is present -- named
+        rather than silently falling back to a literal or to the
+        shielded-proton value.
+    """
+    from scipy.constants import physical_constants
+
+    for key in _PROTON_GAMMA_SCIPY_KEYS:
+        if key in physical_constants:
+            return float(physical_constants[key][0])
+    raise NotImplementedError(
+        "None of the known scipy.constants keys for the free proton "
+        f"gyromagnetic ratio is present ({list(_PROTON_GAMMA_SCIPY_KEYS)}) "
+        "-- scipy has renamed this constant before. Find the current key "
+        "with `[k for k in scipy.constants.physical_constants if 'gyromag' "
+        "in k]` and add it to nmr._PROTON_GAMMA_SCIPY_KEYS. Do NOT use a "
+        "'shielded proton' key: that is a proton in water, not a bare 1H "
+        "nucleus."
+    )
+
+
 # Nuclear gyromagnetic ratios gamma/2pi in MHz/T, per species, for
-# NGYROMAG -- **deliberately empty, and intended to stay that way**.
+# NGYROMAG -- **one entry, and the rest deliberately absent**.
+#
+# The single entry is 1H, computed from CODATA via scipy
+# (proton_gyromagnetic_ratio_mhz_per_t) rather than written down: 1H is a
+# bare proton, so the one nucleus whose ratio a fundamental-constants
+# table already carries. Every other nucleus needs a nuclear-moment
+# compilation, and until one is read here they stay out.
 #
 # Every value in this package's other physical table
 # (QUAD_EFG_MOMENTS) carries a citation to Pyykkoe's compilation. No
@@ -385,7 +451,19 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
 # along the whole chain (table -> ngyromag_for -> INCAR -> parse ->
 # per-site ratio -> A_iso) in tests/test_nmr_hyperfine.py, not just at
 # the point of entry.
-GYROMAGNETIC_RATIOS_MHZ_PER_T: dict[str, float] = {}
+def _initial_gyromagnetic_ratios() -> dict[str, float]:
+    """The one entry that can be sourced without a nuclear-data
+    compilation. Built in a function with a guard so that an unexpected
+    scipy release cannot break importing this module -- a missing 1H is
+    then reported by ``ngyromag_for``'s NotImplementedError like any
+    other missing species, which is the behaviour that already exists."""
+    try:
+        return {"H": proton_gyromagnetic_ratio_mhz_per_t()}
+    except NotImplementedError:  # pragma: no cover -- needs an exotic scipy
+        return {}
+
+
+GYROMAGNETIC_RATIOS_MHZ_PER_T: dict[str, float] = _initial_gyromagnetic_ratios()
 
 
 def gyromagnetic_ratio_from_moment(magnetic_moment_mu_n: float, spin: float) -> float:
