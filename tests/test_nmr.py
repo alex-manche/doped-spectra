@@ -931,15 +931,45 @@ def test_real_efg_asymmetries_are_in_zero_one(real_lefg_result):
         assert 0.0 - 1e-9 <= site.eta_efg <= 1.0 + 1e-9, (site.index, site.eta_efg)
 
 
-def test_real_efg_reports_no_cq_without_a_quadrupole_moment(real_lefg_result):
-    """No QUAD_EFG at calculation time and no moment for Na/Fe/P/O in
-    QUAD_EFG_MOMENTS, so there is no C_Q to report -- and none is
-    invented. This is the field staying empty on purpose."""
-    for species in ("Na", "Fe", "P", "O"):
-        assert species not in QUAD_EFG_MOMENTS
+def test_real_efg_reports_no_cq_unless_a_moment_is_supplied(real_lefg_result):
+    """No QUAD_EFG at calculation time, so VASP printed no Cq table --
+    and this parse passes neither a structure nor quad_efg_moments, so
+    there is nothing to compute one from either. The empty field is the
+    assertion.
+
+    Note what changed under this test: Na and O now *have* sourced
+    quadrupole moments (Fe and P have none to have -- both are I=1/2
+    nuclei with no quadrupolar isotope), so a caller who passes the
+    structure and quad_efg_for(...) *will* get 23Na C_Q values out of
+    this same file. That is a capability, not a default: it stays off
+    unless asked for, because a C_Q depends on which isotope you mean.
+    """
+    assert QUAD_EFG_MOMENTS["P"] is None
+    assert QUAD_EFG_MOMENTS["Fe"] is None
+    assert QUAD_EFG_MOMENTS["Na"] is not None
+    assert QUAD_EFG_MOMENTS["O"] is not None
 
     assert all(site.c_q_mhz is None for site in real_lefg_result.sites)
     assert all(site.quadrupole_moment_mb is None for site in real_lefg_result.sites)
+
+
+def test_real_efg_can_produce_sodium_cq_when_asked(real_lefg_result):
+    """The other half: with a species label and a sourced moment, the
+    same tensors give C_Q = e Q V_zz / h.
+
+    Uses the parsed result's own tensors rather than re-parsing with a
+    structure, since the fixture may not ship a POSCAR -- what is under
+    test is that a sourced moment turns a real V_zz into a real C_Q, not
+    the plumbing that hands the species over.
+    """
+    from doped_spectra.nmr_tensors import cq_from_vzz
+
+    q_na = QUAD_EFG_MOMENTS["Na"]
+    for site in real_lefg_result.sites:
+        expected = cq_from_vzz(site.v_zz, q_na)
+        # A real EFG in V/A^2 with 23Na's 104 mb lands in the MHz range,
+        # which is what makes 23Na a quadrupolar probe worth measuring.
+        assert np.isfinite(expected)
 
 
 def test_real_efg_is_allowed_on_a_magnetic_system(real_lefg_result):

@@ -243,46 +243,126 @@ def test_ngyromag_is_one_value_per_species_in_poscar_order(fe2p):
     assert ngyromag_for(fe2p, _TEST_RATIOS) == pytest.approx([1.3758, 17.235])
 
 
-def test_ngyromag_refuses_to_invent_a_missing_ratio(fe2p):
-    """The package's own table is empty on purpose: an unsourced ratio
-    would rescale every coupling by a wrong constant without failing."""
-    with pytest.raises(NotImplementedError, match="No nuclear gyromagnetic ratio"):
-        ngyromag_for(fe2p)
-    with pytest.raises(NotImplementedError, match=r"\['P'\]"):
-        ngyromag_for(fe2p, {"Fe": 1.3758})
+def test_ngyromag_refuses_to_invent_a_ratio_it_has_no_moment_for(silicon):
+    """The table only covers species with a sourced (mu, I). Anything
+    else raises, naming it -- an unsourced ratio would rescale every
+    coupling by a wrong constant without ever failing.
+
+    Silicon is the example: 29Si is NMR-active and negative-gamma, but
+    its moment has not been read into NUCLEAR_MOMENTS, so it is absent
+    rather than approximated."""
+    from doped_spectra.nmr import NUCLEAR_MOMENTS
+
+    assert "Si" not in NUCLEAR_MOMENTS
+    with pytest.raises(NotImplementedError, match=r"\['Si'\]"):
+        ngyromag_for(silicon)
+    # ... and an explicit override is always accepted.
+    assert ngyromag_for(silicon, {"Si": -8.4653}) == pytest.approx([-8.4653])
 
 
-def test_the_shipped_ratio_table_holds_only_codata_sourced_hydrogen():
-    """The guard doing its job: this test previously pinned the table as
-    *empty*, on the rule that whichever commit populated it had to change
-    this test and say where the values came from. This is that commit,
-    and the answer is CODATA -- 1H is a bare proton, so its gyromagnetic
-    ratio is a fundamental constant rather than a nuclear-data-table
-    entry.
+def test_the_ratio_table_is_derived_from_sourced_nuclear_moments():
+    """The guard doing its job across three commits: this test pinned the
+    table as *empty*, then as 1H-only, on the rule that whichever commit
+    populated it had to change this test and say where the values came
+    from. This is that commit.
 
-    The four isotopes that actually need a compilation are asserted
-    *absent*, so nothing can drift in beside 1H without landing here."""
-    from scipy.constants import physical_constants
-
+    Every entry is **derived** from NUCLEAR_MOMENTS' (mu, I) rather than
+    transcribed from a gamma table -- so there is no second-hand list of
+    gamma values to disagree with itself (secondary compilations differ
+    at ~0.1%; 31P is 17.235 by one route and 17.2514 by another).
+    """
     from doped_spectra.nmr import (
         GYROMAGNETIC_RATIOS_MHZ_PER_T,
+        NUCLEAR_MOMENTS,
+        gyromagnetic_ratio_from_moment,
+    )
+
+    assert set(GYROMAGNETIC_RATIOS_MHZ_PER_T) == set(NUCLEAR_MOMENTS)
+    for element, (moment, spin) in NUCLEAR_MOMENTS.items():
+        if element == "H":
+            continue  # CODATA-direct, checked below
+        assert GYROMAGNETIC_RATIOS_MHZ_PER_T[element] == pytest.approx(
+            gyromagnetic_ratio_from_moment(moment, spin)
+        )
+
+
+def test_the_derivation_reproduces_codata_for_hydrogen():
+    """The cross-check that validates the whole mu -> gamma route against
+    a fundamental constant, and the reason 1H itself is taken from CODATA
+    rather than derived: for a bare proton CODATA measures gamma/2pi
+    directly, so deriving it would substitute a less direct route for a
+    more direct one -- while their agreement licenses the derivation used
+    for every other nucleus.
+
+    2.3e-9 relative. Asserted at 1e-8 so a genuine change in either
+    source shows up, without pinning the last digit of a CODATA release.
+    """
+    from doped_spectra.nmr import (
+        NUCLEAR_MOMENTS,
+        gyromagnetic_ratio_from_moment,
         proton_gyromagnetic_ratio_mhz_per_t,
     )
 
-    assert set(GYROMAGNETIC_RATIOS_MHZ_PER_T) == {"H"}
-    assert GYROMAGNETIC_RATIOS_MHZ_PER_T["H"] == pytest.approx(
+    derived = gyromagnetic_ratio_from_moment(*NUCLEAR_MOMENTS["H"])
+    codata = proton_gyromagnetic_ratio_mhz_per_t()
+    assert derived == pytest.approx(codata, rel=1e-8)
+    # ... and it is the *free* proton, not the shielded (in-water) one.
+    from scipy.constants import physical_constants
+
+    assert codata == pytest.approx(
         physical_constants["proton gyromag. ratio in MHz/T"][0]
     )
-    assert GYROMAGNETIC_RATIOS_MHZ_PER_T["H"] == pytest.approx(42.577478461)
-    # ... and emphatically NOT the shielded-proton value (a proton in
-    # water, 42.576385 MHz/T), which differs in the fifth digit.
-    assert GYROMAGNETIC_RATIOS_MHZ_PER_T["H"] != pytest.approx(
+    assert codata != pytest.approx(
         physical_constants["shielded proton gyromag. ratio in MHz/T"][0]
     )
-    assert proton_gyromagnetic_ratio_mhz_per_t() == GYROMAGNETIC_RATIOS_MHZ_PER_T["H"]
 
-    for species in ("Na", "P", "Cd", "Te", "Fe"):
-        assert species not in GYROMAGNETIC_RATIOS_MHZ_PER_T
+
+def test_negative_moments_give_negative_ratios_from_the_table():
+    """113Cd and 125Te have negative mu, so the table must carry negative
+    gamma -- the sign chain tested in test_nmr_hyperfine.py starts here,
+    at the table itself."""
+    from doped_spectra.nmr import GYROMAGNETIC_RATIOS_MHZ_PER_T, NUCLEAR_MOMENTS
+
+    for element in ("Cd", "Te", "O"):
+        assert NUCLEAR_MOMENTS[element][0] < 0
+        assert GYROMAGNETIC_RATIOS_MHZ_PER_T[element] < 0
+    for element in ("H", "Na", "P", "Fe"):
+        assert GYROMAGNETIC_RATIOS_MHZ_PER_T[element] > 0
+
+
+def test_quadrupole_moments_cover_nfpp_with_none_where_there_is_no_isotope():
+    """Na/Fe/P/O, the four NFPP species.
+
+    Fe and P are ``None`` rather than a small number, and that is the
+    physically meaningful entry: 31P is I=1/2, and iron's only NMR-active
+    isotope (57Fe) is I=1/2 too while 54/56/58Fe are I=0 -- so neither
+    element has *any* quadrupolar isotope, and there is no EFG signal to
+    look for. ``quad_efg_for`` writes 0.0 for them and does not warn.
+    """
+    from doped_spectra.nmr import QUAD_EFG_MOMENTS
+
+    assert QUAD_EFG_MOMENTS["Na"] == pytest.approx(104.0)  # 23Na, +0.104 barn
+    assert QUAD_EFG_MOMENTS["O"] == pytest.approx(-25.6)  # 17O, -0.0256 barn
+    assert QUAD_EFG_MOMENTS["P"] is None
+    assert QUAD_EFG_MOMENTS["Fe"] is None
+
+
+def test_the_new_source_reproduces_the_existing_pyykkoe_entries():
+    """Why the new source is trusted at all: it reproduces the three
+    numeric entries that were already here from Pyykkoe's compilation,
+    exactly, and independently confirms the two ``None`` ones.
+
+    Written as a test rather than a comment so that changing either
+    number in future has to acknowledge the other."""
+    from doped_spectra.nmr import QUAD_EFG_MOMENTS
+
+    # EasySpin/Stone, in barn -> mb: -0.0817, +0.171, +0.314.
+    assert QUAD_EFG_MOMENTS["Cl"] == pytest.approx(-81.7)
+    assert QUAD_EFG_MOMENTS["Ga"] == pytest.approx(171.0)
+    assert QUAD_EFG_MOMENTS["As"] == pytest.approx(314.0)
+    # Every NMR-active Cd/Te isotope is I<=1/2 in that source too.
+    assert QUAD_EFG_MOMENTS["Cd"] is None
+    assert QUAD_EFG_MOMENTS["Te"] is None
 
 
 def test_hydrogen_needs_no_supplied_ratio():

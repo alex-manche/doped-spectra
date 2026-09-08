@@ -210,6 +210,7 @@ from .vasp_binary import vasp_binary_with_reason
 
 __all__ = [
     "QUAD_EFG_MOMENTS",
+    "NUCLEAR_MOMENTS",
     "GYROMAGNETIC_RATIOS_MHZ_PER_T",
     "proton_gyromagnetic_ratio_mhz_per_t",
     "gyromagnetic_ratio_from_moment",
@@ -333,6 +334,24 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
     #               lines -- pass isotopes={"Ga": 107.0} to quad_efg_for
     #               for 71Ga instead
     "As": 314.0,  # 75As, I=3/2, 100% abundance
+    # -- NFPP (Na4Fe3(PO4)2(P2O7)) ------------------------------------
+    # Read from the EasySpin isotope database (see NUCLEAR_MOMENTS's
+    # provenance note below), which takes its quadrupole moments from
+    # Stone's IAEA table and cross-references Pyykkoe -- the same
+    # compilation the entries above cite. Converted from barn to mb
+    # (x1000). Three independent checks that this source agrees with the
+    # one already used here: it reproduces Cl (-0.0817 barn = -81.7 mb),
+    # Ga (+0.171 = +171.0) and As (+0.314 = +314.0) above exactly.
+    "Na": 104.0,  # 23Na, I=3/2, 100% abundance (+0.104 barn)
+    "P": None,  # 31P, I=1/2, 100% -- no quadrupole moment at all
+    "Fe": None,  # 57Fe is I=1/2 (2.1%); every other stable Fe isotope
+    #             is I=0 (54/56/58Fe) -- so iron has NO quadrupolar
+    #             isotope, and no EFG signal to look for
+    "O": -25.6,  # 17O, I=5/2 (-0.0256 barn). NOTE the abundance: 0.038%
+    #             (16O and 18O are both I=0), so a real 17O measurement
+    #             needs an isotopically enriched sample -- the moment is
+    #             here because the calculation is meaningful, not because
+    #             the experiment is easy
 }
 
 
@@ -396,13 +415,13 @@ def proton_gyromagnetic_ratio_mhz_per_t() -> float:
 
 
 # Nuclear gyromagnetic ratios gamma/2pi in MHz/T, per species, for
-# NGYROMAG -- **one entry, and the rest deliberately absent**.
+# NGYROMAG -- **derived, never transcribed**.
 #
-# The single entry is 1H, computed from CODATA via scipy
-# (proton_gyromagnetic_ratio_mhz_per_t) rather than written down: 1H is a
-# bare proton, so the one nucleus whose ratio a fundamental-constants
-# table already carries. Every other nucleus needs a nuclear-moment
-# compilation, and until one is read here they stay out.
+# Every entry is computed at import from NUCLEAR_MOMENTS' (mu, I) via
+# gyromagnetic_ratio_from_moment, except 1H which comes from CODATA
+# directly (see _initial_gyromagnetic_ratios). So there is no
+# second-hand table of gamma values to maintain or to disagree with
+# itself, and adding a nucleus means adding a sourced mu and I.
 #
 # Every value in this package's other physical table
 # (QUAD_EFG_MOMENTS) carries a citation to Pyykkoe's compilation. No
@@ -451,21 +470,6 @@ def proton_gyromagnetic_ratio_mhz_per_t() -> float:
 # along the whole chain (table -> ngyromag_for -> INCAR -> parse ->
 # per-site ratio -> A_iso) in tests/test_nmr_hyperfine.py, not just at
 # the point of entry.
-def _initial_gyromagnetic_ratios() -> dict[str, float]:
-    """The one entry that can be sourced without a nuclear-data
-    compilation. Built in a function with a guard so that an unexpected
-    scipy release cannot break importing this module -- a missing 1H is
-    then reported by ``ngyromag_for``'s NotImplementedError like any
-    other missing species, which is the behaviour that already exists."""
-    try:
-        return {"H": proton_gyromagnetic_ratio_mhz_per_t()}
-    except NotImplementedError:  # pragma: no cover -- needs an exotic scipy
-        return {}
-
-
-GYROMAGNETIC_RATIOS_MHZ_PER_T: dict[str, float] = _initial_gyromagnetic_ratios()
-
-
 def gyromagnetic_ratio_from_moment(magnetic_moment_mu_n: float, spin: float) -> float:
     """``gamma/2pi`` in MHz/T from a nuclear magnetic moment and spin.
 
@@ -489,6 +493,88 @@ def gyromagnetic_ratio_from_moment(magnetic_moment_mu_n: float, spin: float) -> 
         )
     mu_n_over_h_mhz_per_t = physical_constants["nuclear magneton in MHz/T"][0]
     return float(magnetic_moment_mu_n) * mu_n_over_h_mhz_per_t / float(spin)
+
+
+# Nuclear magnetic dipole moments (mu, in nuclear magnetons) and spins
+# (I), from which every gyromagnetic ratio below is *derived* rather than
+# transcribed -- see gyromagnetic_ratio_from_moment, which does the
+# CODATA unit conversion. One sourced route instead of a second-hand
+# table of gamma values: secondary gamma compilations disagree at the
+# ~0.1% level (31P is 17.235 by one route and 17.2514 by another), and
+# there is no reason to inherit that when mu and I are the primary data.
+#
+# PROVENANCE, precisely. These values were read from the **EasySpin
+# nuclear isotope database** (`easyspin/private/isotopedata.txt`,
+# github.com/StollLab/EasySpin), an open-source compilation whose own
+# header declares its sources:
+#
+#   mu: N. J. Stone, "Table of Recommended Nuclear Magnetic Dipole
+#       Moments: Part I, Long-Lived States", IAEA INDC(NDS)-0915
+#       (December 2025), doi:10.61092/iaea.qs1q-27sa
+#   Q:  N. Stone, "Table of Nuclear Quadrupole Moments", IAEA
+#       INDC(NDS)-650 (December 2013); cross-referenced against
+#       P. Pyykkoe, "Year-2008 Nuclear Quadrupole Moments", Mol. Phys.
+#       106, 1965 (2008), doi:10.1080/00268970802018367
+#
+# Stone's IAEA tables themselves could not be fetched here (the
+# INDC(NDS)-0658 PDF returns HTTP 402 and -0794 resolves to a landing
+# page), so the immediate source is EasySpin's file and the upstream
+# source is what that file declares. Said plainly rather than cited as
+# if read first-hand.
+#
+# Three independent cross-checks were run before trusting it:
+#  1. 1H derived from mu = +2.792847351 gives gamma/2pi = 42.577478558
+#     MHz/T against CODATA's directly-measured proton value of
+#     42.577478461 -- a relative difference of 2.3e-9, i.e. the whole
+#     mu -> gamma route validated against a fundamental constant
+#     (asserted in tests/test_nmr_inputs.py);
+#  2. its quadrupole moments reproduce this file's existing
+#     Pyykkoe-sourced Cl/Ga/As entries exactly (see QUAD_EFG_MOMENTS);
+#  3. its Cd and Te isotopes are all I<=1/2, independently confirming
+#     the `None` entries that were already there.
+#
+# Element-keyed like QUAD_EFG_MOMENTS, so each entry is the isotope a
+# solid-state NMR experiment on that element would actually use; the
+# comment names it. Pass an explicit override to ngyromag_for for a
+# different isotope.
+NUCLEAR_MOMENTS: dict[str, tuple[float, float]] = {
+    # element: (mu / nuclear magnetons, I)
+    "H": (+2.792847351, 0.5),  # 1H,    99.99%
+    "Na": (+2.21750, 1.5),  # 23Na,  100%
+    "P": (+1.130925, 0.5),  # 31P,   100%
+    "Cd": (-0.62226, 0.5),  # 113Cd, 12.2% -- NEGATIVE, see below
+    "Te": (-0.8870, 0.5),  # 125Te,  7.1% -- NEGATIVE
+    "Fe": (+0.09020, 0.5),  # 57Fe,   2.1%
+    "O": (-1.893543, 2.5),  # 17O,    0.038% (enrichment needed)
+}
+
+
+def _initial_gyromagnetic_ratios() -> dict[str, float]:
+    """Derive the table from ``NUCLEAR_MOMENTS``, with 1H taken from
+    CODATA instead.
+
+    1H is the exception because for a bare proton CODATA measures
+    gamma/2pi *directly*, so deriving it from mu would substitute a
+    less direct route for a more direct one -- and the agreement between
+    the two (2.3e-9 relative) is exactly what validates the derivation
+    used for everything else.
+
+    Guarded so that an unexpected scipy release cannot break importing
+    this module: a missing 1H is then reported by ``ngyromag_for``'s
+    NotImplementedError like any other missing species.
+    """
+    ratios = {
+        element: gyromagnetic_ratio_from_moment(moment, spin)
+        for element, (moment, spin) in NUCLEAR_MOMENTS.items()
+    }
+    try:
+        ratios["H"] = proton_gyromagnetic_ratio_mhz_per_t()
+    except NotImplementedError:  # pragma: no cover -- needs an exotic scipy
+        pass
+    return ratios
+
+
+GYROMAGNETIC_RATIOS_MHZ_PER_T: dict[str, float] = _initial_gyromagnetic_ratios()
 
 
 def ngyromag_for(
