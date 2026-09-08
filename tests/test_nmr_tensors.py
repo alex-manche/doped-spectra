@@ -130,9 +130,9 @@ def test_span_and_skew_match_vasps_own_definitions():
     ``sigma_iso = (s11+s22+s33)/3``, ``Omega = s33 - s11``,
     ``kappa = 3(sigma_iso - s22)/Omega``.
 
-    Note the sign of kappa: VASP's is ``sigma_iso - sigma_22``, the
-    negative of the skew as usually quoted in the NMR literature. This
-    asserts VASP's, because these numbers come from VASP."""
+    This asserts VASP's spelling, because these numbers come from VASP;
+    ``test_skew_is_the_same_on_both_scales`` shows it is not in conflict
+    with the literature's."""
     s11, s22, s33 = -10.0, 4.0, 30.0
     hb = herzfeld_berger(_tensor_from_principal([s33, s11, s22]))
 
@@ -159,6 +159,43 @@ def test_skew_is_zero_when_the_span_is(tensor=np.eye(3) * 7.0):
     assert hb.span == 0.0
     assert hb.skew == 0.0
     assert haeberlen(tensor).asymmetry == 0.0
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_skew_is_the_same_on_both_scales(seed):
+    """There is one skew, not two.
+
+    VASP writes it on the **shielding** scale with ascending principal
+    values, ``kappa = 3(sigma_iso - sigma_22)/Omega``; the NMR literature
+    writes it on the **shift** scale with descending ones,
+    ``kappa = 3(delta_22 - delta_iso)/Omega``. Because ``delta = -sigma +
+    const``, the ordering reverses at the same time as the numerator's
+    sign, and the two reversals cancel -- so the two formulas give the
+    same number and the span is identical too.
+
+    This test exists because an earlier version of ``nmr_tensors``
+    claimed they were opposite in sign and gave up on pinning it for
+    want of an anisotropic fixture. No fixture is needed: a synthetic
+    tensor evaluated on both scales settles it. (It is the same mistake
+    as the Haeberlen xx/yy bug -- comparing two conventions without
+    carrying their orderings along.)
+    """
+    rng = np.random.default_rng(700 + seed)
+    sigma = np.sort(rng.normal(scale=100.0, size=3))  # ascending: shielding
+    reference = 250.0  # an arbitrary reference shielding
+    delta = np.sort(reference - sigma)[::-1]  # descending: shift
+
+    sigma_iso, delta_iso = sigma.mean(), delta.mean()
+    span_sigma = sigma[2] - sigma[0]
+    span_delta = delta[0] - delta[2]
+    kappa_sigma = 3.0 * (sigma_iso - sigma[1]) / span_sigma
+    kappa_delta = 3.0 * (delta[1] - delta_iso) / span_delta
+
+    assert span_delta == pytest.approx(span_sigma)
+    assert kappa_delta == pytest.approx(kappa_sigma)
+    assert -1.0 - 1e-9 <= kappa_sigma <= 1.0 + 1e-9
+    # ... and it is what this module returns for that tensor.
+    assert herzfeld_berger(_tensor_from_principal(sigma)).skew == pytest.approx(kappa_sigma)
 
 
 @pytest.mark.parametrize("seed", range(8))

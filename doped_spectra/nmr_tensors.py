@@ -38,15 +38,35 @@ LCHIMAG wiki page:
     Omega     = sigma_33 - sigma_11                    ("span")
     kappa     = 3(sigma_iso - sigma_22)/Omega          ("skew")
 
-**Note the sign of kappa.** VASP's definition above has
-``sigma_iso - sigma_22``; the skew as usually quoted in the NMR
-literature is ``3(sigma_22 - sigma_iso)/Omega``, i.e. **the opposite
-sign**. This module implements VASP's, because its whole job is to read
-VASP's numbers, and says so in ``HerzfeldBerger``'s own docstring. It
-cannot currently be pinned against real output: the only real LCHIMAG
-fixture in this project is cubic CdTe, whose span is exactly zero, so
-every skew in it is 0 either way. TODO(first anisotropic real LCHIMAG
-OUTCAR): pin the sign.
+**On the sign of kappa, and a correction.** VASP's definition above has
+``sigma_iso - sigma_22``, while the skew as usually quoted in the NMR
+literature is ``3(delta_22 - delta_iso)/Omega``. An earlier version of
+this module called those "the opposite sign" and flagged it as
+unresolvable without an anisotropic fixture. **That was wrong, and in
+exactly the way this module warns about everywhere else: it compared two
+spellings without also flipping the ordering they come with.**
+
+The literature form is written on the **shift** scale, where the
+principal values are ordered *descending* (``delta_11 >= delta_22 >=
+delta_33``, ``Omega = delta_11 - delta_33``); VASP's is on the
+**shielding** scale, ordered ascending. Since ``delta = -sigma + const``,
+moving between the scales reverses the eigenvalue order *and* the sign
+of the numerator, and the two reversals cancel:
+
+    Omega_delta = delta_11 - delta_33 = sigma_33 - sigma_11 = Omega
+    kappa_delta = 3(delta_22 - delta_iso)/Omega
+                = 3((c - sigma_22) - (c - sigma_iso))/Omega
+                = 3(sigma_iso - sigma_22)/Omega = kappa_sigma
+
+So there is one skew, not two, and no anisotropic OUTCAR is needed to
+establish it -- a synthetic tensor evaluated on both scales settles it,
+which ``tests/test_nmr_tensors.py`` does.
+
+TODO(first anisotropic real LCHIMAG OUTCAR): what a real file *is* still
+needed for is narrower and is a **parsing** question, not a convention
+one -- confirming which column of VASP's per-ion summary line is span
+and which is skew. The cubic fixture has both at exactly 0.0, so it
+cannot distinguish them.
 
 **Haeberlen** (``Haeberlen``): relabels the same three values so that
 the largest deviation from isotropic is ``zz`` and the smallest is
@@ -139,9 +159,12 @@ class HerzfeldBerger:
     its CSA block prints.
 
     ``skew`` follows **VASP's** definition, ``3(sigma_iso -
-    sigma_22)/Omega`` (LCHIMAG wiki), which is the negative of the skew
-    as usually quoted in the NMR literature. Never mix the two: see the
-    module docstring.
+    sigma_22)/Omega`` (LCHIMAG wiki), on the shielding scale with
+    ascending principal values. That is the *same number* as the
+    literature's ``3(delta_22 - delta_iso)/Omega`` on the descending
+    shift scale -- the ordering and the numerator invert together, so
+    they cancel. See the module docstring; the apparent sign conflict is
+    an artefact of comparing the two formulas without their orderings.
 
     ``skew`` is ``0.0`` when ``span`` is zero, where VASP itself prints
     "IF SPAN.EQ.0, THEN SKEW IS ILL-DEFINED" -- the value is a
