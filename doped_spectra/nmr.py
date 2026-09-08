@@ -336,7 +336,7 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
 
 
 # Nuclear gyromagnetic ratios gamma/2pi in MHz/T, per species, for
-# NGYROMAG -- **deliberately empty**.
+# NGYROMAG -- **deliberately empty, and intended to stay that way**.
 #
 # Every value in this package's other physical table
 # (QUAD_EFG_MOMENTS) carries a citation to Pyykkoe's compilation. No
@@ -349,18 +349,42 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
 # "NGYROMAG = 10.7084 3.077" without saying which isotopes those are,
 # so it cannot be harvested either.
 #
-# So: no guesses. Either supply the values (``ngyromag_for(structure,
-# ratios={"Na": ...})``), or derive them from a sourced table of nuclear
-# magnetic moments with ``gyromagnetic_ratio_from_moment``, which does
-# the unit work from CODATA constants so only mu and I need a citation.
+# The *identity* of VASP's own example is now known, which is worth
+# recording since it was an open question: the hyperfine tutorial page's
+# "NGYROMAG = 10.7084 3.077" is **13C and 14N**. Checked rather than
+# taken on trust -- the eNMR compilation's gamma(13C) = 6.728284e7
+# rad T^-1 s^-1 gives gamma/2pi = 6.728284e7/(2*pi)/1e6 = 10.7084 MHz/T,
+# matching VASP's first value to six significant figures.
 #
-# TODO(sourced isotope table): populate this from a citable compilation
-# -- N. J. Stone's "Table of nuclear magnetic dipole and electric
-# quadrupole moments" (IAEA INDC) is the natural companion to the
-# Pyykkoe quadrupole table already used here, and gives mu (in nuclear
-# magnetons) and I, which is exactly what gyromagnetic_ratio_from_moment
-# consumes. Needed at minimum for 23Na, 31P (NFPP) and 113Cd, 125Te
-# (CdTe).
+# So: no guesses here either way. Either supply the values
+# (``ngyromag_for(structure, ratios={"Na": ...})``), or -- preferably --
+# derive them from a sourced table of nuclear magnetic moments with
+# ``gyromagnetic_ratio_from_moment``, which does the unit work from
+# CODATA constants so that only mu and I need a citation. Deriving is
+# preferable for a concrete reason: secondary gamma compilations
+# disagree at the ~0.1% level and sometimes worse. 31P is the example
+# already in hand -- gamma = 10.8394e7 rad T^-1 s^-1 gives 17.2514
+# MHz/T, against 17.235 MHz/T by the resonance-frequency route. (0.1% on
+# A_iso is invisible next to the functional error, so this matters for
+# provenance rather than accuracy -- but a single sourced route to the
+# number is still better than picking between two tables.)
+#
+# TODO(sourced moment table): add NUCLEAR_MOMENTS = {isotope: (mu_in
+# nuclear_magnetons, I)} from N. J. Stone, "Table of nuclear magnetic
+# dipole and electric quadrupole moments", IAEA INDC(NDS)-0658 -- the
+# natural companion to the Pyykkoe quadrupole table already used here,
+# and exactly what gyromagnetic_ratio_from_moment consumes. It could not
+# be fetched while writing this (the IAEA PDF returned HTTP 402), so
+# nothing is recorded from it. Needed at minimum for **23Na, 31P**
+# (NFPP) and **113Cd, 125Te** (CdTe).
+#
+# **Signs matter more than digits here.** 113Cd and 125Te both have
+# negative gamma, VASP accepts signed NGYROMAG values, and a lost sign
+# flips every hyperfine coupling for that species -- silently, and
+# without changing a single magnitude. The sign is therefore asserted
+# along the whole chain (table -> ngyromag_for -> INCAR -> parse ->
+# per-site ratio -> A_iso) in tests/test_nmr_hyperfine.py, not just at
+# the point of entry.
 GYROMAGNETIC_RATIOS_MHZ_PER_T: dict[str, float] = {}
 
 

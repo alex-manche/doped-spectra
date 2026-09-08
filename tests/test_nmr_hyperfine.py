@@ -17,7 +17,11 @@ import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
 
-from doped_spectra.nmr import parse_nmr_calculation
+from doped_spectra.nmr import (
+    gyromagnetic_ratio_from_moment,
+    ngyromag_for,
+    parse_nmr_calculation,
+)
 from doped_spectra.nmr_validity import NMRValidityError
 
 # One Fe(III)-like site pair plus a P site, with a deliberately large,
@@ -149,6 +153,15 @@ def _hyperfine_outcar(
         lines.append(f"   {index}   " + "   ".join(f"{value:9.3f}" for value in row))
     lines += [" ---------------------------------------------------", ""]
     return "\n".join(lines) + "\n"
+
+
+@pytest.fixture
+def cdte_structure():
+    """Cd then Te -- the two negative-gamma species this package's own
+    target system is made of, which is why the sign tests use it."""
+    return Structure(
+        Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
 
 
 @pytest.fixture
@@ -289,6 +302,93 @@ def test_ngyromag_repeat_syntax_is_expanded(tmp_path):
     # repeat syntax means, so this must pass the length check.
     result = parse_nmr_calculation(directory)
     assert result.metadata["ngyromag_mhz_per_t"] == pytest.approx([11.262, 11.262])
+
+
+# ---------------------------------------------------------------------------
+# The sign of the gyromagnetic ratio, along the whole chain
+# ---------------------------------------------------------------------------
+#
+# 113Cd and 125Te both have a NEGATIVE gamma, VASP accepts signed
+# NGYROMAG values, and a dropped sign (a stray abs(), a table storing
+# magnitudes) flips every hyperfine coupling for that species without
+# changing a single magnitude -- so no test that checks values would
+# notice. Hence a test per link, not just one at the entry point.
+
+
+def test_sign_survives_the_derivation_from_a_nuclear_moment():
+    """Link 1: mu < 0 -> gamma/2pi < 0."""
+    negative = gyromagnetic_ratio_from_moment(-0.6222, 0.5)  # a negative-mu nucleus
+    positive = gyromagnetic_ratio_from_moment(+0.6222, 0.5)
+    assert negative < 0 < positive
+    assert negative == pytest.approx(-positive)
+
+
+def test_sign_survives_ngyromag_for(cdte_structure):
+    """Link 2: the POSCAR-order helper must not normalise anything."""
+    values = ngyromag_for(cdte_structure, {"Cd": -9.478, "Te": -13.545})
+    assert values == pytest.approx([-9.478, -13.545])
+    assert all(value < 0 for value in values)
+
+
+def test_sign_survives_the_incar_round_trip(cdte_structure, tmp_path):
+    """Link 3: into the INCAR and back out of the file, via pymatgen's
+    own writer/reader rather than a string check."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    from doped_spectra.inputs import nmr_hyperfine_incar
+
+    incar = nmr_hyperfine_incar(ngyromag_for(cdte_structure, {"Cd": -9.478, "Te": -13.545}))
+    path = tmp_path / "INCAR"
+    incar.write_file(path)
+    assert "-9.478" in path.read_text()
+    assert Incar.from_file(path)["NGYROMAG"] == pytest.approx([-9.478, -13.545])
+
+
+def test_sign_survives_the_parse_back_to_per_site_ratios(tmp_path, fe2p_structure):
+    """Link 4: the OUTCAR's INCAR echo -> the per-site ratio recorded on
+    each NMRSiteResult."""
+    directory = _write(tmp_path, ngyromag="-9.478 -13.545", ions_per_type="2  1")
+    result = parse_nmr_calculation(directory, structure=fe2p_structure)
+
+    assert result.metadata["ngyromag_mhz_per_t"] == pytest.approx([-9.478, -13.545])
+    assert [site.gyromagnetic_ratio_mhz_per_t for site in result.sites] == pytest.approx(
+        [-9.478, -9.478, -13.545]
+    )
+
+
+def test_negative_ratios_are_not_mistaken_for_the_1_0_default(tmp_path, fe2p_structure):
+    """The default-detection guard compares |value - 1.0|, i.e. a
+    distance from VASP's placeholder -- not a magnitude. A ratio of
+    exactly -1.0 is a strange but explicit choice and must be accepted,
+    where +1.0 is refused."""
+    result = parse_nmr_calculation(
+        _write(tmp_path, ngyromag="-1.0 -1.0"), structure=fe2p_structure
+    )
+    assert result.metadata["ngyromag_mhz_per_t"] == pytest.approx([-1.0, -1.0])
+
+    with pytest.raises(ValueError, match="VASP's own default"):
+        parse_nmr_calculation(
+            _write(tmp_path, ngyromag="1.0 1.0"), structure=fe2p_structure
+        )
+
+
+def test_negative_a_iso_values_survive_the_parse(tmp_path, fe2p_structure):
+    """Link 5: and the couplings themselves. A_tot and A_1c both change
+    sign here, and a_tot_plus_1c_mhz must be the signed sum -- not a sum
+    of magnitudes, which would be indistinguishable for a same-sign
+    pair and wrong for an opposite-sign one."""
+    flipped = [(-a_pw, -a_1ps, -a_1ae, -a_1c, -a_tot) for a_pw, a_1ps, a_1ae, a_1c, a_tot in _CONTACT_ROWS]
+    result = parse_nmr_calculation(
+        _write(tmp_path, contact_rows=flipped), structure=fe2p_structure
+    )
+
+    site = result.sites[0]
+    assert site.a_tot_mhz == pytest.approx(-3.377)
+    assert site.a_1c_mhz == pytest.approx(+0.900)
+    assert site.a_tot_plus_1c_mhz == pytest.approx(-3.377 + 0.900)
+    # ... i.e. the core term still moves the total *towards* zero here,
+    # the same way it moved it away in the unflipped fixture.
+    assert abs(site.a_tot_plus_1c_mhz) < abs(site.a_tot_mhz)
 
 
 # ---------------------------------------------------------------------------
