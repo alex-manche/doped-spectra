@@ -191,7 +191,7 @@ from ._magres import MAGRES_FILENAME, magres_available, read_magres_shielding
 from ._manifest import read_manifest
 from .core import Spectrum
 from .geometry import distance_table, sites_within
-from .inputs import nmr_efg_incar, nmr_shielding_incar
+from .inputs import nmr_efg_incar, nmr_hyperfine_incar, nmr_shielding_incar
 from .nmr_tensors import (
     HerzfeldBerger,
     cq_from_vzz as _cq_from_vzz,
@@ -210,6 +210,9 @@ from .vasp_binary import vasp_binary_for
 
 __all__ = [
     "QUAD_EFG_MOMENTS",
+    "GYROMAGNETIC_RATIOS_MHZ_PER_T",
+    "gyromagnetic_ratio_from_moment",
+    "ngyromag_for",
     "quad_efg_for",
     "NMRSiteResult",
     "NMRResult",
@@ -248,6 +251,13 @@ _MAGRES_CROSSCHECK_TOL_PPM = 0.05
 # isotope: the OUTCAR echoes QUAD_EFG at limited precision, so an exact
 # comparison would warn about a value the user copied out of it.
 _QUAD_MOMENT_TOL_MB = 1e-6
+
+# Magnetic orders a hyperfine calculation can be set up in, recorded in
+# the manifest. "other" exists so a genuinely different arrangement (a
+# ferrimagnet, a canted or partially disordered cell) can be stated
+# rather than mislabelled as one of the two it is not -- the conversion
+# step then has something true to refuse.
+_MAGNETIC_ORDERS = ("FM", "AFM", "other")
 
 _LNMRLEG_RE = re.compile(r"LNMRLEG\s*=\s*\.?([TF])", re.IGNORECASE)
 
@@ -293,6 +303,93 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
     #               for 71Ga instead
     "As": 314.0,  # 75As, I=3/2, 100% abundance
 }
+
+
+# Nuclear gyromagnetic ratios gamma/2pi in MHz/T, per species, for
+# NGYROMAG -- **deliberately empty**.
+#
+# Every value in this package's other physical table
+# (QUAD_EFG_MOMENTS) carries a citation to Pyykkoe's compilation. No
+# equivalent source for gyromagnetic ratios has been checked while
+# writing this, and a plausible-but-wrong ratio here is worse than a
+# missing one by a wide margin: it does not fail, it rescales every
+# reported hyperfine coupling -- and therefore every contact shift
+# derived from it -- by a constant factor, which then looks like a
+# physics result. VASP's own hyperfine tutorial page gives an example
+# "NGYROMAG = 10.7084 3.077" without saying which isotopes those are,
+# so it cannot be harvested either.
+#
+# So: no guesses. Either supply the values (``ngyromag_for(structure,
+# ratios={"Na": ...})``), or derive them from a sourced table of nuclear
+# magnetic moments with ``gyromagnetic_ratio_from_moment``, which does
+# the unit work from CODATA constants so only mu and I need a citation.
+#
+# TODO(sourced isotope table): populate this from a citable compilation
+# -- N. J. Stone's "Table of nuclear magnetic dipole and electric
+# quadrupole moments" (IAEA INDC) is the natural companion to the
+# Pyykkoe quadrupole table already used here, and gives mu (in nuclear
+# magnetons) and I, which is exactly what gyromagnetic_ratio_from_moment
+# consumes. Needed at minimum for 23Na, 31P (NFPP) and 113Cd, 125Te
+# (CdTe).
+GYROMAGNETIC_RATIOS_MHZ_PER_T: dict[str, float] = {}
+
+
+def gyromagnetic_ratio_from_moment(magnetic_moment_mu_n: float, spin: float) -> float:
+    """``gamma/2pi`` in MHz/T from a nuclear magnetic moment and spin.
+
+    ``gamma/2pi = mu * (mu_N/h) / I``, with ``mu`` the nuclear magnetic
+    dipole moment in nuclear magnetons and ``I`` the nuclear spin. The
+    only constant involved, ``mu_N/h``, comes from ``scipy.constants``
+    (CODATA, ``"nuclear magneton in MHz/T"``) rather than a literal, so
+    the unit path here is sourced even though the table above is not: a
+    caller supplying ``mu`` and ``I`` from a citable compilation gets a
+    correctly-converted ratio without doing the arithmetic by hand.
+
+    Sign is preserved: many nuclei (``113Cd``, ``125Te``, ``57Fe``...)
+    have a negative moment, and NGYROMAG carries that sign.
+    """
+    from scipy.constants import physical_constants
+
+    if spin <= 0:
+        raise ValueError(
+            f"spin must be positive, got {spin} -- a spin-0 nucleus is NMR "
+            "silent and has no gyromagnetic ratio"
+        )
+    mu_n_over_h_mhz_per_t = physical_constants["nuclear magneton in MHz/T"][0]
+    return float(magnetic_moment_mu_n) * mu_n_over_h_mhz_per_t / float(spin)
+
+
+def ngyromag_for(
+    structure: Structure, ratios: dict[str, float] | None = None
+) -> list[float]:
+    """``NGYROMAG`` values for ``structure``, one per species in POSCAR
+    order -- the ordering helper for ``inputs.nmr_hyperfine_incar``,
+    mirroring ``quad_efg_for`` for ``QUAD_EFG``.
+
+    ``ratios`` is merged over ``GYROMAGNETIC_RATIOS_MHZ_PER_T`` (which is
+    empty -- see its comment), so in practice it is where the values come
+    from today. A species with no value **raises**: NGYROMAG is
+    positional and defaults to 1.0 per species, so a silently-filled
+    placeholder would scale that species' couplings by a wrong constant
+    and report it as MHz.
+    """
+    table = {**GYROMAGNETIC_RATIOS_MHZ_PER_T, **(ratios or {})}
+    symbols = Poscar(structure).site_symbols  # POTCAR/POSCAR block order
+    missing = [symbol for symbol in symbols if symbol not in table]
+    if missing:
+        raise NotImplementedError(
+            "No nuclear gyromagnetic ratio (MHz/T) available for "
+            f"{missing} -- nmr.GYROMAGNETIC_RATIOS_MHZ_PER_T is "
+            "deliberately empty, because an unsourced ratio would rescale "
+            "every hyperfine coupling and every contact shift derived from "
+            "it by a wrong constant factor without failing. Supply them "
+            'explicitly (ngyromag_for(structure, ratios={"Na": 11.2688, '
+            "...}) with values from a citable compilation), or build them "
+            "from a sourced nuclear magnetic moment and spin with "
+            "nmr.gyromagnetic_ratio_from_moment(mu_in_nuclear_magnetons, "
+            "spin), which does the CODATA unit conversion for you."
+        )
+    return [float(table[symbol]) for symbol in symbols]
 
 
 def quad_efg_for(
@@ -467,6 +564,10 @@ def generate_nmr_calculation(
     incar_settings: dict | None = None,
     kpoints: Kpoints | None = None,
     potcar_path: str | Path | None = None,
+    *,
+    ngyromag: Sequence[float] | None = None,
+    magnetic_order: str | None = None,
+    post_scf: bool = False,
 ) -> dict:
     """Write a single LCHIMAG or LEFG VASP calculation for ``structure``,
     plus ``nmr_manifest.yaml``.
@@ -501,13 +602,45 @@ def generate_nmr_calculation(
     potcar_path
         If given, copied verbatim into the directory (as
         ``ir.generate_ir_calculation``).
+    ngyromag
+        ``calc_type="hyperfine"`` only, and **required** there: nuclear
+        gyromagnetic ratios in MHz/T, one per species in POSCAR order.
+        Build with ``ngyromag_for``. See ``inputs.nmr_hyperfine_incar``
+        for why this has no default.
+    magnetic_order
+        ``calc_type="hyperfine"`` only, and **required** there: which
+        magnetic order this cell was set up in -- ``"FM"``, ``"AFM"`` or
+        ``"other"``. Recorded in the manifest, and read back by
+        ``parse_nmr_calculation``.
+
+        It is required rather than defaulted because the standard route
+        to a paramagnetic shift takes A_iso from a *ferromagnetically*
+        ordered cell and rescales it into the paramagnetic regime, and
+        that rescaling is only meaningful for the order it was derived
+        from: in an antiferromagnetic cell ``<S_z>`` does not mean the
+        same thing, so the same arithmetic silently produces a different
+        (wrong) number. Making the caller state it at setup time puts the
+        fact in the manifest, where the conversion step can check it
+        instead of assuming.
+    post_scf
+        ``calc_type="hyperfine"`` only: write ``ISTART=1, NELM=1`` to
+        evaluate the tensors from an already-converged ``WAVECAR``
+        (``inputs.nmr_hyperfine_incar``).
 
     Returns
     -------
     dict with keys ``output_dir``, ``manifest_path``, ``incar``.
     """
-    if calc_type not in ("shielding", "efg"):
-        raise ValueError(f"calc_type must be 'shielding' or 'efg', got {calc_type!r}")
+    if calc_type not in ("shielding", "efg", "hyperfine"):
+        raise ValueError(
+            f"calc_type must be 'shielding', 'efg' or 'hyperfine', got {calc_type!r}"
+        )
+    if calc_type != "hyperfine":
+        for name, value in (("ngyromag", ngyromag), ("magnetic_order", magnetic_order)):
+            if value is not None:
+                raise ValueError(f"{name} is only meaningful for calc_type='hyperfine'")
+        if post_scf:
+            raise ValueError("post_scf is only meaningful for calc_type='hyperfine'")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -515,7 +648,32 @@ def generate_nmr_calculation(
     if calc_type == "shielding":
         if quad_efg is not None:
             raise ValueError("quad_efg is only meaningful for calc_type='efg'")
-        incar: Incar = nmr_shielding_incar(incar_settings)
+        # structure is forwarded so the relativistic default can be
+        # decided from the elements actually present (LZORA for heavy
+        # nuclei -- see inputs.nmr_shielding_incar).
+        incar: Incar = nmr_shielding_incar(incar_settings, structure=structure)
+    elif calc_type == "hyperfine":
+        if quad_efg is not None:
+            raise ValueError("quad_efg is only meaningful for calc_type='efg'")
+        if ngyromag is None:
+            raise ValueError(
+                "calc_type='hyperfine' requires ngyromag (one gyromagnetic "
+                "ratio in MHz/T per species, POSCAR order) -- build it with "
+                "nmr.ngyromag_for(structure, ratios={...}). VASP's own "
+                "default of 1.0 per species makes every reported coupling "
+                "meaningless, so there is nothing safe to default to."
+            )
+        if magnetic_order not in _MAGNETIC_ORDERS:
+            raise ValueError(
+                "calc_type='hyperfine' requires magnetic_order="
+                f"{list(_MAGNETIC_ORDERS)} (got {magnetic_order!r}): the "
+                "contact-shift conversion is only valid for the order A_iso "
+                "was computed in, and 'FM' is the one the standard route "
+                "assumes -- see this function's docstring."
+            )
+        incar = nmr_hyperfine_incar(
+            ngyromag, user_incar_settings=incar_settings, post_scf=post_scf
+        )
     else:
         incar = nmr_efg_incar(
             quad_efg=list(quad_efg) if quad_efg is not None else None,
@@ -537,6 +695,8 @@ def generate_nmr_calculation(
             "calc_type": calc_type,
             "poscar_sha256": poscar_sha256(structure),
             "quad_efg": list(quad_efg) if quad_efg is not None else None,
+            "ngyromag": [float(value) for value in ngyromag] if ngyromag is not None else None,
+            "magnetic_order": magnetic_order,
             "vasp_binary": vasp_binary_for(kpts, incar),
         },
     }
@@ -1575,6 +1735,16 @@ def parse_nmr_calculation(
         # at the top level rather than only inside nmr_validity's
         # evidence.
         "vasp_version": classification.vasp_version,
+        # Read back from the manifest rather than re-derived: only the
+        # person who set the calculation up knows which magnetic order it
+        # was meant to be, and paramagnetic.contact_shift refuses to
+        # rescale an A_iso whose order is not "FM" (see
+        # generate_nmr_calculation's docstring). Additive manifest field,
+        # so an older manifest simply reports None -- the same
+        # backwards-compatible choice xas.py made for its `backend`.
+        "magnetic_order": (
+            manifest["provenance"].get("magnetic_order") if manifest is not None else None
+        ),
         "nmr_validity": {
             "validity": validity,
             "observable": observable.value,

@@ -197,6 +197,13 @@ def test_generate_nmr_calculation_shielding_layout(cdte_2atom, tmp_path):
     incar_text = (tmp_path / "nmr" / "INCAR").read_text()
     assert "LCHIMAG = True" in incar_text
     assert "NLSPLINE = True" in incar_text  # LREAL=False (default) -> forced True
+    # Cd (Z=48) and Te (Z=52) are both at or above
+    # inputs.HEAVY_ELEMENT_Z_THRESHOLD, so the scalar-relativistic
+    # shielding is on by default here -- and LZORA "requires use of
+    # vasp_std" (its wiki page), which is why the binary below is
+    # vasp_std rather than the vasp_gam this Gamma-only cell would
+    # otherwise get. Pass relativistic="none" for the old behaviour.
+    assert "LZORA = True" in incar_text
 
     manifest = yaml.safe_load(info["manifest_path"].read_text())
     assert manifest["schema_version"] == 1
@@ -205,7 +212,7 @@ def test_generate_nmr_calculation_shielding_layout(cdte_2atom, tmp_path):
     assert len(manifest["provenance"]["poscar_sha256"]) == 64
     assert manifest["provenance"]["quad_efg"] is None
     # Default kpoints is Gamma-only 1x1x1 -> vasp_gam (see vasp_binary.py).
-    assert manifest["provenance"]["vasp_binary"] == "vasp_gam"
+    assert manifest["provenance"]["vasp_binary"] == "vasp_std"  # LZORA, see above
 
 
 def test_generate_nmr_calculation_efg_layout(cdte_2atom, tmp_path):

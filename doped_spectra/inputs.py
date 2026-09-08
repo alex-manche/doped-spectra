@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import warnings
 
+from typing import Sequence
+
 from pymatgen.io.vasp.inputs import Incar
 
 __all__ = [
@@ -23,12 +25,29 @@ __all__ = [
     "raman_dielectric_incar",
     "nmr_shielding_incar",
     "nmr_efg_incar",
+    "nmr_hyperfine_incar",
+    "HEAVY_ELEMENT_Z_THRESHOLD",
     "xas_sch_incar",
     "xps_initial_state_incar",
     "optical_incar",
     "pdos_incar",
     "cc_static_incar",
 ]
+
+# Atomic number at and above which this package turns on VASP's
+# scalar-relativistic NMR shieldings (LZORA) by default.
+#
+# 37 is the start of period 5 (Rb) -- a structural boundary, not a fitted
+# one, chosen so that "period 5 and heavier" gets the relativistic
+# treatment. It covers this package's own CdTe target (Cd = 48, Te = 52),
+# where relativistic effects on the shielding of a heavy nucleus are not
+# a small correction. **This is a convention chosen here, not a sourced
+# criterion**: the VASP LZORA page says only that it "yields ZORA
+# scalar-relativistic chemical shieldings" without naming an element
+# range. It is a named, overridable parameter everywhere it is used
+# (nmr_shielding_incar's heavy_element_z_threshold) precisely because it
+# is a judgement call.
+HEAVY_ELEMENT_Z_THRESHOLD = 37
 
 # Tight electronic convergence common to all finite-difference/response calcs.
 _BASE = {
@@ -112,8 +131,48 @@ def raman_dielectric_incar(user_incar_settings: dict | None = None) -> Incar:
     return born_charges_incar(user_incar_settings)
 
 
-def nmr_shielding_incar(user_incar_settings: dict | None = None) -> Incar:
+def nmr_shielding_incar(
+    user_incar_settings: dict | None = None,
+    *,
+    structure=None,
+    relativistic: str = "auto",
+    heavy_element_z_threshold: int = HEAVY_ELEMENT_Z_THRESHOLD,
+    spin_orbit_shift: bool = False,
+) -> Incar:
     """Chemical shielding tensors via linear response (LCHIMAG).
+
+    Non-magnetic insulators only, and that is now enforced rather than
+    implied: ``ISPIN=2`` is **rejected** here, because LCHIMAG computes
+    only the orbital response and VASP will run it on a spin-polarised
+    cell quite happily, returning a shielding with the dominant
+    (Fermi-contact) term of a paramagnetic shift simply missing. See
+    ``nmr_validity.py`` for the full argument and ``inputs.
+    nmr_hyperfine_incar`` for what to run instead.
+
+    Relativistic treatment (VASP 6.6.0+)
+    -------------------------------------
+    ``relativistic``:
+
+    - ``"auto"`` (default): set ``LZORA=.TRUE.`` if ``structure`` is
+      given and any species has ``Z >= heavy_element_z_threshold``
+      (see that constant -- a chosen convention, not a sourced one).
+      Without a ``structure`` there is nothing to decide from, so
+      nothing is set.
+    - ``"zora"`` / ``"none"``: force it on or off.
+
+    ``LZORA`` "yields ZORA scalar-relativistic chemical shieldings in
+    NMR" (its wiki page), defaults to ``.FALSE.`` in VASP, and needs
+    ``vasp_std`` -- not ``vasp_gam``, even at a single Gamma point, which
+    ``vasp_binary.vasp_binary_for`` knows about.
+
+    ``spin_orbit_shift`` (``LSOSHIFT``) adds the spin-orbit contribution
+    to the shielding. **Never enabled automatically**, for two reasons
+    from its own wiki page: it "requires the ``vasp_ncl`` executable",
+    i.e. a materially different (non-collinear) calculation than a plain
+    LCHIMAG run, and VASP states "We do **not** recommend using LZORA = T
+    and LSOSHIFT = T together, since it gives worse results, although
+    being formally correct" -- so asking for both warns. Its VASP default
+    is ``LSOSHIFT = LSORBIT``, i.e. already off in a collinear run.
 
     Caveats: insulators only, no hybrids, needs a well-converged k-mesh
     (increase 1x1x1 -> 2x2x2 -> ... until shifts are converged to
@@ -166,6 +225,19 @@ def nmr_shielding_incar(user_incar_settings: dict | None = None) -> Incar:
       untouched (normal HPC tuning, same as everywhere else in this file).
     """
     user = dict(user_incar_settings or {})
+
+    if user.get("ISPIN") == 2 or user.get("LNONCOLLINEAR") or user.get("LSORBIT"):
+        raise ValueError(
+            "LCHIMAG computes only the *orbital* contribution to the "
+            "chemical shielding, so a spin-polarised (ISPIN=2 / "
+            "non-collinear / spin-orbit) shielding calculation silently "
+            "omits the Fermi contact term that dominates a paramagnetic "
+            "shift -- and VASP does not refuse it (its LCHIMAG page never "
+            "mentions ISPIN, and the 6.4.3 changelog fixed rather than "
+            "removed the ISPIN=2 path). Run inputs.nmr_hyperfine_incar "
+            "(LHYPERFINE, which requires ISPIN=2) plus inputs.nmr_efg_incar "
+            "for a magnetic system, and see docs/nmr_validity.md."
+        )
 
     if user.get("LHFCALC"):
         raise ValueError(
@@ -236,6 +308,32 @@ def nmr_shielding_incar(user_incar_settings: dict | None = None) -> Incar:
             )
         nlspline = False
 
+    if relativistic not in ("auto", "zora", "none"):
+        raise ValueError(
+            f'relativistic must be "auto", "zora" or "none", got {relativistic!r}'
+        )
+    if relativistic == "auto":
+        heavy = (
+            structure is not None
+            and any(
+                specie.Z >= heavy_element_z_threshold
+                for specie in structure.composition.elements
+            )
+        )
+        zora = bool(heavy)
+    else:
+        zora = relativistic == "zora"
+
+    if zora and spin_orbit_shift:
+        warnings.warn(
+            "Both LZORA and LSOSHIFT requested: VASP's own LZORA/LSOSHIFT "
+            "pages say 'We do not recommend using LZORA = T and LSOSHIFT = "
+            "T together, since it gives worse results, although being "
+            "formally correct'. Pass relativistic='none' to use the "
+            "spin-orbit shift alone.",
+            stacklevel=2,
+        )
+
     extra = {
         "IBRION": -1,
         "NSW": 0,
@@ -245,6 +343,10 @@ def nmr_shielding_incar(user_incar_settings: dict | None = None) -> Incar:
         "LNMR_SYM_RED": True,
         "NLSPLINE": nlspline,
     }
+    if zora:
+        extra["LZORA"] = True
+    if spin_orbit_shift:
+        extra["LSOSHIFT"] = True
     return _merge(_BASE, extra, user)
 
 
@@ -268,11 +370,120 @@ def nmr_efg_incar(
     calculation (no k-derivative linear response), and the LEFG wiki page
     documents no ISYM/LREAL/hybrid/NPAR constraints -- checked directly,
     nothing enforced here beyond the shared ``_BASE`` defaults.
+
+    **``ISPIN=2`` is fine here, deliberately unlike the shielding set.**
+    The EFG is a property of the ground-state charge density at the
+    nucleus, not a magnetic response, and the LEFG page documents no
+    spin-polarisation restriction -- which is what makes this the one
+    NMR observable available for a paramagnet without any extra
+    machinery (``docs/nmr_validity.md``). Pass ``ISPIN=2`` (and
+    ``MAGMOM``) through ``user_incar_settings`` as usual; the density
+    convergence that matters is already ``_BASE``'s ``EDIFF=1e-8`` with
+    ``PREC=Accurate``.
     """
     extra: dict = {"IBRION": -1, "NSW": 0, "LEFG": True}
     if quad_efg is not None:
         extra["QUAD_EFG"] = quad_efg
     return _merge(_BASE, extra, user_incar_settings)
+
+
+def nmr_hyperfine_incar(
+    ngyromag: Sequence[float],
+    user_incar_settings: dict | None = None,
+    *,
+    post_scf: bool = False,
+) -> Incar:
+    """Hyperfine tensors (LHYPERFINE): the Fermi contact coupling A_iso
+    plus its dipolar part, in MHz.
+
+    This is the observable that makes a paramagnetic system tractable
+    here -- the contact term dominates a paramagnetic shift, and the
+    orbital response ``LCHIMAG`` computes does not contain it at all.
+
+    Settings follow VASP's own "Calculating the hyperfine-coupling
+    constant" tutorial page, whose example INCAR is ``PREC = Accurate``,
+    ``ENCUT = 400``, ``EDIFF = 1E-6``, ``ISMEAR = 0; SIGMA = 0.01``,
+    ``LHYPERFINE = .TRUE.``, ``NGYROMAG = ...``, ``LASPH = .TRUE.``,
+    ``ISPIN = 2``. Everything except ``NGYROMAG``/``LHYPERFINE``/
+    ``ISPIN`` is already this file's ``_BASE`` (with a *tighter*
+    ``EDIFF``, 1e-8 against that page's stated "minimum of 1E-6 eV").
+    ``ENCUT`` is deliberately **not** set here, as everywhere else in
+    this module: it belongs to the user's own convergence, and the page
+    itself only gives 400 as an example.
+
+    Parameters
+    ----------
+    ngyromag
+        Nuclear gyromagnetic ratios in MHz/T, **one per atomic species,
+        in POTCAR order** -- build it with ``nmr.ngyromag_for``, which
+        also refuses to invent a value it has no source for. Required,
+        with no default, because VASP's own default (``NTYP*1.0``)
+        silently scales every reported coupling by a placeholder and
+        produces a normal-looking table of meaningless MHz values -- the
+        single worst failure mode of this calculation (see
+        ``nmr._require_ngyromag``, which refuses such an OUTCAR at parse
+        time).
+    post_scf
+        ``True`` writes ``ISTART=1, NELM=1``, i.e. read a converged
+        ``WAVECAR`` and evaluate the hyperfine tensors without a fresh
+        SCF -- the pattern that page describes ("with ISTART = 1 and
+        NELM = 1"). The WAVECAR has to come from a calculation of the
+        *same* cell at the *same* ``ENCUT``/``ISPIN``/functional; nothing
+        here can check that, so it is opt-in.
+
+    Notes
+    -----
+    **Sensitivity.** The contact coupling samples the spin density at
+    the nucleus, so it is more sensitive than a total energy to
+    ``ENCUT``, ``EDIFF``, the k-mesh *and* the functional -- and the
+    functional choice is left to the caller on purpose. GGA+U typically
+    underestimates the spin transfer onto the ligand, and hybrid
+    functionals are the common choice in the paramagnetic-NMR
+    literature; this package does not pick one for you, because that
+    choice changes the answer and belongs in the write-up, not in a
+    default. ``LHFCALC`` is therefore *not* rejected here, unlike in
+    ``nmr_shielding_incar`` (where GIPAW linear response does not
+    support it).
+
+    **Core polarisation.** VASP excludes the core term A_1c from its
+    A_tot column, and its own tutorial page states "It is important to
+    include core contributions, as these can account for a significant
+    portion of the Fermi contact term". Both are parsed and reported
+    separately (``nmr.NMRSiteResult.a_tot_mhz`` /
+    ``a_tot_plus_1c_mhz``); which to use is an explicit argument of the
+    conversion step, not a default here.
+    """
+    values = [float(value) for value in ngyromag]
+    if not values:
+        raise ValueError(
+            "ngyromag must have one gyromagnetic ratio (MHz/T) per atomic "
+            "species, in POTCAR order -- see nmr.ngyromag_for. It has no "
+            "default: VASP's own is NTYP*1.0, which makes every reported "
+            "hyperfine coupling meaningless."
+        )
+
+    extra: dict = {
+        "IBRION": -1,
+        "NSW": 0,
+        "LHYPERFINE": True,
+        # Not a default that could be overridden into nonsense: the
+        # LHYPERFINE page states "Spin-polarized calculations [ISPIN] = 2
+        # must be used".
+        "ISPIN": 2,
+        "NGYROMAG": values,
+    }
+    if post_scf:
+        extra["ISTART"] = 1
+        extra["NELM"] = 1
+
+    user = dict(user_incar_settings or {})
+    if user.get("ISPIN") not in (None, 2):
+        raise ValueError(
+            f"LHYPERFINE requires ISPIN=2 ('Spin-polarized calculations "
+            f"[ISPIN] = 2 must be used', VASP wiki), got ISPIN="
+            f"{user['ISPIN']!r}."
+        )
+    return _merge(_BASE, extra, user)
 
 
 def xas_sch_incar(

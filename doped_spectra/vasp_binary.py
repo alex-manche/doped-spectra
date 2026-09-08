@@ -64,6 +64,9 @@ def vasp_binary_for(kpoints: Kpoints, incar: Incar | dict | None = None) -> str:
       ``incar``) -- checked first, since this overrides the k-point-based
       choice below regardless of the k-mesh (a non-collinear/SOC
       calculation needs ``vasp_ncl`` even at a single Gamma point).
+    - ``"vasp_std"`` if ``incar`` sets ``LZORA`` -- overriding the
+      Gamma-only case below, since that tag "requires use of vasp_std"
+      (its wiki page) whatever the k-mesh.
     - ``"vasp_gam"`` if ``kpoints`` is a single Gamma-centered k-point
       (``is_single_gamma_kpoint``) -- see the module docstring for the
       speed/memory case for actually using it rather than just defaulting
@@ -76,8 +79,26 @@ def vasp_binary_for(kpoints: Kpoints, incar: Incar | dict | None = None) -> str:
     (defaults to the k-point-based choice), so pass the real INCAR
     whenever ``LSORBIT``/``LNONCOLLINEAR`` might be set.
     """
-    if incar is not None and (bool(incar.get("LNONCOLLINEAR")) or bool(incar.get("LSORBIT"))):
+    if incar is not None and (
+        bool(incar.get("LNONCOLLINEAR"))
+        or bool(incar.get("LSORBIT"))
+        # LSOSHIFT (spin-orbit contribution to an NMR chemical shielding,
+        # VASP 6.6.0+) "requires the vasp_ncl executable" per its own wiki
+        # page, even though it is not itself LSORBIT -- and its VASP
+        # default *is* LSORBIT, so an explicit LSOSHIFT=T is a deliberate
+        # request for the non-collinear binary.
+        or bool(incar.get("LSOSHIFT"))
+    ):
         return "vasp_ncl"
     if is_single_gamma_kpoint(kpoints):
+        # ... unless a tag needs the general binary regardless of the
+        # k-mesh: the LZORA page (ZORA scalar-relativistic NMR
+        # shieldings, 6.6.0+) states "The tag requires use of vasp_std".
+        # Gamma-only is the usual case for the large supercells this
+        # package targets, so without this a heavy-element shielding run
+        # would be dispatched to a binary that cannot honour its own
+        # INCAR.
+        if incar is not None and bool(incar.get("LZORA")):
+            return "vasp_std"
         return "vasp_gam"
     return "vasp_std"
