@@ -37,16 +37,17 @@ __all__ = [
 # Atomic number at and above which this package turns on VASP's
 # scalar-relativistic NMR shieldings (LZORA) by default.
 #
-# 37 is the start of period 5 (Rb) -- a structural boundary, not a fitted
-# one, chosen so that "period 5 and heavier" gets the relativistic
-# treatment. It covers this package's own CdTe target (Cd = 48, Te = 52),
-# where relativistic effects on the shielding of a heavy nucleus are not
-# a small correction. **This is a convention chosen here, not a sourced
-# criterion**: the VASP LZORA page says only that it "yields ZORA
-# scalar-relativistic chemical shieldings" without naming an element
-# range. It is a named, overridable parameter everywhere it is used
-# (nmr_shielding_incar's heavy_element_z_threshold) precisely because it
-# is a judgement call.
+# **A pragmatic cut-off, not a physical boundary. Nobody should read it
+# as an established threshold: there isn't one.** 37 is simply the start
+# of period 5 (Rb), picked so that "period 5 and heavier" gets the
+# scalar-relativistic treatment, which covers this package's own CdTe
+# target (Cd = 48, Te = 52) where relativistic effects on a heavy
+# nucleus's shielding are not a small correction. The VASP LZORA page
+# says only that the tag "yields ZORA scalar-relativistic chemical
+# shieldings"; it names no element range, and no source consulted here
+# does either. It is a named, overridable parameter everywhere it is
+# used (nmr_shielding_incar's heavy_element_z_threshold) precisely
+# because it is a judgement call rather than a fact.
 HEAVY_ELEMENT_Z_THRESHOLD = 37
 
 # Tight electronic convergence common to all finite-difference/response calcs.
@@ -158,7 +159,13 @@ def nmr_shielding_incar(
       (see that constant -- a chosen convention, not a sourced one).
       Without a ``structure`` there is nothing to decide from, so
       nothing is set.
-    - ``"zora"`` / ``"none"``: force it on or off.
+    - ``"zora"`` / ``"none"``: force it on or off. **``"none"`` is the
+      pre-6.6.0-equivalent path**: LZORA does not exist before VASP
+      6.6.0, so a calculation already launched (or a published one) that
+      predates it is reproduced with ``relativistic="none"``, which
+      writes exactly the INCAR this function wrote before the tag was
+      added -- and, with it, the ``vasp_gam`` dispatch a Gamma-only cell
+      used to get.
 
     ``LZORA`` "yields ZORA scalar-relativistic chemical shieldings in
     NMR" (its wiki page), defaults to ``.FALSE.`` in VASP, and needs

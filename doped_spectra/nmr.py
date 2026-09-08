@@ -206,7 +206,7 @@ from .nmr_validity import (
     classify_calculation,
     worst_validity,
 )
-from .vasp_binary import vasp_binary_for
+from .vasp_binary import vasp_binary_with_reason
 
 __all__ = [
     "QUAD_EFG_MOMENTS",
@@ -711,6 +711,7 @@ def generate_nmr_calculation(
         )
 
     kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
+    binary, binary_reason = vasp_binary_with_reason(kpts, incar)
 
     Poscar(structure).write_file(output_dir / "POSCAR")
     incar.write_file(output_dir / "INCAR")
@@ -727,7 +728,12 @@ def generate_nmr_calculation(
             "quad_efg": list(quad_efg) if quad_efg is not None else None,
             "ngyromag": [float(value) for value in ngyromag] if ngyromag is not None else None,
             "magnetic_order": magnetic_order,
-            "vasp_binary": vasp_binary_for(kpts, incar),
+            # Both, not just the binary: a tag can move this off the
+            # obvious choice (LZORA takes a Gamma-only shielding run to
+            # vasp_std), and that is a submission-time surprise unless
+            # the manifest says why. See vasp_binary_with_reason.
+            "vasp_binary": binary,
+            "vasp_binary_reason": binary_reason,
         },
     }
     manifest_path = output_dir / "nmr_manifest.yaml"

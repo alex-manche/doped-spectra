@@ -138,9 +138,32 @@ def test_zora_forces_vasp_std_even_at_gamma(cdte, tmp_path):
     info = generate_nmr_calculation(cdte, tmp_path / "nmr", calc_type="shielding")
     manifest = yaml.safe_load(info["manifest_path"].read_text())
     assert manifest["provenance"]["vasp_binary"] == "vasp_std"
+    # The manifest carries *why*, not just what: an unexplained
+    # vasp_std on a Gamma-only cell is a submission-time surprise.
+    assert "LZORA" in manifest["provenance"]["vasp_binary_reason"]
 
     info = generate_nmr_calculation(
         cdte, tmp_path / "nmr_norel", calc_type="shielding",
+        incar_settings={"LZORA": False},
+    )
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    assert manifest["provenance"]["vasp_binary"] == "vasp_gam"
+    assert "Gamma" in manifest["provenance"]["vasp_binary_reason"]
+
+
+def test_relativistic_none_reproduces_the_pre_6_6_0_inputs(cdte, tmp_path):
+    """LZORA does not exist before VASP 6.6.0, so relativistic="none" has
+    to reproduce exactly what this package wrote before the tag was
+    added -- including the vasp_gam dispatch a Gamma-only cell used to
+    get. That is what makes an already-launched calculation
+    reproducible."""
+    import yaml
+
+    incar = nmr_shielding_incar(structure=cdte, relativistic="none")
+    assert "LZORA" not in incar and "LSOSHIFT" not in incar
+
+    info = generate_nmr_calculation(
+        cdte, tmp_path / "pre660", calc_type="shielding",
         incar_settings={"LZORA": False},
     )
     manifest = yaml.safe_load(info["manifest_path"].read_text())

@@ -33,7 +33,7 @@ from __future__ import annotations
 
 from pymatgen.io.vasp.inputs import Incar, Kpoints
 
-__all__ = ["is_single_gamma_kpoint", "vasp_binary_for"]
+__all__ = ["is_single_gamma_kpoint", "vasp_binary_for", "vasp_binary_with_reason"]
 
 
 def is_single_gamma_kpoint(kpoints: Kpoints) -> bool:
@@ -54,6 +54,44 @@ def is_single_gamma_kpoint(kpoints: Kpoints) -> bool:
         return False
     mesh = kpts[0]
     return tuple(int(x) for x in mesh) == (1, 1, 1)
+
+
+def vasp_binary_with_reason(
+    kpoints: Kpoints, incar: Incar | dict | None = None
+) -> tuple[str, str]:
+    """``(binary, reason)`` -- ``vasp_binary_for``'s answer plus the
+    one-line justification, for recording in a manifest.
+
+    The reason exists because the *binary* alone is a surprise waiting at
+    submission time: a tag can change it (``LZORA`` moves a Gamma-only
+    calculation off ``vasp_gam``, which is otherwise the obvious choice
+    for the large supercells this package targets), and "why is this
+    job asking for vasp_std?" is not a question anyone should have to
+    answer by re-deriving this function on a Friday afternoon. Writing
+    the reason into the manifest puts it next to the decision.
+
+    ``vasp_binary_for`` is a thin wrapper over this, so the two can never
+    disagree about which branch was taken.
+    """
+    if incar is not None:
+        for tag in ("LNONCOLLINEAR", "LSORBIT"):
+            if bool(incar.get(tag)):
+                return "vasp_ncl", f"{tag} is set (non-collinear/spin-orbit)"
+        if bool(incar.get("LSOSHIFT")):
+            return (
+                "vasp_ncl",
+                "LSOSHIFT is set, which 'requires the vasp_ncl executable' "
+                "(VASP wiki)",
+            )
+    if is_single_gamma_kpoint(kpoints):
+        if incar is not None and bool(incar.get("LZORA")):
+            return (
+                "vasp_std",
+                "LZORA is set, which 'requires use of vasp_std' (VASP wiki), "
+                "so a single Gamma point does not qualify for vasp_gam here",
+            )
+        return "vasp_gam", "single Gamma-centred k-point, collinear"
+    return "vasp_std", "k-point sampling beyond a single Gamma point"
 
 
 def vasp_binary_for(kpoints: Kpoints, incar: Incar | dict | None = None) -> str:
@@ -79,26 +117,4 @@ def vasp_binary_for(kpoints: Kpoints, incar: Incar | dict | None = None) -> str:
     (defaults to the k-point-based choice), so pass the real INCAR
     whenever ``LSORBIT``/``LNONCOLLINEAR`` might be set.
     """
-    if incar is not None and (
-        bool(incar.get("LNONCOLLINEAR"))
-        or bool(incar.get("LSORBIT"))
-        # LSOSHIFT (spin-orbit contribution to an NMR chemical shielding,
-        # VASP 6.6.0+) "requires the vasp_ncl executable" per its own wiki
-        # page, even though it is not itself LSORBIT -- and its VASP
-        # default *is* LSORBIT, so an explicit LSOSHIFT=T is a deliberate
-        # request for the non-collinear binary.
-        or bool(incar.get("LSOSHIFT"))
-    ):
-        return "vasp_ncl"
-    if is_single_gamma_kpoint(kpoints):
-        # ... unless a tag needs the general binary regardless of the
-        # k-mesh: the LZORA page (ZORA scalar-relativistic NMR
-        # shieldings, 6.6.0+) states "The tag requires use of vasp_std".
-        # Gamma-only is the usual case for the large supercells this
-        # package targets, so without this a heavy-element shielding run
-        # would be dispatched to a binary that cannot honour its own
-        # INCAR.
-        if incar is not None and bool(incar.get("LZORA")):
-            return "vasp_std"
-        return "vasp_gam"
-    return "vasp_std"
+    return vasp_binary_with_reason(kpoints, incar)[0]

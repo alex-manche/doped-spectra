@@ -212,7 +212,13 @@ def test_generate_nmr_calculation_shielding_layout(cdte_2atom, tmp_path):
     assert len(manifest["provenance"]["poscar_sha256"]) == 64
     assert manifest["provenance"]["quad_efg"] is None
     # Default kpoints is Gamma-only 1x1x1 -> vasp_gam (see vasp_binary.py).
-    assert manifest["provenance"]["vasp_binary"] == "vasp_std"  # LZORA, see above
+    # Asserted explicitly, binary *and* reason: this is the CdTe
+    # regression, so if the relativistic default (and with it the
+    # recommended binary) ever moves again, it has to move in a diff of
+    # this file rather than quietly in someone's submission log.
+    assert manifest["provenance"]["vasp_binary"] == "vasp_std"
+    assert "LZORA" in manifest["provenance"]["vasp_binary_reason"]
+    assert "vasp_std" in manifest["provenance"]["vasp_binary_reason"]
 
 
 def test_generate_nmr_calculation_efg_layout(cdte_2atom, tmp_path):
