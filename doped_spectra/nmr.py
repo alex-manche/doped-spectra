@@ -385,13 +385,53 @@ class NMRSiteResult:
     quadrupole_moment_mb: float | None = None
     c_q_mhz: float | None = None
 
+    # Hyperfine (LHYPERFINE), all in MHz -- i.e. A/h, since VASP scales
+    # by the nuclear gyromagnetic ratio NGYROMAG gives it (MHz/T).
+    #
+    # THE CORE TERM IS SEPARATE, AND THAT IS THE POINT. VASP's own wiki
+    # is explicit: "We have chosen NOT to include the core contributions
+    # A1c in Atot" -- so its A_tot column is the *valence* Fermi contact
+    # coupling, and the core-polarisation term A_1c has to be added by
+    # hand. It is not a correction: for a transition-metal ion it can be
+    # a large fraction of the contact coupling, and with the opposite
+    # sign. Both are therefore reported, always, as separately named
+    # fields, and this parser makes **no** choice between them --
+    # `include_core_polarisation` is an argument of the conversion step
+    # (paramagnetic.contact_shift), one decision point instead of one per
+    # call site. A parser that picked for you is how a factor-of-two
+    # -sized error gets baked in three modules downstream.
+    a_tot_mhz: float | None = None  # VASP's A_tot: valence only, NO core
+    a_1c_mhz: float | None = None  # the core-polarisation term alone
+    a_tot_plus_1c_mhz: float | None = None  # A_tot + A_1c, i.e. with core
+    # The decomposition A_tot is built from, kept for provenance: plane
+    # -wave, PAW pseudo and all-electron on-site terms.
+    a_pw_mhz: float | None = None
+    a_1ps_mhz: float | None = None
+    a_1ae_mhz: float | None = None
+    # Dipolar hyperfine tensor (3x3, symmetric, MHz), assembled from
+    # VASP's A_xx/A_yy/A_zz/A_xy/A_xz/A_yz row.
+    a_dipolar_tensor_mhz: np.ndarray | None = None
+    # VASP's own diagonalised *total* hyperfine parameters, verbatim, in
+    # ITS OWN labelling convention (|A_zz| > |A_xx| > |A_yy|, asymmetry
+    # (A_yy - A_xx)/A_zz -- the same axis-labelling style as its EFG
+    # table). Stored as printed rather than re-sorted here: re-deriving
+    # principal components under a *named* convention is its own piece of
+    # work with its own tests, and mixing two conventions in one
+    # dataclass is precisely what this package refuses to do.
+    a_total_principal_mhz: np.ndarray | None = None
+    a_total_asymmetry: float | None = None
+    # The NGYROMAG value (MHz/T) this site's species was scaled by, read
+    # back from the INCAR echo -- without it the A values above have no
+    # meaning at all (see _require_ngyromag).
+    gyromagnetic_ratio_mhz_per_t: float | None = None
+
 
 @dataclass
 class NMRResult:
     """A parsed NMR calculation: one ``NMRSiteResult`` per atom (in POSCAR
     order), plus provenance."""
 
-    calc_type: str  # "shielding" | "efg"
+    calc_type: str  # "shielding" | "efg" | "hyperfine"
     sites: list[NMRSiteResult]
     structure: Structure | None = None
     metadata: dict = field(default_factory=dict)
@@ -793,6 +833,226 @@ def _parse_efg_sites(
             )
         )
     return sites
+
+
+_NGYROMAG_RE = re.compile(r"^\s*NGYROMAG\s*=\s*(.+)$", re.MULTILINE)
+_IONS_PER_TYPE_RE = re.compile(r"ions per type\s*=\s*(.+)$", re.MULTILINE)
+
+# VASP's default is NGYROMAG = NTYP*1.0 ("If one does not set NGYROMAG in
+# the INCAR file, VASP assumes a factor of 1 for each species" -- its wiki
+# page), so a species left at exactly 1.0 has been scaled by a
+# placeholder, not by a gyromagnetic ratio. Compared with a tolerance
+# rather than by equality because the INCAR echo is text: "1.0", "1",
+# "1.00" all mean the default.
+_DEFAULT_NGYROMAG = 1.0
+_NGYROMAG_DEFAULT_TOL = 1e-9
+
+
+def _parse_ngyromag(outcar_text: str) -> list[float] | None:
+    """The ``NGYROMAG`` values from the OUTCAR's verbatim ``INCAR:`` echo,
+    or ``None`` if the tag was never set.
+
+    Read from the echo rather than from VASP's effective-parameter dump
+    because the dump does not repeat it -- the echo is the only place the
+    values that actually scaled the output survive into the output file.
+    """
+    match = _NGYROMAG_RE.search(outcar_text)
+    if match is None:
+        return None
+    values: list[float] = []
+    for token in match.group(1).replace(",", " ").split():
+        # VASP accepts "3*5.0" repeat syntax in an INCAR, and the echo
+        # reproduces whatever was written.
+        if "*" in token:
+            count, _, value = token.partition("*")
+            try:
+                values.extend([float(value)] * int(count))
+            except ValueError:
+                return None
+        else:
+            try:
+                values.append(float(token))
+            except ValueError:
+                # A trailing comment ("! Na, P") ends the numeric part.
+                break
+    return values or None
+
+
+def _species_count(outcar_text: str, species: list[str] | None) -> int | None:
+    """How many atomic species this calculation had, for checking
+    ``NGYROMAG``'s length: from the structure if one was supplied (its
+    species *order* is what NGYROMAG must match), else from VASP's own
+    "ions per type" line."""
+    if species is not None:
+        # Distinct species in first-appearance order, i.e. POTCAR block
+        # order for any structure written by this package.
+        seen: list[str] = []
+        for symbol in species:
+            if symbol not in seen:
+                seen.append(symbol)
+        return len(seen)
+    match = _IONS_PER_TYPE_RE.search(outcar_text)
+    if match is None:
+        return None
+    return len(match.group(1).split())
+
+
+def _require_ngyromag(
+    outcar_text: str, outcar_path: Path, species: list[str] | None
+) -> list[float]:
+    """Return the per-species gyromagnetic ratios, or refuse.
+
+    This is the first of ``LHYPERFINE``'s two silent-failure modes, and
+    the one that makes every number in the output meaningless rather than
+    merely incomplete. ``NGYROMAG`` defaults to ``NTYP*1.0``: if it is
+    absent, VASP scales the hyperfine coupling of every species by 1
+    MHz/T instead of that nucleus's actual gyromagnetic ratio, and prints
+    a perfectly normal-looking table of MHz values that mean nothing.
+    There is no way to recover from that after the fact (the ratio is
+    baked into the printed numbers, and this parser cannot know which
+    isotope was intended), so an OUTCAR without a usable NGYROMAG is
+    refused rather than scaled by a guess.
+
+    Three ways it is unusable, all refused:
+
+    - the tag is absent (every species at the 1.0 default);
+    - it has the wrong number of values for the number of species -- in
+      which case VASP has silently matched them to the *wrong* species,
+      since the tag is positional in POTCAR order;
+    - every value is exactly the 1.0 default, which is
+      indistinguishable from not having set it.
+    """
+    values = _parse_ngyromag(outcar_text)
+    advice = (
+        "Set NGYROMAG in the INCAR to one gyromagnetic ratio (MHz/T) per "
+        "atomic species, in POTCAR order, and re-run -- the ratio is "
+        "baked into the printed MHz values, so it cannot be corrected "
+        "afterwards. inputs.nmr_hyperfine_incar fills it from a sourced "
+        "isotope table."
+    )
+    if values is None:
+        raise ValueError(
+            f"{outcar_path} is a hyperfine (LHYPERFINE) calculation with no "
+            "NGYROMAG in its INCAR. VASP's default is NTYP*1.0 ('If one "
+            "does not set NGYROMAG in the INCAR file, VASP assumes a factor "
+            "of 1 for each species' -- its wiki), so every A value in this "
+            f"OUTCAR was scaled by 1 MHz/T rather than by a real nuclear "
+            f"gyromagnetic ratio and is physically meaningless. {advice}"
+        )
+
+    expected = _species_count(outcar_text, species)
+    if expected is not None and len(values) != expected:
+        raise ValueError(
+            f"{outcar_path}: NGYROMAG has {len(values)} value(s) but this "
+            f"calculation has {expected} atomic species. The tag is "
+            "positional (one value per species, in POTCAR order), so a "
+            "mismatched list means the ratios were applied to the wrong "
+            f"species -- silently. {advice}"
+        )
+
+    if all(abs(value - _DEFAULT_NGYROMAG) < _NGYROMAG_DEFAULT_TOL for value in values):
+        raise ValueError(
+            f"{outcar_path}: every NGYROMAG value is 1.0, which is VASP's "
+            "own default -- indistinguishable from not setting the tag at "
+            "all, and equally meaningless as a gyromagnetic ratio (no "
+            f"stable nucleus has gamma/2pi = 1 MHz/T). {advice}"
+        )
+    return values
+
+
+def _parse_hyperfine_sites(
+    outcar_path: Path,
+    outcar_text: str,
+    species: list[str] | None,
+) -> tuple[list[NMRSiteResult], dict]:
+    """``(sites, provenance)`` for an ``LHYPERFINE`` calculation.
+
+    The three tables VASP prints (Fermi contact decomposition, dipolar
+    parameters, diagonalised total) are read with pymatgen's own
+    ``Outcar.read_fermi_contact_shift``, whose column patterns match the
+    wiki's documented layout exactly (``ion A_pw A_1PS A_1AE A_1c
+    A_tot``) -- an existing parser, not a new one. It is reached through
+    ``_outcar.load_outcar_for_reading`` for the same reason the EFG path
+    is: ``Outcar.__init__`` cannot be run on these files.
+
+    Unlike the shielding path there is no real fixture to pin this
+    against, so the layout risk is the same one the EFG path carries and
+    is documented the same way -- see the module docstring's TODO.
+    """
+    from ._outcar import load_outcar_for_reading
+
+    ratios = _require_ngyromag(outcar_text, outcar_path, species)
+
+    outcar = load_outcar_for_reading(outcar_path)
+    outcar.read_fermi_contact_shift()
+    tables = outcar.data.get("fermi_contact_shift") or {}
+    contact = tables.get("fch") or []
+    dipolar = tables.get("dh") or []
+    total = tables.get("th") or []
+
+    if not contact:
+        raise ValueError(
+            f"{outcar_path} has no 'Fermi contact (isotropic) hyperfine "
+            "coupling parameter (MHz)' table -- not a finished LHYPERFINE "
+            "calculation, or a truncated OUTCAR."
+        )
+
+    # Species order -> the NGYROMAG index for each site, so the ratio
+    # actually applied can be reported per site.
+    ratio_by_site: list[float | None] = []
+    if species is not None:
+        order: list[str] = []
+        for symbol in species:
+            if symbol not in order:
+                order.append(symbol)
+        ratio_by_site = [
+            ratios[order.index(symbol)] if order.index(symbol) < len(ratios) else None
+            for symbol in species
+        ]
+
+    sites: list[NMRSiteResult] = []
+    for index, row in enumerate(contact):
+        a_pw, a_1ps, a_1ae, a_1c, a_tot = (float(value) for value in row[:5])
+        site = NMRSiteResult(
+            index=index,
+            species=species[index] if species is not None and index < len(species) else None,
+            a_pw_mhz=a_pw,
+            a_1ps_mhz=a_1ps,
+            a_1ae_mhz=a_1ae,
+            a_1c_mhz=a_1c,
+            a_tot_mhz=a_tot,
+            # The one derived quantity, and it is a sum, not a choice:
+            # both terms are reported, and which to use stays the
+            # caller's explicit decision downstream.
+            a_tot_plus_1c_mhz=a_tot + a_1c,
+            gyromagnetic_ratio_mhz_per_t=(
+                ratio_by_site[index] if index < len(ratio_by_site) else None
+            ),
+        )
+        if index < len(dipolar):
+            a_xx, a_yy, a_zz, a_xy, a_xz, a_yz = (float(value) for value in dipolar[index][:6])
+            site.a_dipolar_tensor_mhz = np.array(
+                [[a_xx, a_xy, a_xz], [a_xy, a_yy, a_yz], [a_xz, a_yz, a_zz]], dtype=float
+            )
+        if index < len(total):
+            t_xx, t_yy, t_zz, asymmetry = (float(value) for value in total[index][:4])
+            site.a_total_principal_mhz = np.array([t_xx, t_yy, t_zz], dtype=float)
+            site.a_total_asymmetry = asymmetry
+        sites.append(site)
+
+    provenance = {
+        "ngyromag_mhz_per_t": [float(value) for value in ratios],
+        "hyperfine_core_term": (
+            "A_1c reported separately from A_tot; VASP excludes it from A_tot "
+            "('We have chosen NOT to include the core contributions A1c in "
+            "Atot'), so a_tot_plus_1c_mhz is the with-core sum. No default "
+            "choice is made here -- see paramagnetic.contact_shift's "
+            "include_core_polarisation."
+        ),
+        "n_dipolar_rows": len(dipolar),
+        "n_total_rows": len(total),
+    }
+    return sites, provenance
 
 
 def _refuse_legacy_shielding_output(outcar_text: str, outcar_path: Path) -> None:
@@ -1203,6 +1463,8 @@ def parse_nmr_calculation(
     if calc_type is None:
         if _CSA_HEADER_RE.search(outcar_text):
             calc_type = "shielding"
+        elif "Fermi contact (isotropic) hyperfine coupling parameter" in outcar_text:
+            calc_type = "hyperfine"
         elif "NMR quadrupolar parameters" in outcar_text or "Electric field gradients" in outcar_text:
             calc_type = "efg"
         elif (root / MAGRES_FILENAME).exists():
@@ -1225,9 +1487,16 @@ def parse_nmr_calculation(
     # whose unpaired electrons make it the wrong quantity. Failing here
     # also means the expensive parse never runs on a calculation whose
     # result would have to be thrown away.
-    observable = (
-        NMRObservable.SHIELDING if calc_type == "shielding" else NMRObservable.EFG
-    )
+    observable = {
+        "shielding": NMRObservable.SHIELDING,
+        "efg": NMRObservable.EFG,
+        "hyperfine": NMRObservable.HYPERFINE,
+    }.get(calc_type)
+    if observable is None:
+        raise ValueError(
+            f"Unknown calc_type {calc_type!r} (expected 'shielding', 'efg' "
+            f"or 'hyperfine') in {manifest_path}"
+        )
     classification = classify_calculation(
         outcar_path,
         structure,
@@ -1266,6 +1535,15 @@ def parse_nmr_calculation(
         extra_md = {"shielding_source": source, **magres_provenance}
         if core_shielding:
             extra_md["core_shielding_ppm"] = core_shielding
+    elif calc_type == "hyperfine":
+        sites, hyperfine_provenance = _parse_hyperfine_sites(outcar_path, outcar_text, species)
+        # No G=0 question here: the hyperfine coupling is a local
+        # quantity at the nucleus, not a response to a macroscopic field,
+        # so there is no shape-dependent term to include or exclude and
+        # g0_convention stays None (the same as for EFG).
+        g0_convention = None
+        g0_tensor = None
+        extra_md = hyperfine_provenance
     elif calc_type == "efg":
         # EFG still goes through pymatgen's Outcar.read_nmr_efg_tensor --
         # kept as-is, risk of the same class of bug documented but
@@ -1303,7 +1581,8 @@ def parse_nmr_calculation(
         g0_convention = None
         g0_tensor = None
         extra_md = {}
-    else:
+    else:  # pragma: no cover -- unreachable: the observable map above
+        # already refuses any calc_type this function cannot parse.
         raise ValueError(f"Unknown calc_type {calc_type!r} in {manifest_path}")
 
     md = {
