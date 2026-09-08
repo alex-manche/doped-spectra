@@ -192,6 +192,12 @@ from ._manifest import read_manifest
 from .core import Spectrum
 from .geometry import distance_table, sites_within
 from .inputs import nmr_efg_incar, nmr_shielding_incar
+from .nmr_tensors import (
+    HerzfeldBerger,
+    cq_from_vzz as _cq_from_vzz,
+    efg_parameters,
+    haeberlen,
+)
 from .nmr_validity import (
     DEFAULT_LOCAL_MOMENT_THRESHOLD_MU_B,
     VALIDITY_UNVERIFIED,
@@ -238,6 +244,11 @@ _MAGRES_CROSSCHECK_TOL_PPM = 0.05
 # parser deliberately does *not* apply (see the module docstring's
 # iso_shield note). No legacy-format OUTCAR exists here to pin that
 # against, so it is refused rather than guessed at.
+# Two quadrupole moments (mb) closer than this count as the same
+# isotope: the OUTCAR echoes QUAD_EFG at limited precision, so an exact
+# comparison would warn about a value the user copied out of it.
+_QUAD_MOMENT_TOL_MB = 1e-6
+
 _LNMRLEG_RE = re.compile(r"LNMRLEG\s*=\s*\.?([TF])", re.IGNORECASE)
 
 # CODATA 2018 (SI-exact) constants -- see _cq_from_vzz.
@@ -320,29 +331,6 @@ def quad_efg_for(
         q = table[symbol]
         values.append(0.0 if q is None else float(q))
     return values
-
-
-def _cq_from_vzz(v_zz_v_per_a2: float, q_mb: float) -> float:
-    """Cq (MHz) = e*Q*V_zz/h (VASP wiki, LEFG / "Calculating the electric
-    field gradient": "Cq = eQV_zz/h"), computed directly from CODATA-2018
-    (SI-exact) constants rather than a borrowed unit-conversion literal.
-
-    Q is in mb (1 mb = 1e-31 m^2), V_zz in V/Angstrom^2 (1/Angstrom^2 =
-    1e20 /m^2); the result cross-checks to 5 significant figures against
-    the independent, commonly-cited atomic-units constant
-    "Cq[MHz] = 234.9647 * Q[barn] * V_zz[a.u.]" (1 a.u. of EFG =
-    97.174 V/Angstrom^2), which used a wholly different unit path -- this
-    isn't a substitute for pinning against VASP's own ``NMR quadrupolar
-    parameters`` OUTCAR table (``read_nmr_efg``) when QUAD_EFG was set at
-    calculation time, which is used in preference to this whenever
-    available (see ``_parse_efg_sites``). VASP itself warns: "Several
-    definitions of Cq are used in the NMR community, ensure that you are
-    comparing between the same definitions in calculation and experiment."
-    """
-    q_m2 = q_mb * 1e-31
-    v_zz_v_per_m2 = v_zz_v_per_a2 * 1e20
-    cq_hz = _ELEMENTARY_CHARGE_C * q_m2 * v_zz_v_per_m2 / _PLANCK_J_S
-    return cq_hz / 1e6
 
 
 # ---------------------------------------------------------------------------
@@ -566,38 +554,6 @@ def generate_nmr_calculation(
 # ---------------------------------------------------------------------------
 
 
-def _mason_to_principal(sigma_iso: float, span: float, skew: float) -> np.ndarray:
-    """Invert VASP's Mason-convention (sigma_iso, Omega=span, kappa=skew)
-    back to the three ascending principal values (s1<=s2<=s3), the
-    reverse of the LCHIMAG wiki's defining equations
-    (sigma_iso=(s1+s2+s3)/3, Omega=s3-s1, kappa=3(sigma_iso-s2)/Omega) --
-    always solvable this way, so this is used instead of depending on the
-    (fragile, not always present) raw tensor block for anisotropy/
-    asymmetry.
-    """
-    if span == 0.0:
-        return np.array([sigma_iso, sigma_iso, sigma_iso])
-    s2 = sigma_iso - skew * span / 3.0
-    s3 = sigma_iso + skew * span / 6.0 + span / 2.0
-    s1 = s3 - span
-    return np.array([s1, s2, s3])
-
-
-def _haeberlen_from_principal(
-    sigma_iso: float, principal: np.ndarray
-) -> tuple[float, float]:
-    """Relabel three principal values into Haeberlen's (xx, yy, zz)
-    (zz = furthest from sigma_iso, xx = closest) and return
-    (anisotropy Delta-sigma = sigma_zz - sigma_iso, asymmetry
-    eta = (sigma_yy - sigma_xx) / Delta-sigma)."""
-    devs = np.abs(principal - sigma_iso)
-    order = np.argsort(devs)  # ascending deviation: xx, yy, zz
-    xx, yy, zz = principal[order]
-    aniso = zz - sigma_iso
-    asym = 0.0 if aniso == 0.0 else (yy - xx) / aniso
-    return float(aniso), float(asym)
-
-
 # ---------------------------------------------------------------------------
 # Hand-rolled "CSA tensor (J. Mason...)" block parser (see module docstring,
 # "Shielding (LCHIMAG) -- hand-rolled parser, not pymatgen").
@@ -754,8 +710,14 @@ def _parse_shielding_sites(outcar_text: str, species: list[str] | None) -> list[
         span_ppm = raw["span_incl_g0"]
         skew = raw["skew_incl_g0"]
 
-        principal = _mason_to_principal(sigma_iso, span_ppm, skew)
-        aniso, asym = _haeberlen_from_principal(sigma_iso, principal)
+        # Via nmr_tensors rather than inline arithmetic: VASP prints its
+        # own (Herzfeld-Berger/Mason) convention, and the Haeberlen
+        # anisotropy/asymmetry are a *relabelling* of it whose xx/yy
+        # order is easy to get backwards -- which this package did, for
+        # every anisotropic tensor, until the 0 <= eta <= 1 invariant was
+        # asserted (see nmr_tensors.py's module docstring).
+        described = haeberlen(HerzfeldBerger(isotropic=sigma_iso, span=span_ppm, skew=skew))
+        aniso, asym = described.anisotropy, described.asymmetry
 
         sites.append(
             NMRSiteResult(
@@ -801,10 +763,9 @@ def _parse_efg_sites(
     for i, raw in enumerate(raw_tensors):
         t = np.asarray(raw, dtype=float)
         t_sym = (t + t.T) / 2.0
-        eigs = np.linalg.eigvalsh(t_sym)
-        order = np.argsort(np.abs(eigs))  # ascending |V|: xx, yy, zz
-        v_xx, v_yy, v_zz = eigs[order]
-        eta = 0.0 if v_zz == 0.0 else float((v_xx - v_yy) / v_zz)
+        # Magnitude-sorted, never label-trusted -- see nmr_tensors.py.
+        efg = efg_parameters(t_sym)
+        v_zz, eta = efg.v_zz, efg.eta_q
 
         sp = species[i] if species else None
         q_mb = None
@@ -812,12 +773,32 @@ def _parse_efg_sites(
         if i < len(vasp_table):
             # VASP's own directly-computed Cq (only present if QUAD_EFG
             # was set for this species at calculation time) -- authoritative
-            # over our own _cq_from_vzz when available.
+            # over our own cq_from_vzz when available.
             cq_mhz = float(vasp_table[i]["cq"])
             q_mb = float(vasp_table[i]["nuclear_quadrupole_moment"])
 
         user_q = _resolve_quad_moment(quad_efg_moments, sp)
         if user_q is not None:
+            # The double-counting trap QUAD_EFG creates: VASP has already
+            # applied *its* Q to produce the Cq in the OUTCAR, so a
+            # different Q supplied here silently replaces that number
+            # with one the OUTCAR does not contain. The V_zz tensor is
+            # unaffected (VASP prints it in V/Angstrom^2 either way, not
+            # pre-multiplied), so this is a Q-vs-Q conflict, not a unit
+            # one -- but a reader comparing this result against the
+            # OUTCAR's own table would find two different Cq values for
+            # the same site with nothing to explain it. Say so.
+            if q_mb is not None and abs(q_mb - user_q) > _QUAD_MOMENT_TOL_MB:
+                warnings.warn(
+                    f"site {i} ({sp}): QUAD_EFG was set at calculation time "
+                    f"with Q = {q_mb} mb, but quad_efg_moments supplies "
+                    f"Q = {user_q} mb -- recomputing Cq from V_zz with "
+                    "yours, so the returned c_q_mhz will not match the "
+                    "OUTCAR's own 'NMR quadrupolar parameters' table. Drop "
+                    "quad_efg_moments to keep VASP's value, or check which "
+                    "isotope you mean (see nmr.QUAD_EFG_MOMENTS).",
+                    stacklevel=3,
+                )
             q_mb = user_q
             cq_mhz = _cq_from_vzz(float(v_zz), user_q)
 
