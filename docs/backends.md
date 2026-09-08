@@ -341,30 +341,54 @@ knowing about if this project ever adds a QE backend for other reasons
 
 ### Quantum ESPRESSO GIPAW (NMR)
 
-Directly answers a real, already-known limitation: `nmr.py`'s module
-docstring already documents that VASP's `LCHIMAG` (this package's only
-NMR shielding route) is restricted to **non-magnetic insulators** --
-exactly the wall a Fe-containing system hits. QE's GIPAW module computes
+**CORRECTION (this section previously said the opposite, and it was
+wrong in a way that could cost weeks).** An earlier version of this page
+claimed QE-GIPAW "does support collinear magnetism" for NMR shieldings,
+and concluded it closed a real capability gap VASP cannot. That was
+inferred from a documentation sentence about the code as a whole
+("Currently the code is limited to collinear magnetism...") and does not
+survive reading the source. **QE-GIPAW does not solve paramagnetic NMR,
+and it does not refuse it either** -- in
+[`gipaw_main.f90`](https://github.com/dceresoli/qe-gipaw/blob/master/src/gipaw_main.f90),
+`job='nmr'` calls `suscept_crystal` with **no `nspin` test at all**,
+while `job='g_tensor'` and `job='hyperfine'` each carry an explicit
+`if (nspin /= 2) call errore(...)`; `compute_sigma_bare` in
+`nmr_routines.f90` then sums the induced field over
+`do ispin = 1, nspin`. So on a spin-polarised ground state QE-GIPAW
+returns an **orbital-only** shielding, quite happily and with no
+warning: the *same trap* as VASP's `LCHIMAG`, not an escape from it. The
+Fermi contact term that dominates a paramagnetic shift is absent from
+both. Nor is there a metals route: `knight_shift.f90` is an empty stub
+(`SUBROUTINE knight_shift` ... `END SUBROUTINE`, no body). This is why
+the guard lives in this package instead
+([`nmr_validity.py`](../doped_spectra/nmr_validity.py),
+[`nmr_validity.md`](nmr_validity.md)), keyed by backend so a future
+engine must state its own capabilities rather than inherit a guarantee
+that does not exist.
+
+What QE-GIPAW would actually add, then, is the **EPR g-tensor** (absent
+from VASP) and **Mossbauer** parameters, plus independent cross-checks of
+shieldings and EFGs -- worth having, but not the paramagnetic-NMR
+capability this page previously advertised. QE's GIPAW module computes
 NMR shieldings via the gauge-including projector-augmented-wave method
-(same underlying PAW-reconstruction idea VASP's LCHIMAG itself uses) and
-**does support collinear magnetism** (confirmed directly: the GIPAW
-documentation states plainly "Currently the code is limited to collinear
-magnetism. Its extension to noncollinear magnetism is under
-development.") -- not a full fix for every magnetic system (noncollinear
-spin structures, common in some Fe compounds, still aren't covered), but
-a genuine, real capability gap this closes for the collinear-magnetic
-case, which VASP's LCHIMAG cannot do at all. GPL-licensed, free. Same
+(the same PAW-reconstruction idea VASP's LCHIMAG uses). GPL-licensed,
+free. Same
 integration cost profile as XSpectra: needs a QE ground-state calculation
 (not VASP), and Python tooling exists only via the third-party
 `pymatgen-io-espresso` addon, not mainline pymatgen or a NMR-specific
 input/output helper -- **materially more integration work than FEFF**
 (an entirely new DFT engine in the loop, not just a different
-input-writer for the same relaxed structure). **Verdict**: the strongest
-*scientific* case of everything surveyed here (a real, hard, no
--workaround VASP limitation on exactly the kind of Fe-containing system
-this project's own docstrings flag as out of reach) but the highest
--cost integration after OCEAN, since it's a second DFT code, not a
-post-processing step on top of the existing VASP relaxation.
+input-writer for the same relaxed structure). **Verdict, revised: not
+queued.** With the correction above, the scientific case collapses --
+the paramagnetic-NMR need is served by VASP's own `LHYPERFINE` + `LEFG`
+(see [`nmr_validity.md`](nmr_validity.md)), and what remains is a
+g-tensor this project does not currently need. The cost, meanwhile, is
+higher than "a second DFT code": QE-GIPAW also needs pseudopotentials
+carrying **GIPAW reconstruction data**, i.e. a separate per-species set
+to find or generate, which is the most consistently underestimated part
+of the bill. **Reopening conditions**, explicitly: a real need for the
+EPR g-tensor or Mossbauer parameters; or an independent cross-check of a
+VASP shielding/EFG becoming worth a second engine.
 
 ### YAMBO / BerkeleyGW (optical excitons) -- likely not needed as an external code at all
 
@@ -500,10 +524,13 @@ VASP-side diagnostic -- the cheapest possible validation that the
 `FEFFDictSet`/`Xmu` shapes read above actually match what a current FEFF
 binary produces, before any of the `backend=` architecture work above.
 
-**Everything else stays a documented "not now"**: QE-GIPAW is the
-strongest scientific case of the rest (a real, hard Fe-magnetism
-limitation) but costs a second DFT engine to integrate -- revisit if/when
-a real magnetic-system NMR need actually arrives, not speculatively.
+**Everything else stays a documented "not now"**: QE-GIPAW is *not*
+the magnetic-NMR answer this page once called it (see the correction in
+section 1 -- its shielding path returns an orbital-only response on a
+spin-polarised cell, exactly like VASP's, and its Knight-shift routine is
+an empty stub); the paramagnetic route is VASP's own `LHYPERFINE`+`LEFG`,
+and QE-GIPAW's residual value is the g-tensor, Mossbauer and
+cross-validation -- revisit on those, not on magnetism.
 Optical excitons should go to VASP's own `ALGO=GW`/`ALGO=BSE` first (no
 external code needed at all); YAMBO/BerkeleyGW only if that specifically
 proves inadequate. FDMNES/OCEAN/XSpectra are noted for completeness, not
