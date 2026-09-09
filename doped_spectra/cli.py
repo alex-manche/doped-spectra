@@ -74,6 +74,7 @@ import ast
 import json
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -345,6 +346,225 @@ def _add_common_setup_args(
     parser.add_argument("--verbose", action="store_true", help="Show derived defaults (NBANDS, ...) as they're resolved")
 
 
+# Figure sizes/fonts/colours are scaled from whichever preset is in
+# force, so that `--font-size 14` keeps the preset's own typography
+# *ratios* (labels slightly larger than tick labels, legend slightly
+# smaller) instead of collapsing them all onto one number. These are the
+# keys that scale with it.
+_FONT_SIZE_KEYS = (
+    "font.size",
+    "axes.labelsize",
+    "axes.titlesize",
+    "xtick.labelsize",
+    "ytick.labelsize",
+    "legend.fontsize",
+)
+
+
+def _add_figure_style_args(parser: argparse.ArgumentParser) -> None:
+    """The shared figure-customisation group -- defined once here and
+    attached to every ``plot`` subcommand (via ``_add_common_plot_args``)
+    and to ``spec report``, rather than re-declared per technique.
+
+    Priority, weakest to strongest, and documented in the group's own
+    help so it is visible from ``--help``:
+
+        style_file (a doped .mplstyle) < --style-preset < individual flags
+
+    An explicit flag always wins. ``--verbose`` prints what was resolved
+    and where each setting came from.
+    """
+    from ._spectra_style import PRESETS
+
+    group = parser.add_argument_group(
+        "figure style",
+        "Applied on top of the house style. Priority: an mplstyle file "
+        "(Python API only) < --style-preset < these individual flags -- an "
+        "explicit flag always wins. --verbose reports what was used.",
+    )
+    group.add_argument(
+        "--transparent", dest="transparent", action="store_true", default=None,
+        help="Transparent figure background (the DEFAULT), so a figure drops "
+             "into a slide or poster with no white rectangle. Note the "
+             "trade-off: the ink then has to suit the background it lands "
+             "on, and the default ink is charcoal -- correct on light "
+             "backgrounds, nearly invisible on a dark slide. Use "
+             "--style-preset dark there, which inverts text/axes/ticks to a "
+             "light ink and is only useful *with* transparency",
+    )
+    group.add_argument(
+        "--no-transparent", dest="transparent", action="store_false",
+        help="Opaque background instead (--facecolor chooses its colour)",
+    )
+    group.add_argument("--dpi", type=float, default=None, help="Figure and saved-file resolution")
+    group.add_argument(
+        "--figsize", type=float, nargs=2, metavar=("W", "H"), default=None,
+        help="Base figure size in inches. Note 'base': a few plots derive "
+             "their own geometry from it rather than using it verbatim (a "
+             "stacked comparison doubles the width and grows the height with "
+             "the number of traces; a per-species panel plot widens per "
+             "panel), so the saved figure can be larger than what is asked "
+             "for here. bbox_inches='tight' then trims to the drawn content, "
+             "so the file's exact pixel size is not this times the dpi",
+    )
+    group.add_argument(
+        "--font-family", default=None,
+        help="Font family (e.g. 'Helvetica'); falls back to the style's own "
+             "stack if unavailable, as matplotlib does",
+    )
+    group.add_argument(
+        "--font-size", type=float, default=None,
+        help="Base font size (pt). Every other text size scales with it, "
+             "keeping the preset's typographic ratios rather than flattening "
+             "them",
+    )
+    group.add_argument(
+        "--colors", nargs="+", default=None, metavar="COLOR",
+        help="Colour cycle for the plotted series, e.g. --colors '#0072B2' "
+             "'#D55E00' or --colors blue orange. Names, hex and any other "
+             "matplotlib colour spec are accepted; an unrecognised one is an "
+             "error rather than a silent fallback",
+    )
+    group.add_argument(
+        "--facecolor", default=None,
+        help="Background colour. Inert while the background is transparent "
+             "(the default) -- pass --no-transparent with it",
+    )
+    group.add_argument("--edgecolor", default=None, help="Figure border colour; same caveat as --facecolor")
+    group.add_argument("--grid", dest="grid", action="store_true", default=None, help="Draw a grid")
+    group.add_argument("--no-grid", dest="grid", action="store_false", help="No grid (the default)")
+    group.add_argument(
+        "--format", dest="figure_format", choices=("png", "pdf", "svg"), default=None,
+        help="Output format. Inferred from --output's extension when omitted; "
+             "given explicitly, it wins (and warns if the extension disagrees)",
+    )
+    group.add_argument(
+        "--style-preset", choices=tuple(PRESETS), default=None,
+        help="'paper' (default: single-column geometry, 9pt), 'presentation' "
+             "(slide geometry, 14pt, heavier lines) or 'dark' (presentation "
+             "geometry with the ink inverted for dark backgrounds)",
+    )
+
+
+def _figure_overrides_from_args(args: argparse.Namespace):
+    """Build a ``plotting.FigureOverrides`` from the figure-style flags,
+    or ``None`` if this subcommand has none of them.
+
+    Returns ``None`` rather than an empty override so that a subcommand
+    without figure flags (``setup``, ``parse``, ``info``) does not pay
+    for importing the plotting stack at all.
+    """
+    if not hasattr(args, "transparent"):
+        return None
+
+    from ._spectra_style import style_rcparams
+    from .plotting import DEFAULT_TRANSPARENT, FigureOverrides
+
+    preset = getattr(args, "style_preset", None)
+    rcparams: dict = {}
+    provenance: list[tuple[str, str]] = []
+
+    def _record(setting: str, value, source: str) -> None:
+        provenance.append((f"{setting} = {value!r}", source))
+
+    if preset is not None:
+        _record("style_preset", preset, "--style-preset")
+
+    # Everything below is an explicit flag, so it is applied last and
+    # wins over both the preset and any style file.
+    if args.dpi is not None:
+        rcparams["figure.dpi"] = args.dpi
+        rcparams["savefig.dpi"] = args.dpi
+        _record("dpi", args.dpi, "--dpi")
+    if args.figsize is not None:
+        rcparams["figure.figsize"] = tuple(args.figsize)
+        _record("figsize", tuple(args.figsize), "--figsize (inches)")
+    if args.font_family is not None:
+        rcparams["font.family"] = args.font_family
+        _record("font.family", args.font_family, "--font-family")
+    if args.font_size is not None:
+        # Scaled from the preset actually in force, so the ratios the
+        # style was designed with survive: a 14pt request on the paper
+        # preset (9pt base) enlarges labels and legend by the same
+        # factor rather than setting every size to 14.
+        from ._doped_style import _DEFAULT_PRESET
+
+        base = style_rcparams(preset or _DEFAULT_PRESET)
+        factor = args.font_size / float(base["font.size"])
+        for key in _FONT_SIZE_KEYS:
+            if key in base:
+                rcparams[key] = float(base[key]) * factor
+        _record(
+            "font.size",
+            args.font_size,
+            f"--font-size (other text sizes scaled x{factor:.3g} to match)",
+        )
+    if args.colors is not None:
+        from cycler import cycler
+        from matplotlib.colors import to_rgba
+
+        for colour in args.colors:
+            try:
+                to_rgba(colour)
+            except ValueError as exc:
+                raise CLIError(
+                    f"--colors: {colour!r} is not a colour matplotlib "
+                    f"recognises ({exc}). Use a name ('blue'), a hex string "
+                    "('#0072B2') or any other matplotlib colour spec -- "
+                    "refusing rather than silently dropping back to the "
+                    "default cycle, which would give a figure whose colours "
+                    "are not the ones asked for."
+                ) from exc
+        rcparams["axes.prop_cycle"] = cycler(color=list(args.colors))
+        _record("axes.prop_cycle", list(args.colors), "--colors")
+    if args.facecolor is not None:
+        rcparams["figure.facecolor"] = args.facecolor
+        rcparams["savefig.facecolor"] = args.facecolor
+        rcparams["axes.facecolor"] = args.facecolor
+        _record("facecolor", args.facecolor, "--facecolor")
+    if args.edgecolor is not None:
+        rcparams["figure.edgecolor"] = args.edgecolor
+        rcparams["savefig.edgecolor"] = args.edgecolor
+        _record("edgecolor", args.edgecolor, "--edgecolor")
+    if args.grid is not None:
+        rcparams["axes.grid"] = args.grid
+        _record("axes.grid", args.grid, "--grid" if args.grid else "--no-grid")
+
+    transparent = args.transparent
+    if transparent is None:
+        _record("transparent", DEFAULT_TRANSPARENT, "default")
+    else:
+        _record("transparent", transparent, "--transparent" if transparent else "--no-transparent")
+        rcparams["savefig.transparent"] = transparent
+
+    figure_format = getattr(args, "figure_format", None)
+    if figure_format is not None:
+        _record("format", figure_format, "--format")
+        output = getattr(args, "output", None)
+        suffix = Path(output).suffix.lower().lstrip(".") if output else ""
+        if suffix and suffix != figure_format:
+            warnings.warn(
+                f"--format {figure_format} but --output ends in .{suffix}: "
+                f"writing {figure_format.upper()} data to a .{suffix} file, "
+                "because an explicit flag wins. Rename the output or drop "
+                "--format to go by the extension.",
+                stacklevel=2,
+            )
+
+    if getattr(args, "verbose", False):
+        print("(figure style, in the order applied -- later wins:)")
+        for setting, source in provenance:
+            print(f"    {setting:<44} <- {source}")
+
+    return FigureOverrides(
+        preset=preset,
+        rcparams=rcparams,
+        transparent=transparent,
+        savefig_format=figure_format,
+        provenance=tuple(provenance),
+    )
+
+
 def _add_common_plot_args(parser: argparse.ArgumentParser, *, include_fwhm: bool = True) -> None:
     """``include_fwhm``: ``False`` for a subcommand where broadening has no
     meaning and is therefore not offered (``spec xanes``/``spec exafs``
@@ -367,7 +587,12 @@ def _add_common_plot_args(parser: argparse.ArgumentParser, *, include_fwhm: bool
              "(see 'spec xas plot')",
     )
     parser.add_argument("--bulk-label", default=None, help="Legend label for --bulk's trace (default: 'bulk')")
-    parser.add_argument("--verbose", action="store_true", help="Show the auto-derived fwhm, if used")
+    parser.add_argument(
+        "--verbose", action="store_true",
+        help="Show the auto-derived fwhm, if used, and the figure style actually applied",
+    )
+    # One definition, every plot subcommand -- see _add_figure_style_args.
+    _add_figure_style_args(parser)
 
 
 def _cmd_plot_generic(args: argparse.Namespace) -> int:
@@ -1852,6 +2077,9 @@ def _add_report_parser(subparsers: argparse._SubParsersAction) -> None:
     report.add_argument("--threshold", type=float, default=0.05)
     report.add_argument("--max-zooms", type=int, default=None)
     report.add_argument("--verbose", action="store_true")
+    # `report` writes figures too, so the same flags apply -- and the
+    # transparent default reaches them either way, via styled_plot.
+    _add_figure_style_args(report)
     report.set_defaults(func=_cmd_report)
 
 
@@ -2002,7 +2230,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        return args.func(args)
+        # Applied around the one call, not inside each plot handler:
+        # styled_plot is already the single place the style is resolved
+        # and the file written, so this needs exactly one hook.
+        overrides = _figure_overrides_from_args(args)
+        if overrides is None:
+            return args.func(args)
+        from .plotting import figure_overrides
+
+        with figure_overrides(overrides):
+            return args.func(args)
     except CLIError as exc:
         # A CLI-level problem (bad flag combination, etc.), not a VASP/
         # physics one -- exit 2, matching argparse's own usage-error

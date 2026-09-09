@@ -60,8 +60,12 @@ from matplotlib.axes import Axes
 from ._doped_style import (
     BULK_COLOR,
     BULK_LINESTYLE,
+    DEFAULT_TRANSPARENT,
     MUTED_COLOR,
+    FigureOverrides,
     bulk_defect_colors,
+    current_figure_overrides,
+    figure_overrides,
     format_defect_name,
     get_colormap,
     get_legend_font_size,
@@ -92,6 +96,12 @@ __all__ = [
     "doped_spectra_style",
     "spectra_palette",
     "set_default_preset",
+    # Per-figure overrides (transparency, dpi, figsize, colours, ...) --
+    # what `spec <technique> plot`'s figure flags are built on.
+    "FigureOverrides",
+    "figure_overrides",
+    "current_figure_overrides",
+    "DEFAULT_TRANSPARENT",
     "PALETTE",
     "plot_comparison",
     "plot_shifts_vs_distance",

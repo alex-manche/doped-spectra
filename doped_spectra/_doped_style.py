@@ -64,7 +64,9 @@ from __future__ import annotations
 import functools
 import inspect
 import os
-from typing import Callable
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from typing import Callable, Iterator
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -105,6 +107,12 @@ BULK_LINESTYLE = "--"
 MUTED_COLOR = PALETTE["grey"]
 GRID_COLOR = PALETTE["grid"]
 
+# Saved figures are transparent by default -- see figure_overrides and
+# styled_plot's docstring for the legibility trade-off this carries, and
+# `spec <technique> plot --no-transparent` (or transparent=False in a
+# FigureOverrides) to opt out.
+DEFAULT_TRANSPARENT = True
+
 _STYLE_FAMILY_FILES = {
     "spectrum": "doped.mplstyle",
     "displacement": "displacement.mplstyle",
@@ -123,6 +131,63 @@ _DEFAULT_PRESET = "paper"
 # keeps Montserrat and the single-column geometry doped uses, so the two
 # still sit together well.
 _USE_HOUSE_STYLE = True
+
+
+@dataclass(frozen=True)
+class FigureOverrides:
+    """Per-invocation figure settings, applied by ``styled_plot`` on top
+    of whatever style it would otherwise use.
+
+    Exists so the CLI can express ``--dpi``/``--figsize``/``--colors``/...
+    without every ``plot_*`` function growing a dozen parameters it would
+    only forward: the decorator is already the one place the style is
+    applied and the file is written, so it is the one place these belong.
+
+    ``provenance`` is ``(setting, where it came from)`` pairs, for
+    ``--verbose`` to print. It is carried rather than derived because
+    only the caller knows whether a value was typed on a command line or
+    inherited from a preset -- which is exactly what the priority order
+    makes worth reporting.
+    """
+
+    preset: str | None = None
+    rcparams: dict = field(default_factory=dict)
+    transparent: bool | None = None
+    savefig_format: str | None = None
+    provenance: tuple[tuple[str, str], ...] = ()
+
+
+# The overrides in force, if any. Module-level for the same reason
+# _DEFAULT_PRESET is: the plotting functions are called through a
+# decorator, so there is no parameter to thread this through, and the CLI
+# sets it once around its own call rather than at every call site.
+_FIGURE_OVERRIDES: FigureOverrides | None = None
+
+
+@contextmanager
+def figure_overrides(overrides: FigureOverrides | None) -> Iterator[None]:
+    """Apply ``overrides`` to every ``styled_plot``-decorated call inside
+    the block, then restore whatever was in force.
+
+    A context manager rather than a setter because the CLI wraps exactly
+    one call and must not leak into a library user's later figures --
+    the same reasoning that made the house style a ``rc_context`` instead
+    of ``plt.style.use``.
+    """
+    global _FIGURE_OVERRIDES
+
+    previous = _FIGURE_OVERRIDES
+    _FIGURE_OVERRIDES = overrides
+    try:
+        yield
+    finally:
+        _FIGURE_OVERRIDES = previous
+
+
+def current_figure_overrides() -> FigureOverrides | None:
+    """The overrides ``styled_plot`` would apply right now (for tests and
+    for reporting, never for mutation)."""
+    return _FIGURE_OVERRIDES
 
 
 def _family_overrides(family: str) -> dict:
@@ -215,6 +280,29 @@ def styled_plot(family: str = "spectrum") -> Callable:
     2. otherwise this package's own style (``_spectra_style``), at the
        preset ``set_default_preset`` selects (``"paper"`` unless changed).
 
+    Saved figures are **transparent by default**
+    (``DEFAULT_TRANSPARENT``), so a figure drops into a slide or a poster
+    without a white rectangle around it.
+
+    **The trade-off, stated because it is a real one:** a transparent
+    background means the *ink* has to suit whatever the figure is placed
+    on, and this package's default ink is charcoal (``#343A40``). That is
+    correct on white or light paper and nearly invisible on a dark slide.
+    There is no way to satisfy both at once from one file, so the choice
+    is explicit rather than clever:
+
+    - light backgrounds: the default (``paper``) preset, transparent;
+    - dark backgrounds: the ``dark`` preset, which inverts the ink to
+      ``#E8EAED`` for text, axes, ticks and labels -- and which is only
+      *useful* with a transparent background, since its own dark ground
+      would otherwise be baked in;
+    - anything else: ``--no-transparent``, which restores the opaque
+      background (``--facecolor`` to choose it).
+
+    Individual settings arrive through ``figure_overrides``
+    (``FigureOverrides``), applied last so an explicit setting always
+    wins -- see the priority order in the wrapper.
+
     Both are applied through a **context manager**, so nothing leaks: an
     earlier version reproduced ``doped``'s own ``plt.style.use(...)``
     -then-``style.context(...)`` double call, whose first half permanently
@@ -258,22 +346,50 @@ def styled_plot(family: str = "spectrum") -> Callable:
             style_file = bound.arguments.get("style_file")
             filename = bound.arguments.get("filename")
 
-            if style_file is not None:
-                # A caller-supplied style file always wins, whole and
-                # unmodified -- not merged with the house style, since
-                # "use exactly this mplstyle" is the whole point of asking.
-                with plt.style.context(str(style_file)):
-                    result = func(*args, **kwargs)
-            elif _USE_HOUSE_STYLE:
-                with doped_spectra_style(_DEFAULT_PRESET, **_family_overrides(family)):
-                    result = func(*args, **kwargs)
-            else:
-                resolved = _resolve_style_file(None, family)
-                if resolved is not None:
-                    with plt.style.context(resolved):
-                        result = func(*args, **kwargs)
+            overrides = _FIGURE_OVERRIDES
+
+            # Priority, weakest first, each layer a nested context so the
+            # later one wins key by key:
+            #
+            #   1. style_file (an explicit mplstyle) or the house style
+            #   2. an explicitly requested preset
+            #   3. individual settings
+            #
+            # A style_file with no explicit preset still behaves exactly
+            # as before -- whole and unmodified -- so no existing Python
+            # caller changes behaviour; the preset only layers over it
+            # when someone actually asked for one.
+            with ExitStack() as stack:
+                if style_file is not None:
+                    stack.enter_context(plt.style.context(str(style_file)))
+                    if overrides is not None and overrides.preset is not None:
+                        stack.enter_context(
+                            doped_spectra_style(
+                                overrides.preset, **_family_overrides(family)
+                            )
+                        )
+                elif _USE_HOUSE_STYLE:
+                    preset = _DEFAULT_PRESET
+                    if overrides is not None and overrides.preset is not None:
+                        preset = overrides.preset
+                    stack.enter_context(
+                        doped_spectra_style(preset, **_family_overrides(family))
+                    )
                 else:
-                    result = func(*args, **kwargs)
+                    resolved = _resolve_style_file(None, family)
+                    if resolved is not None:
+                        stack.enter_context(plt.style.context(resolved))
+                    if overrides is not None and overrides.preset is not None:
+                        stack.enter_context(
+                            doped_spectra_style(
+                                overrides.preset, **_family_overrides(family)
+                            )
+                        )
+                if overrides is not None and overrides.rcparams:
+                    import matplotlib
+
+                    stack.enter_context(matplotlib.rc_context(dict(overrides.rcparams)))
+                result = func(*args, **kwargs)
 
             if filename is not None:
                 # bbox_inches="tight": without it, savefig() clips exactly
@@ -290,7 +406,25 @@ def styled_plot(family: str = "spectrum") -> Callable:
                 # figsize) or anything about the returned Axes/Figure, so
                 # it cannot conflict with doped.mplstyle's fixed 3.5x3.5in
                 # figure.figsize -- it just stops silently cropping into it.
-                _figure_of(result).savefig(filename, bbox_inches="tight")
+                #
+                # transparent= is passed EXPLICITLY rather than left to
+                # the `savefig.transparent` rcParam, because this save
+                # deliberately happens *outside* the style contexts above
+                # (so that bbox_inches="tight" re-measures the finished
+                # figure) -- an rcParam set inside them would no longer
+                # be in force here. The rcParam is still set to the same
+                # value by the house style, so inspecting rcParams does
+                # not contradict what is written.
+                transparent = DEFAULT_TRANSPARENT
+                save_kwargs: dict = {}
+                if overrides is not None:
+                    if overrides.transparent is not None:
+                        transparent = overrides.transparent
+                    if overrides.savefig_format is not None:
+                        save_kwargs["format"] = overrides.savefig_format
+                _figure_of(result).savefig(
+                    filename, bbox_inches="tight", transparent=transparent, **save_kwargs
+                )
             return result
 
         return wrapper
