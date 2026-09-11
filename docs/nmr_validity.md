@@ -62,6 +62,18 @@ Rows are observables, columns are system classes. `backend="vasp"`
 | `EFG` | **allow** | **allow** | **allow** | **allow** |
 | `HYPERFINE` | refuse | **allow** | refuse | refuse |
 
+Once `HYPERFINE` is allowed and parsed, `paramagnetic.contact_shift`
+turns A_iso into a shift. Its one previously-open question — how VASP
+normalises what it prints — is now settled by experiment rather than
+assumed: **VASP divides by the whole cell's ⟨S_z⟩**, so the per-ion
+coupling is `A_VASP × ⟨S_z⟩ / S`. Two hydrogen calculations
+(`scripts/nmr_sz_convention/`) give 1456.186 MHz at ⟨S_z⟩ = 1/2 and
+728.116 MHz at ⟨S_z⟩ = 1 — an exact halving on two cells whose atoms are
+physically identical — and the recovered per-ion coupling, 1456 MHz,
+matches the free-hydrogen 21 cm splitting (~1420 MHz) to 2.5%. See that
+module's docstring, including why the factor is a multiplication and how
+the opposite reading hides in the one-atom cell.
+
 The refusals, in the order you are likely to meet them:
 
 - **`SHIELDING` × magnetic** — the headline case. Orbital-only response
@@ -86,9 +98,10 @@ The refusals, in the order you are likely to meet them:
 ## 4. How the system is classified
 
 Detection runs on **two independent axes**, from the calculation's own
-output (`nmr_validity.classify_calculation`, reading the OUTCAR through
-pymatgen's own `read_pattern`/`read_table_pattern`, and optionally a
-`vasprun.xml` for the band gap):
+output (`nmr_validity.classify_calculation`, reading the OUTCAR's scalar
+flags through pymatgen's own `read_pattern` and its two tables with line
+scanners — see that module's note on why the regex table matcher was
+dropped — and optionally a `vasprun.xml` for the band gap):
 
 **Magnetism**, in descending order of evidence:
 
@@ -192,8 +205,8 @@ recalled:
 - Nuclear quadrupole moments: P. Pyykkö, *Year-2008 nuclear quadrupole
   moments*, Mol. Phys. **106**, 1965 (2008) — the table cited by
   `nmr.QUAD_EFG_MOMENTS`.
-- Paramagnetic NMR methodology, for the contact-shift conversion still
-  to come (`paramagnetic.py`): Middlemiss, Ilott, Clément, Strobridge &
+- Paramagnetic NMR methodology, for the contact-shift conversion in
+  [`paramagnetic.py`](../doped_spectra/paramagnetic.py): Middlemiss, Ilott, Clément, Strobridge &
   Grey, *Chem. Mater.* **25**, 1723 (2013),
   [doi:10.1021/cm400201t](https://doi.org/10.1021/cm400201t); and, as
   the closest published benchmark to a Fe(III) phosphate,
