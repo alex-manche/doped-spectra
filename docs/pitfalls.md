@@ -1,8 +1,62 @@
 # Pitfalls actually hit while developing this package
 
 Moved here from `docs/tutorial.md` so it can be linked directly from the
-README without pulling in the whole tutorial. Real problems, in the order
-they tend to bite:
+README without pulling in the whole tutorial. Real problems.
+
+## Which VASP binary to run is not a property of the k-mesh
+
+**`vasp_gam` is not the right binary merely because the k-mesh is
+Gamma-only.** That inference is the natural one, it is what a submission
+script tends to encode, and it is wrong for heavy elements.
+
+`LZORA` — VASP 6.6.0's scalar-relativistic chemical shieldings, which
+`spec nmr setup` turns on automatically for any species with **Z ≥ 37**
+(`inputs.HEAVY_ELEMENT_Z_THRESHOLD`) — **requires `vasp_std` even at a
+single Gamma point.** VASP's own `LZORA` page states the requirement
+flatly: *"The tag requires use of vasp_std."* (The usual explanation is
+that `vasp_gam` is the build specialised to real wavefunctions at Gamma
+while ZORA needs complex arithmetic; the wiki states the requirement
+without giving the reason, so treat the mechanism as the likely one and
+the requirement as the fact.) Either way it is **a VASP constraint, not
+a choice this package makes** — nothing here can relax it.
+
+Which elements: Z ≥ 37 is Rb and heavier, so **Cd (48), Te (52), Nb
+(41)** — and this package's own CdTe target — are affected. **Iron is
+not**: Z = 26, comfortably below, so an Fe calculation still gets
+`vasp_gam` at Gamma. Worth stating because "heavy element" invites the
+wrong mental list, and NFPP (Na, Fe, P, O) contains nothing above the
+threshold.
+
+**The manifest is the source of truth, not the KPOINTS file.** Every
+`spec nmr setup` writes both:
+
+```yaml
+provenance:
+  vasp_binary: vasp_std
+  vasp_binary_reason: "LZORA is set, which 'requires use of vasp_std'
+    (VASP wiki), so a single Gamma point does not qualify for vasp_gam here"
+```
+
+Read those two fields in a submission script rather than deriving the
+binary from the k-mesh. `vasp_binary_reason` exists precisely so that an
+unexpected `vasp_std` on a Gamma-only cell can be explained where it is
+found, at submission time, instead of being re-derived from the tag
+table on a Friday afternoon. (`LSOSHIFT`, the spin-orbit contribution to
+a shielding, similarly requires `vasp_ncl`.)
+
+**The trade-off, if `vasp_gam` really is wanted:**
+`nmr_shielding_incar(relativistic="none")` (or `--incar LZORA=False`)
+restores exactly the pre-6.6.0 inputs, and with them the `vasp_gam`
+dispatch — at the cost of the scalar-relativistic corrections. For light
+elements that is a fair trade. **For Cd and Te it is not**: the NMR
+shielding of a heavy nucleus depends on those corrections, which is the
+whole reason the threshold exists. Use it to reproduce an
+already-published calculation that predates 6.6.0, not to make a job
+script simpler.
+
+## What surprises people in production
+
+In roughly the order they tend to bite:
 
 - **`NCORE` must be `1` for LEPSILON/PEAD calculations** (IR's Born
   charges, Raman's dielectric finite differences). VASP's linear-response

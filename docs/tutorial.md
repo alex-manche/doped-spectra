@@ -404,10 +404,20 @@ you find out at the point of plotting nothing.
 ## 5. Pitfalls actually hit while developing this package
 
 Moved to its own page, [`pitfalls.md`](pitfalls.md), so it can be linked
-directly without pulling in the whole tutorial — `NCORE` for LEPSILON/PEAD,
-over-parallelisation causing SCF divergence, under-converged `NBANDS`
-silently emptying a spectrum, semi-core POTCARs dominating a photoemission
-spectrum, and Phonopy's THz-vs-cm⁻¹ convention.
+directly without pulling in the whole tutorial.
+
+Read [**"Which VASP binary to run is not a property of the k-mesh"**
+](pitfalls.md#which-vasp-binary-to-run-is-not-a-property-of-the-k-mesh)
+before writing a submission script: a Gamma-only NMR calculation on Cd,
+Te or anything else with Z ≥ 37 needs `vasp_std`, not `vasp_gam`, because
+`LZORA` requires it — and the manifest's `vasp_binary`/
+`vasp_binary_reason` fields, not the KPOINTS file, are what say so.
+
+Then ["What surprises people in production"](pitfalls.md#what-surprises-people-in-production):
+`NCORE` for LEPSILON/PEAD, over-parallelisation causing SCF divergence,
+under-converged `NBANDS` silently emptying a spectrum, semi-core POTCARs
+dominating a photoemission spectrum, and Phonopy's THz-vs-cm⁻¹
+convention.
 
 ## 6. Adapting this to your own material
 
