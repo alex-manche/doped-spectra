@@ -62,11 +62,31 @@ So there is one skew, not two, and no anisotropic OUTCAR is needed to
 establish it -- a synthetic tensor evaluated on both scales settles it,
 which ``tests/test_nmr_tensors.py`` does.
 
-TODO(first anisotropic real LCHIMAG OUTCAR): what a real file *is* still
-needed for is narrower and is a **parsing** question, not a convention
-one -- confirming which column of VASP's per-ion summary line is span
-and which is skew. The cubic fixture has both at exactly 0.0, so it
-cannot distinguish them.
+**The parsing question that went with it is now settled too** (it was
+always a narrower, separate question: which column of VASP's per-ion
+summary line is the span and which the skew -- the cubic fixture has
+both at exactly 0.0 and cannot distinguish them). Settled against
+``tests/data/CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR``, a neutral Cd vacancy
+whose 63 sites all have open eigenvalue gaps: recomputing
+``herzfeld_berger(principal_values(tensor))`` from the raw 3x3
+induced-field tensor reproduces VASP's printed ``(iso_shield, span,
+skew)`` on every site, to the digits it prints. So the column order is
+as labelled, and the definitions above are VASP's own -- neither is an
+assumption any more. See ``tests/test_nmr.py``'s "Shielding: which
+column is span and which is skew -- SETTLED" section, which also pins
+the one real trap in that block (the ``( iso_shield span skew )``
+caption sits closest to the *BDIR=1 row*, whose three numbers are
+plausible and wrong).
+
+One relation worth stating, since it ties the two conventions on this
+page together and is asserted on all 63 real sites:
+
+    Omega = |Delta| (3 + eta) / 2
+    kappa = sign(Delta) * 3 (1 - eta) / (3 + eta)
+
+The second makes ``|kappa| <= 1`` a consequence of ``0 <= eta <= 1``, so
+the Haeberlen invariant below and the skew's bound are one statement,
+not two.
 
 **Haeberlen** (``Haeberlen``): relabels the same three values so that
 the largest deviation from isotropic is ``zz`` and the smallest is

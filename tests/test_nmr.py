@@ -45,6 +45,11 @@ from doped_spectra.nmr import (  # noqa: E402
     quad_efg_for,
     shifts_vs_distance,
 )
+from doped_spectra.nmr_tensors import (  # noqa: E402
+    haeberlen,
+    herzfeld_berger,
+    principal_values,
+)
 
 _REAL_LCHIMAG_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_LCHIMAG_OUTCAR"
 
@@ -1000,24 +1005,43 @@ def test_real_efg_low_symmetry_sites_have_a_non_zero_gradient(real_lefg_result):
 
 
 # ---------------------------------------------------------------------------
-# Shielding: which column is span and which is skew
+# Shielding: which column is span and which is skew -- SETTLED
 # ---------------------------------------------------------------------------
 #
-# The one remaining question a real file has to settle for the shielding
-# parser (see nmr_tensors.py's TODO). CdTe_bulk_LCHIMAG_OUTCAR cannot:
-# it is cubic, so its span and skew are both exactly 0.0 and the two
-# columns are indistinguishable.
+# Settled by CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR (neutral Cd vacancy, 63
+# atoms, ISPIN=1, LZORA). CdTe_bulk_LCHIMAG_OUTCAR could not: it is
+# cubic, so its span and skew are both exactly 0.0 and the two columns
+# are indistinguishable. This is also the package's first real fixture
+# with an anisotropic shielding at all, so it doubles as the real-data
+# check on the Haeberlen sign fix.
 #
-# NOTE this needs an LCHIMAG calculation, which the incoming LEFG run is
-# not. It also cannot be NFPP: that system is magnetic, and this
-# package's own guard refuses a shielding there (correctly). It needs a
-# non-magnetic, low-symmetry cell -- see the skip message.
+# The block's layout has one genuine trap, and these tests exist mostly
+# to pin it. VASP's header carries TWO sub-headers stacked on top of
+# each other:
+#
+#     ion  BDIR            X           Y           Z       ...
+#             (   iso_shield        span        skew ) ...
+#
+# The first labels the three BDIR rows (the induced-field tensor, one
+# row per applied-field direction); the second labels the *parenthesised
+# summary line* that follows them. Reading (iso, span, skew) off the
+# BDIR=1 row instead is the natural misreading -- it is the row the
+# "( iso_shield span skew )" caption sits closest to, and for ion 1
+# below it yields (2604.9476, 179.7286, -0.3744), which is entirely
+# plausible: an isotropic-looking shielding, a positive span-sized
+# number, a skew inside [-1, 1]. It is wrong. Those three numbers are
+# sigma_xx, sigma_xy and sigma_xz of the induced-field tensor. The true
+# values are on the parenthesised line, (2603.0867, 359.2449, 0.0313),
+# and the arithmetic proves which is which: trace/3 of the BDIR rows is
+# 2603.0867, not 2604.9476.
+#
+# test_summary_line_is_not_the_bdir_row below is that trap, pinned.
 
 
 @pytest.fixture
 def real_anisotropic_shielding_result():
     outcar = _real_outcar_or_skip(
-        "anisotropic_LCHIMAG_OUTCAR",
+        "CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR",
         "DOPED_SPEC_ANISOTROPIC_LCHIMAG_OUTCAR",
         "LCHIMAG OUTCAR with a NON-ZERO span (a non-magnetic, "
         "low-symmetry cell -- the cubic CdTe fixture has span = skew = 0 "
@@ -1071,6 +1095,126 @@ def test_real_anisotropic_haeberlen_asymmetry_is_in_zero_one(
             site.index,
             site.asymmetry_cs,
         )
+
+
+# VASP's parenthesised summary line for ion 1 of
+# CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR, transcribed from the file:
+#
+#     (    2603.0867    359.2449      0.0313 ) (    3055.7581    481.1793      0.2652 )
+#
+_ION1_EXCL_G0 = (2603.0867, 359.2449, 0.0313)
+_ION1_INCL_G0 = (3055.7581, 481.1793, 0.2652)
+
+# ...and the BDIR=1 row directly above it, which is NOT (iso, span, skew):
+#
+#     1     1    2604.9476    179.7286     -0.3744        3077.0125 ...
+#
+_ION1_BDIR1_ROW_EXCL_G0 = (2604.9476, 179.7286, -0.3744)
+
+
+def test_real_anisotropic_summary_line_values_are_pinned(
+    real_anisotropic_shielding_result,
+):
+    """Both G=0 columns of ion 1's summary line, to the digits VASP
+    prints them in."""
+    site = real_anisotropic_shielding_result.sites[0]
+    assert (site.sigma_iso_ppm_excl_g0, site.span_ppm_excl_g0, site.skew_excl_g0) == pytest.approx(
+        _ION1_EXCL_G0, abs=1e-4
+    )
+    assert (site.sigma_iso_ppm, site.span_ppm, site.skew) == pytest.approx(
+        _ION1_INCL_G0, abs=1e-4
+    )
+
+
+def test_summary_line_is_not_the_bdir_row(real_anisotropic_shielding_result):
+    """The trap described above: reading (iso, span, skew) off the
+    BDIR=1 row gives three plausible numbers and is wrong.
+
+    Pinned as a *rejection* rather than only by pinning the right
+    values, because the wrong reading is off by only ~2 ppm in the
+    isotropic shielding -- within what a loose tolerance would wave
+    through -- while being off by a factor of two in the span.
+    """
+    site = real_anisotropic_shielding_result.sites[0]
+    got = (site.sigma_iso_ppm_excl_g0, site.span_ppm_excl_g0, site.skew_excl_g0)
+    assert got != pytest.approx(_ION1_BDIR1_ROW_EXCL_G0, abs=1e-4)
+    # and specifically: the isotropic shielding is the BDIR rows' trace/3,
+    # which is what separates the two readings by only 1.9 ppm.
+    assert site.sigma_iso_ppm_excl_g0 == pytest.approx(
+        np.trace(site.cs_tensor_ppm_excl_g0) / 3.0, abs=1e-3
+    )
+
+
+def test_real_anisotropic_summary_agrees_with_the_tensor_it_summarises(
+    real_anisotropic_shielding_result,
+):
+    """The strongest available statement that the columns are read
+    correctly: on all 63 sites, recomputing (iso, span, skew) from the
+    raw 3x3 induced-field tensor -- via this package's own conventions,
+    which never look at a column position -- reproduces the numbers VASP
+    printed on the summary line.
+
+    A swapped span/skew pair, a transposed tensor or an off-by-one
+    column would all break this; none of them could survive on 63
+    independent sites by chance.
+    """
+    for site in real_anisotropic_shielding_result.sites:
+        for tensor, iso, span, skew in (
+            (
+                site.cs_tensor_ppm_excl_g0,
+                site.sigma_iso_ppm_excl_g0,
+                site.span_ppm_excl_g0,
+                site.skew_excl_g0,
+            ),
+            (site.cs_tensor_ppm, site.sigma_iso_ppm, site.span_ppm, site.skew),
+        ):
+            recomputed = herzfeld_berger(principal_values(tensor))
+            assert recomputed.isotropic == pytest.approx(iso, abs=1e-3), site.index
+            assert recomputed.span == pytest.approx(span, abs=1e-3), site.index
+            assert recomputed.skew == pytest.approx(skew, abs=1e-3), site.index
+
+
+def test_real_anisotropic_sites_are_genuinely_non_degenerate(
+    real_anisotropic_shielding_result,
+):
+    """A check on the fixture rather than the parser: both eigenvalue
+    gaps have to be open on real sites, or the conversions below are
+    being validated on tensors where the distinctions do not exist --
+    which is exactly the hole the cubic fixture left."""
+    for site in real_anisotropic_shielding_result.sites:
+        pv = principal_values(site.cs_tensor_ppm).as_array()
+        assert pv[1] - pv[0] > 1.0, site.index
+        assert pv[2] - pv[1] > 1.0, site.index
+
+
+def test_mason_and_haeberlen_agree_on_real_anisotropic_tensors(
+    real_anisotropic_shielding_result,
+):
+    """Mason's (span, skew) and Haeberlen's (Delta, eta) are two
+    labellings of the same three principal values, so they are related
+    exactly:
+
+        Omega = |Delta| (3 + eta) / 2
+        kappa = sign(Delta) * 3 (1 - eta) / (3 + eta)
+
+    (Derivable from the deviations being {Delta, Delta(eta-1)/2,
+    -Delta(1+eta)/2}; both branches of sign(Delta) reorder them, which
+    is where the sign in kappa comes from.)
+
+    Checked here on 63 real, non-degenerate sites rather than only on
+    synthetic tensors. Note the second identity forces |kappa| <= 1
+    given eta in [0, 1] -- so this and the Haeberlen eta bound are the
+    same statement seen from two sides, and the sign bug fixed in
+    429ad8a breaks both.
+    """
+    for site in real_anisotropic_shielding_result.sites:
+        pv = principal_values(site.cs_tensor_ppm)
+        mason, hae = herzfeld_berger(pv), haeberlen(pv)
+        eta, delta = hae.asymmetry, hae.anisotropy
+        assert mason.span == pytest.approx(abs(delta) * (3.0 + eta) / 2.0, rel=1e-9), site.index
+        assert mason.skew == pytest.approx(
+            np.sign(delta) * 3.0 * (1.0 - eta) / (3.0 + eta), abs=1e-9
+        ), site.index
 
 
 def test_real_anisotropic_summary_matches_the_raw_tensor(

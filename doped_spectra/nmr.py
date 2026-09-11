@@ -64,12 +64,31 @@ not assumed from the wiki):
 - Per ion: three rows (``BDIR`` = 1, 2, 3 -- the applied-field direction)
   each giving the induced-field tensor's X/Y/Z row for *both* columns side
   by side, followed by one parenthesised summary line ``( iso_shield  span
-  skew )`` per column, e.g. (ion 1, Cd, real file)::
+  skew )`` per column, e.g. (ion 1, Cd, ``CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR``,
+  real file)::
 
-      1     1    2691.8453  0.0000  0.0000   3513.6763  0.0000  0.0000
-            2       0.0000  2691.8453 0.0000    -0.0000  3513.6763 0.0000
-            3      -0.0000    -0.0000 2691.8453  0.0000  0.0000  3513.6763
-            (   2691.8453  0.0000  0.0000 ) (   3513.6763  0.0000  0.0000 )
+      1     1    2604.9476  179.7286  -0.3744    3077.0125  240.6988  -0.5337
+            2     179.5163  2604.9698 -0.2987     240.4805  3077.0480 -0.2150
+            3       0.4464    0.3889  2599.3428     0.5311    0.4524  3013.2139
+            (   2603.0867  359.2449   0.0313 ) (   3055.7581  481.1793  0.2652 )
+
+  **The parenthesised line is the summary; the BDIR rows are the tensor.**
+  That is worth stating because VASP's header stacks two sub-headers --
+  ``ion BDIR X Y Z`` for the rows and ``( iso_shield span skew )`` for the
+  summary -- and the second sits closest to the *first BDIR row*. Reading
+  ``(iso, span, skew)`` off that row gives ``(2604.9476, 179.7286,
+  -0.3744)``: an isotropic-looking shielding within 2 ppm of the right
+  one, a positive span-sized number, a skew inside ``[-1, 1]``. All three
+  are plausible and all three are wrong -- they are sigma_xx, sigma_xy and
+  sigma_xz. The arithmetic settles it: the rows' trace/3 is 2603.0867,
+  the parenthesised value, not 2604.9476. This parser reads the
+  parenthesised line, and ``tests/test_nmr.py::
+  test_summary_line_is_not_the_bdir_row`` pins that it does.
+
+  The example above is deliberately the *anisotropic* fixture. Bulk CdTe
+  is cubic and prints ``( 2691.8453  0.0000  0.0000 )`` -- span and skew
+  both exactly zero, which is why it could settle neither the column
+  order nor the Haeberlen labelling (see ``nmr_tensors.py``).
 
   The label is **``iso_shield``**, not ``ISO_SHIFT`` -- i.e. this column is
   directly the isotropic *shielding*, matching the sign

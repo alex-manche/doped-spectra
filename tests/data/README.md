@@ -8,11 +8,13 @@ own assumed format (see each module's docstring, "TODO(first real
 OUTCARs)"/"What's confirmed vs not", for what depended on this and what
 still doesn't).
 
-**System, every file below**: bulk CdTe (no defect), 2x2x2 supercell of the
-conventional 8-atom zinc-blende cubic cell → 64 atoms, POSCAR/POTCAR order
-**32 Cd then 32 Te** (ions 1-32 Cd, 33-64 Te). Shared calculation settings
-(`PREC=Accurate`, `ENCUT=450 eV`, `EDIFF=1e-8`, `ISMEAR=0`/`SIGMA=0.01`) —
-this project's `inputs.py` `_BASE` INCAR block.
+**Default system** (everything in the first table below): bulk CdTe (no
+defect), 2x2x2 supercell of the conventional 8-atom zinc-blende cubic cell →
+64 atoms, POSCAR/POTCAR order **32 Cd then 32 Te** (ions 1-32 Cd, 33-64 Te).
+Shared calculation settings (`PREC=Accurate`, `ENCUT=450 eV`, `EDIFF=1e-8`,
+`ISMEAR=0`/`SIGMA=0.01`) — this project's `inputs.py` `_BASE` INCAR block.
+The **second** table lists the fixtures that are deliberately *not* that
+system, each because bulk CdTe cannot exhibit the thing being pinned.
 
 | File(s) | Technique | Module | INCAR tags of note | k-mesh |
 |---|---|---|---|---|
@@ -22,6 +24,13 @@ this project's `inputs.py` `_BASE` INCAR block.
 | `CdTe_bulk_IR/` (`phonopy_disp.yaml`, `phonon_displacements/disp-{001,002}/vasprun.xml`, `born_charges/OUTCAR`) | IR (Phonopy force sets + Born charges) | `ir.py` | displacements: `IBRION=-1` (forces only, Phonopy drives the displacement); `born_charges/`: `LEPSILON=T LPEAD=T NCORE=1` | Gamma-only (1x1x1) |
 
 Generated: **2026-08-12** (per each OUTCAR's own `executed on` timestamp).
+
+### Fixtures that are deliberately not bulk CdTe
+
+| File(s) | System | Technique | Why not bulk CdTe |
+|---|---|---|---|
+| `CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR` | CdTe with a **neutral Cd vacancy**, Cd31Te32 (63 atoms), `ISPIN=1`, `LZORA=T` | NMR shielding | Bulk CdTe is cubic: **span = skew = 0 on every site**, so it can distinguish neither the two summary columns nor a mislabelled Haeberlen axis. Generated 2026-09-11. |
+| `H_one_atom_LHYPERFINE_OUTCAR`, `H_two_atom_LHYPERFINE_OUTCAR` | one / two isolated H atoms in a 10 Å box, `ISPIN=2`, `LHYPERFINE=T` | NMR hyperfine | CdTe is diamagnetic and has no hyperfine coupling at all. Generated 2026-09-11. |
 
 ## What each fixture pins, and why
 
@@ -38,6 +47,64 @@ VASP's own `"CSA tensor (J. Mason...)"` OUTCAR block directly as text — see
 atom `sigma_iso = 2691.8453 ppm` (excluding G=0) / `3513.6763 ppm`
 (including G=0), every Te atom `-36206.7127`/`-35384.8817 ppm`, isotropic
 tensor (`span=skew=0`) throughout.
+
+### `CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR` (NMR shielding, anisotropic)
+
+The package's **first real fixture with an anisotropic shielding**, and the
+one that closed two open questions at once. Bulk CdTe is cubic, so every
+site there has `span = skew = 0.0` exactly — which makes it blind to both
+(a) which column of VASP's parenthesised summary line is the span and which
+the skew, and (b) a mislabelled Haeberlen axis, since `eta = 0` under either
+labelling. See `nmr_tensors.py`'s module docstring for both.
+
+**`ISPIN=1` is deliberate, not an oversight.** The neutral Cd vacancy in
+CdTe relaxes to a closed-shell Te-Te dimer, so there is no moment to
+converge; and this package's own `nmr_validity` guard *refuses* `LCHIMAG`
+on a magnetic system (correctly — `LCHIMAG` computes the orbital response
+only, which is the wrong quantity for a paramagnet), so a spin-polarised
+cell could not have served as a shielding fixture at all. `LZORA=T` is on
+because Cd (Z=48) and Te (Z=52) are both above
+`inputs.HEAVY_ELEMENT_Z_THRESHOLD`, which also forces `vasp_std` — see
+[`docs/pitfalls.md`](../../docs/pitfalls.md).
+
+Confirmed (`tests/test_nmr.py`, the "which column is span and which is
+skew — SETTLED" section): ion 1's summary line is
+`(2603.0867, 359.2449, 0.0313)` excluding G=0 and
+`(3055.7581, 481.1793, 0.2652)` including it; all 63 sites have both
+eigenvalue gaps open (spans 161 → 40787 ppm, skews spanning −0.95 → +0.93),
+`0 <= eta <= 1` on every one of them, and recomputing `(iso, span, skew)`
+from the raw 3x3 tensor via `nmr_tensors` reproduces VASP's printed numbers
+everywhere — which is what pins the column order without trusting a label.
+
+**The trap this fixture also pins.** VASP stacks two sub-headers, `ion BDIR
+X Y Z` (labelling the three tensor rows) and `( iso_shield span skew )`
+(labelling the parenthesised line *below* them). The caption sits closest
+to the BDIR=1 row, whose numbers for ion 1 are `(2604.9476, 179.7286,
+-0.3744)` — an isotropic shielding within 2 ppm of the right one, a
+positive span-sized number, a skew inside `[-1, 1]`. Plausible, and wrong:
+they are sigma_xx, sigma_xy, sigma_xz. The rows' trace/3 is `2603.0867`,
+which is how the two readings are told apart.
+`test_summary_line_is_not_the_bdir_row` asserts the rejection.
+
+### `H_one_atom_LHYPERFINE_OUTCAR`, `H_two_atom_LHYPERFINE_OUTCAR` (NMR hyperfine)
+
+One and two isolated hydrogen atoms in the same 10 Å cubic box (`ISPIN=2`,
+`LHYPERFINE=T`, `NUPDOWN=1` and `2` respectively, `ENCUT=500`). A
+deliberately minimal pair whose only purpose is to settle **how VASP
+normalises the hyperfine coupling it prints**, by making the same physical
+atom appear at two different cell magnetisations.
+
+Confirmed: `A_tot = 1456.186 MHz` at `<S_z> = 1/2` and `728.116 MHz` at
+`<S_z> = 1` — an exact halving between two cells whose atoms are physically
+identical. So VASP divides by the *whole cell's* `<S_z>`, and the per-ion
+coupling is `A_VASP * <S_z>/S` (a **multiplication**; dividing by `2<S_z>`
+gives the same answer for one_h and a 4x-wrong one for two_h, which is why
+the one-atom cell alone cannot settle this). Recovered per-ion: 1456.19 and
+1456.23 MHz, 2.5% from the free-hydrogen 21 cm splitting (~1420 MHz) — a
+normal PAW/GGA error on the contact density. `A_1c = 0.000` for hydrogen,
+which has no core shell, independently pins the five contact columns'
+order. See `paramagnetic.HYDROGEN_SZ_EXPERIMENT` and
+`scripts/nmr_sz_convention/`.
 
 ### `CdTe_bulk_ICORELEVEL1_OUTCAR` (XPS initial-state)
 
