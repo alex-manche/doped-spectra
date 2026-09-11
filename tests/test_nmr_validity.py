@@ -573,6 +573,131 @@ def test_moment_table_reads_the_tot_column_not_a_fixed_number_of_orbitals(tmp_pa
     assert classification.system_class is SystemClass.MAGNETIC_INSULATOR
 
 
+def test_occupations_are_read_from_every_spin_channel(tmp_path):
+    """ISPIN=2 prints one eigenvalue block per spin, and a metal has to
+    be detectable from either -- so both are read, not just the last."""
+    from doped_spectra._outcar import load_outcar_for_reading
+    from doped_spectra.nmr_validity import _read_occupations
+
+    path = tmp_path / "two_spins"
+    path.mkdir()
+    (path / "OUTCAR").write_text(
+        _outcar_text(ispin=2, moments=[1.0], occupations=None)
+        + "\n".join(
+            [
+                " spin component 1",
+                "",
+                " k-point     1 :       0.0000    0.0000    0.0000",
+                "  band No.  band energies     occupation",
+                "",
+                "      1      -6.4837      1.00000",
+                "      2      -0.5623      0.00000",
+                "",
+                " spin component 2",
+                "",
+                " k-point     1 :       0.0000    0.0000    0.0000",
+                "  band No.  band energies     occupation",
+                "",
+                "      1      -1.2345      0.00000",
+                "      2      -0.4321      0.00000",
+                "",
+            ]
+        )
+    )
+
+    occupations = _read_occupations(load_outcar_for_reading(path / "OUTCAR"))
+    assert list(occupations) == [1.0, 0.0, 0.0, 0.0]
+
+
+def test_the_last_magnetization_block_wins(tmp_path):
+    """An ionic relaxation prints one per step; only the converged one is
+    the result -- the same choice pymatgen's own Outcar.magnetization
+    makes."""
+    from doped_spectra._outcar import load_outcar_for_reading
+    from doped_spectra.nmr_validity import _read_local_moments
+
+    def _block(moment: float) -> str:
+        return "\n".join(
+            [
+                " magnetization (x)",
+                "",
+                "# of ion       s       p       d       tot",
+                "------------------------------------------",
+                f"    1        0.001   0.004   {moment - 0.005:.3f}   {moment:.3f}",
+                "--------------------------------------------------",
+                f"tot          0.001   0.004   {moment - 0.005:.3f}   {moment:.3f}",
+                "",
+            ]
+        )
+
+    path = tmp_path / "relaxed"
+    path.mkdir()
+    (path / "OUTCAR").write_text(
+        _outcar_text(ispin=2, moments=None, occupations=(1.0, 0.0))
+        + _block(0.5)  # an early ionic step
+        + _block(4.21)  # the converged one
+    )
+
+    moments = _read_local_moments(load_outcar_for_reading(path / "OUTCAR"))
+    assert moments == pytest.approx([4.21])
+
+
+def test_block_readers_are_prompt_on_a_degenerate_outcar(tmp_path):
+    """A crude regression barrier against reintroducing catastrophic
+    backtracking.
+
+    The readers were rewritten as line scanners after
+    ``parse_nmr_calculation`` was reported hanging inside pymatgen's
+    ``read_table_pattern`` on two real single-hydrogen OUTCARs (see
+    nmr_validity.py's note, including what could *not* be reproduced).
+    A line scanner is O(lines), so any input finishes in milliseconds;
+    the generous budget here is about catching a hang, not about
+    measuring performance.
+    """
+    import time
+
+    path = tmp_path / "degenerate"
+    path.mkdir()
+    # One atom, one k-point, a handful of bands, and a long tail of other
+    # output afterwards -- the shape that was reported hanging.
+    (path / "OUTCAR").write_text(
+        _outcar_text(ispin=2, moments=[1.0], occupations=(1.0, 0.0, 0.0))
+        + "\n".join(f" some other output line {i}" for i in range(2000))
+        + "\n"
+    )
+
+    started = time.monotonic()
+    classification = classify_calculation(path / "OUTCAR")
+    elapsed = time.monotonic() - started
+
+    assert classification.metallic is False
+    assert elapsed < 5.0, f"classification took {elapsed:.1f}s -- backtracking is back"
+
+
+@pytest.mark.skipif(
+    not (Path(__file__).parent / "data" / "H_one_atom_LHYPERFINE_OUTCAR").exists(),
+    reason=(
+        "needs the two real hydrogen OUTCARs from the <S_z> experiment, "
+        "which are the files parse_nmr_calculation was reported hanging on "
+        "-- commit them as tests/data/H_{one,two}_atom_LHYPERFINE_OUTCAR"
+    ),
+)
+def test_degenerate_outcars_parse_promptly():
+    """The real regression, once the files that triggered it are here.
+
+    Until then the barrier above is the synthetic approximation, and the
+    hang itself has never been reproduced in this repository."""
+    import time
+
+    from doped_spectra.nmr import parse_nmr_calculation
+
+    for name in ("H_one_atom_LHYPERFINE_OUTCAR", "H_two_atom_LHYPERFINE_OUTCAR"):
+        directory = Path(__file__).parent / "data"
+        started = time.monotonic()
+        parse_nmr_calculation(directory, outcar_name=name)
+        assert time.monotonic() - started < 5.0, name
+
+
 def test_species_labels_come_from_the_structure_when_given(tmp_path):
     from pymatgen.core import Lattice, Structure
 

@@ -94,6 +94,7 @@ approximated), J-coupling, zero-field splitting, g-tensor. See
 
 from __future__ import annotations
 
+import re
 import warnings
 from dataclasses import dataclass, field
 from enum import Enum
@@ -628,54 +629,113 @@ def _flag(value: str | None) -> bool | None:
     return value.upper().startswith("T")
 
 
+# Both block readers below are hand-rolled line scanners rather than
+# calls to pymatgen's read_table_pattern, and that is a deliberate
+# retreat from an earlier design.
+#
+# WHY: read_table_pattern splices a row pattern into
+# ``(?:\s+<row>)+`` and matches the whole table in one regex. With a row
+# that itself contains ``\s``-quantifiers, that nests quantifiers over
+# overlapping whitespace -- the textbook shape for catastrophic
+# backtracking -- and ``finditer`` then runs it across the *whole* file,
+# so every position that starts to look like a header is another chance
+# to explode.
+#
+# It was reported doing exactly that: ``parse_nmr_calculation`` did not
+# terminate on two real, trivial (one hydrogen atom, one k-point)
+# OUTCARs from ``scripts/nmr_sz_convention``, with the stack in
+# ``table_pattern.finditer``.
+#
+# **Not reproduced here, and that is stated rather than glossed.** Those
+# two OUTCARs are not in this repository, and a hand-built file of the
+# same shape does not trigger it (the old implementation ran in ~2 ms on
+# 3-8 bands per spin). An early measurement suggesting otherwise turned
+# out to be pymatgen's lazy import being paid by the first call, not
+# backtracking. The likeliest remaining difference is everything a real
+# OUTCAR has *after* the block -- hundreds of lines of further output for
+# ``finditer`` to keep trying against -- but that is a hypothesis, not a
+# measurement.
+#
+# The fix is therefore aimed at the class rather than the trigger: a line
+# scanner cannot backtrack at all. It is O(number of lines), costs the
+# same for every input, and needs neither the IndexError guard
+# read_table_pattern required nor a tolerance for its quirks. Same
+# reasoning and same conclusion as nmr.py's hand-rolled CSA block parser
+# -- with the difference that there the motive was a wrong result, and
+# here it is no result at all.
+#
+# TODO(the two hydrogen OUTCARs): commit them under tests/data/ and add
+# the regression test that pins this -- see tests/test_nmr_validity.py's
+# skipped test_degenerate_outcars_parse_promptly.
+_OCCUPATION_HEADER = re.compile(r"band No\.\s+band energies\s+occupation")
+_OCCUPATION_ROW = re.compile(r"^\s*\d+\s+([-+]?\d*\.\d+)\s+([-+]?\d*\.\d+)\s*$")
+
+_MAGNETIZATION_HEADER = re.compile(r"^\s*magnetization \(x\)\s*$")
+_MAGNETIZATION_ION_HEADER = re.compile(r"^\s*#\s*of\s+ion")
+_MAGNETIZATION_ROW = re.compile(r"^\s*\d+((?:\s+[-+]?\d*\.\d+)+)\s*$")
+
+
 def _read_local_moments(outcar) -> np.ndarray | None:
-    r"""Per-site magnetic moments (muB) from the ``magnetization (x)``
+    """Per-site magnetic moments (muB) from the ``magnetization (x)``
     table, or ``None`` if VASP never printed one (``ISPIN=1``, or
     ``ISPIN=2`` without ``LORBIT``).
 
-    Read with pymatgen's ``read_table_pattern`` rather than a new parser,
-    off the same table pymatgen's own ``Outcar.__init__`` reads for its
-    ``magnetization`` attribute -- which cannot be used here, because
-    that ``__init__`` cannot be run on these OUTCARs at all (see
-    ``_outcar``). The row pattern captures the **last** numeric column,
-    which is VASP's own ``tot`` (the table is ``s p d tot``, or
-    ``s p d f tot`` with f states), so the number of orbital columns is
-    never assumed.
+    The **last** such block, matching what VASP's own final printing
+    means and what pymatgen's ``Outcar.magnetization`` takes: an ionic
+    relaxation prints one per step, and only the converged one is the
+    result.
 
-    Three details, all found by running this rather than by reading it,
-    and all worth keeping written down:
-
-    - Every numeric field must carry a decimal point
-      (``[-+]?\d*\.\d+``, not the looser ``[\d.\-]+``): with
-      ``MULTILINE|DOTALL`` enforced by ``read_table_pattern``, a class
-      containing ``-`` also matches the table's own dashed footer, so a
-      greedy row body swallows the footer and the table never matches.
-    - The row pattern must **not** start with ``^``:
-      ``read_table_pattern`` splices rows as ``(?:\s+<row>)+``, and that
-      leading ``\s+`` consumes the row's indentation, so a ``^`` anchor
-      would then be asserted mid-line and fail. The trailing ``$`` is
-      both safe and necessary, to stop one row's greedy numeric tail
-      from eating the next row.
-    - ``read_table_pattern`` raises ``IndexError`` (``tables[-1]`` on an
-      empty list) when the header *and* footer match but no row does --
-      the same class of unguarded-index fragility that
-      ``_outcar.load_outcar_for_reading`` exists for. Caught here, and
-      treated as "no table", because a real OUTCAR whose moment table is
-      formatted unexpectedly must degrade to UNKNOWN (which refuses a
-      shielding), never crash the parse.
+    Takes the **last numeric column** of each row, which is VASP's own
+    ``tot`` (the table is ``s p d tot``, or ``s p d f tot`` with f
+    states), so the number of orbital columns is never assumed.
     """
-    header_pattern = r"magnetization \(x\)\s*# of ion[^\n]*\n\s*-+\n"
-    row_pattern = r"\s*\d+(?:\s+[-+]?\d*\.\d+)*\s+([-+]?\d*\.\d+)\s*$"
-    footer_pattern = r"-+\n"
-    try:
-        table = outcar.read_table_pattern(
-            header_pattern, row_pattern, footer_pattern, postprocess=float, last_one_only=True
-        )
-    except IndexError:
-        return None
-    if not table:
-        return None
-    return np.asarray([row[0] for row in table], dtype=float)
+    lines = _outcar_lines(outcar)
+    moments: list[float] | None = None
+
+    index = 0
+    while index < len(lines):
+        if not _MAGNETIZATION_HEADER.match(lines[index]):
+            index += 1
+            continue
+        # Header, then (blank lines,) the "# of ion ..." column titles,
+        # then a dashed rule, then the rows. Scan forward to the first
+        # row rather than asserting the exact number of lines between,
+        # which differs between VASP versions.
+        cursor = index + 1
+        seen_ion_header = False
+        while cursor < len(lines) and not _MAGNETIZATION_ROW.match(lines[cursor]):
+            if _MAGNETIZATION_ION_HEADER.match(lines[cursor]):
+                seen_ion_header = True
+            elif lines[cursor].strip() and not set(lines[cursor].strip()) <= {"-"}:
+                break  # something else entirely: not this table after all
+            cursor += 1
+        if not seen_ion_header:
+            index += 1
+            continue
+
+        block: list[float] = []
+        while cursor < len(lines):
+            match = _MAGNETIZATION_ROW.match(lines[cursor])
+            if match is None:
+                break
+            block.append(float(match.group(1).split()[-1]))
+            cursor += 1
+        if block:
+            moments = block  # keep the last block, not the first
+        index = cursor
+
+    return np.asarray(moments, dtype=float) if moments else None
+
+
+def _outcar_lines(outcar) -> list[str]:
+    """The OUTCAR's lines, read once per call.
+
+    Goes through ``outcar.filename`` rather than any cached text because
+    ``_outcar.load_outcar_for_reading`` deliberately skips
+    ``Outcar.__init__`` (see that module), so ``_text`` is never set.
+    """
+    with open(outcar.filename, encoding="utf-8", errors="replace") as handle:
+        return handle.read().splitlines()
 
 
 def _detect_metallicity(
@@ -718,34 +778,35 @@ def _detect_metallicity(
 
 
 def _read_occupations(outcar) -> np.ndarray | None:
-    """Every occupation in the OUTCAR's last eigenvalue block, or
-    ``None`` if there is no such block (a truncated file, or a run that
-    never printed one)."""
-    header_pattern = r"band No\.\s+band energies\s+occupation\s*\n"
-    # No trailing "$" on the row here, unlike _read_local_moments: this
-    # block has no dashed footer for a greedy tail to eat, so the anchor
-    # buys nothing.
-    #
-    # The footer is a bare newline rather than the blank line
-    # (``\n\s*\n``) this block visibly ends with, because
-    # read_table_pattern already requires a ``\s+`` of its own between
-    # the body and the footer: real VASP output happens to end the block
-    # with *two* blank lines (so both spellings work there), but a
-    # minimal hand-built OUTCAR excerpt with one has too few newlines
-    # left for the stricter footer -- and silently reporting "no
-    # occupations" would misclassify a perfectly legible fixture's
-    # metallicity as undetermined.
-    row_pattern = r"\s*\d+\s+([-+]?\d*\.\d+)\s+([-+]?\d*\.\d+)\s*"
-    footer_pattern = r"\n"
-    try:
-        table = outcar.read_table_pattern(
-            header_pattern, row_pattern, footer_pattern, postprocess=float, last_one_only=False
-        )
-    except IndexError:  # see _read_local_moments's docstring
-        return None
-    if not table:
-        return None
-    occupations = [row[1] for block in table for row in block]
+    """Every occupation in the OUTCAR's eigenvalue blocks, or ``None`` if
+    there is no such block (a truncated file, or a run that never printed
+    one).
+
+    All blocks, not just the last: with ``ISPIN=2`` each spin channel
+    prints its own, and a metal has to be detected from either.
+    """
+    lines = _outcar_lines(outcar)
+    occupations: list[float] = []
+
+    index = 0
+    while index < len(lines):
+        if _OCCUPATION_HEADER.search(lines[index]) is None:
+            index += 1
+            continue
+        cursor = index + 1
+        # VASP puts a blank line between the column titles and the first
+        # row in some versions and not in others; skip blanks, then take
+        # rows until something that is not one.
+        while cursor < len(lines) and not lines[cursor].strip():
+            cursor += 1
+        while cursor < len(lines):
+            match = _OCCUPATION_ROW.match(lines[cursor])
+            if match is None:
+                break
+            occupations.append(float(match.group(2)))
+            cursor += 1
+        index = max(cursor, index + 1)
+
     return np.asarray(occupations, dtype=float) if occupations else None
 
 
