@@ -341,8 +341,12 @@ def test_quadrupole_moments_cover_nfpp_with_none_where_there_is_no_isotope():
     """
     from doped_spectra.nmr import QUAD_EFG_MOMENTS
 
-    assert QUAD_EFG_MOMENTS["Na"] == pytest.approx(104.0)  # 23Na, +0.104 barn
-    assert QUAD_EFG_MOMENTS["O"] == pytest.approx(-25.6)  # 17O, -0.0256 barn
+    # At the precision of Pyykkoe 2018 Table 2, which is where these
+    # now come from: "104(1)" and "-25.58(22)" in mb. Na reads 104, not
+    # 104.1 -- see QUAD_EFG_MOMENTS's comment for why that distinction
+    # is worth keeping.
+    assert QUAD_EFG_MOMENTS["Na"] == pytest.approx(104.0)
+    assert QUAD_EFG_MOMENTS["O"] == pytest.approx(-25.58)
     assert QUAD_EFG_MOMENTS["P"] is None
     assert QUAD_EFG_MOMENTS["Fe"] is None
 
@@ -360,6 +364,15 @@ def test_the_new_source_reproduces_the_existing_pyykkoe_entries():
     assert QUAD_EFG_MOMENTS["Cl"] == pytest.approx(-81.7)
     assert QUAD_EFG_MOMENTS["Ga"] == pytest.approx(171.0)
     assert QUAD_EFG_MOMENTS["As"] == pytest.approx(314.0)
+    # NOTE two of these are superseded in Pyykkoe's 2017 revision, which
+    # was consulted directly for the NFPP entries: it gives Cl-35
+    # -81.12 and As-75 311(2), both marked as new values, against the
+    # -81.7 and 314.0 carried here from Stone's 2013 table. Ga agrees
+    # (171(2), and 107(1) for 71Ga), which is what makes the two sources
+    # cross-checkable at all. Left as they are pending a decision on
+    # whether to move the whole table to the 2017 revision -- these two
+    # are CdTe-dopant entries, not NFPP ones, and switching compilations
+    # piecemeal is how a table ends up internally inconsistent.
     # Every NMR-active Cd/Te isotope is I<=1/2 in that source too.
     assert QUAD_EFG_MOMENTS["Cd"] is None
     assert QUAD_EFG_MOMENTS["Te"] is None
