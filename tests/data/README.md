@@ -31,6 +31,7 @@ Generated: **2026-08-12** (per each OUTCAR's own `executed on` timestamp).
 |---|---|---|---|
 | `CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR` | CdTe with a **neutral Cd vacancy**, Cd31Te32 (63 atoms), `ISPIN=1`, `LZORA=T` | NMR shielding | Bulk CdTe is cubic: **span = skew = 0 on every site**, so it can distinguish neither the two summary columns nor a mislabelled Haeberlen axis. Generated 2026-09-11. |
 | `H_one_atom_LHYPERFINE_OUTCAR`, `H_two_atom_LHYPERFINE_OUTCAR` | one / two isolated H atoms in a 10 Å box, `ISPIN=2`, `LHYPERFINE=T` | NMR hyperfine | CdTe is diamagnetic and has no hyperfine coupling at all. Generated 2026-09-11. |
+| `NFPP_bulk_LEFG_OUTCAR` | **NFPP** — Na4Fe3(PO4)2(P2O7), Na32Fe24P32O120 (208 atoms), PBE+U (U=4 on Fe), `ISPIN=2`, static | NMR EFG | Cd and Te are both I=1/2: a perfect CdTe site has **no EFG signal to parse at all**. Generated 2026-09-11. |
 
 ## What each fixture pins, and why
 
@@ -85,6 +86,74 @@ positive span-sized number, a skew inside `[-1, 1]`. Plausible, and wrong:
 they are sigma_xx, sigma_xy, sigma_xz. The rows' trace/3 is `2603.0867`,
 which is how the two readings are told apart.
 `test_summary_line_is_not_the_bdir_row` asserts the rejection.
+
+### `NFPP_bulk_LEFG_OUTCAR` (NMR electric field gradient)
+
+Converged: `E = -1393.0193 eV`, `mag = 95.9957` (≈4 μB × 24 Fe). The first
+real `LEFG` output in the project, and the file that closes the EFG half of
+`nmr.py`'s "unverified against real output" note — `read_nmr_efg` /
+`read_nmr_efg_tensor` turn out **not** to have the table-layout bug that
+forced the shielding rewrite.
+
+**`QUAD_EFG` is set**, `QUAD_EFG = 104.1 160.0 0.0 -25.58` (Na, Fe, P, O),
+so the file carries all three blocks — raw `Electric field gradients
+(V/A^2)`, `Electric field gradients after diagonalization`, and `NMR
+quadrupolar parameters` — rather than only the first two. That is more than
+was expected of it and is what makes two real cross-checks possible: our
+diagonalisation against VASP's, and `cq_from_vzz` against VASP's own `C_Q`.
+The **no-`QUAD_EFG`** case (blocks 1–2, no block 3) is therefore *not*
+exercised by this file and remains the one unverified EFG path; the test
+suite covers it with a fixture derived from this file by stripping block 3,
+which tests the code path but not VASP's real output in that case.
+
+**The axis-label trap this fixture pins.** Block 2 declares its own
+convention in its header — `(convention: |V_zz| > |V_xx| > |V_yy|)` — so
+VASP's `V_xx` is the *middle* eigenvalue and its `V_yy` the *smallest*, the
+reverse of the NMR-literature labelling (`|V_zz| >= |V_yy| >= |V_xx|`), and
+it prints its asymmetry as `(V_yy - V_xx)/V_zz` to match. The two are the
+same computation — (smallest − middle)/largest by magnitude — but applying
+one formula to the other's labels flips η's sign, and on this file it does
+so on **all 208 sites**. `efg_parameters` re-sorts by |λ| and never reads a
+label, so the trap cannot fire; both directions are asserted.
+
+Confirmed (`tests/test_nmr.py`, the EFG section): ion 1's raw row
+`(-3.536, 3.672, -0.136, 3.387, 7.707, -3.037)`, diagonalised
+`(6.110, 5.014, -11.124)` with η `0.098`, and `Cq = -2.800 MHz` at
+`Q = 104.100 mb`; the parsed tensor reproduces the raw block exactly on all
+208 sites, our eigenvalues and η reproduce block 2 to its 3-decimal
+printing precision, `cq_from_vzz` reproduces VASP's `C_Q` to 1e-3 relative
+on the 176 sites with a non-zero moment, all tensors are traceless, and
+`0 <= eta <= 1` everywhere (0.067 → 0.784). `nmr_validity` classifies it
+`magnetic_insulator` and **allows** the EFG there — the table row that makes
+the paramagnetic route work at all.
+
+**Two disagreements with the INCAR's `QUAD_EFG`, both kept deliberately.**
+Checked against P. Pyykkö, *Year-2017 nuclear quadrupole moments*, Mol.
+Phys. **116**, 1328 (2018), Table 2 — read from the table, not recalled.
+
+- **Fe `160.0`** is a real sourced number, but it is the moment of the
+  **14.41 keV I=3/2 excited state** of ⁵⁷Fe. Pyykkö says so in as many
+  words (§"Iron"): *"The '2001' value of the ⁵⁷Fe 14.41 keV I = 3/2
+  Mössbauer state Q is 160 mb"*, and Table 2 marks Mössbauer states by
+  underlining them. The ⁵⁷Fe *ground* state is I=1/2 and every other stable
+  Fe isotope is I=0, so iron has no quadrupolar NMR isotope at all: the Fe
+  rows of that `C_Q` table are a Mössbauer quadrupole splitting, a real
+  observable but not an NMR one. `QUAD_EFG_MOMENTS["Fe"] is None` is
+  correct here and is pinned with the reasoning, so it cannot be
+  "corrected" by copying a working INCAR. (P is `0.0` for the simpler
+  reason that ³¹P is I=1/2 — and those 32 sites correctly get `C_Q = 0.0`
+  exactly.)
+- **Na `104.1`** has no primary source. Pyykkö Table 2 prints **`104(1)`** —
+  104 mb, uncertainty 1 mb — and the underlying molecular determination
+  (Pyykkö & Sadlej, *Chem. Phys. Lett.* **227**, 221 (1994), from the EFG in
+  NaF/NaCl) gives 104 mb to about 1%. `104.1` is that uncertainty digit read
+  as a decimal point. This package keeps `104.0`, which *is* Pyykkö's value
+  at Pyykkö's precision.
+
+Oxygen, by contrast, was a genuine rounding gap and is now closed: Pyykkö
+gives **`-25.58(22)`**, so `QUAD_EFG_MOMENTS["O"]` is `-25.58` rather than
+the EasySpin-derived `-25.6` (that database carries only three significant
+figures in barn). The INCAR's `-25.58` agrees exactly.
 
 ### `H_one_atom_LHYPERFINE_OUTCAR`, `H_two_atom_LHYPERFINE_OUTCAR` (NMR hyperfine)
 

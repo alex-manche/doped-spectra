@@ -160,18 +160,49 @@ one:
   does not print as its own separate block. Use ``g0_tensor_ppm`` as a
   rough/partial cross-check only, not as the exact incl-excl difference.
 
-**EFG (LEFG) -- pymatgen backend kept, risk documented, unverified.**
-``read_nmr_efg``/``read_nmr_efg_tensor`` are still used as-is (see
-``_parse_efg_sites``): unlike the shielding path, there is no real LEFG
-OUTCAR available in this project (``tests/data/`` only has the LCHIMAG
-one), so whether ``read_nmr_efg`` suffers from the same class of
-real-vs-assumed-table-layout bug that ``read_chemical_shielding`` did
-**could not be checked** and is *not* assumed fixed just because the
-shielding bug is. Treat EFG parsing as unverified against real output until
-a real LEFG OUTCAR (ideally with ``QUAD_EFG`` set, to also cross-check
-``_cq_from_vzz`` against VASP's own printed Cq) is added under
-``tests/data/`` and this note is revisited -- see the TODO below and
-``test_pin_against_real_lefg_outcar`` in ``tests/test_nmr.py``.
+**EFG (LEFG) -- pymatgen backend kept, now verified against real
+output.** ``read_nmr_efg``/``read_nmr_efg_tensor`` are used as-is (see
+``_parse_efg_sites``), and unlike ``read_chemical_shielding`` they do
+**not** suffer from the real-vs-assumed-table-layout bug that forced the
+shielding rewrite: checked against ``tests/data/NFPP_bulk_LEFG_OUTCAR``
+(Na32Fe24P32O120, 208 atoms, PBE+U on Fe, ISPIN=2), where the parsed
+tensors reproduce VASP's raw "Electric field gradients (V/A^2)" block
+exactly on all 208 sites.
+
+That file sets ``QUAD_EFG``, so it also settles the two things a real
+file was wanted for:
+
+- **The principal values.** Diagonalising the raw tensor here reproduces
+  VASP's own "after diagonalization" block, and our eta its printed
+  asymmetry, on all 208 sites to its 3-decimal printing precision.
+- **``_cq_from_vzz``.** Recomputing C_Q from our V_zz and the moment
+  VASP was given reproduces VASP's own printed C_Q to 1 part in 1e3 --
+  an independent check of the ``e Q V_zz / h`` unit chain, since
+  ``_parse_efg_sites`` reports VASP's value verbatim when one exists
+  rather than computing it.
+
+**The axis-label trap, and why this module ignores VASP's labels.**
+VASP's diagonalised block states its own convention in its header,
+``(convention: |V_zz| > |V_xx| > |V_yy|)`` -- so *its* V_xx is the
+middle eigenvalue and its V_yy the smallest, and it prints the asymmetry
+as ``(V_yy - V_xx)/V_zz`` to suit. The NMR literature (and
+``nmr_tensors.py``) orders the other way, ``|V_zz| >= |V_yy| >= |V_xx|``
+with ``eta = (V_xx - V_yy)/V_zz``. The two are the same computation --
+both are (smallest - middle)/largest by magnitude -- but applying either
+formula to the *other's* labels flips eta's sign. On the NFPP file that
+is not a marginal risk: the naive reading goes negative on **all 208
+sites**. This module never reads those labels (``efg_parameters``
+re-sorts by ``|lambda|``), so the trap cannot fire here; both directions
+are pinned in ``tests/test_nmr.py``.
+
+**Still unverified:** an OUTCAR with the EFG blocks but *no* "NMR
+quadrupolar parameters" block (i.e. ``LEFG`` without ``QUAD_EFG``),
+which is the case ``_parse_efg_sites`` handles by calling
+``read_nmr_efg`` unconditionally and expecting an empty table. No such
+real file exists here; the test suite covers it with a fixture derived
+from the real one by stripping that block, which exercises the code path
+but cannot confirm that VASP's output in that case looks the way this
+assumes.
 
 A *different*, narrower risk in the same neighbourhood -- ``Outcar.
 __init__`` itself crashing (``IndexError``, unrelated to EFG content at
@@ -184,13 +215,10 @@ that part of the note above still stands.
 The EFG principal-value ordering convention documented here (descending
 magnitude, |V_zz| >= |V_yy| >= |V_xx|, eta=(V_xx-V_yy)/V_zz -- the standard
 NMR-literature Haeberlen-style convention also used by the Pyykkoe
-quadrupole-moment compilation ``QUAD_EFG_MOMENTS`` cites) is likewise still
-only wiki-sourced, not independently confirmed against real output.
-
-TODO(first real LEFG OUTCAR): add one under tests/data/ (mirroring
-CdTe_bulk_LCHIMAG_OUTCAR) and use it to (a) check read_nmr_efg/
-read_nmr_efg_tensor against real output the way the shielding parser now
-is, (b) pin the EFG ordering convention above.
+quadrupole-moment compilation ``QUAD_EFG_MOMENTS`` cites) is confirmed
+against real output as described above: it disagrees with VASP's printed
+labelling and agrees with VASP's printed numbers, which is exactly the
+situation the magnitude re-sort exists for.
 """
 
 from __future__ import annotations
@@ -354,19 +382,45 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
     #               for 71Ga instead
     "As": 314.0,  # 75As, I=3/2, 100% abundance
     # -- NFPP (Na4Fe3(PO4)2(P2O7)) ------------------------------------
-    # Read from the EasySpin isotope database (see NUCLEAR_MOMENTS's
-    # provenance note below), which takes its quadrupole moments from
-    # Stone's IAEA table and cross-references Pyykkoe -- the same
-    # compilation the entries above cite. Converted from barn to mb
-    # (x1000). Three independent checks that this source agrees with the
-    # one already used here: it reproduces Cl (-0.0817 barn = -81.7 mb),
-    # Ga (+0.171 = +171.0) and As (+0.314 = +314.0) above exactly.
-    "Na": 104.0,  # 23Na, I=3/2, 100% abundance (+0.104 barn)
-    "P": None,  # 31P, I=1/2, 100% -- no quadrupole moment at all
-    "Fe": None,  # 57Fe is I=1/2 (2.1%); every other stable Fe isotope
-    #             is I=0 (54/56/58Fe) -- so iron has NO quadrupolar
-    #             isotope, and no EFG signal to look for
-    "O": -25.6,  # 17O, I=5/2 (-0.0256 barn). NOTE the abundance: 0.038%
+    # These four were first read from the EasySpin isotope database (see
+    # NUCLEAR_MOMENTS's provenance note below), which carries only three
+    # significant figures in barn, and are now given to the precision of
+    # the primary compilation itself: P. Pyykkoe, "Year-2017 nuclear
+    # quadrupole moments", Mol. Phys. 116, 1328 (2018), Table 2, in mb.
+    # (Checked against that table directly, not recalled: it also gives
+    # Ga-69 171(2) and Ga-71 107(1), reproducing the two Ga entries
+    # above.)
+    "Na": 104.0,  # 23Na, I=3/2, 100% abundance. Pyykkoe 2018 Table 2
+    #               prints "104(1)" -- 104 mb, uncertainty 1 mb, NOT
+    #               104.1 -- and the underlying determination (Pyykkoe &
+    #               Sadlej, Chem. Phys. Lett. 227, 221 (1994), from the
+    #               EFG in NaF/NaCl) states 104 mb to about 1%. There is
+    #               no sourced 104.1: that figure is "104(1)" with the
+    #               parenthesised uncertainty read as a decimal point,
+    #               which is worth knowing because a QUAD_EFG of 104.1
+    #               in someone's INCAR looks like a more precise value
+    #               than this one rather than a typo for it.
+    "P": None,  # 31P, I=1/2, 100% -- no quadrupole moment at all, and
+    #             absent from Pyykkoe's table for that reason
+    "Fe": None,  # Iron has NO quadrupolar NMR isotope: 57Fe (2.1%) is
+    #             I=1/2 in its GROUND state and every other stable
+    #             isotope is I=0 (54/56/58Fe).
+    #
+    #             The trap, and why this entry is None rather than a
+    #             number: quadrupole-moment tables DO list 57Fe, at
+    #             160 mb, and that value is real -- it is the moment of
+    #             the *excited* state. Pyykkoe 2018 says so in as many
+    #             words (section "Iron"): "The '2001' value of the 57Fe
+    #             14.41 keV I = 3/2 Moessbauer state Q is 160 mb", and
+    #             Table 2 marks Moessbauer states by underlining them.
+    #             So a C_Q computed with it is a Moessbauer quadrupole
+    #             splitting, not an NMR C_Q -- a real observable, but
+    #             not one this package computes. Copying 160 from a
+    #             table (or from a working INCAR) is the easy mistake
+    #             here; this is not an omission to be helpfully filled
+    #             in.
+    "O": -25.58,  # 17O, I=5/2. Pyykkoe 2018 Table 2: -25.58(22), from
+    #               atomic data. NOTE the abundance: 0.038%
     #             (16O and 18O are both I=0), so a real 17O measurement
     #             needs an isotopically enriched sample -- the moment is
     #             here because the calculation is meaningful, not because
