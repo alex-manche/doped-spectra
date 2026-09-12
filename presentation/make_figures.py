@@ -237,9 +237,14 @@ def fig_ir_raman_contrast(outdir: Path) -> Path:
 def fig_raman_dominance(outdir: Path) -> Path:
     """The same 9 modes as bare sticks, to put a number on "dominates".
 
-    A log y-axis, because the point is a ratio (9.6x over the runner-up)
-    and a linear axis showing one line and eight invisible ones makes the
-    ratio unreadable rather than obvious.
+    **Linear y-axis, with an inset for the rest.** An earlier version of
+    this figure used a log axis so that all nine modes were visible at
+    once, and that was the wrong call: the whole message is a *ratio* --
+    153.58 cm-1 carries 9.6x the runner-up -- and a log axis is precisely
+    the transform that makes a factor of ten look like a small step. The
+    linear axis shows the ratio as the room will describe it afterwards
+    ("one line, everything else on the floor"); the inset is there so
+    that "everything else" is still readable rather than merely absent.
     """
     raman = vcd0_raman_spectrum()
     freqs, ints = np.asarray(raman.positions), np.asarray(raman.intensities)
@@ -253,19 +258,39 @@ def fig_raman_dominance(outdir: Path) -> Path:
             PALETTE["vermilion"] if i == top else PALETTE["grey"]
             for i in range(len(freqs))
         ]
-        ax.vlines(freqs, 1e-2, ints, colors=colours, linewidth=4.0)
-        ax.set_yscale("log")
+        ax.vlines(freqs, 0, ints, colors=colours, linewidth=4.0)
         ax.set_xlabel("Wavenumber (cm$^{-1}$)")
         ax.set_ylabel("Raman intensity (arb.)")
         ax.set_xlim(20, 175)
-        ax.set_ylim(1e-2, 1e4)
+        ax.set_ylim(0, ints[top] * 1.28)
         ax.annotate(
             f"{freqs[top]:.1f} cm$^{{-1}}$: {ints[top]:.0f}\n"
             f"{100 * ints[top] / ints.sum():.0f}% of the total, "
-            f"{ints[top] / ints[second]:.1f}× the next\n"
-            f"(next: {freqs[second]:.1f} cm$^{{-1}}$, {ints[second]:.1f})",
-            xy=(0.03, 0.95), xycoords="axes fraction", va="top", fontsize=14,
+            f"{ints[top] / ints[second]:.1f}× the next",
+            xy=(0.03, 0.97), xycoords="axes fraction", va="top", fontsize=14,
             color=PALETTE["charcoal"],
+        )
+
+        # The inset carries the eight modes the linear axis flattens --
+        # and *only* those eight. Including the dimer mode too would put
+        # a clipped bar through the top of the inset and invite the
+        # runner-up's label to be read as belonging to it, which is the
+        # opposite of what the inset is for.
+        rest = np.array([i for i in range(len(freqs)) if i != top])
+        inset = ax.inset_axes([0.09, 0.34, 0.40, 0.34])
+        inset.vlines(
+            freqs[rest], 0, ints[rest], colors=PALETTE["grey"], linewidth=3.0
+        )
+        inset.set_xlim(20, 140)
+        inset.set_ylim(0, ints[second] * 1.30)
+        inset.set_title("the other eight, rescaled", fontsize=12, pad=4)
+        inset.tick_params(labelsize=11)
+        inset.set_yticks([0, 100, 200])
+        inset.annotate(
+            f"{freqs[second]:.1f} cm$^{{-1}}$: {ints[second]:.0f}",
+            xy=(freqs[second], ints[second]), xytext=(-6, 0),
+            textcoords="offset points", ha="right", va="top",
+            fontsize=11, color=PALETTE["charcoal"],
         )
         fig.savefig(path, **_SAVE)
         plt.close(fig)
@@ -328,6 +353,142 @@ def fig_nmr_dimer(outdir: Path) -> Path:
     return path
 
 
+# ---------------------------------------------------------------------------
+# Figures that need BlueBEAR data but are built here, not by `spec ... plot`
+# ---------------------------------------------------------------------------
+#
+# Two of the remote figures cannot be a CLI one-liner: they project onto a
+# *subset of atoms* (photoemission) or onto *one absorber site* (XANES),
+# and neither is exposed as a flag. They live here so that when the data
+# is mounted -- or the script is run on BlueBEAR -- they come out in the
+# same preset as everything else instead of in matplotlib's defaults.
+#
+# NOTE these two have never been executed against the real files (the
+# data is not on this machine). The APIs they call are the documented
+# ones, but treat the first run as a run to check, not a rerun.
+
+VCD0_DIMER_SITES = [37, 55]  # the Te-Te pair, 2.83 A
+VCD0_UNPAIRED_TE_SITES = [44, 50]  # the two Te that did not pair
+SIGMA_STAR_WINDOW_EV = (-1.5, -0.5)  # binding energy: ABOVE E_F, unoccupied
+
+
+def fig_pdos_dimer_gap_state(vasprun: Path, outdir: Path) -> Path:
+    """The unoccupied sigma* state of the Te-Te dimer.
+
+    **`occupied_only=False` is the whole point of this figure**, and its
+    absence is what made the first version show nothing: the state is
+    *empty*, so the default occupied-side truncation removes exactly the
+    feature being plotted. That default is right for a photoemission
+    spectrum and wrong here, because this figure is not a photoemission
+    spectrum -- see the caption it is given.
+
+    The y axis is deliberately not called an intensity. What is drawn is
+    the site-projected DOS with Galore's cross-section weighting still
+    applied (the same quantity the original ~50x ratio was computed
+    from); the weighting cancels in a ratio between two subsets of the
+    same element, so the number is unaffected either way, but calling a
+    weighted quantity a "spectrum" on the unoccupied side would be the
+    same category error twice over.
+    """
+    from doped_spectra.photoemission import atom_subset_photoemission_spectrum
+
+    common = dict(weighting="he2", occupied_only=False, align_to_efermi=True)
+    dimer = atom_subset_photoemission_spectrum(
+        vasprun, site_indices=VCD0_DIMER_SITES, **common
+    )
+    unpaired = atom_subset_photoemission_spectrum(
+        vasprun, site_indices=VCD0_UNPAIRED_TE_SITES, **common
+    )
+
+    def _integral(spectrum) -> float:
+        x = np.asarray(spectrum.positions)
+        y = np.asarray(spectrum.intensities)
+        lo, hi = SIGMA_STAR_WINDOW_EV
+        mask = (x >= lo) & (x <= hi)
+        return float(np.trapezoid(y[mask], x[mask])) if mask.sum() > 1 else 0.0
+
+    i_dimer, i_unpaired = _integral(dimer), _integral(unpaired)
+    ratio = i_dimer / i_unpaired if i_unpaired > 0 else float("inf")
+    path = outdir / "08_pdos_dimer_gap_state.png"
+
+    with _slide():
+        fig, ax = plt.subplots()
+        ax.plot(
+            dimer.positions, dimer.intensities,
+            color=PALETTE["vermilion"], label="Te–Te dimer (37, 55)",
+        )
+        ax.plot(
+            unpaired.positions, unpaired.intensities,
+            color=PALETTE["blue"], label="unpaired Te (44, 50)",
+        )
+        ax.axvline(0.0, color=PALETTE["grey"], linewidth=1.5)
+        ax.axvspan(*SIGMA_STAR_WINDOW_EV, color=PALETTE["vermilion"], alpha=0.10)
+        ax.set_xlabel("Binding energy (eV)")
+        ax.set_ylabel("Te-projected weight (arb.)")
+        ax.set_xlim(-2.5, 6.0)
+        ax.legend(loc="upper right", frameon=False)
+        ax.annotate(
+            f"$\\sigma^*$, unoccupied\n{ratio:.0f}× the unpaired Te\n"
+            f"over {SIGMA_STAR_WINDOW_EV[0]} to {SIGMA_STAR_WINDOW_EV[1]} eV",
+            xy=(-1.0, 0.0), xytext=(-2.3, 0.75), textcoords="axes fraction",
+            ha="left", va="top", fontsize=14, color=PALETTE["vermilion"],
+        )
+        ax.annotate(
+            "← empty states  |  filled states →",
+            xy=(0.5, -0.22), xycoords="axes fraction", ha="center",
+            fontsize=12, color=PALETTE["grey"],
+        )
+        fig.savefig(path, **_SAVE)
+        plt.close(fig)
+    print(
+        f"  sigma* window integral: dimer {i_dimer:.4g}, "
+        f"unpaired {i_unpaired:.4g}, ratio {ratio:.1f}x"
+    )
+    return path
+
+
+def fig_xanes_site37_vs_bulk(defect_dir: Path, bulk_dir: Path, outdir: Path) -> Path:
+    """XANES of absorber site 37 overlaid on bulk.
+
+    The bulk-only version of this figure showed an edge and some
+    oscillations with nothing to compare them against, which is not an
+    argument. Site 37 is the one absorber of the seven that departs from
+    bulk, so the overlay *is* the result; without it the slide is
+    decorative and should be cut (see figure_manifest.md).
+
+    ``parse_xas_calculation`` returns ``{"sites": {index: Spectrum},
+    "total": Spectrum}``, so the per-site pick is an API call rather than
+    a CLI flag -- there is no ``--site`` on ``spec xanes parse``.
+    """
+    from doped_spectra.xas import parse_xas_calculation
+
+    defect = parse_xas_calculation(defect_dir)
+    bulk = parse_xas_calculation(bulk_dir)
+    if 37 not in defect["sites"]:
+        raise SystemExit(
+            f"site 37 is not in {defect_dir}'s manifest; available: "
+            f"{sorted(defect['sites'])}"
+        )
+    path = outdir / "05_xanes_site37_vs_bulk.png"
+
+    with _slide():
+        fig, ax = plt.subplots()
+        ax.plot(
+            bulk["total"].positions, bulk["total"].intensities,
+            color=PALETTE["blue"], label="CdTe bulk",
+        )
+        ax.plot(
+            defect["sites"][37].positions, defect["sites"][37].intensities,
+            color=PALETTE["vermilion"], label=r"v$_{Cd}^{0}$, absorber site 37",
+        )
+        ax.set_xlabel("Energy (eV)")
+        ax.set_ylabel(r"$\mu(E)$ (arb.)")
+        ax.legend(loc="lower right", frameon=False)
+        fig.savefig(path, **_SAVE)
+        plt.close(fig)
+    return path
+
+
 LOCAL_FIGURES = (
     fig_ir_selection_rule,
     fig_ir_raman_contrast,
@@ -362,105 +523,98 @@ class RemoteFigure:
 
 REMOTE_FIGURES = (
     RemoteFigure(
-        filename="05_ir_redistribution.png",
-        slide="3 — IR",
-        data="v_Cd(0) Phonopy force sets + LEPSILON Born charges (the "
-        "`v_Cd_0_IR/` tree `examples/CdTe/setup_ir.py` writes)",
-        path=f"{BLUEBEAR_PROJECT}/<CONFIRM>/v_Cd_0_IR/",
+        filename="05_xanes_site37_vs_bulk.png",
+        slide="3 — XANES",
+        data="finished FEFF10 XANES output, defect and bulk (`site-*/xmu.dat`)",
+        path=f"{BLUEBEAR_PROJECT}/feff_vCd0/  (+ the matching bulk run)",
         command=(
-            "spec ir plot --input v_Cd_0_IR/ --style-preset presentation "
-            "--transparent --figsize 11 4.4 -o 05_ir_redistribution.png"
+            "python presentation/make_figures.py \\\n"
+            "        --xanes-dir feff_vCd0/ --xanes-bulk-dir <bulk XANES dir>"
         ),
-        caption="The bulk's single T2 triplet (8.76 total) redistributed over "
-        "~180 modes of the defect cell (8.08 total): no new oscillator "
-        "strength, just symmetry breaking.",
+        caption="Absorber site 37 overlaid on bulk — the one site of seven that "
+        "departs from bulk. Cut this slide if the overlay cannot be "
+        "produced: bulk alone has nothing to compare against, and the "
+        "EXAFS carries the same message better.",
     ),
     RemoteFigure(
-        filename="06_mode_character.png",
-        slide="3 — mode character",
-        data="the same v_Cd(0) Phonopy run, via `phonons.mode_character` / "
-        "`rank_modes_by_character`",
-        path=f"{BLUEBEAR_PROJECT}/<CONFIRM>/v_Cd_0_IR/",
+        filename="06_exafs_r_dimer_vs_bulk.png",
+        slide="3 — EXAFS",
+        data="finished FEFF10 EXAFS output, defect and bulk (`site-*/chi.dat`)",
+        path=f"{BLUEBEAR_PROJECT}/feff_vCd0/  (+ the matching bulk run)",
         command=(
-            "spec raman plot --mode character --input v_Cd_0_IR/ "
-            "--style-preset presentation --transparent "
-            "-o 06_mode_character.png"
+            "spec exafs plot --mode r --input vCd0_exafs.json "
+            "--bulk bulk_exafs.json --style-preset presentation --transparent "
+            "-o 06_exafs_r_dimer_vs_bulk.png"
         ),
-        caption="Mode 173 (153.58 cm⁻¹): weight 0.891 on the two dimer atoms, "
-        "stretch character 1.0, participation ratio 0.04 — frequency "
-        "alone would have picked the wrong modes.",
+        caption="First-shell chi(R) peak at 2.55 A (R uncorrected for phase "
+        "shift), amplitude 3.50 -> 2.61: 4-fold to 3-fold coordination. "
+        "ALREADY CORRECT — do not regenerate.",
     ),
     RemoteFigure(
-        filename="07_xps_shifts_vs_distance.png",
+        filename="07_xps_te3d_zoom.png",
         slide="3 — XPS",
         data="v_Cd(0) `ICORELEVEL=1` OUTCAR + the relaxed CONTCAR",
         path=f"{BLUEBEAR_PROJECT}/<CONFIRM>/v_Cd_0_XPS/",
         command=(
             "spec xps plot --mode distance --input v_Cd_0_XPS/ "
             "--style-preset presentation --transparent "
-            "-o 07_xps_shifts_vs_distance.png"
+            "-o 07_xps_te3d_zoom.png"
         ),
-        caption="Te 3d core-level shifts: +0.53 eV (site 37) and −0.47 eV "
-        "(site 44) on the two dimer atoms — opposite signs on a "
-        "homonuclear pair — converging to 0 beyond 7 Å (mean +0.0056 eV).",
+        caption="Te 3d shifts of +0.53 eV (site 37) and -0.47 eV (site 44) -- "
+        "opposite signs on a homonuclear pair -- converging to 0 beyond "
+        "7 A (mean +0.0056 eV). ALREADY CORRECT.",
     ),
     RemoteFigure(
-        filename="08_photoemission_vCd0.png",
+        filename="08_pdos_dimer_gap_state.png",
         slide="3 — photoemission",
-        data="v_Cd(0) `LORBIT=11` `vasprun.xml(.gz)` (too large to commit)",
-        path=f"{BLUEBEAR_PROJECT}/<CONFIRM>/v_Cd_0_pdos/vasprun.xml.gz",
+        data="v_Cd(0) `LORBIT=11` `vasprun.xml(.gz)`",
+        path=f"{BLUEBEAR_PROJECT}/validation/pdos_vCd0/vasprun.xml.gz",
         command=(
-            "spec photoemission plot --input vasprun.xml.gz --regime he2 "
-            "--style-preset presentation --transparent "
-            "-o 08_photoemission_vCd0.png"
+            "python presentation/make_figures.py \\\n"
+            "        --pdos-vcd0 validation/pdos_vCd0/vasprun.xml.gz"
         ),
-        caption="The unoccupied σ* state in the gap at −1.0 eV, carried by the "
-        "dimer (~50× the weight of the unpaired Te atoms).",
+        caption="The UNOCCUPIED sigma* state of the dimer, ~1 eV above E_F, "
+        "~50x the weight of the unpaired Te over -1.5..-0.5 eV binding "
+        "energy. An electronic-structure prediction probed by inverse "
+        "photoemission or XAS -- NOT a measurable XPS/UPS spectrum.",
     ),
     RemoteFigure(
-        filename="09_xanes_exafs_vCd0.png",
-        slide="3 — XANES/EXAFS",
-        data="finished FEFF10 output directories (`site-*/xmu.dat` for XANES, "
-        "`site-*/chi.dat` for EXAFS), bulk and defect",
-        path=f"{BLUEBEAR_PROJECT}/<CONFIRM>/{{bulk,vCd0}}_{{xanes,exafs}}/  "
-        f"(FEFF image: {BLUEBEAR_PROJECT}/software/feff10/feff10.sif, "
-        "run via examples/feff_bluebear_submit.sh)",
-        command=(
-            "spec xanes plot --input vCd0_xanes/ --bulk bulk_xanes/ "
-            "--style-preset presentation --transparent "
-            "-o 09a_xanes_vCd0.png\n"
-            "    spec exafs plot --mode r --input vCd0_exafs/ --bulk bulk_exafs/ "
-            "--style-preset presentation --transparent "
-            "-o 09b_exafs_chi_r_vCd0.png"
-        ),
-        caption="Site 37 is the only absorber that departs from bulk; the "
-        "first-shell χ(R) peak at 2.55 Å (R uncorrected for phase shift) "
-        "drops 3.50 → 2.61 in amplitude, consistent with 4-fold → 3-fold "
-        "coordination.",
-    ),
-    RemoteFigure(
-        filename="10_nfpp_ups_vs_xps.png",
+        filename="09_nfpp_xps_alka.png",
         slide="4 — portability",
-        data="Na4Fe3(PO4)2(P2O7) bulk `LORBIT=11` `vasprun.xml.gz` (12 MB; the "
-        "same file behind `assets/spectra/photoemission_Na4Fe3PO4_2P2O7.png`)",
-        path=f"{BLUEBEAR_PROJECT}/<CONFIRM>/NFPP_Bulk_static/vasprun.xml.gz",
+        data="Na4Fe3(PO4)2(P2O7) **host** `LORBIT=11` `vasprun.xml.gz`",
+        path=f"{BLUEBEAR_PROJECT}/michael_archive/pyrophosphate/Host/relax/vasprun.xml.gz",
         command=(
-            "spec photoemission plot --input vasprun.xml.gz --regime he2 "
-            "--xmin -10 --xmax 2 --style-preset presentation --transparent "
-            "-o 10a_nfpp_ups.png\n"
-            "    spec photoemission plot --input vasprun.xml.gz --regime alka "
-            "--xmin -10 --xmax 2 --style-preset presentation --transparent "
-            "-o 10b_nfpp_xps.png"
+            "spec photoemission parse --dir . --weighting alka "
+            "--xmin -10 --xmax 2 -o nfpp_host_alka.json\n"
+            "    spec photoemission plot --input nfpp_host_alka.json "
+            '--label "Na$_4$Fe$_3$(PO$_4$)$_2$(P$_2$O$_7$) host, XPS Al K$\\alpha$" '
+            "--style-preset presentation --transparent "
+            "-o 09_nfpp_xps_alka.png"
         ),
-        caption="Same DOS, two photon energies: O 2p dominates at He II "
-        "(3582 vs 978) and Fe 3d takes over at Al Kα (0.246 vs 0.126) — "
-        "the cross-section crossover, not a change in the electronic "
-        "structure.",
+        caption="Na4Fe3(PO4)2(P2O7) host, XPS Al Ka: Fe 3d dominates "
+        "(0.246 vs 0.126). NO DEFECT ANYWHERE in this calculation.",
+    ),
+    RemoteFigure(
+        filename="10_nfpp_ups_he2.png",
+        slide="4 — portability",
+        data="the same Na4Fe3(PO4)2(P2O7) **host** `vasprun.xml.gz`",
+        path=f"{BLUEBEAR_PROJECT}/michael_archive/pyrophosphate/Host/relax/vasprun.xml.gz",
+        command=(
+            "spec photoemission parse --dir . --weighting he2 "
+            "--xmin -10 --xmax 2 -o nfpp_host_he2.json\n"
+            "    spec photoemission plot --input nfpp_host_he2.json "
+            '--label "Na$_4$Fe$_3$(PO$_4$)$_2$(P$_2$O$_7$) host, UPS He-II" '
+            "--style-preset presentation --transparent "
+            "-o 10_nfpp_ups_he2.png"
+        ),
+        caption="The same host at He-II: O 2p dominates instead (3582 vs 978). "
+        "Same DOS, different cross-sections.",
     ),
 )
 
 
-def print_remote_instructions() -> None:
+def print_remote_instructions(skip: set[str] | None = None) -> None:
+    skip = skip or set()
     print("\n" + "=" * 72)
     print("REMOTE FIGURES — data on BlueBEAR, not generated here")
     print("=" * 72)
@@ -470,6 +624,8 @@ def print_remote_instructions() -> None:
         "repository does not record — fill it in before running.\n"
     )
     for figure in REMOTE_FIGURES:
+        if figure.filename in skip:
+            continue
         print(f"--- {figure.filename}   [slide {figure.slide}]")
         print(f"    data:    {figure.data}")
         print(f"    path:    {figure.path}")
@@ -488,6 +644,19 @@ def main() -> None:
         action="store_true",
         help="only print the BlueBEAR figures and their commands",
     )
+    parser.add_argument(
+        "--pdos-vcd0", type=Path, default=None,
+        help="v_Cd(0) LORBIT=11 vasprun.xml(.gz) -- builds figure 08",
+    )
+    parser.add_argument(
+        "--xanes-dir", type=Path, default=None,
+        help="finished FEFF XANES directory for v_Cd(0) -- with "
+             "--xanes-bulk-dir, builds figure 05",
+    )
+    parser.add_argument(
+        "--xanes-bulk-dir", type=Path, default=None,
+        help="finished FEFF XANES directory for bulk CdTe",
+    )
     args = parser.parse_args()
 
     if args.list_remote:
@@ -497,9 +666,22 @@ def main() -> None:
     args.outdir.mkdir(parents=True, exist_ok=True)
     for builder in LOCAL_FIGURES:
         path = builder(args.outdir)
-        print(f"wrote {path.relative_to(REPO_ROOT)}")
+        print(f"wrote {path}")
 
-    print_remote_instructions()
+    built = set()
+    if args.pdos_vcd0:
+        print(f"wrote {fig_pdos_dimer_gap_state(args.pdos_vcd0, args.outdir)}")
+        built.add("08_pdos_dimer_gap_state.png")
+    if args.xanes_dir and args.xanes_bulk_dir:
+        print(
+            "wrote "
+            f"{fig_xanes_site37_vs_bulk(args.xanes_dir, args.xanes_bulk_dir, args.outdir)}"
+        )
+        built.add("05_xanes_site37_vs_bulk.png")
+    elif args.xanes_dir or args.xanes_bulk_dir:
+        raise SystemExit("--xanes-dir and --xanes-bulk-dir go together")
+
+    print_remote_instructions(skip=built)
 
 
 if __name__ == "__main__":

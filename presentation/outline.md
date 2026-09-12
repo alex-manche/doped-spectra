@@ -143,7 +143,10 @@ bond modulates the *polarisability* and barely moves the *dipole*. So it
 is loud in Raman and quiet in IR — and that is a **prediction from the
 physics, not an observation after the fact**.
 
-**Show.** `02_ir_raman_contrast.png`, then `03_raman_dimer_modes.png`.
+**Show.** `02_ir_raman_contrast.png`, then `03_raman_dimer_modes.png`
+(linear axis, with an inset rescaling the other eight modes — the log
+version made the 9.6× ratio look like a small step, which is the one
+thing this slide exists to show).
 
 **Notes.** Say the prediction *before* showing the Raman panel. Ask the
 room what a Te–Te bond should do to each observable, let someone answer,
@@ -166,18 +169,30 @@ the same element in the same bond.
 is large enough *for XPS* — and it sets up slide 6, because the same test
 fails for NMR.
 
-### 3.6 — Photoemission: the σ\* state in the gap (figure `08`, BlueBEAR)
+### 3.6 — The σ\* state above E_F (figure `08`, BlueBEAR)
 
-**Message.** The bond has an antibonding partner, and it is sitting in the
-gap.
+**Message.** The bond has an antibonding partner, it sits ~1 eV above
+E_F, and it lives almost entirely on the dimer.
 
-**Show.** `08_photoemission_vCd0.png`.
+**Show.** `08_pdos_dimer_gap_state.png`.
 
-**Notes.** Unoccupied σ\* at −1.0 eV, ~50× more weight on the dimer than
-on the unpaired Te atoms. Connect back: this is the same bond seen through
-a third window. Flag the trap here rather than on slide 5 — the package
-defaults to the occupied side only, because an unoccupied in-gap state
-otherwise dominates a spectrum that physically cannot contain it.
+**Notes.** ~50× more weight on the dimer than on the two unpaired Te
+atoms, integrated over −1.5 to −0.5 eV binding energy.
+
+> **Say this before anyone asks, in these words:** this is **not** a
+> photoemission spectrum. The state is **empty**, so no XPS or UPS
+> measurement can show it — photoemission removes electrons that are
+> there. It is a prediction of the electronic structure, and the
+> experiments that would test it are **inverse photoemission or XAS**.
+> Calling an unoccupied state a photoemission spectrum is a real error,
+> not a quibble, and the room contains people who will notice.
+
+This is also why the package truncates to the occupied side by default —
+and why this particular figure had to override that default
+(`occupied_only=False`). Worth ten seconds: the default is right for the
+technique and wrong for this figure, and the package made me say so
+explicitly rather than letting me plot an empty state as a spectrum. Same
+point as slide 5, arriving early.
 
 ### 3.7 — NMR: the largest number in the project (figure `04`)
 
@@ -198,13 +213,21 @@ supercell is not converged for NMR (slide 6), which is true either way.
 **Message.** The local-probe techniques see exactly one anomalous site,
 and they see it as a coordination change.
 
-**Show.** `09a_xanes_vCd0.png` and `09b_exafs_chi_r_vCd0.png`.
+**Show.** `06_exafs_r_dimer_vs_bulk.png`, and `05_xanes_site37_vs_bulk.png`
+**only if the overlay exists**.
 
-**Notes.** Site 37 is the only absorber departing from bulk. In χ(R) the
-first shell at 2.55 Å (R **uncorrected for phase shift** — say this, an
-EXAFS person will ask) drops 3.50 → 2.61 in amplitude, consistent with
-4-fold → 3-fold coordination. Close the section: seven observables, one
-bond, no free parameters.
+**Notes.** Lead with the EXAFS: the first shell at 2.55 Å (R
+**uncorrected for phase shift** — say this, an EXAFS person will ask)
+drops 3.50 → 2.61 in amplitude, consistent with 4-fold → 3-fold
+coordination. The XANES adds that site 37 is the only absorber of seven
+that departs from bulk.
+
+**Cut the XANES slide if time is short, or if the site-37 overlay is not
+ready.** Bulk XANES on its own has no comparison in it and is decorative;
+the EXAFS carries the coordination argument by itself. Losing it costs
+~40 seconds and nothing else.
+
+Close the section: seven observables, one bond, no free parameters.
 
 ---
 
@@ -227,7 +250,12 @@ CdTe-shaped; the only per-system input is the relaxed structure.
 **Message.** Same DOS, two photon energies, two different answers — and
 the package flagged the trap itself, with the window to apply.
 
-**Show.** `10a_nfpp_ups.png` beside `10b_nfpp_xps.png`.
+**Show.** `10_nfpp_ups_he2.png` beside `09_nfpp_xps_alka.png`. Both are
+captioned **"host"**: there is no defect anywhere in either calculation,
+and an earlier version of these two figures said "defect" in the legend
+because the CLI hardcoded that label. Fixed at the source (slide 5,
+item 5) — but check the legend before presenting, since that is exactly
+the kind of error that survives to the projector.
 
 **Notes.** He II: O 2p dominates, 3582 vs 978. Al Kα: Fe 3d takes over,
 0.246 vs 0.126. The electronic structure never changed — only the
@@ -250,7 +278,7 @@ simply produced the wrong plot quietly.
 **Message.** The trustworthy part is not what it computes — it is what it
 declines to compute.
 
-**Show.** Four items, one line each, no figure.
+**Show.** Five items, one line each, no figure.
 
 **Notes.**
 
@@ -275,7 +303,16 @@ declines to compute.
    and has no moment at all. And ²³Na's "104.1 mb" is Pyykkö's `104(1)` —
    104 mb ± 1 — with the uncertainty digit read as a decimal point.
 
-**Notes.** Deliver item 4 as the punchline. Both errors were *mine*, both
+5. **A wrong label is a wrong result.** `spec ... plot` defaulted the
+   legend to "defect" for whatever it was given — so two figures of a
+   *host* material, with no defect in the calculation at all, went into
+   a draft of this talk captioned "defect". The fix is not a better
+   guess: the label now comes from what the manifest actually recorded,
+   and falls back to something bland and true when nothing does.
+
+**Notes.** Deliver item 4 as the punchline, and item 5 as the
+after-punchline if the room is engaged — it is the smallest error on the
+slide and the one most likely to have reached a paper. Both errors were *mine*, both
 were caught by writing the source down next to the number, and both would
 have produced plausible output. That is the argument for the whole
 discipline, and it is more persuasive than any feature list.

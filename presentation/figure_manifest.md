@@ -21,7 +21,7 @@ python presentation/make_figures.py --list-remote    # what BlueBEAR still owes
 |---|---|---|---|---|
 | 1 | `01_ir_bulk_selection_rule.png` | `tests/data/CdTe_bulk_IR/` — real VASP 6.6.0 Phonopy force sets + LEPSILON Born charges, CdTe bulk 64 atoms | `python presentation/make_figures.py` | Perfect CdTe: 3 of 189 Γ-point modes are IR-active (139.3 cm⁻¹, 2.92 each, 8.76 total); the other 186 are exactly silent. |
 | 2 | `02_ir_raman_contrast.png` | as #1 (IR panel) + `examples/CdTe/cdte_figures/vCd0_raman.npz` (Raman panel: the 9 modes `raman.character_filter` selected on the dimer) | `python presentation/make_figures.py` | The headline. IR sees 139.3 cm⁻¹ and almost nothing at the dimer; Raman sees 153.6 cm⁻¹ carrying 81% of the intensity. Same cell, same frequency range, opposite verdicts. |
-| 3 | `03_raman_dimer_modes.png` | `examples/CdTe/cdte_figures/vCd0_raman.npz` | `python presentation/make_figures.py` | The 9 dimer-selected modes on a log axis: 153.58 cm⁻¹ at 2334 is 9.6× the runner-up (111.1 cm⁻¹, 242.8). |
+| 3 | `03_raman_dimer_modes.png` | `examples/CdTe/cdte_figures/vCd0_raman.npz` | `python presentation/make_figures.py` | The 9 dimer-selected modes on a **linear** axis: 153.58 cm⁻¹ at 2334 is 9.6× the runner-up (111.1 cm⁻¹, 242.8), with an inset rescaling the other eight. |
 | 4 | `04_nmr_vCd0_te_shieldings.png` | `tests/data/CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR` — real v_Cd(0) LCHIMAG, 63 atoms, ISPIN=1, LZORA; bulk Te reference from `tests/data/CdTe_bulk_LCHIMAG_OUTCAR` | `python presentation/make_figures.py` | The 32 Te sites of v_Cd(0) against the bulk Te line: the two dimer atoms sit ~39,800 ppm away — the largest single number in the project. |
 
 ### ⚠ Figure 4 does not reproduce the NMR numbers in the talk brief
@@ -52,26 +52,56 @@ committed OUTCAR, and the numbers on it are correct for that file.
 
 ## Remote — data on BlueBEAR
 
-Run the command in the directory under **path**, then copy the PNG into
-`presentation/figures/`. Each command carries
-`--style-preset presentation --transparent`, so what comes back matches
-the local figures instead of looking like a different talk.
+Paths are under `/rds/projects/s/scanlodo-nexgenna/`. Run each command in
+the directory under **path**, then copy the PNG into
+`presentation/figures/`. Commands carry
+`--style-preset presentation --transparent` so what comes back matches
+the local figures.
 
-`<CONFIRM>` marks a path this repository does not record. Only the FEFF
-image path (`/rds/projects/s/scanlodo-nexgenna/software/feff10/feff10.sif`,
-from `examples/feff_bluebear_submit.sh`) is known here; every calculation
-directory below has to be filled in.
+**`06` and `07` are correct as delivered — do not regenerate them.**
 
 | # | Figure | Source data | Path | Command | Caption |
 |---|---|---|---|---|---|
-| 5 | `05_ir_redistribution.png` | v_Cd(0) Phonopy force sets + LEPSILON Born charges (the `v_Cd_0_IR/` tree `examples/CdTe/setup_ir.py` writes) | `/rds/projects/s/scanlodo-nexgenna/<CONFIRM>/v_Cd_0_IR/` | `spec ir plot --input v_Cd_0_IR/ --style-preset presentation --transparent --figsize 11 4.4 -o 05_ir_redistribution.png` | The bulk's single T2 triplet (8.76 total) spread over ~180 modes of the defect cell (8.08 total): no new oscillator strength, just broken symmetry. |
-| 6 | `06_mode_character.png` | the same v_Cd(0) Phonopy run, via `phonons.mode_character` / `rank_modes_by_character` | `/rds/projects/s/scanlodo-nexgenna/<CONFIRM>/v_Cd_0_IR/` | `spec raman plot --mode character --input v_Cd_0_IR/ --style-preset presentation --transparent -o 06_mode_character.png` | Mode 173 (153.58 cm⁻¹): weight 0.891 on the two dimer atoms, stretch character 1.0, participation ratio 0.04 — frequency alone picks the wrong modes. |
-| 7 | `07_xps_shifts_vs_distance.png` | v_Cd(0) `ICORELEVEL=1` OUTCAR + the relaxed CONTCAR | `/rds/projects/s/scanlodo-nexgenna/<CONFIRM>/v_Cd_0_XPS/` | `spec xps plot --mode distance --input v_Cd_0_XPS/ --style-preset presentation --transparent -o 07_xps_shifts_vs_distance.png` | Te 3d shifts of +0.53 eV (site 37) and −0.47 eV (site 44) — opposite signs on a homonuclear pair — converging to 0 beyond 7 Å (mean +0.0056 eV). |
-| 8 | `08_photoemission_vCd0.png` | v_Cd(0) `LORBIT=11` `vasprun.xml(.gz)` | `/rds/projects/s/scanlodo-nexgenna/<CONFIRM>/v_Cd_0_pdos/vasprun.xml.gz` | `spec photoemission plot --input vasprun.xml.gz --regime he2 --style-preset presentation --transparent -o 08_photoemission_vCd0.png` | The unoccupied σ\* state in the gap at −1.0 eV, carried by the dimer (~50× the weight of the unpaired Te atoms). |
-| 9 | `09a_xanes_vCd0.png`, `09b_exafs_chi_r_vCd0.png` | finished FEFF10 output dirs (`site-*/xmu.dat` for XANES, `site-*/chi.dat` for EXAFS), bulk and defect | `/rds/projects/s/scanlodo-nexgenna/<CONFIRM>/{bulk,vCd0}_{xanes,exafs}/`; FEFF image at `.../software/feff10/feff10.sif`, run via `examples/feff_bluebear_submit.sh` | `spec xanes plot --input vCd0_xanes/ --bulk bulk_xanes/ --style-preset presentation --transparent -o 09a_xanes_vCd0.png` then `spec exafs plot --mode r --input vCd0_exafs/ --bulk bulk_exafs/ --style-preset presentation --transparent -o 09b_exafs_chi_r_vCd0.png` | Site 37 is the only absorber departing from bulk; the first-shell χ(R) peak at 2.55 Å (R uncorrected for phase shift) falls 3.50 → 2.61, consistent with 4-fold → 3-fold coordination. |
-| 10 | `10a_nfpp_ups.png`, `10b_nfpp_xps.png` | Na₄Fe₃(PO₄)₂(P₂O₇) bulk `LORBIT=11` `vasprun.xml.gz` (12 MB; the file behind `assets/spectra/photoemission_Na4Fe3PO4_2P2O7.png`) | `/rds/projects/s/scanlodo-nexgenna/<CONFIRM>/NFPP_Bulk_static/vasprun.xml.gz` | `spec photoemission plot --input vasprun.xml.gz --regime he2 --xmin -10 --xmax 2 --style-preset presentation --transparent -o 10a_nfpp_ups.png` then the same with `--regime alka -o 10b_nfpp_xps.png` | Same DOS, two photon energies: O 2p dominates at He II (3582 vs 978), Fe 3d takes over at Al Kα (0.246 vs 0.126) — a cross-section crossover, not a change in electronic structure. |
+| 5 | `05_xanes_site37_vs_bulk.png` | FEFF10 XANES output, defect **and** bulk (`site-*/xmu.dat`) | `feff_vCd0/` + the matching bulk run | `python presentation/make_figures.py --xanes-dir feff_vCd0/ --xanes-bulk-dir <bulk XANES dir>` | v_Cd(0) absorber site 37 overlaid on bulk CdTe — the one site of seven that departs from bulk. |
+| 6 | `06_exafs_r_dimer_vs_bulk.png` | FEFF10 EXAFS output, defect and bulk (`site-*/chi.dat`) | `feff_vCd0/` + bulk | *(already correct)* `spec exafs plot --mode r --input vCd0_exafs.json --bulk bulk_exafs.json --style-preset presentation --transparent -o 06_exafs_r_dimer_vs_bulk.png` | First-shell χ(R) peak at 2.55 Å (R uncorrected for phase shift), amplitude 3.50 → 2.61: 4-fold → 3-fold coordination. |
+| 7 | `07_xps_te3d_zoom.png` | v_Cd(0) `ICORELEVEL=1` OUTCAR + relaxed CONTCAR | `<CONFIRM>/v_Cd_0_XPS/` | *(already correct)* `spec xps plot --mode distance --input v_Cd_0_XPS/ --style-preset presentation --transparent -o 07_xps_te3d_zoom.png` | Te 3d shifts +0.53 eV (site 37) and −0.47 eV (site 44); converging to 0 beyond 7 Å (mean +0.0056 eV). |
+| 8 | `08_pdos_dimer_gap_state.png` | v_Cd(0) `LORBIT=11` `vasprun.xml.gz` | `validation/pdos_vCd0/vasprun.xml.gz` | `python presentation/make_figures.py --pdos-vcd0 validation/pdos_vCd0/vasprun.xml.gz` | The **unoccupied** σ\* state of the Te–Te dimer, ~1 eV above E_F, ~50× the unpaired-Te weight over −1.5…−0.5 eV binding energy. **An electronic-structure prediction (inverse photoemission / XAS), not a measurable XPS or UPS spectrum.** |
+| 9 | `09_nfpp_xps_alka.png` | Na₄Fe₃(PO₄)₂(P₂O₇) **host** `LORBIT=11` `vasprun.xml.gz` | `michael_archive/pyrophosphate/Host/relax/vasprun.xml.gz` | `spec photoemission parse --dir . --weighting alka --xmin -10 --xmax 2 -o nfpp_host_alka.json` then `spec photoemission plot --input nfpp_host_alka.json --label "Na$_4$Fe$_3$(PO$_4$)$_2$(P$_2$O$_7$) host, XPS Al K$\alpha$" --style-preset presentation --transparent -o 09_nfpp_xps_alka.png` | Na₄Fe₃(PO₄)₂(P₂O₇) host, XPS Al Kα: Fe 3d dominates (0.246 vs 0.126). |
+| 10 | `10_nfpp_ups_he2.png` | the same host `vasprun.xml.gz` | `michael_archive/pyrophosphate/Host/relax/vasprun.xml.gz` | as #9 with `--weighting he2` → `nfpp_host_he2.json`, then `--label "Na$_4$Fe$_3$(PO$_4$)$_2$(P$_2$O$_7$) host, UPS He-II" -o 10_nfpp_ups_he2.png` | The same host at He-II: O 2p dominates instead (3582 vs 978). Same DOS, different cross-sections. |
 
-**The `--xmin -10 --xmax 2` on #10 is not cosmetic.** Without an explicit
-window, NFPP's `Fe_pv` semi-core 3p states dominate the whole spectrum —
-the pitfall the package warns about, and the one worth demonstrating live
-on slide 4.
+### The four corrections in this round
+
+**1 — Figure 08 showed the wrong result.** The σ\* state is *unoccupied*,
+and `occupied_only=True` (now the default) truncates exactly the region
+it lives in, so the first version showed two curves that only diverged
+below E_F. Regenerated with `occupied_only=False`. The caption and the
+speaker notes both now say it is a prediction of electronic structure —
+probed by inverse photoemission or XAS — and **not** a photoemission
+spectrum; presenting an empty state as XPS would be wrong.
+
+The y axis is labelled "Te-projected weight", not "intensity": Galore's
+cross-section weighting is still applied (it cancels in a ratio between
+two subsets of the same element, so the ~50× is unaffected), but calling
+a weighted quantity a *spectrum* on the unoccupied side would compound
+the error.
+
+**2 — "defect" on a host material: fixed at the source.** `spec ... plot`
+hardcoded `"defect"` as the default legend label for whatever `--input`
+it was handed. `spec xas plot` had already been fixed to read
+`metadata["is_defect_calculation"]` from the manifest; the generic path
+(which photoemission uses) and the EXAFS path had not, so the two NFPP
+**host** figures were captioned "defect". `cli._default_plot_label` now
+serves all three: a defect only if the manifest recorded one, else the
+input file's stem, else what the metadata does identify (absorber/edge,
+regime), else the spectrum's kind. Tested in `tests/test_cli.py`.
+
+**3 — Figure 05 was weak.** Bulk XANES alone has nothing to compare
+against. Now overlays absorber site 37 on bulk, which needs the API
+(`parse_xas_calculation` returns per-site spectra; there is no `--site`
+flag). **If that overlay is awkward to produce, cut the slide** — the
+EXAFS figure carries the coordination message better, and the talk is
+already tight.
+
+**4 — Figure 03's log axis fought the message.** A log axis is precisely
+the transform that makes a 9.6× ratio look small. Now linear, with an
+inset rescaling the other eight modes so they stay readable.
