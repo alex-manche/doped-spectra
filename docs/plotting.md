@@ -35,6 +35,89 @@ with doped_spectra_style("dark"):              # scoped: restores rcParams after
 set_default_preset("dark")                     # what this package's plot_* calls use
 ```
 
+## Transparent backgrounds, and the trade-off
+
+**Every figure this package saves has a transparent background by
+default** — `savefig(..., transparent=True)`, applied once in
+`_doped_style.styled_plot` (the decorator every `plot_*` function wears)
+rather than function by function. A figure therefore drops into a slide
+or a poster with no white rectangle around it.
+
+That is not free, and the cost is worth stating plainly: **a transparent
+background means the ink has to suit whatever the figure lands on.** The
+default ink is charcoal (`#343A40`) — correct on white paper, and very
+nearly invisible on a dark slide. One file cannot satisfy both. So:
+
+| Background | Use |
+|---|---|
+| light (paper, white slides) | the default: `paper` preset, transparent |
+| dark slides | `--style-preset dark`, which inverts text, axes, ticks and labels to `#E8EAED` — and which is only *useful* transparent, since its own dark ground would otherwise be baked into the file |
+| anything else | `--no-transparent`, plus `--facecolor` to choose the colour |
+
+The rcParam `savefig.transparent` is set to `True` to match, so
+inspecting rcParams cannot contradict the files that get written — and a
+`plt.savefig()` of your own, after `set_doped_spectra_style()`, behaves
+the same way as `spec`'s.
+
+## Customising a figure from the CLI
+
+Every `plot` subcommand — and `spec report`, which also writes figures —
+carries one shared group of flags (defined once in
+`cli._add_figure_style_args`, never per technique):
+
+```bash
+spec raman plot --input raman.json --output raman.pdf     --style-preset presentation --font-size 16     --colors '#0072B2' '#D55E00' --grid --verbose
+```
+
+| Flag | Effect |
+|---|---|
+| `--transparent` / `--no-transparent` | background transparency (default: transparent) |
+| `--dpi` | `figure.dpi` and `savefig.dpi` |
+| `--figsize W H` | **base** figure size in inches (see the note below) |
+| `--font-family` / `--font-size` | `font.family`; `--font-size` scales the whole type scale |
+| `--colors C1 C2 …` | the series colour cycle (`axes.prop_cycle`) |
+| `--facecolor` / `--edgecolor` | background and border, when not transparent |
+| `--grid` / `--no-grid` | `axes.grid` |
+| `--format {png,pdf,svg}` | inferred from `--output`'s extension when omitted |
+| `--style-preset {paper,presentation,dark}` | one of the presets above |
+
+Two behaviours worth knowing:
+
+- **`--font-size` scales, it does not flatten.** The presets set label,
+  tick and legend sizes independently, so `--font-size 18` on the
+  `paper` preset multiplies all of them by 18/9 rather than setting every
+  text size to 18 — the typography's ratios survive. `--verbose` prints
+  the factor used.
+- **`--figsize` is a base, not a final size.** A few plots derive their
+  geometry from `figure.figsize` rather than using it verbatim (a stacked
+  comparison doubles the width and grows the height with the number of
+  traces; a per-species panel plot widens per panel), and
+  `bbox_inches="tight"` then trims to the drawn content — so the saved
+  file's pixel size is not simply `figsize × dpi`.
+
+### Priority
+
+```
+style_file  <  --style-preset  <  individual flags
+```
+
+An explicit flag always wins. Each layer is a nested context, so a flag
+overrides one rcParam rather than replacing the whole layer beneath it:
+`--font-size 21` on top of a `.mplstyle` keeps everything else that file
+set. A `style_file` with no preset and no flags still behaves exactly as
+it always did — whole and unmodified — so no existing Python caller
+changes behaviour.
+
+`--verbose` reports what was resolved and where each setting came from,
+in the order applied:
+
+```
+(figure style, in the order applied -- later wins:)
+    style_preset = 'dark'                        <- --style-preset
+    dpi = 150.0                                  <- --dpi
+    transparent = False                          <- --no-transparent
+```
+
 ## Palette
 
 ```python
@@ -110,10 +193,13 @@ Before and after, same real data:
 
 ## Overriding
 
-Everything here is a default, not a policy -- in precedence order:
+Everything here is a default, not a policy -- in precedence order (see
+[Priority](#priority) above for how the CLI's flags fit in):
 
 1. **An explicit `style_file=`** on any `plot_*` call wins whole: it is
-   applied via `plt.style.context` and the house style is not merged in.
+   applied via `plt.style.context` and the house style is not merged in
+   -- unless a preset or an individual setting is *also* requested
+   (`FigureOverrides`), which then layers on top of it.
 2. **Explicit arguments** win over the palette: `colormap=` restores
    continuous-colormap sampling, `color=`/`ax=` are honoured as before.
 3. **rcParams overrides** can be passed to either entry point:

@@ -672,9 +672,21 @@ def _write_fake_lchimag_outcar(path, natoms: int, constant_iso: float | None = N
     layout (mirrors tests/test_nmr.py's own builder, which is the version
     confirmed against tests/data/CdTe_bulk_LCHIMAG_OUTCAR)."""
     header = (
-        " vasp.6.4.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
+        # 6.6.0, not 6.4.0: this builder replicates the 6.6.0 CSA layout
+        # (see tests/test_nmr.py's own builder), and nmr.py warns when a
+        # shielding OUTCAR predates the release its parser is pinned to.
+        " vasp.6.6.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
         " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
         " IBRION =     -1\n LCHIMAG   =      T\n"
+        # Says out loud that this models a non-spin-polarised insulator:
+        # nmr_validity.classify_calculation refuses to return a shielding
+        # for an OUTCAR that leaves its magnetism undetermined.
+        "   ISPIN  =      1    spin polarized calculation?\n"
+        "   LNONCOLLINEAR =      F non collinear calculations\n"
+        "   LSORBIT =      F    spin-orbit coupling\n\n"
+        "  band No.  band energies     occupation\n"
+        "      1      -5.0000      2.00000\n"
+        "      2       5.0000      0.00000\n\n"
     )
     lines = [
         " --------------------------------------------------------------------------",

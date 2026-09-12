@@ -235,7 +235,14 @@ def style_rcparams(preset: str = "paper", *, font: str | Sequence[str] | None = 
         "savefig.dpi": scale["dpi"],
         "savefig.facecolor": ground,
         "savefig.edgecolor": ground,
-        "savefig.transparent": False,
+        # True to match what _doped_style.styled_plot actually passes to
+        # savefig (DEFAULT_TRANSPARENT), so inspecting rcParams does not
+        # contradict the files this package writes -- and so that a
+        # user's own plt.savefig() after set_doped_spectra_style() gets
+        # the same behaviour as spec's. See styled_plot's docstring for
+        # the ink-vs-background trade-off this carries, and the `dark`
+        # preset for the case it matters most.
+        "savefig.transparent": True,
         # -- vector output ------------------------------------------------
         # Type-42 embeds real glyphs (editable/selectable text in a PDF,
         # not outlines); svg.fonttype "none" keeps SVG text as text, so a

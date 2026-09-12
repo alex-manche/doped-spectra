@@ -43,10 +43,21 @@ import numpy as np  # noqa: E402
 from doped_spectra.core import Spectrum  # noqa: E402
 from doped_spectra.plotting import (  # noqa: E402
     PALETTE,
+    FigureOverrides,
     doped_spectra_style,
+    figure_overrides,
     plot_comparison,
     set_default_preset,
 )
+
+# The figures committed under this directory are displayed on GitHub and
+# in docs/, where the page may be light *or* dark -- which is exactly the
+# case where an opaque background is the right choice (see
+# docs/plotting.md, "Transparent backgrounds, and the trade-off"). They
+# are therefore generated with transparency OFF, deliberately, even
+# though `spec ... plot` now defaults to on: a transparent PNG with
+# charcoal ink is nearly invisible in GitHub's dark theme.
+_OPAQUE = FigureOverrides(transparent=False)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 IR_FIXTURE = REPO_ROOT / "tests" / "data" / "CdTe_bulk_IR"
@@ -108,7 +119,7 @@ def fig_experiment_vs_calc(ir: Spectrum, outdir: Path) -> Path:
         xy=(0.02, 0.86), xycoords="axes fraction",
         fontsize=6.5, color=PALETTE["grey"], va="top",
     )
-    ax.figure.savefig(path, bbox_inches="tight")
+    ax.figure.savefig(path, bbox_inches="tight", transparent=False)
     plt.close(ax.figure)
     return path
 
@@ -139,7 +150,7 @@ def fig_offset_stack(ir: Spectrum, outdir: Path) -> Path:
         )
     path = outdir / "04_offset_stack.png"
     ax = plot_comparison(stack, fwhm=5.0, offset=1.15, direct_labels=True, xlim=(110.0, 175.0))
-    ax.figure.savefig(path, bbox_inches="tight")
+    ax.figure.savefig(path, bbox_inches="tight", transparent=False)
     plt.close(ax.figure)
     return path
 
@@ -199,7 +210,7 @@ def fig_palette(outdir: Path) -> Path:
         ax.set_xlim(-0.1, len(names))
         ax.set_ylim(-0.75, 1.1)
         ax.axis("off")
-        fig.savefig(path, bbox_inches="tight")
+        fig.savefig(path, bbox_inches="tight", transparent=False)
         plt.close(fig)
     return path
 
@@ -214,15 +225,19 @@ def main() -> None:
 
     ir = bulk_ir_spectrum()
 
-    written = [
-        fig_palette(outdir),
-        fig_single_spectrum(ir, outdir),
-        fig_experiment_vs_calc(ir, outdir),
-        fig_transition_sticks(ir, outdir),
-        fig_offset_stack(ir, outdir),
-        *fig_before_after(ir, outdir),
-        *fig_presets(ir, outdir),
-    ]
+    # _OPAQUE covers the figures saved *through* the decorator; the
+    # direct fig.savefig calls above pass transparent=False themselves,
+    # since they bypass it.
+    with figure_overrides(_OPAQUE):
+        written = [
+            fig_palette(outdir),
+            fig_single_spectrum(ir, outdir),
+            fig_experiment_vs_calc(ir, outdir),
+            fig_transition_sticks(ir, outdir),
+            fig_offset_stack(ir, outdir),
+            *fig_before_after(ir, outdir),
+            *fig_presets(ir, outdir),
+        ]
     print(f"Wrote {len(written)} figures to {outdir}:")
     for path in written:
         print(f"  {path.relative_to(REPO_ROOT)}")

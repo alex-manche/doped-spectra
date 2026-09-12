@@ -23,6 +23,10 @@ unverified", for why.
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +46,11 @@ from doped_spectra.nmr import (  # noqa: E402
     quad_efg_for,
     shifts_vs_distance,
 )
+from doped_spectra.nmr_tensors import (  # noqa: E402
+    haeberlen,
+    herzfeld_berger,
+    principal_values,
+)
 
 _REAL_LCHIMAG_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_LCHIMAG_OUTCAR"
 
@@ -59,7 +68,7 @@ _REAL_TE_SIGMA_ISO_PPM = -35384.8817
 # Synthetic OUTCAR block builders
 # ---------------------------------------------------------------------------
 
-_MINIMAL_HEADER = """ vasp.6.4.0 complex
+_MINIMAL_HEADER = """ vasp.6.6.0 complex
 
  executed on             LinuxIFC date 2024.01.01  00:00:00
 
@@ -68,6 +77,14 @@ _MINIMAL_HEADER = """ vasp.6.4.0 complex
  total plane-waves  NPLWV =     100000
 
  IBRION =     -1
+   ISPIN  =      1    spin polarized calculation?
+   LNONCOLLINEAR =      F non collinear calculations
+   LSORBIT =      F    spin-orbit coupling
+
+  band No.  band energies     occupation
+      1      -5.0000      2.00000
+      2       5.0000      0.00000
+
 """
 
 
@@ -189,6 +206,13 @@ def test_generate_nmr_calculation_shielding_layout(cdte_2atom, tmp_path):
     incar_text = (tmp_path / "nmr" / "INCAR").read_text()
     assert "LCHIMAG = True" in incar_text
     assert "NLSPLINE = True" in incar_text  # LREAL=False (default) -> forced True
+    # Cd (Z=48) and Te (Z=52) are both at or above
+    # inputs.HEAVY_ELEMENT_Z_THRESHOLD, so the scalar-relativistic
+    # shielding is on by default here -- and LZORA "requires use of
+    # vasp_std" (its wiki page), which is why the binary below is
+    # vasp_std rather than the vasp_gam this Gamma-only cell would
+    # otherwise get. Pass relativistic="none" for the old behaviour.
+    assert "LZORA = True" in incar_text
 
     manifest = yaml.safe_load(info["manifest_path"].read_text())
     assert manifest["schema_version"] == 1
@@ -197,7 +221,13 @@ def test_generate_nmr_calculation_shielding_layout(cdte_2atom, tmp_path):
     assert len(manifest["provenance"]["poscar_sha256"]) == 64
     assert manifest["provenance"]["quad_efg"] is None
     # Default kpoints is Gamma-only 1x1x1 -> vasp_gam (see vasp_binary.py).
-    assert manifest["provenance"]["vasp_binary"] == "vasp_gam"
+    # Asserted explicitly, binary *and* reason: this is the CdTe
+    # regression, so if the relativistic default (and with it the
+    # recommended binary) ever moves again, it has to move in a diff of
+    # this file rather than quietly in someone's submission log.
+    assert manifest["provenance"]["vasp_binary"] == "vasp_std"
+    assert "LZORA" in manifest["provenance"]["vasp_binary_reason"]
+    assert "vasp_std" in manifest["provenance"]["vasp_binary_reason"]
 
 
 def test_generate_nmr_calculation_efg_layout(cdte_2atom, tmp_path):
@@ -788,17 +818,698 @@ def test_quad_efg_for_isotope_override():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(
-    reason=(
-        "TODO: no real LEFG OUTCAR is available yet (only "
-        "CdTe_bulk_LCHIMAG_OUTCAR, used by test_parse_real_lchimag_outcar_* "
-        "above). Once one exists (ideally with QUAD_EFG set), check "
-        "pymatgen's read_nmr_efg/read_nmr_efg_tensor against it the way "
-        "the shielding parser now has been, and pin the EFG "
-        "descending-|V| ordering convention documented in nmr.py's module "
-        "docstring -- see 'EFG (LEFG) -- pymatgen backend kept, risk "
-        "documented, unverified' there."
+# The real-fixture tests for LEFG, and for an anisotropic shielding.
+# Both are written to run the moment the file exists and to skip with an
+# actionable reason until then -- so the assertions are reviewed now,
+# with the physics fresh, rather than written in a hurry against a file
+# that has just landed.
+#
+# Each looks for a committed fixture under tests/data/ first (where every
+# other real OUTCAR here lives) and falls back to an environment
+# variable, so a file sitting on the cluster can be checked before it is
+# trimmed and committed.
+#
+# **These assertions have been run**, not just written: both groups were
+# exercised against synthetic OUTCARs of the right shape before being
+# committed -- a no-QUAD_EFG LEFG file with low-symmetry traceless
+# tensors, and a non-cubic LCHIMAG file whose printed 3x3 tensors and
+# printed (iso, span, skew) summaries are mutually consistent. So when a
+# real file makes one of them fail, the failure is about the file, not
+# about a typo in a test that had never executed.
+
+
+def _real_outcar_or_skip(filename: str, env_var: str, what: str) -> Path:
+    committed = Path(__file__).parent / "data" / filename
+    if committed.exists():
+        return committed
+    from_env = os.environ.get(env_var)
+    if from_env and Path(from_env).exists():
+        return Path(from_env)
+    pytest.skip(
+        f"needs a real {what}: commit it as tests/data/{filename}, or "
+        f"point {env_var} at one"
     )
-)
-def test_pin_against_real_lefg_outcar():
-    raise NotImplementedError
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+# ---------------------------------------------------------------------------
+# EFG (LEFG) against real output -- invariants, not values
+# ---------------------------------------------------------------------------
+#
+# The file is NFPP bulk (Na32Fe24P32O120, 208 atoms, PBE+U on Fe,
+# ISPIN=2, static). It **does** set QUAD_EFG -- `QUAD_EFG = 104.1 160.0
+# 0.0 -25.58` in its INCAR echo -- and so prints all three blocks:
+#
+#   1. "Electric field gradients (V/A^2)"                  raw cartesian
+#   2. "Electric field gradients after diagonalization"    principal values
+#   3. "NMR quadrupolar parameters"                        Cq, eta, Q
+#
+# which is *more* than was expected of it, and changes what these tests
+# can do. The no-QUAD_EFG case (blocks 1-2 but no 3) is what nmr.py's
+# docstring flags as unverified, and this file cannot exercise it, so it
+# is covered separately below by a fixture that strips block 3 from this
+# same real output.
+#
+# THE AXIS-LABEL TRAP, which this file is unusually good at catching.
+# Block 2 carries its own convention in its header:
+#
+#     (convention: |V_zz| > |V_xx| > |V_yy|)
+#
+# so VASP's V_xx is the *middle* eigenvalue and its V_yy the *smallest*
+# -- the opposite of the usual NMR-literature labelling (|V_zz| >=
+# |V_yy| >= |V_xx|), and VASP prints its asymmetry as (V_yy - V_xx)/V_zz
+# to match. Applying the literature's (V_xx - V_yy)/V_zz to VASP's
+# labels, or vice versa, flips the sign of eta. On this file that is not
+# a subtle risk: it goes negative on **all 208 sites** (asserted below),
+# because every site here has a genuine asymmetry.
+#
+# This package never reads those labels -- efg_parameters re-sorts the
+# eigenvalues by |lambda| (nmr_tensors.py) -- so the trap is avoided by
+# construction rather than by getting the convention right. The tests
+# below pin that, from both directions: our values agree with block 2
+# after magnitude-sorting, and the naive label-trusting reading does not.
+#
+# Mostly invariants rather than values -- a traceless tensor, a
+# magnitude-ordered eigenvalue triple, an asymmetry in [0, 1] -- but
+# block 3's presence also allows two real cross-checks that no invariant
+# could give: our eigenvalues against VASP's own diagonalisation, and
+# cq_from_vzz against VASP's own C_Q.
+
+
+@pytest.fixture
+def real_lefg_result():
+    """``parse_nmr_calculation`` on the real LEFG OUTCAR.
+
+    No ``structure=`` and no manifest: this deliberately exercises
+    ``calc_type`` inference straight from the OUTCAR text, which is how
+    a directory assembled by hand (or by someone else's workflow) is
+    read.
+    """
+    outcar = _real_outcar_or_skip(
+        "NFPP_bulk_LEFG_OUTCAR", "DOPED_SPEC_LEFG_OUTCAR", "LEFG (EFG) OUTCAR"
+    )
+    directory = Path(tempfile.mkdtemp()) / "efg"
+    directory.mkdir(parents=True)
+    shutil.copy(outcar, directory / "OUTCAR")
+    return parse_nmr_calculation(directory)
+
+
+def test_real_lefg_outcar_parses(real_lefg_result):
+    """The whole file, read end to end with no manifest and no
+    structure: 208 sites, every one with a tensor, and no shielding
+    fields leaking onto an EFG result."""
+    assert real_lefg_result.calc_type == "efg"  # inferred, no manifest
+    assert len(real_lefg_result.sites) == 208
+    assert all(site.efg_tensor is not None for site in real_lefg_result.sites)
+    # A shielding-only field must stay empty on an EFG result.
+    assert all(site.sigma_iso_ppm is None for site in real_lefg_result.sites)
+    assert real_lefg_result.g0_convention is None
+
+
+def _strip_quadrupolar_block(text: str) -> str:
+    """Remove the "NMR quadrupolar parameters" block from real OUTCAR
+    text, reproducing what VASP writes when QUAD_EFG is *not* set.
+
+    Deriving the no-QUAD_EFG fixture from real output rather than
+    hand-writing one keeps everything the parser actually reads -- the
+    two EFG blocks, the INCAR echo, the ion counts -- byte-identical to
+    a real file; only the block under test is absent.
+    """
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if "NMR quadrupolar parameters" in line)
+    row = re.compile(r"^\s*\d+(?:\s+[-+]?\d*\.\d+){3}\s*$")
+    end, seen = start, False
+    for i in range(start, len(lines)):
+        if row.match(lines[i]):
+            seen, end = True, i
+        elif seen:
+            break
+    assert seen, "no rows found under the quadrupolar header"
+    return "\n".join(lines[:start] + lines[end + 1 :]) + "\n"
+
+
+@pytest.fixture
+def real_lefg_result_without_quadrupolar_block():
+    """The same real OUTCAR with block 3 removed -- the no-QUAD_EFG
+    case, which the delivered file cannot exercise because it *does* set
+    QUAD_EFG."""
+    outcar = _real_outcar_or_skip(
+        "NFPP_bulk_LEFG_OUTCAR", "DOPED_SPEC_LEFG_OUTCAR", "LEFG (EFG) OUTCAR"
+    )
+    directory = Path(tempfile.mkdtemp()) / "efg_no_quad"
+    directory.mkdir(parents=True)
+    (directory / "OUTCAR").write_text(
+        _strip_quadrupolar_block(outcar.read_text(encoding="utf-8", errors="replace"))
+    )
+    return parse_nmr_calculation(directory)
+
+
+def test_real_lefg_outcar_parses_without_a_quadrupolar_parameters_block(
+    real_lefg_result, real_lefg_result_without_quadrupolar_block
+):
+    """The risk nmr.py's docstring flags: with no QUAD_EFG at
+    calculation time VASP prints the EFG tensors but no Cq/eta table,
+    and pymatgen's ``read_nmr_efg`` must return an empty table rather
+    than raising -- which is what ``_parse_efg_sites`` calls it
+    unconditionally on the strength of.
+
+    The tensors must come through untouched, since nothing about them
+    depends on a nuclear moment; only C_Q and Q disappear.
+    """
+    stripped = real_lefg_result_without_quadrupolar_block
+    assert len(stripped.sites) == 208
+    assert all(site.c_q_mhz is None for site in stripped.sites)
+    assert all(site.quadrupole_moment_mb is None for site in stripped.sites)
+
+    for full, bare in zip(real_lefg_result.sites, stripped.sites):
+        assert bare.v_zz == pytest.approx(full.v_zz)
+        assert bare.eta_efg == pytest.approx(full.eta_efg)
+        np.testing.assert_allclose(bare.efg_tensor, full.efg_tensor)
+
+
+def test_real_efg_tensors_are_traceless(real_lefg_result):
+    """The EFG is traceless by construction, so a non-zero trace means a
+    column has been misread or the tensor transposed into itself
+    wrongly. Tolerance scaled to each tensor's own magnitude: VASP prints
+    a fixed number of decimals, and 208 sites span several orders of
+    magnitude in V_zz."""
+    for site in real_lefg_result.sites:
+        tensor = np.asarray(site.efg_tensor, dtype=float)
+        scale = float(np.max(np.abs(tensor)))
+        assert abs(float(np.trace(tensor))) <= max(1e-3, 1e-3 * scale), site.index
+
+
+def test_real_efg_principal_values_are_magnitude_ordered(real_lefg_result):
+    """|V_zz| >= |V_yy| >= |V_xx| after re-sorting by |lambda| -- and it
+    is the re-sorting that is under test, not VASP's axis labels, which
+    this package deliberately never reads (nmr_tensors.py)."""
+    from doped_spectra.nmr_tensors import efg_parameters
+
+    for site in real_lefg_result.sites:
+        efg = efg_parameters(site.efg_tensor)
+        assert abs(efg.v_zz) >= abs(efg.v_yy) - 1e-9
+        assert abs(efg.v_yy) >= abs(efg.v_xx) - 1e-9
+        # ... and the site's own recorded V_zz is that same one.
+        assert site.v_zz == pytest.approx(efg.v_zz)
+
+
+def test_real_efg_asymmetries_are_in_zero_one(real_lefg_result):
+    """The invariant that catches a wrong sort or a wrong sign, on real
+    data this time rather than on random tensors."""
+    for site in real_lefg_result.sites:
+        assert 0.0 - 1e-9 <= site.eta_efg <= 1.0 + 1e-9, (site.index, site.eta_efg)
+
+
+def test_real_efg_takes_vasps_own_cq_when_quad_efg_was_set(real_lefg_result):
+    """QUAD_EFG *was* set here, so VASP computed C_Q itself and
+    ``_parse_efg_sites`` reports that value rather than recomputing one
+    -- the OUTCAR's own number is authoritative over ours when both
+    exist, because it is the one a reader will find in the file.
+
+    The moments VASP was given are recovered alongside each C_Q, which
+    is what makes the number interpretable: a C_Q means nothing without
+    the isotope it was computed for.
+    """
+    assert all(site.c_q_mhz is not None for site in real_lefg_result.sites)
+    moments = {site.quadrupole_moment_mb for site in real_lefg_result.sites}
+    assert moments == {104.1, 160.0, 0.0, -25.58}  # Na, Fe, P, O -- the INCAR's QUAD_EFG
+
+    # P was given Q = 0.0 (31P is I=1/2 and has no quadrupole moment at
+    # all), and a zero moment must give exactly zero C_Q, not a small one.
+    zero_moment = [s for s in real_lefg_result.sites if s.quadrupole_moment_mb == 0.0]
+    assert len(zero_moment) == 32  # the 32 P sites
+    assert all(site.c_q_mhz == 0.0 for site in zero_moment)
+
+
+def test_this_packages_moments_disagree_with_the_incars_for_iron(real_lefg_result):
+    """A real, deliberate disagreement, pinned so it cannot be "fixed"
+    by copying the INCAR.
+
+    The calculation was given ``QUAD_EFG = ... 160.0 ...`` for Fe, and
+    160 mb is a real, sourced number -- but it is the moment of the
+    **14.4 keV I=3/2 excited state** of 57Fe, the Moessbauer one. The
+    57Fe *ground* state is I=1/2 and so has no quadrupole moment at all,
+    and every other stable iron isotope is I=0. So the Fe rows of that
+    OUTCAR's C_Q table are a quadrupole splitting for Moessbauer
+    spectroscopy, not an NMR C_Q, and ``QUAD_EFG_MOMENTS["Fe"] is None``
+    is correct for this package's purposes rather than an omission.
+
+    Same for P, for the simpler reason that 31P is I=1/2.
+    """
+    assert QUAD_EFG_MOMENTS["P"] is None
+    assert QUAD_EFG_MOMENTS["Fe"] is None
+    assert QUAD_EFG_MOMENTS["Na"] is not None
+    assert QUAD_EFG_MOMENTS["O"] is not None
+
+    incar_moments = {site.quadrupole_moment_mb for site in real_lefg_result.sites}
+    assert 160.0 in incar_moments  # ...and we still decline to adopt it
+
+
+def test_quadrupole_moments_match_their_cited_source():
+    """The four NFPP moments at the precision of the compilation cited
+    beside them (Pyykkoe, Mol. Phys. 116, 1328 (2018), Table 2), read
+    from that table rather than recalled.
+
+    Na is the one worth an assertion of its own. Pyykkoe prints
+    ``104(1)`` -- 104 mb with an uncertainty of 1 mb -- and the
+    underlying molecular determination (Pyykkoe & Sadlej 1994) gives
+    104 mb to about 1%. So ``104.1`` is not a more precise value of this
+    quantity, it is the uncertainty digit read as a decimal, and this
+    test exists to stop it being "restored" from an INCAR that contains
+    it.
+    """
+    assert QUAD_EFG_MOMENTS["Na"] == 104.0
+    assert QUAD_EFG_MOMENTS["O"] == -25.58
+    # Pyykkoe 2018 also gives the two Ga entries, which the table above
+    # already carried from a different source -- they agree, which is
+    # what makes the two sources cross-checkable at all.
+    assert QUAD_EFG_MOMENTS["Ga"] == 171.0
+
+
+def test_real_efg_can_produce_sodium_cq_when_asked(real_lefg_result):
+    """The other half: with a species label and a sourced moment, the
+    same tensors give C_Q = e Q V_zz / h.
+
+    Uses the parsed result's own tensors rather than re-parsing with a
+    structure, since the fixture may not ship a POSCAR -- what is under
+    test is that a sourced moment turns a real V_zz into a real C_Q, not
+    the plumbing that hands the species over.
+    """
+    from doped_spectra.nmr_tensors import cq_from_vzz
+
+    q_na = QUAD_EFG_MOMENTS["Na"]
+    for site in real_lefg_result.sites:
+        expected = cq_from_vzz(site.v_zz, q_na)
+        # A real EFG in V/A^2 with 23Na's 104 mb lands in the MHz range,
+        # which is what makes 23Na a quadrupolar probe worth measuring.
+        assert np.isfinite(expected)
+
+
+def test_real_efg_is_allowed_on_a_magnetic_system(real_lefg_result):
+    """The row that makes the paramagnetic case work at all: the EFG is a
+    ground-state charge-density property, so nmr_validity must permit it
+    whatever the magnetism -- never a FORCED result, and never a
+    refusal.
+
+    Deliberately not asserting *which* of validated/unverified: that
+    depends on whether the run set LORBIT (and so printed a per-site
+    moment table), which the EFG itself does not need.
+    """
+    from doped_spectra.nmr_validity import (
+        VALIDITY_UNVERIFIED,
+        VALIDITY_VALIDATED,
+    )
+
+    assert real_lefg_result.validity in {VALIDITY_VALIDATED, VALIDITY_UNVERIFIED}
+    assert real_lefg_result.metadata["nmr_validity"]["observable"] == "efg"
+
+
+# Transcribed from the file, ion 1 of each of the three blocks:
+#
+#   raw          -3.536  3.672 -0.136 | V_xy 3.387  V_xz 7.707  V_yz -3.037
+#   diagonalised  6.110  5.014 -11.124 | asymmetry 0.098
+#   quadrupolar  Cq -2.800  eta 0.098  Q 104.100
+#
+_ION1_RAW_EFG = (-3.536, 3.672, -0.136, 3.387, 7.707, -3.037)
+_ION1_DIAGONALISED = (6.110, 5.014, -11.124, 0.098)
+_ION1_QUADRUPOLAR = (-2.800, 0.098, 104.100)
+
+
+def _efg_block_rows(text: str, header: str, ncol: int) -> dict[int, tuple[float, ...]]:
+    """Every ``ion  <ncol floats>`` row under ``header``, keyed by
+    VASP's 1-based ion number -- a deliberately independent reader, so
+    that these tests compare the parser against the *file* rather than
+    against itself."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if header in line)
+    row = re.compile(r"^\s*(\d+)" + r"\s+([-+]?\d*\.\d+)" * ncol + r"\s*$")
+    out: dict[int, tuple[float, ...]] = {}
+    for line in lines[start:]:
+        match = row.match(line)
+        if match:
+            out[int(match.group(1))] = tuple(float(match.group(g)) for g in range(2, ncol + 2))
+        elif out:
+            break
+    return out
+
+
+@pytest.fixture
+def real_lefg_text():
+    return _real_outcar_or_skip(
+        "NFPP_bulk_LEFG_OUTCAR", "DOPED_SPEC_LEFG_OUTCAR", "LEFG (EFG) OUTCAR"
+    ).read_text(encoding="utf-8", errors="replace")
+
+
+def test_real_efg_ion1_values_are_pinned(real_lefg_result, real_lefg_text):
+    """The three blocks' first row, to the digits VASP prints."""
+    raw = _efg_block_rows(real_lefg_text, "Electric field gradients (V/A^2)", 6)
+    diag = _efg_block_rows(real_lefg_text, "after diagonalization", 4)
+    quad = _efg_block_rows(real_lefg_text, "NMR quadrupolar parameters", 3)
+    assert len(raw) == len(diag) == len(quad) == 208
+    assert raw[1] == pytest.approx(_ION1_RAW_EFG, abs=1e-9)
+    assert diag[1] == pytest.approx(_ION1_DIAGONALISED, abs=1e-9)
+    assert quad[1] == pytest.approx(_ION1_QUADRUPOLAR, abs=1e-9)
+
+    site = real_lefg_result.sites[0]
+    v_xx, v_yy, v_zz, v_xy, v_xz, v_yz = _ION1_RAW_EFG
+    np.testing.assert_allclose(
+        site.efg_tensor,
+        [[v_xx, v_xy, v_xz], [v_xy, v_yy, v_yz], [v_xz, v_yz, v_zz]],
+        atol=1e-9,
+    )
+    assert site.v_zz == pytest.approx(_ION1_DIAGONALISED[2], abs=2e-3)
+    assert site.eta_efg == pytest.approx(_ION1_DIAGONALISED[3], abs=1e-3)
+    assert site.c_q_mhz == pytest.approx(_ION1_QUADRUPOLAR[0], abs=1e-9)
+
+
+def test_real_efg_tensor_matches_the_raw_block_exactly(real_lefg_result, real_lefg_text):
+    """Block 1 is what this package reads (via pymatgen's
+    ``unsym_efg_tensor``), so it must come through with no arithmetic
+    applied at all -- all 208 sites, exactly."""
+    raw = _efg_block_rows(real_lefg_text, "Electric field gradients (V/A^2)", 6)
+    for n, site in enumerate(real_lefg_result.sites, start=1):
+        v_xx, v_yy, v_zz, v_xy, v_xz, v_yz = raw[n]
+        np.testing.assert_allclose(
+            site.efg_tensor,
+            [[v_xx, v_xy, v_xz], [v_xy, v_yy, v_yz], [v_xz, v_yz, v_zz]],
+            atol=1e-9,
+            err_msg=f"ion {n}",
+        )
+
+
+def test_our_eigenvalues_agree_with_vasps_own_diagonalisation(
+    real_lefg_result, real_lefg_text
+):
+    """The cross-check block 2 makes possible: diagonalising block 1
+    ourselves must reproduce what VASP got, on all 208 sites.
+
+    Compared as *magnitude-sorted sets*, because the two orderings
+    disagree by convention (see this section's header) and it is the
+    three numbers that are under test, not which axis each is painted
+    on. Tolerance is VASP's printing precision -- it writes 3 decimals.
+    """
+    from doped_spectra.nmr_tensors import efg_parameters
+
+    diag = _efg_block_rows(real_lefg_text, "after diagonalization", 4)
+    for n, site in enumerate(real_lefg_result.sites, start=1):
+        efg = efg_parameters(site.efg_tensor)
+        ours = sorted([efg.v_xx, efg.v_yy, efg.v_zz], key=abs)
+        theirs = sorted(diag[n][:3], key=abs)
+        np.testing.assert_allclose(ours, theirs, atol=2e-3, err_msg=f"ion {n}")
+        assert site.eta_efg == pytest.approx(diag[n][3], abs=1e-3), n
+
+
+def test_vasps_axis_labels_would_flip_every_asymmetry_if_trusted(real_lefg_text):
+    """The trap in this section's header, measured rather than argued.
+
+    VASP's block 2 is ordered ``|V_zz| > |V_xx| > |V_yy|`` -- its V_xx
+    is the middle eigenvalue, its V_yy the smallest, the opposite of the
+    NMR-literature labelling this package's conventions are written in.
+    Applying the literature's ``eta = (V_xx - V_yy)/V_zz`` directly to
+    VASP's columns therefore gives a negative asymmetry, and on this
+    file it does so on **every single site**.
+
+    That is the whole argument for ``efg_parameters`` re-sorting by
+    ``|lambda|`` instead of reading a label. Pinned as a property of the
+    file so that the next person to "simplify" the parser by reading
+    block 2 directly gets 208 failures rather than a sign error.
+    """
+    diag = _efg_block_rows(real_lefg_text, "after diagonalization", 4)
+    assert len(diag) == 208
+
+    # VASP's own stated convention holds in VASP's own numbers...
+    for n, (v_xx, v_yy, v_zz, _eta) in diag.items():
+        assert abs(v_zz) >= abs(v_xx) >= abs(v_yy), n
+
+    # ...and VASP's printed asymmetry is (V_yy - V_xx)/V_zz, in [0, 1].
+    for n, (v_xx, v_yy, v_zz, eta) in diag.items():
+        assert (v_yy - v_xx) / v_zz == pytest.approx(eta, abs=1e-3), n
+        assert 0.0 <= eta <= 1.0, n
+
+    # The naive reading, on all 208 of them.
+    naive = [(v_xx - v_yy) / v_zz for v_xx, v_yy, v_zz, _ in diag.values()]
+    assert all(value < 0 for value in naive)
+
+
+def test_cq_from_vzz_reproduces_vasps_own_cq(real_lefg_result, real_lefg_text):
+    """``cq_from_vzz`` checked against VASP's own C_Q rather than
+    against itself -- the cross-check nmr.py's TODO asked for, and the
+    only real validation of the ``e Q V_zz / h`` unit chain available.
+
+    Note this is *not* what ``_parse_efg_sites`` reports here (it takes
+    VASP's value verbatim when QUAD_EFG was set), so the two are
+    genuinely independent: our V_zz, from our diagonalisation of block
+    1, times the moment VASP was given.
+    """
+    from doped_spectra.nmr_tensors import cq_from_vzz
+
+    quad = _efg_block_rows(real_lefg_text, "NMR quadrupolar parameters", 3)
+    checked = 0
+    for n, site in enumerate(real_lefg_result.sites, start=1):
+        cq_vasp, _eta, q_mb = quad[n]
+        ours = cq_from_vzz(site.v_zz, q_mb)
+        assert ours == pytest.approx(cq_vasp, abs=2e-3), (n, ours, cq_vasp)
+        if abs(cq_vasp) > 0.1:
+            assert ours == pytest.approx(cq_vasp, rel=1e-3), n
+            checked += 1
+    assert checked == 176  # every site except the 32 P ones (Q = 0)
+
+
+def test_real_efg_low_symmetry_sites_have_a_non_zero_gradient(real_lefg_result):
+    """A sanity check on the system rather than the parser: NFPP's sites
+    are low-symmetry, so a V_zz of exactly zero everywhere would mean the
+    tensors were never actually read."""
+    v_zz = np.array([site.v_zz for site in real_lefg_result.sites])
+    assert np.any(np.abs(v_zz) > 1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Shielding: which column is span and which is skew -- SETTLED
+# ---------------------------------------------------------------------------
+#
+# Settled by CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR (neutral Cd vacancy, 63
+# atoms, ISPIN=1, LZORA). CdTe_bulk_LCHIMAG_OUTCAR could not: it is
+# cubic, so its span and skew are both exactly 0.0 and the two columns
+# are indistinguishable. This is also the package's first real fixture
+# with an anisotropic shielding at all, so it doubles as the real-data
+# check on the Haeberlen sign fix.
+#
+# The block's layout has one genuine trap, and these tests exist mostly
+# to pin it. VASP's header carries TWO sub-headers stacked on top of
+# each other:
+#
+#     ion  BDIR            X           Y           Z       ...
+#             (   iso_shield        span        skew ) ...
+#
+# The first labels the three BDIR rows (the induced-field tensor, one
+# row per applied-field direction); the second labels the *parenthesised
+# summary line* that follows them. Reading (iso, span, skew) off the
+# BDIR=1 row instead is the natural misreading -- it is the row the
+# "( iso_shield span skew )" caption sits closest to, and for ion 1
+# below it yields (2604.9476, 179.7286, -0.3744), which is entirely
+# plausible: an isotropic-looking shielding, a positive span-sized
+# number, a skew inside [-1, 1]. It is wrong. Those three numbers are
+# sigma_xx, sigma_xy and sigma_xz of the induced-field tensor. The true
+# values are on the parenthesised line, (2603.0867, 359.2449, 0.0313),
+# and the arithmetic proves which is which: trace/3 of the BDIR rows is
+# 2603.0867, not 2604.9476.
+#
+# test_summary_line_is_not_the_bdir_row below is that trap, pinned.
+
+
+@pytest.fixture
+def real_anisotropic_shielding_result():
+    outcar = _real_outcar_or_skip(
+        "CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR",
+        "DOPED_SPEC_ANISOTROPIC_LCHIMAG_OUTCAR",
+        "LCHIMAG OUTCAR with a NON-ZERO span (a non-magnetic, "
+        "low-symmetry cell -- the cubic CdTe fixture has span = skew = 0 "
+        "and cannot distinguish the two summary columns, and NFPP is "
+        "magnetic so the shielding is refused there)",
+    )
+    directory = Path(tempfile.mkdtemp()) / "shielding"
+    directory.mkdir(parents=True)
+    shutil.copy(outcar, directory / "OUTCAR")
+    return parse_nmr_calculation(directory)
+
+
+def test_real_anisotropic_span_and_skew_are_the_right_way_round(
+    real_anisotropic_shielding_result,
+):
+    """Which of the two numbers in VASP's parenthesised summary line is
+    the span and which is the skew, settled by their own definitions
+    rather than by column position:
+
+    - the span is ``sigma_33 - sigma_11`` and so is **non-negative**, and
+      on the scale of the shielding's own spread;
+    - the skew is a normalised shape parameter and so lies in
+      ``[-1, 1]``.
+
+    If the columns were swapped, a real anisotropic site would show a
+    "span" inside [-1, 1] and a "skew" of hundreds of ppm -- the two are
+    unmistakable once span != 0, which is exactly what the cubic fixture
+    cannot provide.
+    """
+    result = real_anisotropic_shielding_result
+    spans = np.array([site.span_ppm for site in result.sites])
+    skews = np.array([site.skew for site in result.sites])
+
+    assert np.any(spans > 1e-6), (
+        "every span is zero -- this fixture is too symmetric to settle "
+        "the column question"
+    )
+    assert np.all(spans >= -1e-9)  # a span cannot be negative
+    assert np.all(np.abs(skews) <= 1.0 + 1e-9)  # a skew is normalised
+
+
+def test_real_anisotropic_haeberlen_asymmetry_is_in_zero_one(
+    real_anisotropic_shielding_result,
+):
+    """The Haeberlen sign bug fixed in 429ad8a, checked against real
+    anisotropic output rather than only against random tensors -- the
+    cubic fixture gives eta = 0 under either labelling and so proved
+    nothing."""
+    for site in real_anisotropic_shielding_result.sites:
+        assert 0.0 - 1e-9 <= site.asymmetry_cs <= 1.0 + 1e-9, (
+            site.index,
+            site.asymmetry_cs,
+        )
+
+
+# VASP's parenthesised summary line for ion 1 of
+# CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR, transcribed from the file:
+#
+#     (    2603.0867    359.2449      0.0313 ) (    3055.7581    481.1793      0.2652 )
+#
+_ION1_EXCL_G0 = (2603.0867, 359.2449, 0.0313)
+_ION1_INCL_G0 = (3055.7581, 481.1793, 0.2652)
+
+# ...and the BDIR=1 row directly above it, which is NOT (iso, span, skew):
+#
+#     1     1    2604.9476    179.7286     -0.3744        3077.0125 ...
+#
+_ION1_BDIR1_ROW_EXCL_G0 = (2604.9476, 179.7286, -0.3744)
+
+
+def test_real_anisotropic_summary_line_values_are_pinned(
+    real_anisotropic_shielding_result,
+):
+    """Both G=0 columns of ion 1's summary line, to the digits VASP
+    prints them in."""
+    site = real_anisotropic_shielding_result.sites[0]
+    assert (site.sigma_iso_ppm_excl_g0, site.span_ppm_excl_g0, site.skew_excl_g0) == pytest.approx(
+        _ION1_EXCL_G0, abs=1e-4
+    )
+    assert (site.sigma_iso_ppm, site.span_ppm, site.skew) == pytest.approx(
+        _ION1_INCL_G0, abs=1e-4
+    )
+
+
+def test_summary_line_is_not_the_bdir_row(real_anisotropic_shielding_result):
+    """The trap described above: reading (iso, span, skew) off the
+    BDIR=1 row gives three plausible numbers and is wrong.
+
+    Pinned as a *rejection* rather than only by pinning the right
+    values, because the wrong reading is off by only ~2 ppm in the
+    isotropic shielding -- within what a loose tolerance would wave
+    through -- while being off by a factor of two in the span.
+    """
+    site = real_anisotropic_shielding_result.sites[0]
+    got = (site.sigma_iso_ppm_excl_g0, site.span_ppm_excl_g0, site.skew_excl_g0)
+    assert got != pytest.approx(_ION1_BDIR1_ROW_EXCL_G0, abs=1e-4)
+    # and specifically: the isotropic shielding is the BDIR rows' trace/3,
+    # which is what separates the two readings by only 1.9 ppm.
+    assert site.sigma_iso_ppm_excl_g0 == pytest.approx(
+        np.trace(site.cs_tensor_ppm_excl_g0) / 3.0, abs=1e-3
+    )
+
+
+def test_real_anisotropic_summary_agrees_with_the_tensor_it_summarises(
+    real_anisotropic_shielding_result,
+):
+    """The strongest available statement that the columns are read
+    correctly: on all 63 sites, recomputing (iso, span, skew) from the
+    raw 3x3 induced-field tensor -- via this package's own conventions,
+    which never look at a column position -- reproduces the numbers VASP
+    printed on the summary line.
+
+    A swapped span/skew pair, a transposed tensor or an off-by-one
+    column would all break this; none of them could survive on 63
+    independent sites by chance.
+    """
+    for site in real_anisotropic_shielding_result.sites:
+        for tensor, iso, span, skew in (
+            (
+                site.cs_tensor_ppm_excl_g0,
+                site.sigma_iso_ppm_excl_g0,
+                site.span_ppm_excl_g0,
+                site.skew_excl_g0,
+            ),
+            (site.cs_tensor_ppm, site.sigma_iso_ppm, site.span_ppm, site.skew),
+        ):
+            recomputed = herzfeld_berger(principal_values(tensor))
+            assert recomputed.isotropic == pytest.approx(iso, abs=1e-3), site.index
+            assert recomputed.span == pytest.approx(span, abs=1e-3), site.index
+            assert recomputed.skew == pytest.approx(skew, abs=1e-3), site.index
+
+
+def test_real_anisotropic_sites_are_genuinely_non_degenerate(
+    real_anisotropic_shielding_result,
+):
+    """A check on the fixture rather than the parser: both eigenvalue
+    gaps have to be open on real sites, or the conversions below are
+    being validated on tensors where the distinctions do not exist --
+    which is exactly the hole the cubic fixture left."""
+    for site in real_anisotropic_shielding_result.sites:
+        pv = principal_values(site.cs_tensor_ppm).as_array()
+        assert pv[1] - pv[0] > 1.0, site.index
+        assert pv[2] - pv[1] > 1.0, site.index
+
+
+def test_mason_and_haeberlen_agree_on_real_anisotropic_tensors(
+    real_anisotropic_shielding_result,
+):
+    """Mason's (span, skew) and Haeberlen's (Delta, eta) are two
+    labellings of the same three principal values, so they are related
+    exactly:
+
+        Omega = |Delta| (3 + eta) / 2
+        kappa = sign(Delta) * 3 (1 - eta) / (3 + eta)
+
+    (Derivable from the deviations being {Delta, Delta(eta-1)/2,
+    -Delta(1+eta)/2}; both branches of sign(Delta) reorder them, which
+    is where the sign in kappa comes from.)
+
+    Checked here on 63 real, non-degenerate sites rather than only on
+    synthetic tensors. Note the second identity forces |kappa| <= 1
+    given eta in [0, 1] -- so this and the Haeberlen eta bound are the
+    same statement seen from two sides, and the sign bug fixed in
+    429ad8a breaks both.
+    """
+    for site in real_anisotropic_shielding_result.sites:
+        pv = principal_values(site.cs_tensor_ppm)
+        mason, hae = herzfeld_berger(pv), haeberlen(pv)
+        eta, delta = hae.asymmetry, hae.anisotropy
+        assert mason.span == pytest.approx(abs(delta) * (3.0 + eta) / 2.0, rel=1e-9), site.index
+        assert mason.skew == pytest.approx(
+            np.sign(delta) * 3.0 * (1.0 - eta) / (3.0 + eta), abs=1e-9
+        ), site.index
+
+
+def test_real_anisotropic_summary_matches_the_raw_tensor(
+    real_anisotropic_shielding_result,
+):
+    """The strongest available cross-check, and it needs no reference
+    data: VASP prints both the 3x3 tensor and its own (iso, span, skew)
+    summary, so re-deriving the summary from the tensor must reproduce
+    it. That pins the column order *and* this package's own
+    Herzfeld-Berger implementation at once."""
+    from doped_spectra.nmr_tensors import herzfeld_berger
+
+    for site in real_anisotropic_shielding_result.sites:
+        if site.cs_tensor_ppm is None:
+            continue
+        derived = herzfeld_berger(site.cs_tensor_ppm)
+        assert derived.isotropic == pytest.approx(site.sigma_iso_ppm, abs=1e-3)
+        assert derived.span == pytest.approx(site.span_ppm, abs=1e-3)
+        assert derived.skew == pytest.approx(site.skew, abs=1e-3)

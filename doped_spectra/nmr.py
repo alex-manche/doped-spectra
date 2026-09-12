@@ -64,12 +64,31 @@ not assumed from the wiki):
 - Per ion: three rows (``BDIR`` = 1, 2, 3 -- the applied-field direction)
   each giving the induced-field tensor's X/Y/Z row for *both* columns side
   by side, followed by one parenthesised summary line ``( iso_shield  span
-  skew )`` per column, e.g. (ion 1, Cd, real file)::
+  skew )`` per column, e.g. (ion 1, Cd, ``CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR``,
+  real file)::
 
-      1     1    2691.8453  0.0000  0.0000   3513.6763  0.0000  0.0000
-            2       0.0000  2691.8453 0.0000    -0.0000  3513.6763 0.0000
-            3      -0.0000    -0.0000 2691.8453  0.0000  0.0000  3513.6763
-            (   2691.8453  0.0000  0.0000 ) (   3513.6763  0.0000  0.0000 )
+      1     1    2604.9476  179.7286  -0.3744    3077.0125  240.6988  -0.5337
+            2     179.5163  2604.9698 -0.2987     240.4805  3077.0480 -0.2150
+            3       0.4464    0.3889  2599.3428     0.5311    0.4524  3013.2139
+            (   2603.0867  359.2449   0.0313 ) (   3055.7581  481.1793  0.2652 )
+
+  **The parenthesised line is the summary; the BDIR rows are the tensor.**
+  That is worth stating because VASP's header stacks two sub-headers --
+  ``ion BDIR X Y Z`` for the rows and ``( iso_shield span skew )`` for the
+  summary -- and the second sits closest to the *first BDIR row*. Reading
+  ``(iso, span, skew)`` off that row gives ``(2604.9476, 179.7286,
+  -0.3744)``: an isotropic-looking shielding within 2 ppm of the right
+  one, a positive span-sized number, a skew inside ``[-1, 1]``. All three
+  are plausible and all three are wrong -- they are sigma_xx, sigma_xy and
+  sigma_xz. The arithmetic settles it: the rows' trace/3 is 2603.0867,
+  the parenthesised value, not 2604.9476. This parser reads the
+  parenthesised line, and ``tests/test_nmr.py::
+  test_summary_line_is_not_the_bdir_row`` pins that it does.
+
+  The example above is deliberately the *anisotropic* fixture. Bulk CdTe
+  is cubic and prints ``( 2691.8453  0.0000  0.0000 )`` -- span and skew
+  both exactly zero, which is why it could settle neither the column
+  order nor the Haeberlen labelling (see ``nmr_tensors.py``).
 
   The label is **``iso_shield``**, not ``ISO_SHIFT`` -- i.e. this column is
   directly the isotropic *shielding*, matching the sign
@@ -141,18 +160,49 @@ one:
   does not print as its own separate block. Use ``g0_tensor_ppm`` as a
   rough/partial cross-check only, not as the exact incl-excl difference.
 
-**EFG (LEFG) -- pymatgen backend kept, risk documented, unverified.**
-``read_nmr_efg``/``read_nmr_efg_tensor`` are still used as-is (see
-``_parse_efg_sites``): unlike the shielding path, there is no real LEFG
-OUTCAR available in this project (``tests/data/`` only has the LCHIMAG
-one), so whether ``read_nmr_efg`` suffers from the same class of
-real-vs-assumed-table-layout bug that ``read_chemical_shielding`` did
-**could not be checked** and is *not* assumed fixed just because the
-shielding bug is. Treat EFG parsing as unverified against real output until
-a real LEFG OUTCAR (ideally with ``QUAD_EFG`` set, to also cross-check
-``_cq_from_vzz`` against VASP's own printed Cq) is added under
-``tests/data/`` and this note is revisited -- see the TODO below and
-``test_pin_against_real_lefg_outcar`` in ``tests/test_nmr.py``.
+**EFG (LEFG) -- pymatgen backend kept, now verified against real
+output.** ``read_nmr_efg``/``read_nmr_efg_tensor`` are used as-is (see
+``_parse_efg_sites``), and unlike ``read_chemical_shielding`` they do
+**not** suffer from the real-vs-assumed-table-layout bug that forced the
+shielding rewrite: checked against ``tests/data/NFPP_bulk_LEFG_OUTCAR``
+(Na32Fe24P32O120, 208 atoms, PBE+U on Fe, ISPIN=2), where the parsed
+tensors reproduce VASP's raw "Electric field gradients (V/A^2)" block
+exactly on all 208 sites.
+
+That file sets ``QUAD_EFG``, so it also settles the two things a real
+file was wanted for:
+
+- **The principal values.** Diagonalising the raw tensor here reproduces
+  VASP's own "after diagonalization" block, and our eta its printed
+  asymmetry, on all 208 sites to its 3-decimal printing precision.
+- **``_cq_from_vzz``.** Recomputing C_Q from our V_zz and the moment
+  VASP was given reproduces VASP's own printed C_Q to 1 part in 1e3 --
+  an independent check of the ``e Q V_zz / h`` unit chain, since
+  ``_parse_efg_sites`` reports VASP's value verbatim when one exists
+  rather than computing it.
+
+**The axis-label trap, and why this module ignores VASP's labels.**
+VASP's diagonalised block states its own convention in its header,
+``(convention: |V_zz| > |V_xx| > |V_yy|)`` -- so *its* V_xx is the
+middle eigenvalue and its V_yy the smallest, and it prints the asymmetry
+as ``(V_yy - V_xx)/V_zz`` to suit. The NMR literature (and
+``nmr_tensors.py``) orders the other way, ``|V_zz| >= |V_yy| >= |V_xx|``
+with ``eta = (V_xx - V_yy)/V_zz``. The two are the same computation --
+both are (smallest - middle)/largest by magnitude -- but applying either
+formula to the *other's* labels flips eta's sign. On the NFPP file that
+is not a marginal risk: the naive reading goes negative on **all 208
+sites**. This module never reads those labels (``efg_parameters``
+re-sorts by ``|lambda|``), so the trap cannot fire here; both directions
+are pinned in ``tests/test_nmr.py``.
+
+**Still unverified:** an OUTCAR with the EFG blocks but *no* "NMR
+quadrupolar parameters" block (i.e. ``LEFG`` without ``QUAD_EFG``),
+which is the case ``_parse_efg_sites`` handles by calling
+``read_nmr_efg`` unconditionally and expecting an empty table. No such
+real file exists here; the test suite covers it with a fixture derived
+from the real one by stripping that block, which exercises the code path
+but cannot confirm that VASP's output in that case looks the way this
+assumes.
 
 A *different*, narrower risk in the same neighbourhood -- ``Outcar.
 __init__`` itself crashing (``IndexError``, unrelated to EFG content at
@@ -165,13 +215,10 @@ that part of the note above still stands.
 The EFG principal-value ordering convention documented here (descending
 magnitude, |V_zz| >= |V_yy| >= |V_xx|, eta=(V_xx-V_yy)/V_zz -- the standard
 NMR-literature Haeberlen-style convention also used by the Pyykkoe
-quadrupole-moment compilation ``QUAD_EFG_MOMENTS`` cites) is likewise still
-only wiki-sourced, not independently confirmed against real output.
-
-TODO(first real LEFG OUTCAR): add one under tests/data/ (mirroring
-CdTe_bulk_LCHIMAG_OUTCAR) and use it to (a) check read_nmr_efg/
-read_nmr_efg_tensor against real output the way the shielding parser now
-is, (b) pin the EFG ordering convention above.
+quadrupole-moment compilation ``QUAD_EFG_MOMENTS`` cites) is confirmed
+against real output as described above: it disagrees with VASP's printed
+labelling and agrees with VASP's printed numbers, which is exactly the
+situation the magnitude re-sort exists for.
 """
 
 from __future__ import annotations
@@ -187,14 +234,34 @@ from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
 from ._files import copy_potcar_if_needed, poscar_sha256
+from ._magres import MAGRES_FILENAME, magres_available, read_magres_shielding
 from ._manifest import read_manifest
 from .core import Spectrum
 from .geometry import distance_table, sites_within
-from .inputs import nmr_efg_incar, nmr_shielding_incar
-from .vasp_binary import vasp_binary_for
+from .inputs import nmr_efg_incar, nmr_hyperfine_incar, nmr_shielding_incar
+from .nmr_tensors import (
+    HerzfeldBerger,
+    cq_from_vzz as _cq_from_vzz,
+    efg_parameters,
+    haeberlen,
+)
+from .nmr_validity import (
+    DEFAULT_LOCAL_MOMENT_THRESHOLD_MU_B,
+    VALIDITY_UNVERIFIED,
+    NMRObservable,
+    check_observable,
+    classify_calculation,
+    worst_validity,
+)
+from .vasp_binary import vasp_binary_with_reason
 
 __all__ = [
     "QUAD_EFG_MOMENTS",
+    "NUCLEAR_MOMENTS",
+    "GYROMAGNETIC_RATIOS_MHZ_PER_T",
+    "proton_gyromagnetic_ratio_mhz_per_t",
+    "gyromagnetic_ratio_from_moment",
+    "ngyromag_for",
     "quad_efg_for",
     "NMRSiteResult",
     "NMRResult",
@@ -206,6 +273,72 @@ __all__ = [
 ]
 
 _MANIFEST_SCHEMA_VERSION = 1
+
+# The VASP release whose chemical-shielding OUTCAR layout _parse_csa_block
+# is pinned against (tests/data/CdTe_bulk_LCHIMAG_OUTCAR). 6.6.0's own
+# changelog entry -- "Updated chemical shieldings output in OUTCAR (cf.
+# LNMRLEG = .TRUE.)" -- is why the version matters at all: the block this
+# module reads is the *new* format, and an older OUTCAR is a layout this
+# parser has never been checked against.
+_SHIELDING_PINNED_VASP_VERSION = (6, 6, 0)
+
+# How far two sources for the same site's sigma_iso may differ before the
+# parse is refused. They are the same number from the same run, so a real
+# disagreement means one of them is being read wrongly (an atom-order
+# permutation, a G=0 convention mismatch, a unit slip).
+#
+# Scale-aware, not a flat absolute: `max(floor, relative * |sigma_iso|)`.
+# The floor alone would be wrong for a heavy nucleus. Three sources of
+# difference, only one of which is bounded absolutely:
+#
+# - the OUTCAR prints sigma_iso to 4 decimals, i.e. +-5e-5 ppm whatever
+#   the magnitude -- absolute, and tiny;
+# - ASE's Magres writer uses `str(float)`, i.e. lossless (checked
+#   directly by round-tripping -35384.8817123456 through it);
+# - **VASP's own NMRCAR.magres writer precision is unknown here** -- no
+#   real one exists in this project yet. If it writes significant
+#   figures rather than fixed decimals (a Fortran "E"/"G" format), its
+#   rounding error is proportional to the value, and on a 125Te
+#   shielding of ~-35000 ppm a flat 0.05 ppm would then be *below the
+#   printing noise* and refuse a perfectly consistent pair.
+#
+# A false refusal there is the worst kind: it teaches the reflex of
+# passing shielding_source="outcar" to make the error go away, which
+# switches the cross-check off permanently. 1e-5 relative is still far
+# tighter than every failure mode this guard exists for (an atom
+# permutation on the CdTe fixture is ~39000 ppm, a G=0 convention
+# mismatch ~822 ppm, a unit slip a factor of 1e6).
+_MAGRES_CROSSCHECK_FLOOR_PPM = 0.05
+_MAGRES_CROSSCHECK_RELATIVE = 1e-5
+
+
+def _crosscheck_tolerance_ppm(sigma_iso_ppm: float) -> float:
+    """Tolerance for comparing two sources' ``sigma_iso`` at this
+    magnitude -- see ``_MAGRES_CROSSCHECK_FLOOR_PPM``."""
+    return max(
+        _MAGRES_CROSSCHECK_FLOOR_PPM,
+        _MAGRES_CROSSCHECK_RELATIVE * abs(float(sigma_iso_ppm)),
+    )
+
+# LNMRLEG=.TRUE. restores VASP's pre-6.6.0 NMR output format, in which
+# (per its wiki page) "the chemical shift (the negative of the chemical
+# shielding) is always printed" -- i.e. the sign convention this module's
+# parser deliberately does *not* apply (see the module docstring's
+# iso_shield note). No legacy-format OUTCAR exists here to pin that
+# against, so it is refused rather than guessed at.
+# Two quadrupole moments (mb) closer than this count as the same
+# isotope: the OUTCAR echoes QUAD_EFG at limited precision, so an exact
+# comparison would warn about a value the user copied out of it.
+_QUAD_MOMENT_TOL_MB = 1e-6
+
+# Magnetic orders a hyperfine calculation can be set up in, recorded in
+# the manifest. "other" exists so a genuinely different arrangement (a
+# ferrimagnet, a canted or partially disordered cell) can be stated
+# rather than mislabelled as one of the two it is not -- the conversion
+# step then has something true to refuse.
+_MAGNETIC_ORDERS = ("FM", "AFM", "other")
+
+_LNMRLEG_RE = re.compile(r"LNMRLEG\s*=\s*\.?([TF])", re.IGNORECASE)
 
 # CODATA 2018 (SI-exact) constants -- see _cq_from_vzz.
 _ELEMENTARY_CHARGE_C = 1.602176634e-19
@@ -248,7 +381,306 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
     #               lines -- pass isotopes={"Ga": 107.0} to quad_efg_for
     #               for 71Ga instead
     "As": 314.0,  # 75As, I=3/2, 100% abundance
+    # -- NFPP (Na4Fe3(PO4)2(P2O7)) ------------------------------------
+    # These four were first read from the EasySpin isotope database (see
+    # NUCLEAR_MOMENTS's provenance note below), which carries only three
+    # significant figures in barn, and are now given to the precision of
+    # the primary compilation itself: P. Pyykkoe, "Year-2017 nuclear
+    # quadrupole moments", Mol. Phys. 116, 1328 (2018), Table 2, in mb.
+    # (Checked against that table directly, not recalled: it also gives
+    # Ga-69 171(2) and Ga-71 107(1), reproducing the two Ga entries
+    # above.)
+    "Na": 104.0,  # 23Na, I=3/2, 100% abundance. Pyykkoe 2018 Table 2
+    #               prints "104(1)" -- 104 mb, uncertainty 1 mb, NOT
+    #               104.1 -- and the underlying determination (Pyykkoe &
+    #               Sadlej, Chem. Phys. Lett. 227, 221 (1994), from the
+    #               EFG in NaF/NaCl) states 104 mb to about 1%. There is
+    #               no sourced 104.1: that figure is "104(1)" with the
+    #               parenthesised uncertainty read as a decimal point,
+    #               which is worth knowing because a QUAD_EFG of 104.1
+    #               in someone's INCAR looks like a more precise value
+    #               than this one rather than a typo for it.
+    "P": None,  # 31P, I=1/2, 100% -- no quadrupole moment at all, and
+    #             absent from Pyykkoe's table for that reason
+    "Fe": None,  # Iron has NO quadrupolar NMR isotope: 57Fe (2.1%) is
+    #             I=1/2 in its GROUND state and every other stable
+    #             isotope is I=0 (54/56/58Fe).
+    #
+    #             The trap, and why this entry is None rather than a
+    #             number: quadrupole-moment tables DO list 57Fe, at
+    #             160 mb, and that value is real -- it is the moment of
+    #             the *excited* state. Pyykkoe 2018 says so in as many
+    #             words (section "Iron"): "The '2001' value of the 57Fe
+    #             14.41 keV I = 3/2 Moessbauer state Q is 160 mb", and
+    #             Table 2 marks Moessbauer states by underlining them.
+    #             So a C_Q computed with it is a Moessbauer quadrupole
+    #             splitting, not an NMR C_Q -- a real observable, but
+    #             not one this package computes. Copying 160 from a
+    #             table (or from a working INCAR) is the easy mistake
+    #             here; this is not an omission to be helpfully filled
+    #             in.
+    "O": -25.58,  # 17O, I=5/2. Pyykkoe 2018 Table 2: -25.58(22), from
+    #               atomic data. NOTE the abundance: 0.038%
+    #             (16O and 18O are both I=0), so a real 17O measurement
+    #             needs an isotopically enriched sample -- the moment is
+    #             here because the calculation is meaningful, not because
+    #             the experiment is easy
 }
+
+
+# scipy's key for the *free* proton gyromagnetic ratio, in MHz/T. Tried
+# in order because the name has changed more than once (CODATA renamed
+# "gyromagn." -> "gyromag.", and "over 2 pi" -> "in MHz/T"), and this
+# package supports a range of scipy versions.
+#
+# The **shielded** proton value (`shielded proton gyromag. ratio ...`,
+# 42.576385 MHz/T) is deliberately absent from this list and must never
+# be substituted: it is a proton in a spherical sample of water at
+# 25 C, i.e. a shielded nucleus in a specific chemical environment, not
+# the bare 1H nucleus NGYROMAG wants. The two differ in the fifth
+# significant figure -- small enough to pass unnoticed, wrong for the
+# same reason a shielding is not a shift.
+_PROTON_GAMMA_SCIPY_KEYS = (
+    "proton gyromag. ratio in MHz/T",
+    "proton gyromag. ratio over 2 pi",
+    "proton gyromagn. ratio over 2 pi",
+)
+
+
+def proton_gyromagnetic_ratio_mhz_per_t() -> float:
+    """``gamma/2pi`` for **1H** in MHz/T, from CODATA via
+    ``scipy.constants``.
+
+    1H is the one nucleus this package can source without a nuclear-data
+    compilation: CODATA itself carries the proton gyromagnetic ratio, and
+    1H *is* a bare proton (99.98% abundant, no isotope ambiguity). That
+    is why ``GYROMAGNETIC_RATIOS_MHZ_PER_T`` has exactly one entry and
+    why that entry is computed here rather than written as a literal --
+    the value tracks whichever CODATA release the installed scipy
+    carries, and its provenance is a function call rather than a comment.
+
+    It is emphatically **not** a precedent for the rest of the table:
+    CODATA has nothing to say about 23Na, 31P, 113Cd or 125Te, which
+    still need a nuclear-moment compilation (see
+    ``GYROMAGNETIC_RATIOS_MHZ_PER_T``'s TODO).
+
+    Raises
+    ------
+    NotImplementedError
+        If none of the known scipy key spellings is present -- named
+        rather than silently falling back to a literal or to the
+        shielded-proton value.
+    """
+    from scipy.constants import physical_constants
+
+    for key in _PROTON_GAMMA_SCIPY_KEYS:
+        if key in physical_constants:
+            return float(physical_constants[key][0])
+    raise NotImplementedError(
+        "None of the known scipy.constants keys for the free proton "
+        f"gyromagnetic ratio is present ({list(_PROTON_GAMMA_SCIPY_KEYS)}) "
+        "-- scipy has renamed this constant before. Find the current key "
+        "with `[k for k in scipy.constants.physical_constants if 'gyromag' "
+        "in k]` and add it to nmr._PROTON_GAMMA_SCIPY_KEYS. Do NOT use a "
+        "'shielded proton' key: that is a proton in water, not a bare 1H "
+        "nucleus."
+    )
+
+
+# Nuclear gyromagnetic ratios gamma/2pi in MHz/T, per species, for
+# NGYROMAG -- **derived, never transcribed**.
+#
+# Every entry is computed at import from NUCLEAR_MOMENTS' (mu, I) via
+# gyromagnetic_ratio_from_moment, except 1H which comes from CODATA
+# directly (see _initial_gyromagnetic_ratios). So there is no
+# second-hand table of gamma values to maintain or to disagree with
+# itself, and adding a nucleus means adding a sourced mu and I.
+#
+# Every value in this package's other physical table
+# (QUAD_EFG_MOMENTS) carries a citation to Pyykkoe's compilation. No
+# equivalent source for gyromagnetic ratios has been checked while
+# writing this, and a plausible-but-wrong ratio here is worse than a
+# missing one by a wide margin: it does not fail, it rescales every
+# reported hyperfine coupling -- and therefore every contact shift
+# derived from it -- by a constant factor, which then looks like a
+# physics result. VASP's own hyperfine tutorial page gives an example
+# "NGYROMAG = 10.7084 3.077" without saying which isotopes those are,
+# so it cannot be harvested either.
+#
+# The *identity* of VASP's own example is now known, which is worth
+# recording since it was an open question: the hyperfine tutorial page's
+# "NGYROMAG = 10.7084 3.077" is **13C and 14N**. Checked rather than
+# taken on trust -- the eNMR compilation's gamma(13C) = 6.728284e7
+# rad T^-1 s^-1 gives gamma/2pi = 6.728284e7/(2*pi)/1e6 = 10.7084 MHz/T,
+# matching VASP's first value to six significant figures.
+#
+# So: no guesses here either way. Either supply the values
+# (``ngyromag_for(structure, ratios={"Na": ...})``), or -- preferably --
+# derive them from a sourced table of nuclear magnetic moments with
+# ``gyromagnetic_ratio_from_moment``, which does the unit work from
+# CODATA constants so that only mu and I need a citation. Deriving is
+# preferable for a concrete reason: secondary gamma compilations
+# disagree at the ~0.1% level and sometimes worse. 31P is the example
+# already in hand -- gamma = 10.8394e7 rad T^-1 s^-1 gives 17.2514
+# MHz/T, against 17.235 MHz/T by the resonance-frequency route. (0.1% on
+# A_iso is invisible next to the functional error, so this matters for
+# provenance rather than accuracy -- but a single sourced route to the
+# number is still better than picking between two tables.)
+#
+# TODO(sourced moment table): add NUCLEAR_MOMENTS = {isotope: (mu_in
+# nuclear_magnetons, I)} from N. J. Stone, "Table of nuclear magnetic
+# dipole and electric quadrupole moments", IAEA INDC(NDS)-0658 -- the
+# natural companion to the Pyykkoe quadrupole table already used here,
+# and exactly what gyromagnetic_ratio_from_moment consumes. It could not
+# be fetched while writing this (the IAEA PDF returned HTTP 402), so
+# nothing is recorded from it. Needed at minimum for **23Na, 31P**
+# (NFPP) and **113Cd, 125Te** (CdTe).
+#
+# **Signs matter more than digits here.** 113Cd and 125Te both have
+# negative gamma, VASP accepts signed NGYROMAG values, and a lost sign
+# flips every hyperfine coupling for that species -- silently, and
+# without changing a single magnitude. The sign is therefore asserted
+# along the whole chain (table -> ngyromag_for -> INCAR -> parse ->
+# per-site ratio -> A_iso) in tests/test_nmr_hyperfine.py, not just at
+# the point of entry.
+def gyromagnetic_ratio_from_moment(magnetic_moment_mu_n: float, spin: float) -> float:
+    """``gamma/2pi`` in MHz/T from a nuclear magnetic moment and spin.
+
+    ``gamma/2pi = mu * (mu_N/h) / I``, with ``mu`` the nuclear magnetic
+    dipole moment in nuclear magnetons and ``I`` the nuclear spin. The
+    only constant involved, ``mu_N/h``, comes from ``scipy.constants``
+    (CODATA, ``"nuclear magneton in MHz/T"``) rather than a literal, so
+    the unit path here is sourced even though the table above is not: a
+    caller supplying ``mu`` and ``I`` from a citable compilation gets a
+    correctly-converted ratio without doing the arithmetic by hand.
+
+    Sign is preserved: many nuclei (``113Cd``, ``125Te``, ``57Fe``...)
+    have a negative moment, and NGYROMAG carries that sign.
+    """
+    from scipy.constants import physical_constants
+
+    if spin <= 0:
+        raise ValueError(
+            f"spin must be positive, got {spin} -- a spin-0 nucleus is NMR "
+            "silent and has no gyromagnetic ratio"
+        )
+    mu_n_over_h_mhz_per_t = physical_constants["nuclear magneton in MHz/T"][0]
+    return float(magnetic_moment_mu_n) * mu_n_over_h_mhz_per_t / float(spin)
+
+
+# Nuclear magnetic dipole moments (mu, in nuclear magnetons) and spins
+# (I), from which every gyromagnetic ratio below is *derived* rather than
+# transcribed -- see gyromagnetic_ratio_from_moment, which does the
+# CODATA unit conversion. One sourced route instead of a second-hand
+# table of gamma values: secondary gamma compilations disagree at the
+# ~0.1% level (31P is 17.235 by one route and 17.2514 by another), and
+# there is no reason to inherit that when mu and I are the primary data.
+#
+# PROVENANCE, precisely. These values were read from the **EasySpin
+# nuclear isotope database** (`easyspin/private/isotopedata.txt`,
+# github.com/StollLab/EasySpin), an open-source compilation whose own
+# header declares its sources:
+#
+#   mu: N. J. Stone, "Table of Recommended Nuclear Magnetic Dipole
+#       Moments: Part I, Long-Lived States", IAEA INDC(NDS)-0915
+#       (December 2025), doi:10.61092/iaea.qs1q-27sa
+#   Q:  N. Stone, "Table of Nuclear Quadrupole Moments", IAEA
+#       INDC(NDS)-650 (December 2013); cross-referenced against
+#       P. Pyykkoe, "Year-2008 Nuclear Quadrupole Moments", Mol. Phys.
+#       106, 1965 (2008), doi:10.1080/00268970802018367
+#
+# Stone's IAEA tables themselves could not be fetched here (the
+# INDC(NDS)-0658 PDF returns HTTP 402 and -0794 resolves to a landing
+# page), so the immediate source is EasySpin's file and the upstream
+# source is what that file declares. Said plainly rather than cited as
+# if read first-hand.
+#
+# Three independent cross-checks were run before trusting it:
+#  1. 1H derived from mu = +2.792847351 gives gamma/2pi = 42.577478558
+#     MHz/T against CODATA's directly-measured proton value of
+#     42.577478461 -- a relative difference of 2.3e-9, i.e. the whole
+#     mu -> gamma route validated against a fundamental constant
+#     (asserted in tests/test_nmr_inputs.py);
+#  2. its quadrupole moments reproduce this file's existing
+#     Pyykkoe-sourced Cl/Ga/As entries exactly (see QUAD_EFG_MOMENTS);
+#  3. its Cd and Te isotopes are all I<=1/2, independently confirming
+#     the `None` entries that were already there.
+#
+# Element-keyed like QUAD_EFG_MOMENTS, so each entry is the isotope a
+# solid-state NMR experiment on that element would actually use; the
+# comment names it. Pass an explicit override to ngyromag_for for a
+# different isotope.
+NUCLEAR_MOMENTS: dict[str, tuple[float, float]] = {
+    # element: (mu / nuclear magnetons, I)
+    "H": (+2.792847351, 0.5),  # 1H,    99.99%
+    "Na": (+2.21750, 1.5),  # 23Na,  100%
+    "P": (+1.130925, 0.5),  # 31P,   100%
+    "Cd": (-0.62226, 0.5),  # 113Cd, 12.2% -- NEGATIVE, see below
+    "Te": (-0.8870, 0.5),  # 125Te,  7.1% -- NEGATIVE
+    "Fe": (+0.09020, 0.5),  # 57Fe,   2.1%
+    "O": (-1.893543, 2.5),  # 17O,    0.038% (enrichment needed)
+}
+
+
+def _initial_gyromagnetic_ratios() -> dict[str, float]:
+    """Derive the table from ``NUCLEAR_MOMENTS``, with 1H taken from
+    CODATA instead.
+
+    1H is the exception because for a bare proton CODATA measures
+    gamma/2pi *directly*, so deriving it from mu would substitute a
+    less direct route for a more direct one -- and the agreement between
+    the two (2.3e-9 relative) is exactly what validates the derivation
+    used for everything else.
+
+    Guarded so that an unexpected scipy release cannot break importing
+    this module: a missing 1H is then reported by ``ngyromag_for``'s
+    NotImplementedError like any other missing species.
+    """
+    ratios = {
+        element: gyromagnetic_ratio_from_moment(moment, spin)
+        for element, (moment, spin) in NUCLEAR_MOMENTS.items()
+    }
+    try:
+        ratios["H"] = proton_gyromagnetic_ratio_mhz_per_t()
+    except NotImplementedError:  # pragma: no cover -- needs an exotic scipy
+        pass
+    return ratios
+
+
+GYROMAGNETIC_RATIOS_MHZ_PER_T: dict[str, float] = _initial_gyromagnetic_ratios()
+
+
+def ngyromag_for(
+    structure: Structure, ratios: dict[str, float] | None = None
+) -> list[float]:
+    """``NGYROMAG`` values for ``structure``, one per species in POSCAR
+    order -- the ordering helper for ``inputs.nmr_hyperfine_incar``,
+    mirroring ``quad_efg_for`` for ``QUAD_EFG``.
+
+    ``ratios`` is merged over ``GYROMAGNETIC_RATIOS_MHZ_PER_T`` (which is
+    empty -- see its comment), so in practice it is where the values come
+    from today. A species with no value **raises**: NGYROMAG is
+    positional and defaults to 1.0 per species, so a silently-filled
+    placeholder would scale that species' couplings by a wrong constant
+    and report it as MHz.
+    """
+    table = {**GYROMAGNETIC_RATIOS_MHZ_PER_T, **(ratios or {})}
+    symbols = Poscar(structure).site_symbols  # POTCAR/POSCAR block order
+    missing = [symbol for symbol in symbols if symbol not in table]
+    if missing:
+        raise NotImplementedError(
+            "No nuclear gyromagnetic ratio (MHz/T) available for "
+            f"{missing} -- nmr.GYROMAGNETIC_RATIOS_MHZ_PER_T is "
+            "deliberately empty, because an unsourced ratio would rescale "
+            "every hyperfine coupling and every contact shift derived from "
+            "it by a wrong constant factor without failing. Supply them "
+            'explicitly (ngyromag_for(structure, ratios={"Na": 11.2688, '
+            "...}) with values from a citable compilation), or build them "
+            "from a sourced nuclear magnetic moment and spin with "
+            "nmr.gyromagnetic_ratio_from_moment(mu_in_nuclear_magnetons, "
+            "spin), which does the CODATA unit conversion for you."
+        )
+    return [float(table[symbol]) for symbol in symbols]
 
 
 def quad_efg_for(
@@ -287,29 +719,6 @@ def quad_efg_for(
         q = table[symbol]
         values.append(0.0 if q is None else float(q))
     return values
-
-
-def _cq_from_vzz(v_zz_v_per_a2: float, q_mb: float) -> float:
-    """Cq (MHz) = e*Q*V_zz/h (VASP wiki, LEFG / "Calculating the electric
-    field gradient": "Cq = eQV_zz/h"), computed directly from CODATA-2018
-    (SI-exact) constants rather than a borrowed unit-conversion literal.
-
-    Q is in mb (1 mb = 1e-31 m^2), V_zz in V/Angstrom^2 (1/Angstrom^2 =
-    1e20 /m^2); the result cross-checks to 5 significant figures against
-    the independent, commonly-cited atomic-units constant
-    "Cq[MHz] = 234.9647 * Q[barn] * V_zz[a.u.]" (1 a.u. of EFG =
-    97.174 V/Angstrom^2), which used a wholly different unit path -- this
-    isn't a substitute for pinning against VASP's own ``NMR quadrupolar
-    parameters`` OUTCAR table (``read_nmr_efg``) when QUAD_EFG was set at
-    calculation time, which is used in preference to this whenever
-    available (see ``_parse_efg_sites``). VASP itself warns: "Several
-    definitions of Cq are used in the NMR community, ensure that you are
-    comparing between the same definitions in calculation and experiment."
-    """
-    q_m2 = q_mb * 1e-31
-    v_zz_v_per_m2 = v_zz_v_per_a2 * 1e20
-    cq_hz = _ELEMENTARY_CHARGE_C * q_m2 * v_zz_v_per_m2 / _PLANCK_J_S
-    return cq_hz / 1e6
 
 
 # ---------------------------------------------------------------------------
@@ -352,13 +761,53 @@ class NMRSiteResult:
     quadrupole_moment_mb: float | None = None
     c_q_mhz: float | None = None
 
+    # Hyperfine (LHYPERFINE), all in MHz -- i.e. A/h, since VASP scales
+    # by the nuclear gyromagnetic ratio NGYROMAG gives it (MHz/T).
+    #
+    # THE CORE TERM IS SEPARATE, AND THAT IS THE POINT. VASP's own wiki
+    # is explicit: "We have chosen NOT to include the core contributions
+    # A1c in Atot" -- so its A_tot column is the *valence* Fermi contact
+    # coupling, and the core-polarisation term A_1c has to be added by
+    # hand. It is not a correction: for a transition-metal ion it can be
+    # a large fraction of the contact coupling, and with the opposite
+    # sign. Both are therefore reported, always, as separately named
+    # fields, and this parser makes **no** choice between them --
+    # `include_core_polarisation` is an argument of the conversion step
+    # (paramagnetic.contact_shift), one decision point instead of one per
+    # call site. A parser that picked for you is how a factor-of-two
+    # -sized error gets baked in three modules downstream.
+    a_tot_mhz: float | None = None  # VASP's A_tot: valence only, NO core
+    a_1c_mhz: float | None = None  # the core-polarisation term alone
+    a_tot_plus_1c_mhz: float | None = None  # A_tot + A_1c, i.e. with core
+    # The decomposition A_tot is built from, kept for provenance: plane
+    # -wave, PAW pseudo and all-electron on-site terms.
+    a_pw_mhz: float | None = None
+    a_1ps_mhz: float | None = None
+    a_1ae_mhz: float | None = None
+    # Dipolar hyperfine tensor (3x3, symmetric, MHz), assembled from
+    # VASP's A_xx/A_yy/A_zz/A_xy/A_xz/A_yz row.
+    a_dipolar_tensor_mhz: np.ndarray | None = None
+    # VASP's own diagonalised *total* hyperfine parameters, verbatim, in
+    # ITS OWN labelling convention (|A_zz| > |A_xx| > |A_yy|, asymmetry
+    # (A_yy - A_xx)/A_zz -- the same axis-labelling style as its EFG
+    # table). Stored as printed rather than re-sorted here: re-deriving
+    # principal components under a *named* convention is its own piece of
+    # work with its own tests, and mixing two conventions in one
+    # dataclass is precisely what this package refuses to do.
+    a_total_principal_mhz: np.ndarray | None = None
+    a_total_asymmetry: float | None = None
+    # The NGYROMAG value (MHz/T) this site's species was scaled by, read
+    # back from the INCAR echo -- without it the A values above have no
+    # meaning at all (see _require_ngyromag).
+    gyromagnetic_ratio_mhz_per_t: float | None = None
+
 
 @dataclass
 class NMRResult:
     """A parsed NMR calculation: one ``NMRSiteResult`` per atom (in POSCAR
     order), plus provenance."""
 
-    calc_type: str  # "shielding" | "efg"
+    calc_type: str  # "shielding" | "efg" | "hyperfine"
     sites: list[NMRSiteResult]
     structure: Structure | None = None
     metadata: dict = field(default_factory=dict)
@@ -373,6 +822,18 @@ class NMRResult:
     # (ppm), i.e. INCLUDING - EXCLUDING for every site -- diagnostic only,
     # not consumed elsewhere in this module. None if not parsed/available.
     g0_tensor_ppm: np.ndarray | None = None
+
+    # Whether this observable is physically meaningful for the system the
+    # calculation actually converged to -- see nmr_validity.py, whose
+    # ``check_observable`` produces this token, and the full detection
+    # detail in ``metadata["nmr_validity"]``. One of
+    # nmr_validity.VALIDITY_VALIDATED / _UNVERIFIED / _FORCED.
+    #
+    # The default is UNVERIFIED, not VALIDATED: a hand-built or synthetic
+    # NMRResult (tests, a caller assembling sites itself) has been through
+    # no check at all, and "unverified" is exactly what that means.
+    # ``parse_nmr_calculation`` always sets it explicitly.
+    validity: str = VALIDITY_UNVERIFIED
 
     def sigma_iso_ppm(self) -> np.ndarray:
         """(natoms,) sigma_iso per site, NaN where unavailable."""
@@ -394,6 +855,10 @@ def generate_nmr_calculation(
     incar_settings: dict | None = None,
     kpoints: Kpoints | None = None,
     potcar_path: str | Path | None = None,
+    *,
+    ngyromag: Sequence[float] | None = None,
+    magnetic_order: str | None = None,
+    post_scf: bool = False,
 ) -> dict:
     """Write a single LCHIMAG or LEFG VASP calculation for ``structure``,
     plus ``nmr_manifest.yaml``.
@@ -428,13 +893,45 @@ def generate_nmr_calculation(
     potcar_path
         If given, copied verbatim into the directory (as
         ``ir.generate_ir_calculation``).
+    ngyromag
+        ``calc_type="hyperfine"`` only, and **required** there: nuclear
+        gyromagnetic ratios in MHz/T, one per species in POSCAR order.
+        Build with ``ngyromag_for``. See ``inputs.nmr_hyperfine_incar``
+        for why this has no default.
+    magnetic_order
+        ``calc_type="hyperfine"`` only, and **required** there: which
+        magnetic order this cell was set up in -- ``"FM"``, ``"AFM"`` or
+        ``"other"``. Recorded in the manifest, and read back by
+        ``parse_nmr_calculation``.
+
+        It is required rather than defaulted because the standard route
+        to a paramagnetic shift takes A_iso from a *ferromagnetically*
+        ordered cell and rescales it into the paramagnetic regime, and
+        that rescaling is only meaningful for the order it was derived
+        from: in an antiferromagnetic cell ``<S_z>`` does not mean the
+        same thing, so the same arithmetic silently produces a different
+        (wrong) number. Making the caller state it at setup time puts the
+        fact in the manifest, where the conversion step can check it
+        instead of assuming.
+    post_scf
+        ``calc_type="hyperfine"`` only: write ``ISTART=1, NELM=1`` to
+        evaluate the tensors from an already-converged ``WAVECAR``
+        (``inputs.nmr_hyperfine_incar``).
 
     Returns
     -------
     dict with keys ``output_dir``, ``manifest_path``, ``incar``.
     """
-    if calc_type not in ("shielding", "efg"):
-        raise ValueError(f"calc_type must be 'shielding' or 'efg', got {calc_type!r}")
+    if calc_type not in ("shielding", "efg", "hyperfine"):
+        raise ValueError(
+            f"calc_type must be 'shielding', 'efg' or 'hyperfine', got {calc_type!r}"
+        )
+    if calc_type != "hyperfine":
+        for name, value in (("ngyromag", ngyromag), ("magnetic_order", magnetic_order)):
+            if value is not None:
+                raise ValueError(f"{name} is only meaningful for calc_type='hyperfine'")
+        if post_scf:
+            raise ValueError("post_scf is only meaningful for calc_type='hyperfine'")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -442,7 +939,32 @@ def generate_nmr_calculation(
     if calc_type == "shielding":
         if quad_efg is not None:
             raise ValueError("quad_efg is only meaningful for calc_type='efg'")
-        incar: Incar = nmr_shielding_incar(incar_settings)
+        # structure is forwarded so the relativistic default can be
+        # decided from the elements actually present (LZORA for heavy
+        # nuclei -- see inputs.nmr_shielding_incar).
+        incar: Incar = nmr_shielding_incar(incar_settings, structure=structure)
+    elif calc_type == "hyperfine":
+        if quad_efg is not None:
+            raise ValueError("quad_efg is only meaningful for calc_type='efg'")
+        if ngyromag is None:
+            raise ValueError(
+                "calc_type='hyperfine' requires ngyromag (one gyromagnetic "
+                "ratio in MHz/T per species, POSCAR order) -- build it with "
+                "nmr.ngyromag_for(structure, ratios={...}). VASP's own "
+                "default of 1.0 per species makes every reported coupling "
+                "meaningless, so there is nothing safe to default to."
+            )
+        if magnetic_order not in _MAGNETIC_ORDERS:
+            raise ValueError(
+                "calc_type='hyperfine' requires magnetic_order="
+                f"{list(_MAGNETIC_ORDERS)} (got {magnetic_order!r}): the "
+                "contact-shift conversion is only valid for the order A_iso "
+                "was computed in, and 'FM' is the one the standard route "
+                "assumes -- see this function's docstring."
+            )
+        incar = nmr_hyperfine_incar(
+            ngyromag, user_incar_settings=incar_settings, post_scf=post_scf
+        )
     else:
         incar = nmr_efg_incar(
             quad_efg=list(quad_efg) if quad_efg is not None else None,
@@ -450,6 +972,7 @@ def generate_nmr_calculation(
         )
 
     kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
+    binary, binary_reason = vasp_binary_with_reason(kpts, incar)
 
     Poscar(structure).write_file(output_dir / "POSCAR")
     incar.write_file(output_dir / "INCAR")
@@ -464,7 +987,14 @@ def generate_nmr_calculation(
             "calc_type": calc_type,
             "poscar_sha256": poscar_sha256(structure),
             "quad_efg": list(quad_efg) if quad_efg is not None else None,
-            "vasp_binary": vasp_binary_for(kpts, incar),
+            "ngyromag": [float(value) for value in ngyromag] if ngyromag is not None else None,
+            "magnetic_order": magnetic_order,
+            # Both, not just the binary: a tag can move this off the
+            # obvious choice (LZORA takes a Gamma-only shielding run to
+            # vasp_std), and that is a submission-time surprise unless
+            # the manifest says why. See vasp_binary_with_reason.
+            "vasp_binary": binary,
+            "vasp_binary_reason": binary_reason,
         },
     }
     manifest_path = output_dir / "nmr_manifest.yaml"
@@ -479,38 +1009,6 @@ def generate_nmr_calculation(
 # ---------------------------------------------------------------------------
 # Parse: OUTCAR -> NMRResult
 # ---------------------------------------------------------------------------
-
-
-def _mason_to_principal(sigma_iso: float, span: float, skew: float) -> np.ndarray:
-    """Invert VASP's Mason-convention (sigma_iso, Omega=span, kappa=skew)
-    back to the three ascending principal values (s1<=s2<=s3), the
-    reverse of the LCHIMAG wiki's defining equations
-    (sigma_iso=(s1+s2+s3)/3, Omega=s3-s1, kappa=3(sigma_iso-s2)/Omega) --
-    always solvable this way, so this is used instead of depending on the
-    (fragile, not always present) raw tensor block for anisotropy/
-    asymmetry.
-    """
-    if span == 0.0:
-        return np.array([sigma_iso, sigma_iso, sigma_iso])
-    s2 = sigma_iso - skew * span / 3.0
-    s3 = sigma_iso + skew * span / 6.0 + span / 2.0
-    s1 = s3 - span
-    return np.array([s1, s2, s3])
-
-
-def _haeberlen_from_principal(
-    sigma_iso: float, principal: np.ndarray
-) -> tuple[float, float]:
-    """Relabel three principal values into Haeberlen's (xx, yy, zz)
-    (zz = furthest from sigma_iso, xx = closest) and return
-    (anisotropy Delta-sigma = sigma_zz - sigma_iso, asymmetry
-    eta = (sigma_yy - sigma_xx) / Delta-sigma)."""
-    devs = np.abs(principal - sigma_iso)
-    order = np.argsort(devs)  # ascending deviation: xx, yy, zz
-    xx, yy, zz = principal[order]
-    aniso = zz - sigma_iso
-    asym = 0.0 if aniso == 0.0 else (yy - xx) / aniso
-    return float(aniso), float(asym)
 
 
 # ---------------------------------------------------------------------------
@@ -669,8 +1167,14 @@ def _parse_shielding_sites(outcar_text: str, species: list[str] | None) -> list[
         span_ppm = raw["span_incl_g0"]
         skew = raw["skew_incl_g0"]
 
-        principal = _mason_to_principal(sigma_iso, span_ppm, skew)
-        aniso, asym = _haeberlen_from_principal(sigma_iso, principal)
+        # Via nmr_tensors rather than inline arithmetic: VASP prints its
+        # own (Herzfeld-Berger/Mason) convention, and the Haeberlen
+        # anisotropy/asymmetry are a *relabelling* of it whose xx/yy
+        # order is easy to get backwards -- which this package did, for
+        # every anisotropic tensor, until the 0 <= eta <= 1 invariant was
+        # asserted (see nmr_tensors.py's module docstring).
+        described = haeberlen(HerzfeldBerger(isotropic=sigma_iso, span=span_ppm, skew=skew))
+        aniso, asym = described.anisotropy, described.asymmetry
 
         sites.append(
             NMRSiteResult(
@@ -716,10 +1220,9 @@ def _parse_efg_sites(
     for i, raw in enumerate(raw_tensors):
         t = np.asarray(raw, dtype=float)
         t_sym = (t + t.T) / 2.0
-        eigs = np.linalg.eigvalsh(t_sym)
-        order = np.argsort(np.abs(eigs))  # ascending |V|: xx, yy, zz
-        v_xx, v_yy, v_zz = eigs[order]
-        eta = 0.0 if v_zz == 0.0 else float((v_xx - v_yy) / v_zz)
+        # Magnitude-sorted, never label-trusted -- see nmr_tensors.py.
+        efg = efg_parameters(t_sym)
+        v_zz, eta = efg.v_zz, efg.eta_q
 
         sp = species[i] if species else None
         q_mb = None
@@ -727,12 +1230,32 @@ def _parse_efg_sites(
         if i < len(vasp_table):
             # VASP's own directly-computed Cq (only present if QUAD_EFG
             # was set for this species at calculation time) -- authoritative
-            # over our own _cq_from_vzz when available.
+            # over our own cq_from_vzz when available.
             cq_mhz = float(vasp_table[i]["cq"])
             q_mb = float(vasp_table[i]["nuclear_quadrupole_moment"])
 
         user_q = _resolve_quad_moment(quad_efg_moments, sp)
         if user_q is not None:
+            # The double-counting trap QUAD_EFG creates: VASP has already
+            # applied *its* Q to produce the Cq in the OUTCAR, so a
+            # different Q supplied here silently replaces that number
+            # with one the OUTCAR does not contain. The V_zz tensor is
+            # unaffected (VASP prints it in V/Angstrom^2 either way, not
+            # pre-multiplied), so this is a Q-vs-Q conflict, not a unit
+            # one -- but a reader comparing this result against the
+            # OUTCAR's own table would find two different Cq values for
+            # the same site with nothing to explain it. Say so.
+            if q_mb is not None and abs(q_mb - user_q) > _QUAD_MOMENT_TOL_MB:
+                warnings.warn(
+                    f"site {i} ({sp}): QUAD_EFG was set at calculation time "
+                    f"with Q = {q_mb} mb, but quad_efg_moments supplies "
+                    f"Q = {user_q} mb -- recomputing Cq from V_zz with "
+                    "yours, so the returned c_q_mhz will not match the "
+                    "OUTCAR's own 'NMR quadrupolar parameters' table. Drop "
+                    "quad_efg_moments to keep VASP's value, or check which "
+                    "isotope you mean (see nmr.QUAD_EFG_MOMENTS).",
+                    stacklevel=3,
+                )
             q_mb = user_q
             cq_mhz = _cq_from_vzz(float(v_zz), user_q)
 
@@ -750,12 +1273,533 @@ def _parse_efg_sites(
     return sites
 
 
+_NGYROMAG_RE = re.compile(r"^\s*NGYROMAG\s*=\s*(.+)$", re.MULTILINE)
+_IONS_PER_TYPE_RE = re.compile(r"ions per type\s*=\s*(.+)$", re.MULTILINE)
+
+# VASP's default is NGYROMAG = NTYP*1.0 ("If one does not set NGYROMAG in
+# the INCAR file, VASP assumes a factor of 1 for each species" -- its wiki
+# page), so a species left at exactly 1.0 has been scaled by a
+# placeholder, not by a gyromagnetic ratio. Compared with a tolerance
+# rather than by equality because the INCAR echo is text: "1.0", "1",
+# "1.00" all mean the default.
+_DEFAULT_NGYROMAG = 1.0
+_NGYROMAG_DEFAULT_TOL = 1e-9
+
+
+def _parse_ngyromag(outcar_text: str) -> list[float] | None:
+    """The ``NGYROMAG`` values from the OUTCAR's verbatim ``INCAR:`` echo,
+    or ``None`` if the tag was never set.
+
+    Read from the echo rather than from VASP's effective-parameter dump
+    because the dump does not repeat it -- the echo is the only place the
+    values that actually scaled the output survive into the output file.
+    """
+    match = _NGYROMAG_RE.search(outcar_text)
+    if match is None:
+        return None
+    values: list[float] = []
+    for token in match.group(1).replace(",", " ").split():
+        # VASP accepts "3*5.0" repeat syntax in an INCAR, and the echo
+        # reproduces whatever was written.
+        if "*" in token:
+            count, _, value = token.partition("*")
+            try:
+                values.extend([float(value)] * int(count))
+            except ValueError:
+                return None
+        else:
+            try:
+                values.append(float(token))
+            except ValueError:
+                # A trailing comment ("! Na, P") ends the numeric part.
+                break
+    return values or None
+
+
+def _species_count(outcar_text: str, species: list[str] | None) -> int | None:
+    """How many atomic species this calculation had, for checking
+    ``NGYROMAG``'s length: from the structure if one was supplied (its
+    species *order* is what NGYROMAG must match), else from VASP's own
+    "ions per type" line."""
+    if species is not None:
+        # Distinct species in first-appearance order, i.e. POTCAR block
+        # order for any structure written by this package.
+        seen: list[str] = []
+        for symbol in species:
+            if symbol not in seen:
+                seen.append(symbol)
+        return len(seen)
+    match = _IONS_PER_TYPE_RE.search(outcar_text)
+    if match is None:
+        return None
+    return len(match.group(1).split())
+
+
+def _require_ngyromag(
+    outcar_text: str, outcar_path: Path, species: list[str] | None
+) -> list[float]:
+    """Return the per-species gyromagnetic ratios, or refuse.
+
+    This is the first of ``LHYPERFINE``'s two silent-failure modes, and
+    the one that makes every number in the output meaningless rather than
+    merely incomplete. ``NGYROMAG`` defaults to ``NTYP*1.0``: if it is
+    absent, VASP scales the hyperfine coupling of every species by 1
+    MHz/T instead of that nucleus's actual gyromagnetic ratio, and prints
+    a perfectly normal-looking table of MHz values that mean nothing.
+    There is no way to recover from that after the fact (the ratio is
+    baked into the printed numbers, and this parser cannot know which
+    isotope was intended), so an OUTCAR without a usable NGYROMAG is
+    refused rather than scaled by a guess.
+
+    Three ways it is unusable, all refused:
+
+    - the tag is absent (every species at the 1.0 default);
+    - it has the wrong number of values for the number of species -- in
+      which case VASP has silently matched them to the *wrong* species,
+      since the tag is positional in POTCAR order;
+    - every value is exactly the 1.0 default, which is
+      indistinguishable from not having set it.
+    """
+    values = _parse_ngyromag(outcar_text)
+    advice = (
+        "Set NGYROMAG in the INCAR to one gyromagnetic ratio (MHz/T) per "
+        "atomic species, in POTCAR order, and re-run -- the ratio is "
+        "baked into the printed MHz values, so it cannot be corrected "
+        "afterwards. inputs.nmr_hyperfine_incar fills it from a sourced "
+        "isotope table."
+    )
+    if values is None:
+        raise ValueError(
+            f"{outcar_path} is a hyperfine (LHYPERFINE) calculation with no "
+            "NGYROMAG in its INCAR. VASP's default is NTYP*1.0 ('If one "
+            "does not set NGYROMAG in the INCAR file, VASP assumes a factor "
+            "of 1 for each species' -- its wiki), so every A value in this "
+            f"OUTCAR was scaled by 1 MHz/T rather than by a real nuclear "
+            f"gyromagnetic ratio and is physically meaningless. {advice}"
+        )
+
+    expected = _species_count(outcar_text, species)
+    if expected is not None and len(values) != expected:
+        raise ValueError(
+            f"{outcar_path}: NGYROMAG has {len(values)} value(s) but this "
+            f"calculation has {expected} atomic species. The tag is "
+            "positional (one value per species, in POTCAR order), so a "
+            "mismatched list means the ratios were applied to the wrong "
+            f"species -- silently. {advice}"
+        )
+
+    if all(abs(value - _DEFAULT_NGYROMAG) < _NGYROMAG_DEFAULT_TOL for value in values):
+        raise ValueError(
+            f"{outcar_path}: every NGYROMAG value is 1.0, which is VASP's "
+            "own default -- indistinguishable from not setting the tag at "
+            "all, and equally meaningless as a gyromagnetic ratio (no "
+            f"stable nucleus has gamma/2pi = 1 MHz/T). {advice}"
+        )
+    return values
+
+
+def _parse_hyperfine_sites(
+    outcar_path: Path,
+    outcar_text: str,
+    species: list[str] | None,
+) -> tuple[list[NMRSiteResult], dict]:
+    """``(sites, provenance)`` for an ``LHYPERFINE`` calculation.
+
+    The three tables VASP prints (Fermi contact decomposition, dipolar
+    parameters, diagonalised total) are read with pymatgen's own
+    ``Outcar.read_fermi_contact_shift``, whose column patterns match the
+    wiki's documented layout exactly (``ion A_pw A_1PS A_1AE A_1c
+    A_tot``) -- an existing parser, not a new one. It is reached through
+    ``_outcar.load_outcar_for_reading`` for the same reason the EFG path
+    is: ``Outcar.__init__`` cannot be run on these files.
+
+    Unlike the shielding path there is no real fixture to pin this
+    against, so the layout risk is the same one the EFG path carries and
+    is documented the same way -- see the module docstring's TODO.
+    """
+    from ._outcar import load_outcar_for_reading
+
+    ratios = _require_ngyromag(outcar_text, outcar_path, species)
+
+    outcar = load_outcar_for_reading(outcar_path)
+    outcar.read_fermi_contact_shift()
+    tables = outcar.data.get("fermi_contact_shift") or {}
+    contact = tables.get("fch") or []
+    dipolar = tables.get("dh") or []
+    total = tables.get("th") or []
+
+    if not contact:
+        raise ValueError(
+            f"{outcar_path} has no 'Fermi contact (isotropic) hyperfine "
+            "coupling parameter (MHz)' table -- not a finished LHYPERFINE "
+            "calculation, or a truncated OUTCAR."
+        )
+
+    # Species order -> the NGYROMAG index for each site, so the ratio
+    # actually applied can be reported per site.
+    ratio_by_site: list[float | None] = []
+    if species is not None:
+        order: list[str] = []
+        for symbol in species:
+            if symbol not in order:
+                order.append(symbol)
+        ratio_by_site = [
+            ratios[order.index(symbol)] if order.index(symbol) < len(ratios) else None
+            for symbol in species
+        ]
+
+    sites: list[NMRSiteResult] = []
+    for index, row in enumerate(contact):
+        a_pw, a_1ps, a_1ae, a_1c, a_tot = (float(value) for value in row[:5])
+        site = NMRSiteResult(
+            index=index,
+            species=species[index] if species is not None and index < len(species) else None,
+            a_pw_mhz=a_pw,
+            a_1ps_mhz=a_1ps,
+            a_1ae_mhz=a_1ae,
+            a_1c_mhz=a_1c,
+            a_tot_mhz=a_tot,
+            # The one derived quantity, and it is a sum, not a choice:
+            # both terms are reported, and which to use stays the
+            # caller's explicit decision downstream.
+            a_tot_plus_1c_mhz=a_tot + a_1c,
+            gyromagnetic_ratio_mhz_per_t=(
+                ratio_by_site[index] if index < len(ratio_by_site) else None
+            ),
+        )
+        if index < len(dipolar):
+            a_xx, a_yy, a_zz, a_xy, a_xz, a_yz = (float(value) for value in dipolar[index][:6])
+            site.a_dipolar_tensor_mhz = np.array(
+                [[a_xx, a_xy, a_xz], [a_xy, a_yy, a_yz], [a_xz, a_yz, a_zz]], dtype=float
+            )
+        if index < len(total):
+            t_xx, t_yy, t_zz, asymmetry = (float(value) for value in total[index][:4])
+            site.a_total_principal_mhz = np.array([t_xx, t_yy, t_zz], dtype=float)
+            site.a_total_asymmetry = asymmetry
+        sites.append(site)
+
+    provenance = {
+        "ngyromag_mhz_per_t": [float(value) for value in ratios],
+        "hyperfine_core_term": (
+            "A_1c reported separately from A_tot; VASP excludes it from A_tot "
+            "('We have chosen NOT to include the core contributions A1c in "
+            "Atot'), so a_tot_plus_1c_mhz is the with-core sum. No default "
+            "choice is made here -- see paramagnetic.contact_shift's "
+            "include_core_polarisation."
+        ),
+        "n_dipolar_rows": len(dipolar),
+        "n_total_rows": len(total),
+    }
+    return sites, provenance
+
+
+def _refuse_legacy_shielding_output(outcar_text: str, outcar_path: Path) -> None:
+    """Refuse an OUTCAR written with ``LNMRLEG=.TRUE.``.
+
+    That tag (new in 6.6.0, default ``.FALSE.``) restores the pre-6.6.0
+    NMR output format, whose wiki description states that "the chemical
+    shift (the negative of the chemical shielding) is always printed".
+    This module's parser reads the 6.6.0 block's ``iso_shield`` column
+    and applies **no** sign flip -- deliberately, and confirmed against
+    the real fixture (see the module docstring). Reading a legacy block
+    with it would therefore return every shielding with the wrong sign:
+    a silent, physically plausible, entirely wrong result, and the exact
+    failure mode this package refuses to leave to chance.
+
+    Refused rather than handled because there is no legacy-format OUTCAR
+    here to pin a second parser against -- the same standard the EFG
+    path is held to. Re-run without ``LNMRLEG``, or read the
+    ``NMRCAR.magres`` file instead (``shielding_source="magres"``),
+    which the legacy switch does not affect.
+    """
+    match = _LNMRLEG_RE.search(outcar_text)
+    if match is None or not match.group(1).upper().startswith("T"):
+        return
+    raise ValueError(
+        f"{outcar_path} was written with LNMRLEG=.TRUE., i.e. VASP's "
+        "pre-6.6.0 NMR output format, in which the printed quantity is "
+        "the chemical *shift* (the negative of the shielding) rather "
+        "than the iso_shield column this parser reads -- so every value "
+        "would come back sign-flipped. Refusing rather than guessing at "
+        "a format no fixture here pins. Re-run without LNMRLEG, or pass "
+        f'shielding_source="magres" to read {MAGRES_FILENAME} instead '
+        "(unaffected by that tag)."
+    )
+
+
+def _warn_if_unpinned_vasp_version(vasp_version: str | None, outcar_path: Path) -> None:
+    """Warn when a shielding OUTCAR predates the release this parser is
+    pinned against (see ``_SHIELDING_PINNED_VASP_VERSION``).
+
+    A warning, not a refusal: the "CSA tensor (J. Mason...)" block has
+    existed for many releases, ``_parse_csa_block`` validates the header
+    and column layout it actually finds (and raises if they don't
+    match), and refusing outright would make every pre-6.6.0 OUTCAR
+    unreadable to guard against a difference that may not exist in this
+    particular block. What is *not* acceptable is being silent about it.
+    """
+    if vasp_version is None:
+        return
+    try:
+        parsed = tuple(int(part) for part in vasp_version.split(".")[:3])
+    except ValueError:
+        return
+    if parsed >= _SHIELDING_PINNED_VASP_VERSION:
+        return
+    pinned = ".".join(str(part) for part in _SHIELDING_PINNED_VASP_VERSION)
+    warnings.warn(
+        f"{outcar_path} was written by VASP {vasp_version}, but this "
+        f"module's chemical-shielding parser is pinned against {pinned} "
+        f"output (whose changelog records 'Updated chemical shieldings "
+        "output in OUTCAR'). The block's own header and column layout "
+        "are still checked before anything is read, so a genuinely "
+        "different layout raises rather than misparses -- but the values "
+        "have not been verified against this version. Cross-check "
+        f"against {MAGRES_FILENAME} if you have one.",
+        stacklevel=3,
+    )
+
+
+def _sites_from_magres(magres_data: dict, species: list[str] | None) -> list[NMRSiteResult]:
+    """Magres tensors -> ``NMRSiteResult``s, INCLUDING-G=0 convention.
+
+    Only the plain-named fields are filled; ``*_excl_g0`` stay ``None``.
+    That is the point rather than an omission: the Magres file carries
+    one convention (the wiki: "here it [the macroscopic susceptibility]
+    is included in the chemical shielding"), and the two-convention
+    shape has to survive in the model or ``nmr_shifts``'s refusal to mix
+    conventions across a reference quietly becomes dead code. Half-
+    populated and honest beats collapsed into one number.
+
+    ``span``/``skew``/``anisotropy``/``asymmetry`` are also left
+    ``None``: they are VASP's own summary of the tensor, absent from a
+    Magres file, and deriving them here would mean picking a tensor
+    convention -- which is its own piece of work, with its own tests,
+    and is not smuggled into a parsing change.
+    """
+    tensors = magres_data["cs_tensor_ppm"]
+    isos = magres_data["sigma_iso_ppm"]
+    magres_species = magres_data["species"]
+
+    if species is not None:
+        if len(species) != len(magres_species):
+            raise ValueError(
+                f"{MAGRES_FILENAME} has {len(magres_species)} atoms but the "
+                f"structure has {len(species)} -- refusing to guess which "
+                "sites correspond."
+            )
+        mismatched = [
+            (index, expected, found)
+            for index, (expected, found) in enumerate(zip(species, magres_species))
+            if expected != found
+        ]
+        if mismatched:
+            index, expected, found = mismatched[0]
+            raise ValueError(
+                f"{MAGRES_FILENAME}'s atom order does not match the "
+                f"structure's: site {index} is {expected!r} in the "
+                f"structure and {found!r} in the Magres file "
+                f"({len(mismatched)} site(s) differ). Magres indexes atoms "
+                "per species rather than globally, so a permuted list is a "
+                "real possibility -- refusing rather than silently putting "
+                "one atom's shielding on another's site, which nothing "
+                "downstream would catch."
+            )
+
+    return [
+        NMRSiteResult(
+            index=index,
+            species=(species[index] if species is not None else magres_species[index]),
+            sigma_iso_ppm=float(isos[index]),
+            cs_tensor_ppm=np.asarray(tensors[index], dtype=float),
+        )
+        for index in range(len(magres_species))
+    ]
+
+
+def _crosscheck_shielding_sources(
+    outcar_sites: list[NMRSiteResult], magres_data: dict, outcar_path: Path
+) -> None:
+    """Raise if the OUTCAR block and the Magres file disagree.
+
+    This is what makes the (otherwise unpinned) Magres path trustworthy
+    on any real run that has both files: they are the same quantity from
+    the same calculation, so a disagreement is not a tolerance question,
+    it is one of them being read wrongly -- a permuted atom order, a G=0
+    convention mismatch, a unit slip. Rather than pick a winner, refuse
+    and say which site is worst.
+    """
+    magres_isos = magres_data["sigma_iso_ppm"]
+    if len(magres_isos) != len(outcar_sites):
+        raise ValueError(
+            f"{MAGRES_FILENAME} has {len(magres_isos)} atoms but "
+            f"{outcar_path}'s CSA block has {len(outcar_sites)} -- these are "
+            "not two views of the same calculation."
+        )
+    deltas = np.array(
+        [
+            abs((site.sigma_iso_ppm or 0.0) - float(magres_iso))
+            for site, magres_iso in zip(outcar_sites, magres_isos)
+        ]
+    )
+    tolerances = np.array(
+        [_crosscheck_tolerance_ppm(site.sigma_iso_ppm or 0.0) for site in outcar_sites]
+    )
+    # Ranked by how far each site exceeds *its own* tolerance, so the
+    # site named is the worst offender rather than merely the largest
+    # shielding.
+    excess = deltas - tolerances
+    worst = int(np.argmax(excess))
+    if excess[worst] > 0.0:
+        raise ValueError(
+            f"{outcar_path}'s CSA block and {MAGRES_FILENAME} disagree on "
+            f"sigma_iso: site {worst} is "
+            f"{outcar_sites[worst].sigma_iso_ppm:.4f} ppm in the OUTCAR and "
+            f"{float(magres_isos[worst]):.4f} ppm in the Magres file "
+            f"(difference {deltas[worst]:.4g} ppm, tolerance "
+            f"{tolerances[worst]:.4g} ppm at this magnitude -- see "
+            "nmr._crosscheck_tolerance_ppm). Both claim to be the same "
+            "run's INCLUDING-G=0 shielding, so one is being read wrongly "
+            "-- most likely an atom-order permutation or a convention "
+            "mismatch. Refusing to pick one."
+        )
+
+
+def _read_shielding(
+    root: Path,
+    outcar_text: str,
+    outcar_path: Path,
+    species: list[str] | None,
+    vasp_version: str | None,
+    preference: str,
+) -> tuple[list[NMRSiteResult], str, dict]:
+    """``(sites, source, provenance)`` for a shielding calculation.
+
+    ``preference`` (``parse_nmr_calculation``'s ``shielding_source``):
+
+    - ``"auto"`` (default): read the **OUTCAR** when its CSA block is
+      there, and use ``NMRCAR.magres`` to *verify* it when both are
+      present. This is deliberately not "prefer Magres" -- see the
+      docstring note below -- and falls back to Magres when the OUTCAR
+      block is unusable.
+    - ``"outcar"`` / ``"magres"``: force one, and fail if it is not
+      available.
+
+    **Why the OUTCAR wins a tie**, against the obvious argument that a
+    standard versioned format beats grepping an OUTCAR: the OUTCAR
+    parser here is pinned against real VASP 6.6.0 output, the Magres
+    reader is not pinned against anything (no real ``NMRCAR.magres``
+    exists in this project yet -- see ``_magres.py``), and the Magres
+    file carries strictly *less*: one G=0 convention instead of two, and
+    no span/skew. Preferring it by default would mean trading a verified
+    parser and a richer result for an unverified one. Using it as a
+    cross-check instead keeps every advantage of the standard format --
+    it catches exactly the errors a second source can catch -- while the
+    first real Magres file that disagrees with an OUTCAR raises instead
+    of quietly winning. ``shielding_source="magres"`` is one argument
+    away for anyone who wants the other policy.
+
+    **Reopening condition**, stated so this does not calcify: the moment
+    a real ``NMRCAR.magres`` is pinned under ``tests/data/`` (see
+    ``_magres.py``'s TODO), the argument above loses its main premise --
+    both sources would then be pinned, and preferring the standard,
+    versioned, single-convention format becomes the better default. What
+    would still have to be settled first is span/skew, which a Magres
+    file does not carry.
+    """
+    if preference not in ("auto", "outcar", "magres"):
+        raise ValueError(
+            f'shielding_source must be "auto", "outcar" or "magres", got '
+            f"{preference!r}"
+        )
+
+    magres_path = root / MAGRES_FILENAME
+    have_magres = magres_path.exists()
+    have_csa = _CSA_HEADER_RE.search(outcar_text) is not None
+
+    if preference == "magres":
+        if not have_magres:
+            raise FileNotFoundError(
+                f'shielding_source="magres" but {magres_path} does not exist '
+                "(VASP writes it for a shielding run as of 6.6.0, with "
+                "LNMRCAR=T, its default)."
+            )
+        magres_data = read_magres_shielding(magres_path)
+        return (
+            _sites_from_magres(magres_data, species),
+            "magres",
+            {"magres_version": magres_data["magres_version"], "magres_units": magres_data["units"]},
+        )
+
+    if preference == "outcar" or have_csa:
+        _refuse_legacy_shielding_output(outcar_text, outcar_path)
+        _warn_if_unpinned_vasp_version(vasp_version, outcar_path)
+        sites = _parse_shielding_sites(outcar_text, species)
+        if preference == "outcar" or not have_magres:
+            return sites, "outcar", {}
+        if not magres_available():
+            warnings.warn(
+                f"{magres_path} is present but ASE is not installed, so it "
+                "could not be used to cross-check the OUTCAR's shielding "
+                'block. Install it with: pip install "doped-spectra[magres]" '
+                "-- the OUTCAR values are returned either way, and "
+                "metadata['shielding_source'] records that no cross-check "
+                "ran.",
+                stacklevel=3,
+            )
+            return sites, "outcar", {"magres_crosscheck": "skipped (ASE not installed)"}
+        magres_data = read_magres_shielding(magres_path)
+        _crosscheck_shielding_sources(sites, magres_data, outcar_path)
+        return (
+            sites,
+            "outcar+magres",
+            {
+                "magres_version": magres_data["magres_version"],
+                "magres_units": magres_data["units"],
+                "magres_crosscheck": (
+                    f"agreed on {len(sites)} site(s), within "
+                    f"max({_MAGRES_CROSSCHECK_FLOOR_PPM} ppm, "
+                    f"{_MAGRES_CROSSCHECK_RELATIVE:g}*|sigma_iso|) each"
+                ),
+            },
+        )
+
+    # No usable CSA block. Magres is the fallback, not a silent one: the
+    # source ends up in the returned metadata either way.
+    if have_magres and magres_available():
+        _refuse_legacy_shielding_output(outcar_text, outcar_path)
+        magres_data = read_magres_shielding(magres_path)
+        warnings.warn(
+            f"{outcar_path} has no readable CSA tensor block; reading the "
+            f"shielding from {magres_path} instead. span/skew and the "
+            "EXCLUDING-G=0 convention are not in a Magres file, so those "
+            "fields stay None (see _magres.py).",
+            stacklevel=3,
+        )
+        return (
+            _sites_from_magres(magres_data, species),
+            "magres",
+            {"magres_version": magres_data["magres_version"], "magres_units": magres_data["units"]},
+        )
+
+    # Nothing readable: let the OUTCAR parser raise its own, more
+    # specific error about the missing/malformed block.
+    _refuse_legacy_shielding_output(outcar_text, outcar_path)
+    return _parse_shielding_sites(outcar_text, species), "outcar", {}
+
+
 def parse_nmr_calculation(
     root: str | Path,
     structure: Structure | None = None,
     outcar_name: str = "OUTCAR",
     quad_efg_moments: dict[str, float] | None = None,
     metadata: dict | None = None,
+    *,
+    force: bool = False,
+    local_moment_threshold_mu_b: float = DEFAULT_LOCAL_MOMENT_THRESHOLD_MU_B,
+    vasprun_name: str | None = None,
+    backend: str = "vasp",
+    shielding_source: str = "auto",
 ) -> NMRResult:
     """Parse a finished LCHIMAG or LEFG calculation into an ``NMRResult``.
 
@@ -775,6 +1819,41 @@ def parse_nmr_calculation(
         The structure the calculation was run on, for species labels and
         the integrity check. If omitted, read from ``root/POSCAR`` when
         present; per-site ``species`` stays ``None`` otherwise.
+    force
+        Bypass the physical-validity check (``nmr_validity.
+        check_observable``) that refuses e.g. a chemical shielding read
+        off a spin-polarised calculation. Warns loudly and marks the
+        result ``validity="forced"``, which propagates into
+        ``metadata["nmr_validity"]``, into any ``Spectrum`` built from it,
+        and is refused outright by ``report.analyse_defect``. Never
+        silent.
+    local_moment_threshold_mu_b
+        Per-site |moment| (Bohr magnetons) above which a site counts as
+        magnetic, forwarded to ``nmr_validity.classify_calculation``.
+        Lower it deliberately for a weakly spin-polarised defect state.
+    vasprun_name
+        Optional filename (e.g. ``"vasprun.xml"``) under ``root``, used
+        *only* to settle metallicity from the band gap rather than from
+        the OUTCAR's occupations. Opt-in rather than auto-detected: it is
+        a much larger file to parse, and the OUTCAR-only answer is
+        already sufficient in the common case (it only ever downgrades
+        validity, never blocks -- see nmr_validity.py).
+    shielding_source
+        Where a ``calc_type="shielding"`` result is read from:
+        ``"auto"`` (default) reads the OUTCAR's CSA block and uses
+        ``NMRCAR.magres`` to cross-check it when both are present,
+        falling back to the Magres file if the OUTCAR block is unusable;
+        ``"outcar"`` or ``"magres"`` force one. Which was actually used
+        ends up in ``metadata["shielding_source"]``. See ``_read_
+        shielding``'s docstring for why the OUTCAR wins a tie despite
+        Magres being the standard format, and ``_magres.py`` for the
+        optional ASE dependency the Magres path needs.
+    backend
+        Which code produced this output. Only ``"vasp"`` exists today;
+        the compatibility table is keyed by it because neither VASP nor
+        QE-GIPAW refuses an orbital shielding on a magnetic system, so a
+        second backend must add its own rows rather than inherit a
+        guarantee that does not exist (nmr_validity.py's docstring).
     quad_efg_moments
         Only used for ``calc_type="efg"``: ``{species: Q_mb}`` to compute
         ``NMRSiteResult.c_q_mhz`` from the parsed ``v_zz`` (via
@@ -790,6 +1869,14 @@ def parse_nmr_calculation(
     -------
     NMRResult
     """
+    if shielding_source not in ("auto", "outcar", "magres"):
+        # Checked before anything is read: an argument this function
+        # cannot honour should not depend on which files happen to exist.
+        raise ValueError(
+            'shielding_source must be "auto", "outcar" or "magres", got '
+            f"{shielding_source!r}"
+        )
+
     root = Path(root)
     outcar_path = root / outcar_name
     if not outcar_path.exists():
@@ -831,24 +1918,87 @@ def parse_nmr_calculation(
     if calc_type is None:
         if _CSA_HEADER_RE.search(outcar_text):
             calc_type = "shielding"
+        elif "Fermi contact (isotropic) hyperfine coupling parameter" in outcar_text:
+            calc_type = "hyperfine"
         elif "NMR quadrupolar parameters" in outcar_text or "Electric field gradients" in outcar_text:
             calc_type = "efg"
+        elif (root / MAGRES_FILENAME).exists():
+            # No readable OUTCAR block, but VASP 6.6.0 wrote its Magres
+            # file: that is a shielding (or EFG) run whose OUTCAR block
+            # this parser cannot use, not an unrecognised directory. Let
+            # _read_shielding decide what it can do with it -- it reads
+            # the Magres file and says so, rather than this raising as if
+            # nothing NMR-related had been found.
+            calc_type = "shielding"
         else:
             raise ValueError(
                 f"{outcar_path} has neither LCHIMAG nor LEFG output (no "
                 "'CSA tensor' block and no EFG table found)"
             )
 
+    # The validity check goes here: after calc_type is known (it decides
+    # *which* observable is being claimed) and strictly before any site
+    # is parsed, so that no code path can return a sigma_iso for a system
+    # whose unpaired electrons make it the wrong quantity. Failing here
+    # also means the expensive parse never runs on a calculation whose
+    # result would have to be thrown away.
+    observable = {
+        "shielding": NMRObservable.SHIELDING,
+        "efg": NMRObservable.EFG,
+        "hyperfine": NMRObservable.HYPERFINE,
+    }.get(calc_type)
+    if observable is None:
+        raise ValueError(
+            f"Unknown calc_type {calc_type!r} (expected 'shielding', 'efg' "
+            f"or 'hyperfine') in {manifest_path}"
+        )
+    classification = classify_calculation(
+        outcar_path,
+        structure,
+        local_moment_threshold_mu_b=local_moment_threshold_mu_b,
+        vasprun_path=(root / vasprun_name) if vasprun_name else None,
+    )
+    validity = check_observable(
+        observable,
+        classification,
+        backend=backend,
+        force=force,
+        caller=f"parse_nmr_calculation({root})",
+    )
+
     species = [site.specie.symbol for site in structure] if structure is not None else None
 
     if calc_type == "shielding":
-        # Hand-rolled parser (see module docstring) -- pymatgen is not
-        # used at all on this path.
-        sites = _parse_shielding_sites(outcar_text, species)
+        # Hand-rolled parser for the OUTCAR block (see module docstring)
+        # -- pymatgen is not used at all on this path; the Magres path
+        # goes through ASE's own reader (see _magres.py).
+        sites, source, magres_provenance = _read_shielding(
+            root,
+            outcar_text,
+            outcar_path,
+            species,
+            classification.vasp_version,
+            shielding_source,
+        )
+        # "including" whichever source was used: the OUTCAR's primary
+        # column and the Magres file's ms tensor are the same convention
+        # (see _sites_from_magres), so nmr_shifts's cross-reference check
+        # stays meaningful either way.
         g0_convention = "including"
         g0_tensor = _parse_g0_contribution_tensor(outcar_text)
         core_shielding = _parse_core_shielding_table(outcar_text)
-        extra_md = {"core_shielding_ppm": core_shielding} if core_shielding else {}
+        extra_md = {"shielding_source": source, **magres_provenance}
+        if core_shielding:
+            extra_md["core_shielding_ppm"] = core_shielding
+    elif calc_type == "hyperfine":
+        sites, hyperfine_provenance = _parse_hyperfine_sites(outcar_path, outcar_text, species)
+        # No G=0 question here: the hyperfine coupling is a local
+        # quantity at the nucleus, not a response to a macroscopic field,
+        # so there is no shape-dependent term to include or exclude and
+        # g0_convention stays None (the same as for EFG).
+        g0_convention = None
+        g0_tensor = None
+        extra_md = hyperfine_provenance
     elif calc_type == "efg":
         # EFG still goes through pymatgen's Outcar.read_nmr_efg_tensor --
         # kept as-is, risk of the same class of bug documented but
@@ -886,12 +2036,35 @@ def parse_nmr_calculation(
         g0_convention = None
         g0_tensor = None
         extra_md = {}
-    else:
+    else:  # pragma: no cover -- unreachable: the observable map above
+        # already refuses any calc_type this function cannot parse.
         raise ValueError(f"Unknown calc_type {calc_type!r} in {manifest_path}")
 
     md = {
         "technique": "NMR",
         "nmr_manifest_path": str(manifest_path) if manifest is not None else None,
+        # Provenance of the *parse*, not of the validity check: which
+        # binary wrote this output decides which output layout was read
+        # (see _warn_if_unpinned_vasp_version and LNMRLEG), so it belongs
+        # at the top level rather than only inside nmr_validity's
+        # evidence.
+        "vasp_version": classification.vasp_version,
+        # Read back from the manifest rather than re-derived: only the
+        # person who set the calculation up knows which magnetic order it
+        # was meant to be, and paramagnetic.contact_shift refuses to
+        # rescale an A_iso whose order is not "FM" (see
+        # generate_nmr_calculation's docstring). Additive manifest field,
+        # so an older manifest simply reports None -- the same
+        # backwards-compatible choice xas.py made for its `backend`.
+        "magnetic_order": (
+            manifest["provenance"].get("magnetic_order") if manifest is not None else None
+        ),
+        "nmr_validity": {
+            "validity": validity,
+            "observable": observable.value,
+            "backend": backend,
+            **classification.as_metadata(),
+        },
         **extra_md,
         **(metadata or {}),
     }
@@ -902,6 +2075,7 @@ def parse_nmr_calculation(
         metadata=md,
         g0_convention=g0_convention,
         g0_tensor_ppm=g0_tensor,
+        validity=validity,
     )
 
 
@@ -1119,10 +2293,23 @@ def nmr_stick_spectrum(
     sigma_ref = (
         float(reference) if not isinstance(reference, NMRResult) else None
     )
+    # The spectrum inherits the *worst* validity of everything that went
+    # into it, not the caller's own: a shift is referenced against a
+    # second calculation, and a forced reference taints the difference
+    # just as thoroughly as a forced defect result would (see
+    # nmr_validity.worst_validity). Written into the Spectrum's metadata
+    # so it survives into the spectrum file, where a later reader would
+    # otherwise have no way to tell a paramagnetic-forced curve from an
+    # orbital-shielding one.
+    validity = result.validity
+    if isinstance(reference, NMRResult):
+        validity = worst_validity(validity, reference.validity)
     md = {
         "technique": "NMR",
         "calc_type": result.calc_type,
         "sigma_ref_ppm": sigma_ref,
+        "validity": validity,
+        "system_class": (result.metadata or {}).get("nmr_validity", {}).get("system_class"),
         **(metadata or {}),
     }
     return Spectrum(

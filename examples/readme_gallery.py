@@ -52,9 +52,20 @@ import numpy as np  # noqa: E402
 from doped_spectra.core import Spectrum  # noqa: E402
 from doped_spectra.plotting import (  # noqa: E402
     PALETTE,
+    FigureOverrides,
     doped_spectra_style,
+    figure_overrides,
     plot_comparison,
 )
+
+# The figures committed under this directory are displayed on GitHub and
+# in docs/, where the page may be light *or* dark -- which is exactly the
+# case where an opaque background is the right choice (see
+# docs/plotting.md, "Transparent backgrounds, and the trade-off"). They
+# are therefore generated with transparency OFF, deliberately, even
+# though `spec ... plot` now defaults to on: a transparent PNG with
+# charcoal ink is nearly invisible in GitHub's dark theme.
+_OPAQUE = FigureOverrides(transparent=False)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 IR_FIXTURE = REPO_ROOT / "tests" / "data" / "CdTe_bulk_IR"
@@ -153,7 +164,7 @@ def fig_ir_raman(outdir: Path) -> Path:
             fontsize=7, color=PALETTE["grey"],
         )
         fig.tight_layout()
-        fig.savefig(path, bbox_inches="tight")
+        fig.savefig(path, bbox_inches="tight", transparent=False)
         plt.close(fig)
     return path
 
@@ -213,7 +224,7 @@ def fig_photoemission(vasprun_path: Path, outdir: Path) -> Path:
         ax.set_ylabel("Weighted PDOS (arb. units)")
         ax.legend(frameon=False, fontsize=7.5, loc="upper left")
         fig.tight_layout()
-        fig.savefig(path, bbox_inches="tight")
+        fig.savefig(path, bbox_inches="tight", transparent=False)
         plt.close(fig)
     return path
 
@@ -302,22 +313,30 @@ def main(argv: list[str] | None = None) -> int:
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    written = [fig_ir_raman(outdir)]
     skipped: list[str] = []
+    # _OPAQUE covers the XANES/EXAFS figures, which are saved through the
+    # decorator (filename=); fig_ir_raman and fig_photoemission call
+    # savefig themselves and pass transparent=False directly.
+    with figure_overrides(_OPAQUE):
+        written = [fig_ir_raman(outdir)]
 
-    if args.pdos_vasprun:
-        written.append(fig_photoemission(Path(args.pdos_vasprun), outdir))
-    else:
-        skipped.append("photoemission (needs --pdos-vasprun)")
-
-    for name, flag, defect_flag, builder in (
-        ("XANES", args.xanes_dir, args.xanes_defect_dir, fig_xanes),
-        ("EXAFS", args.exafs_dir, args.exafs_defect_dir, fig_exafs),
-    ):
-        if flag:
-            written.append(builder(Path(flag), Path(defect_flag) if defect_flag else None, outdir))
+        if args.pdos_vasprun:
+            written.append(fig_photoemission(Path(args.pdos_vasprun), outdir))
         else:
-            skipped.append(f"{name} (needs --{name.lower()}-dir, i.e. finished FEFF output)")
+            skipped.append("photoemission (needs --pdos-vasprun)")
+
+        for name, flag, defect_flag, builder in (
+            ("XANES", args.xanes_dir, args.xanes_defect_dir, fig_xanes),
+            ("EXAFS", args.exafs_dir, args.exafs_defect_dir, fig_exafs),
+        ):
+            if flag:
+                written.append(
+                    builder(Path(flag), Path(defect_flag) if defect_flag else None, outdir)
+                )
+            else:
+                skipped.append(
+                    f"{name} (needs --{name.lower()}-dir, i.e. finished FEFF output)"
+                )
 
     for path in written:
         print(f"wrote {path.relative_to(REPO_ROOT) if REPO_ROOT in path.parents else path}")

@@ -8,11 +8,13 @@ own assumed format (see each module's docstring, "TODO(first real
 OUTCARs)"/"What's confirmed vs not", for what depended on this and what
 still doesn't).
 
-**System, every file below**: bulk CdTe (no defect), 2x2x2 supercell of the
-conventional 8-atom zinc-blende cubic cell → 64 atoms, POSCAR/POTCAR order
-**32 Cd then 32 Te** (ions 1-32 Cd, 33-64 Te). Shared calculation settings
-(`PREC=Accurate`, `ENCUT=450 eV`, `EDIFF=1e-8`, `ISMEAR=0`/`SIGMA=0.01`) —
-this project's `inputs.py` `_BASE` INCAR block.
+**Default system** (everything in the first table below): bulk CdTe (no
+defect), 2x2x2 supercell of the conventional 8-atom zinc-blende cubic cell →
+64 atoms, POSCAR/POTCAR order **32 Cd then 32 Te** (ions 1-32 Cd, 33-64 Te).
+Shared calculation settings (`PREC=Accurate`, `ENCUT=450 eV`, `EDIFF=1e-8`,
+`ISMEAR=0`/`SIGMA=0.01`) — this project's `inputs.py` `_BASE` INCAR block.
+The **second** table lists the fixtures that are deliberately *not* that
+system, each because bulk CdTe cannot exhibit the thing being pinned.
 
 | File(s) | Technique | Module | INCAR tags of note | k-mesh |
 |---|---|---|---|---|
@@ -22,6 +24,14 @@ this project's `inputs.py` `_BASE` INCAR block.
 | `CdTe_bulk_IR/` (`phonopy_disp.yaml`, `phonon_displacements/disp-{001,002}/vasprun.xml`, `born_charges/OUTCAR`) | IR (Phonopy force sets + Born charges) | `ir.py` | displacements: `IBRION=-1` (forces only, Phonopy drives the displacement); `born_charges/`: `LEPSILON=T LPEAD=T NCORE=1` | Gamma-only (1x1x1) |
 
 Generated: **2026-08-12** (per each OUTCAR's own `executed on` timestamp).
+
+### Fixtures that are deliberately not bulk CdTe
+
+| File(s) | System | Technique | Why not bulk CdTe |
+|---|---|---|---|
+| `CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR` | CdTe with a **neutral Cd vacancy**, Cd31Te32 (63 atoms), `ISPIN=1`, `LZORA=T` | NMR shielding | Bulk CdTe is cubic: **span = skew = 0 on every site**, so it can distinguish neither the two summary columns nor a mislabelled Haeberlen axis. Generated 2026-09-11. |
+| `H_one_atom_LHYPERFINE_OUTCAR`, `H_two_atom_LHYPERFINE_OUTCAR` | one / two isolated H atoms in a 10 Å box, `ISPIN=2`, `LHYPERFINE=T` | NMR hyperfine | CdTe is diamagnetic and has no hyperfine coupling at all. Generated 2026-09-11. |
+| `NFPP_bulk_LEFG_OUTCAR` | **NFPP** — Na4Fe3(PO4)2(P2O7), Na32Fe24P32O120 (208 atoms), PBE+U (U=4 on Fe), `ISPIN=2`, static | NMR EFG | Cd and Te are both I=1/2: a perfect CdTe site has **no EFG signal to parse at all**. Generated 2026-09-11. |
 
 ## What each fixture pins, and why
 
@@ -38,6 +48,132 @@ VASP's own `"CSA tensor (J. Mason...)"` OUTCAR block directly as text — see
 atom `sigma_iso = 2691.8453 ppm` (excluding G=0) / `3513.6763 ppm`
 (including G=0), every Te atom `-36206.7127`/`-35384.8817 ppm`, isotropic
 tensor (`span=skew=0`) throughout.
+
+### `CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR` (NMR shielding, anisotropic)
+
+The package's **first real fixture with an anisotropic shielding**, and the
+one that closed two open questions at once. Bulk CdTe is cubic, so every
+site there has `span = skew = 0.0` exactly — which makes it blind to both
+(a) which column of VASP's parenthesised summary line is the span and which
+the skew, and (b) a mislabelled Haeberlen axis, since `eta = 0` under either
+labelling. See `nmr_tensors.py`'s module docstring for both.
+
+**`ISPIN=1` is deliberate, not an oversight.** The neutral Cd vacancy in
+CdTe relaxes to a closed-shell Te-Te dimer, so there is no moment to
+converge; and this package's own `nmr_validity` guard *refuses* `LCHIMAG`
+on a magnetic system (correctly — `LCHIMAG` computes the orbital response
+only, which is the wrong quantity for a paramagnet), so a spin-polarised
+cell could not have served as a shielding fixture at all. `LZORA=T` is on
+because Cd (Z=48) and Te (Z=52) are both above
+`inputs.HEAVY_ELEMENT_Z_THRESHOLD`, which also forces `vasp_std` — see
+[`docs/pitfalls.md`](../../docs/pitfalls.md).
+
+Confirmed (`tests/test_nmr.py`, the "which column is span and which is
+skew — SETTLED" section): ion 1's summary line is
+`(2603.0867, 359.2449, 0.0313)` excluding G=0 and
+`(3055.7581, 481.1793, 0.2652)` including it; all 63 sites have both
+eigenvalue gaps open (spans 161 → 40787 ppm, skews spanning −0.95 → +0.93),
+`0 <= eta <= 1` on every one of them, and recomputing `(iso, span, skew)`
+from the raw 3x3 tensor via `nmr_tensors` reproduces VASP's printed numbers
+everywhere — which is what pins the column order without trusting a label.
+
+**The trap this fixture also pins.** VASP stacks two sub-headers, `ion BDIR
+X Y Z` (labelling the three tensor rows) and `( iso_shield span skew )`
+(labelling the parenthesised line *below* them). The caption sits closest
+to the BDIR=1 row, whose numbers for ion 1 are `(2604.9476, 179.7286,
+-0.3744)` — an isotropic shielding within 2 ppm of the right one, a
+positive span-sized number, a skew inside `[-1, 1]`. Plausible, and wrong:
+they are sigma_xx, sigma_xy, sigma_xz. The rows' trace/3 is `2603.0867`,
+which is how the two readings are told apart.
+`test_summary_line_is_not_the_bdir_row` asserts the rejection.
+
+### `NFPP_bulk_LEFG_OUTCAR` (NMR electric field gradient)
+
+Converged: `E = -1393.0193 eV`, `mag = 95.9957` (≈4 μB × 24 Fe). The first
+real `LEFG` output in the project, and the file that closes the EFG half of
+`nmr.py`'s "unverified against real output" note — `read_nmr_efg` /
+`read_nmr_efg_tensor` turn out **not** to have the table-layout bug that
+forced the shielding rewrite.
+
+**`QUAD_EFG` is set**, `QUAD_EFG = 104.1 160.0 0.0 -25.58` (Na, Fe, P, O),
+so the file carries all three blocks — raw `Electric field gradients
+(V/A^2)`, `Electric field gradients after diagonalization`, and `NMR
+quadrupolar parameters` — rather than only the first two. That is more than
+was expected of it and is what makes two real cross-checks possible: our
+diagonalisation against VASP's, and `cq_from_vzz` against VASP's own `C_Q`.
+The **no-`QUAD_EFG`** case (blocks 1–2, no block 3) is therefore *not*
+exercised by this file and remains the one unverified EFG path; the test
+suite covers it with a fixture derived from this file by stripping block 3,
+which tests the code path but not VASP's real output in that case.
+
+**The axis-label trap this fixture pins.** Block 2 declares its own
+convention in its header — `(convention: |V_zz| > |V_xx| > |V_yy|)` — so
+VASP's `V_xx` is the *middle* eigenvalue and its `V_yy` the *smallest*, the
+reverse of the NMR-literature labelling (`|V_zz| >= |V_yy| >= |V_xx|`), and
+it prints its asymmetry as `(V_yy - V_xx)/V_zz` to match. The two are the
+same computation — (smallest − middle)/largest by magnitude — but applying
+one formula to the other's labels flips η's sign, and on this file it does
+so on **all 208 sites**. `efg_parameters` re-sorts by |λ| and never reads a
+label, so the trap cannot fire; both directions are asserted.
+
+Confirmed (`tests/test_nmr.py`, the EFG section): ion 1's raw row
+`(-3.536, 3.672, -0.136, 3.387, 7.707, -3.037)`, diagonalised
+`(6.110, 5.014, -11.124)` with η `0.098`, and `Cq = -2.800 MHz` at
+`Q = 104.100 mb`; the parsed tensor reproduces the raw block exactly on all
+208 sites, our eigenvalues and η reproduce block 2 to its 3-decimal
+printing precision, `cq_from_vzz` reproduces VASP's `C_Q` to 1e-3 relative
+on the 176 sites with a non-zero moment, all tensors are traceless, and
+`0 <= eta <= 1` everywhere (0.067 → 0.784). `nmr_validity` classifies it
+`magnetic_insulator` and **allows** the EFG there — the table row that makes
+the paramagnetic route work at all.
+
+**Two disagreements with the INCAR's `QUAD_EFG`, both kept deliberately.**
+Checked against P. Pyykkö, *Year-2017 nuclear quadrupole moments*, Mol.
+Phys. **116**, 1328 (2018), Table 2 — read from the table, not recalled.
+
+- **Fe `160.0`** is a real sourced number, but it is the moment of the
+  **14.41 keV I=3/2 excited state** of ⁵⁷Fe. Pyykkö says so in as many
+  words (§"Iron"): *"The '2001' value of the ⁵⁷Fe 14.41 keV I = 3/2
+  Mössbauer state Q is 160 mb"*, and Table 2 marks Mössbauer states by
+  underlining them. The ⁵⁷Fe *ground* state is I=1/2 and every other stable
+  Fe isotope is I=0, so iron has no quadrupolar NMR isotope at all: the Fe
+  rows of that `C_Q` table are a Mössbauer quadrupole splitting, a real
+  observable but not an NMR one. `QUAD_EFG_MOMENTS["Fe"] is None` is
+  correct here and is pinned with the reasoning, so it cannot be
+  "corrected" by copying a working INCAR. (P is `0.0` for the simpler
+  reason that ³¹P is I=1/2 — and those 32 sites correctly get `C_Q = 0.0`
+  exactly.)
+- **Na `104.1`** has no primary source. Pyykkö Table 2 prints **`104(1)`** —
+  104 mb, uncertainty 1 mb — and the underlying molecular determination
+  (Pyykkö & Sadlej, *Chem. Phys. Lett.* **227**, 221 (1994), from the EFG in
+  NaF/NaCl) gives 104 mb to about 1%. `104.1` is that uncertainty digit read
+  as a decimal point. This package keeps `104.0`, which *is* Pyykkö's value
+  at Pyykkö's precision.
+
+Oxygen, by contrast, was a genuine rounding gap and is now closed: Pyykkö
+gives **`-25.58(22)`**, so `QUAD_EFG_MOMENTS["O"]` is `-25.58` rather than
+the EasySpin-derived `-25.6` (that database carries only three significant
+figures in barn). The INCAR's `-25.58` agrees exactly.
+
+### `H_one_atom_LHYPERFINE_OUTCAR`, `H_two_atom_LHYPERFINE_OUTCAR` (NMR hyperfine)
+
+One and two isolated hydrogen atoms in the same 10 Å cubic box (`ISPIN=2`,
+`LHYPERFINE=T`, `NUPDOWN=1` and `2` respectively, `ENCUT=500`). A
+deliberately minimal pair whose only purpose is to settle **how VASP
+normalises the hyperfine coupling it prints**, by making the same physical
+atom appear at two different cell magnetisations.
+
+Confirmed: `A_tot = 1456.186 MHz` at `<S_z> = 1/2` and `728.116 MHz` at
+`<S_z> = 1` — an exact halving between two cells whose atoms are physically
+identical. So VASP divides by the *whole cell's* `<S_z>`, and the per-ion
+coupling is `A_VASP * <S_z>/S` (a **multiplication**; dividing by `2<S_z>`
+gives the same answer for one_h and a 4x-wrong one for two_h, which is why
+the one-atom cell alone cannot settle this). Recovered per-ion: 1456.19 and
+1456.23 MHz, 2.5% from the free-hydrogen 21 cm splitting (~1420 MHz) — a
+normal PAW/GGA error on the contact density. `A_1c = 0.000` for hydrogen,
+which has no core shell, independently pins the five contact columns'
+order. See `paramagnetic.HYDROGEN_SZ_EXPERIMENT` and
+`scripts/nmr_sz_convention/`.
 
 ### `CdTe_bulk_ICORELEVEL1_OUTCAR` (XPS initial-state)
 

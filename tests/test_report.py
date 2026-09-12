@@ -22,7 +22,7 @@ yaml = pytest.importorskip("yaml")
 from doped_spectra.report import TechniqueResult, analyse_defect  # noqa: E402
 from doped_spectra.xps import generate_xps_calculation  # noqa: E402
 
-_MINIMAL_OUTCAR_HEADER = """ vasp.6.4.0 complex
+_MINIMAL_OUTCAR_HEADER = """ vasp.6.6.0 complex
 
  executed on             LinuxIFC date 2024.01.01  00:00:00
 
@@ -31,6 +31,14 @@ _MINIMAL_OUTCAR_HEADER = """ vasp.6.4.0 complex
  total plane-waves  NPLWV =     100000
 
  IBRION =     -1
+   ISPIN  =      1    spin polarized calculation?
+   LNONCOLLINEAR =      F non collinear calculations
+   LSORBIT =      F    spin-orbit coupling
+
+  band No.  band energies     occupation
+      1      -5.0000      2.00000
+      2       5.0000      0.00000
+
 """
 
 

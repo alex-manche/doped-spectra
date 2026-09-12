@@ -154,12 +154,28 @@ tests = [
 #   pip install jupyterlab
 # see examples/README.md.
 notebooks = ["ipywidgets>=8.0"]
+# ASE, only for reading VASP 6.6.0's NMRCAR.magres (the standard,
+# versioned Magres format) through ase.io.magres.read_magres rather than
+# a parser of our own for a format this project has no real sample of --
+# see _magres.py's module docstring. Optional, deliberately: the OUTCAR
+# shielding path is the one pinned against real VASP 6.6.0 output and
+# needs nothing extra, so nmr.parse_nmr_calculation falls back to it (and
+# records which source it used) when ASE is absent; a missing ASE never
+# blocks a calculation. IMPORTANT (licence): ASE is **LGPL-2.1-or-later**
+# (confirmed from its own package metadata: `License-Expression:
+# LGPL-2.1-or-later`), not MIT like doped-spectra itself -- imported at
+# call time, never vendored or redistributed, i.e. the same arrangement
+# as Galore's GPL v3 above and weaker copyleft than it. See
+# docs/licence.md. >=3.22 is the floor at which ase.io.magres has the
+# read_magres/write_magres pair this uses; 3.29.0 is the version actually
+# checked against.
+magres = ["ase>=3.22"]
 # Convenience extra for the canonical "everything" install this project's
 # README points at (full test matrix, every optional dependency) -- one
 # name to remember instead of listing every extra by hand, and the single
 # thing DOPED_SPEC_REQUIRE_ALL_EXTRAS=1 (tests/conftest.py) checks was
 # actually installed.
-all = ["doped-spectra[phonons,photoemission,tests,notebooks]"]
+all = ["doped-spectra[phonons,photoemission,magres,tests,notebooks]"]
 
 [project.scripts]
 # One executable, `spec`, not one script per technique (`spec-ir`, `spec-
