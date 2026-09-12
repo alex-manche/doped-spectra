@@ -1519,3 +1519,93 @@ def test_info_reports_the_feff_binary_as_an_external_dependency(capsys):
     out = capsys.readouterr().out
     assert "FEFF binary" in out
     assert "not a pip dependency" in out or "[OK]      FEFF binary" in out
+
+
+# ---------------------------------------------------------------------------
+# Legend labels: never assert "defect" about a spectrum that never said so
+# ---------------------------------------------------------------------------
+#
+# A real bug that reached a talk: two Na4Fe3(PO4)2(P2O7) *host* figures
+# (no defect anywhere in the calculation) were captioned "defect",
+# because `spec ... plot` hardcoded that label for whatever --input it
+# was given. `spec xas plot` had already been fixed to read the
+# manifest; the generic path and the EXAFS path had not.
+
+
+def _photoemission_like_spectrum(**metadata):
+    """A spectrum shaped like one `photoemission_spectrum` returns from a
+    bare vasprun.xml: no manifest, so nothing recording defect-ness."""
+    import numpy as np
+
+    from doped_spectra.core import Spectrum
+
+    return Spectrum(
+        positions=np.linspace(-2.0, 6.0, 32),
+        intensities=np.ones(32),
+        kind="photoemission",
+        units="eV",
+        is_stick=False,
+        metadata={"technique": "photoemission", **metadata},
+    )
+
+
+def test_default_label_does_not_claim_defect_without_evidence():
+    """The host-material case. Nothing in the metadata says "defect", so
+    nothing in the legend may either."""
+    label = cli._default_plot_label(_photoemission_like_spectrum())
+    assert label != "defect"
+    assert label == "photoemission"  # the spectrum's own kind: bland, true
+
+
+def test_default_label_prefers_the_callers_fallback():
+    """The CLI passes the input file's stem, which is whatever the user
+    named the thing they are plotting -- more informative than the kind
+    and still not an assertion about the physics."""
+    spectrum = _photoemission_like_spectrum()
+    assert cli._default_plot_label(spectrum, fallback="nfpp_host_alka") == "nfpp_host_alka"
+
+
+def test_default_label_says_defect_when_the_manifest_recorded_one():
+    """The other direction: a manifest that *did* record a defect still
+    gets the short, useful label."""
+    spectrum = _photoemission_like_spectrum(is_defect_calculation=True)
+    assert cli._default_plot_label(spectrum) == "defect"
+    # ...and it wins over a fallback, since it is the more specific fact.
+    assert cli._default_plot_label(spectrum, fallback="whatever") == "defect"
+
+
+def test_default_label_uses_what_the_metadata_does_know():
+    """With no fallback, an XAS absorber/edge or a photoemission regime
+    beats the generic kind."""
+    import numpy as np
+
+    from doped_spectra.core import Spectrum
+
+    xas = Spectrum(
+        positions=np.linspace(30000, 30100, 16), intensities=np.ones(16),
+        kind="xas", units="eV", is_stick=False,
+        metadata={"absorber_species": "Te", "edge": "K", "is_defect_calculation": False},
+    )
+    assert cli._default_plot_label(xas) == "Te K"
+    assert cli._default_plot_label(_photoemission_like_spectrum(regime="alka")) == "alka"
+
+
+def test_plot_generic_labels_a_host_spectrum_by_its_filename(tmp_path):
+    """End to end through the CLI, which is where the bug actually bit."""
+    spectrum = _photoemission_like_spectrum()
+    path = tmp_path / "nfpp_host_alka.json"
+    path.write_text(
+        json.dumps(
+            {
+                "positions": list(spectrum.positions),
+                "intensities": list(spectrum.intensities),
+                "kind": spectrum.kind,
+                "units": spectrum.units,
+                "is_stick": spectrum.is_stick,
+                "metadata": {"technique": "photoemission"},
+            }
+        )
+    )
+    out = tmp_path / "fig.png"
+    assert cli.main(["photoemission", "plot", "--input", str(path), "--output", str(out)]) == 0
+    assert out.exists()

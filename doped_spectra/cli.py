@@ -582,9 +582,10 @@ def _add_common_plot_args(parser: argparse.ArgumentParser, *, include_fwhm: bool
     parser.add_argument("--xlim", type=float, nargs=2, metavar=("MIN", "MAX"), default=None, help="Explicit x-axis window")
     parser.add_argument(
         "--label", default=None,
-        help="Legend label for --input's trace. Default: 'defect' for most techniques; "
-             "for xas/xanes/exafs, derived from what the manifest actually recorded "
-             "(see 'spec xas plot')",
+        help="Legend label for --input's trace. Default: derived from what the "
+             "spectrum's metadata actually recorded -- 'defect' only if a defect "
+             "was recorded at setup, otherwise the input file's stem (see "
+             "_default_plot_label). Never assumes a spectrum is a defect one",
     )
     parser.add_argument("--bulk-label", default=None, help="Legend label for --bulk's trace (default: 'bulk')")
     parser.add_argument(
@@ -600,7 +601,7 @@ def _cmd_plot_generic(args: argparse.Namespace) -> int:
     from .windows import default_broadening_fwhm
 
     spectrum = _read_spectrum_json(args.input)
-    label = args.label or "defect"
+    label = args.label or _default_plot_label(spectrum, fallback=Path(args.input).stem)
     spectra = {label: spectrum}
     bulk_label = None
     if args.bulk:
@@ -1236,21 +1237,39 @@ def _require_matching_region(args: argparse.Namespace, spectrum: Spectrum) -> No
     )
 
 
-def _xas_default_label(spectrum: Spectrum, fallback: str | None = None) -> str:
-    """Legend label for an XAS spectrum, from what its manifest actually
-    recorded -- never the blanket ``"defect"`` this used to hardcode.
+def _default_plot_label(spectrum: Spectrum, fallback: str | None = None) -> str:
+    """Legend label for a plotted spectrum, from what its metadata
+    actually recorded -- never the blanket ``"defect"`` the plot commands
+    used to hardcode.
 
     ``parse_xas_calculation`` stamps ``metadata["is_defect_calculation"]``
     with whether a defect position/truncation radius was recorded at
     setup, which is a fact about the manifest rather than a guess about
     the structure. A bulk reference calculation (neither recorded) was
     still being labelled ``"defect"`` in the legend, which is exactly the
-    kind of thing that reaches a figure caption unnoticed -- so:
+    kind of thing that reaches a figure caption unnoticed -- and did:
+    two host-material photoemission figures went into a talk captioned
+    "defect".
 
-    - defect recorded -> ``"defect"``;
-    - not recorded -> ``fallback`` if given, else the absorber/edge the
-      manifest *does* know (``"Te K"``), else ``"spectrum"``. Informative
-      and true either way; ``--label``/``--bulk-label`` override both.
+    The order, most specific first:
+
+    - a defect recorded in the manifest -> ``"defect"``;
+    - else ``fallback`` if the caller has something better (the CLI
+      passes the input file's stem, which is whatever the user named the
+      spectrum they are plotting);
+    - else whatever the metadata *does* identify -- an XAS absorber and
+      edge (``"Te K"``), or a photoemission regime (``"alka"``);
+    - else the spectrum's own ``kind``, and only then ``"spectrum"``.
+
+    Every branch after the first is bland but **true**, which is the
+    point: a wrong label is worse than an unspecific one, and
+    ``--label``/``--bulk-label`` override all of them.
+
+    Note what this deliberately does *not* do: infer "defect" from the
+    structure, or from the presence of ``--bulk``. A spectrum parsed
+    without a manifest (photoemission reads a bare ``vasprun.xml``) has
+    no way to know, and guessing is how the caption got written in the
+    first place.
     """
     metadata = spectrum.metadata or {}
     if metadata.get("is_defect_calculation"):
@@ -1260,7 +1279,17 @@ def _xas_default_label(spectrum: Spectrum, fallback: str | None = None) -> str:
     species, edge = metadata.get("absorber_species"), metadata.get("edge")
     if species and edge:
         return f"{species} {edge}"
-    return species or "spectrum"
+    if species:
+        return str(species)
+    regime = metadata.get("regime")
+    if regime:
+        return str(regime)
+    return str(spectrum.kind) if spectrum.kind else "spectrum"
+
+
+def _xas_default_label(spectrum: Spectrum, fallback: str | None = None) -> str:
+    """Backwards-compatible alias -- see ``_default_plot_label``."""
+    return _default_plot_label(spectrum, fallback)
 
 
 def _cmd_xas_plot(args: argparse.Namespace) -> int:
@@ -1340,7 +1369,11 @@ def _cmd_xas_plot_exafs(args: argparse.Namespace) -> int:
     """
     from . import plotting
 
-    spectra = {args.label or "defect": _read_spectrum_json(args.input)}
+    _exafs_spectrum = _read_spectrum_json(args.input)
+    spectra = {
+        args.label
+        or _default_plot_label(_exafs_spectrum, fallback=Path(args.input).stem): _exafs_spectrum
+    }
     if args.bulk:
         bulk_label = args.bulk_label or "bulk"
         spectra = {bulk_label: _read_spectrum_json(args.bulk), **spectra}
