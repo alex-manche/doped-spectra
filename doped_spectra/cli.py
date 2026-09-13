@@ -118,7 +118,11 @@ def _defect_context_from_args(args: argparse.Namespace, technique: str):
     if not from_json:
         return None
 
-    from .from_doped import defect_context, load_defect_entries
+    from .from_doped import (
+        CHARGED_CELL_UNSUPPORTED,
+        defect_context,
+        load_defect_entries,
+    )
 
     entries = load_defect_entries(from_json)
     name = getattr(args, "defect_entry", None)
@@ -144,10 +148,17 @@ def _defect_context_from_args(args: argparse.Namespace, technique: str):
     relaxed = _read_structure(args.structure) if getattr(args, "structure", None) else None
     context = defect_context(entries[name], structure=relaxed)
 
-    if not getattr(args, "allow_charged", False):
-        try:
-            context.check_technique(technique)
-        except ValueError as exc:
+    calc_type = getattr(args, "calc_type", None)
+    try:
+        context.check_technique(technique, calc_type=calc_type)
+    except ValueError as exc:
+        charged = context.is_charged and technique in CHARGED_CELL_UNSUPPORTED
+        override = (
+            getattr(args, "allow_charged", False)
+            if charged
+            else getattr(args, "allow_magnetic", False)
+        )
+        if not override:
             raise CLIError(str(exc)) from exc
     return context
 
@@ -176,7 +187,33 @@ def _setup_structure(args: argparse.Namespace, technique: str):
             f"{context.defect_frac_coords}, charge {context.charge_state:+d})",
         )
     args._defect_context = context
+
+    if context.inherited_incar:
+        _vprint(
+            args,
+            "(inherited from the source calculation's INCAR: "
+            + ", ".join(f"{k}={v}" for k, v in context.inherited_incar.items())
+            + ")",
+        )
     return context.structure
+
+
+def _inherited_incar_settings(args: argparse.Namespace, user_settings: dict | None) -> dict | None:
+    """Merge the source calculation's physical tags under the user's own.
+
+    Priority, lowest first: this package's technique defaults, then what
+    the source calculation decided (ISPIN/MAGMOM/LDAU*/ENCUT), then
+    anything the user typed with ``--incar``. The middle layer is new and
+    is the point: without it, an NMR INCAR generated for a 24-Fe(III)
+    cell carried no ISPIN at all, so VASP ran it non-spin-polarised and
+    returned shieldings for an electronic structure that does not exist.
+    """
+    context = getattr(args, "_defect_context", None)
+    if context is None or not context.inherited_incar:
+        return user_settings or None
+    merged = dict(context.inherited_incar)
+    merged.update(user_settings or {})
+    return merged
 
 
 def _parse_kpoints(spec: str):
@@ -339,6 +376,48 @@ def _print_dry_run_tree(tmp_root: Path, display_root: str) -> None:
             print(f"  {line}")
 
 
+def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
+    """Record what came from the source calculation and what came from
+    this package's defaults, as a sidecar beside the technique manifest.
+
+    A separate file rather than a new manifest field, because every
+    ``generate_*_calculation`` writes its own manifest and the doped
+    route is explicitly an adapter -- it must not require editing seven
+    modules to add a key none of them can produce on the file route.
+
+    Written whenever the doped route is used, including when nothing was
+    inherited: "this entry carried no source INCAR, so every setting is a
+    default" is exactly as useful to know afterwards as a list of
+    inherited tags, and is the case that produced a silently
+    non-spin-polarised NMR run.
+    """
+    context = getattr(args, "_defect_context", None)
+    if context is None:
+        return None
+
+    import yaml
+
+    state, reason = context.magnetism
+    payload = {
+        "defect_entry": context.label,
+        "charge_state": context.charge_state,
+        "magnetism": {"state": state, "evidence": reason},
+        "incar": {
+            "inherited_from_source_calculation": {
+                tag: {"value": context.inherited_incar[tag],
+                      "why": context.incar_provenance["inherited"][tag]}
+                for tag in context.inherited_incar
+            },
+            "not_inherited": context.incar_provenance.get("skipped", {}),
+            "source": context.incar_provenance.get("source"),
+        },
+    }
+    path = Path(output_dir) / "doped_provenance.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(payload, sort_keys=False, default_flow_style=False))
+    return path
+
+
 def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict]) -> int:
     """Call ``setup_callable(output_dir)`` (a thin closure around the
     real ``generate_*_calculation``) -- redirected to a throwaway
@@ -356,7 +435,10 @@ def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict])
     output_dir = Path(args.output_dir)
     info = setup_callable(output_dir)
     manifest_path = info.get("manifest_path")
+    sidecar = _write_doped_provenance(args, output_dir)
     print(f"Wrote {output_dir}/" + (f" (manifest: {manifest_path})" if manifest_path else ""))
+    if sidecar is not None:
+        print(f"  inherited-INCAR provenance: {sidecar}")
     if "nbands" in info:
         _vprint(args, f"(nbands used: {info['nbands']}, recommended: {info.get('recommended_nbands')})")
     return 0
@@ -410,6 +492,17 @@ def _add_common_setup_args(
         "--defect-entry", default=None, metavar="NAME",
         help="Which defect in --from-json to set up, e.g. 'v_Cd_0'. "
              "List them with 'spec list --from-json FILE'",
+    )
+    parser.add_argument(
+        "--allow-magnetic", action="store_true",
+        help="Skip the entry-level magnetism check on 'nmr setup'. Note this "
+             "does NOT by itself produce a shielding run on a magnetic cell: "
+             "inputs.nmr_shielding_incar independently refuses ISPIN=2 with "
+             "LCHIMAG, and ISPIN=2 is now inherited from the source "
+             "calculation. The combination that does something coherent is "
+             "--allow-magnetic --incar ISPIN=1, i.e. deliberately asking for "
+             "the non-spin-polarised orbital shielding. Only meaningful with "
+             "--from-json",
     )
     parser.add_argument(
         "--allow-charged", action="store_true",
@@ -734,8 +827,8 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "ir")
     kpoints = _parse_kpoints(args.kpoints)
-    phonon_incar_settings = _incar_overrides_with_shortcuts(args)
-    born_incar_settings = _parse_incar_overrides(args.born_incar)
+    phonon_incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
+    born_incar_settings = _inherited_incar_settings(args, _parse_incar_overrides(args.born_incar))
 
     def _setup(output_dir: Path) -> dict:
         return ir.generate_ir_calculation(
@@ -833,7 +926,7 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "raman")
     kpoints = _parse_kpoints(args.kpoints)
-    raman_incar_settings = _incar_overrides_with_shortcuts(args)
+    raman_incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
     phonon = ir.parse_force_sets(args.ir_dir)
     freqs_cm1, eigendisplacements = phonons.gamma_eigendisplacements(phonon)
@@ -898,7 +991,7 @@ def _cmd_nmr_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "nmr")
     kpoints = _parse_kpoints(args.kpoints)
-    incar_settings = _incar_overrides_with_shortcuts(args)
+    incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
     quad_efg = args.quad_efg
 
     def _setup(output_dir: Path) -> dict:
@@ -1031,7 +1124,7 @@ def _cmd_xps_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "xps")
     kpoints = _parse_kpoints(args.kpoints)
-    incar_settings = _incar_overrides_with_shortcuts(args)
+    incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
     def _setup(output_dir: Path) -> dict:
         return xps.generate_xps_calculation(
@@ -1248,7 +1341,7 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
         return _run_setup(args, _setup_feff)
 
     kpoints = _parse_kpoints(args.kpoints)
-    incar_settings = _incar_overrides_with_shortcuts(args)
+    incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
     if not args.potcar:
         raise CLIError("xas setup requires --potcar (needed to split out the absorber species)")
 
@@ -1884,7 +1977,7 @@ def _cmd_optical_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "optical")
     kpoints = _parse_kpoints(args.kpoints)
-    incar_settings = _incar_overrides_with_shortcuts(args)
+    incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
     def _setup(output_dir: Path) -> dict:
         return optical.generate_optical_calculation(
@@ -1943,7 +2036,7 @@ def _cmd_photoemission_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "photoemission")
     kpoints = _parse_kpoints(args.kpoints)
-    incar_settings = _incar_overrides_with_shortcuts(args)
+    incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
     def _setup(output_dir: Path) -> dict:
         return photoemission.generate_pdos_calculation(

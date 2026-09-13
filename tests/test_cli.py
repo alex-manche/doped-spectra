@@ -1714,9 +1714,17 @@ def test_setup_from_json_matches_the_file_route_exactly(doped_json, tmp_path):
         "nmr", "setup", "--structure", str(contcar), "--output-dir", str(via_files),
     ]) == 0
 
-    names = sorted(p.name for p in via_doped.iterdir())
-    assert names == sorted(p.name for p in via_files.iterdir())
-    for name in names:
+    doped_names = sorted(p.name for p in via_doped.iterdir())
+    file_names = sorted(p.name for p in via_files.iterdir())
+
+    # The doped route writes exactly one extra file, by design: the
+    # inherited-INCAR provenance sidecar, which the file route has
+    # nothing to put in. Named explicitly so that a second unexpected
+    # difference fails here instead of being absorbed.
+    assert set(doped_names) - set(file_names) == {"doped_provenance.yaml"}
+    assert set(file_names) - set(doped_names) == set()
+
+    for name in file_names:
         assert filecmp.cmp(via_doped / name, via_files / name, shallow=False), name
 
 
@@ -1774,3 +1782,138 @@ def test_relaxed_structure_overrides_the_entrys_generated_supercell(doped_json, 
 
     written = Structure.from_file(out / "POSCAR")
     assert np.allclose(written.frac_coords, relaxed.frac_coords, atol=1e-6)
+
+
+@pytest.fixture
+def magnetic_doped_json(tmp_path):
+    """An entry whose *source calculation* declares the system magnetic --
+    ISPIN=2 with non-zero MAGMOM, as NFPP's own INCAR did."""
+    pytest.importorskip("doped")
+    from doped.core import Defect, DefectEntry
+    from monty.serialization import dumpfn
+    from pymatgen.analysis.defects.core import Vacancy
+    from pymatgen.core.entries import ComputedStructureEntry
+
+    bulk = Structure(
+        Lattice.cubic(8.0), ["Na"] * 3 + ["Fe"] * 3 + ["O"] * 2,
+        [[i / 8, 0, 0] for i in range(8)],
+    )
+    defective = bulk.copy()
+    defective.remove_sites([0])
+    pmg_defect = Vacancy(structure=bulk, site=bulk[0])
+    entry = DefectEntry(
+        defect=(
+            Defect.from_pmg_defect(pmg_defect)
+            if hasattr(Defect, "from_pmg_defect")
+            else pmg_defect
+        ),
+        charge_state=0,
+        sc_entry=ComputedStructureEntry(defective, energy=-1.0),
+        sc_defect_frac_coords=(0.0, 0.0, 0.0),
+        name="Nb_Fe_0",
+    )
+    entry.defect_supercell = defective
+    entry.bulk_supercell = bulk
+    entry.calculation_metadata = {
+        "run_metadata": {
+            "defect_incar": {
+                "ISPIN": 2,
+                "MAGMOM": [0.0, 0.0, 4.0, 4.0, 4.0, 0.0, 0.0],
+                "LDAU": True,
+                "ENCUT": 520.0,
+                "IBRION": 2,
+                "NSW": 200,
+                "NCORE": 16,
+            }
+        }
+    }
+    path = tmp_path / "magnetic.json"
+    dumpfn({entry.name: entry}, str(path))
+    return path
+
+
+def test_nmr_setup_refuses_a_magnetic_entry(magnetic_doped_json, tmp_path, capsys):
+    """The gap this closes: nmr_validity guards at PARSE time, by reading
+    occupations out of a finished OUTCAR, so it can say nothing before
+    the run -- which is when it would save the hours."""
+    assert cli.main([
+        "nmr", "setup", "--from-json", str(magnetic_doped_json),
+        "--defect-entry", "Nb_Fe_0", "--output-dir", str(tmp_path / "a"),
+    ]) == 2
+    assert "LCHIMAG is the wrong quantity" in capsys.readouterr().err
+
+
+def test_nmr_setup_allows_efg_on_a_magnetic_entry(magnetic_doped_json, tmp_path):
+    assert cli.main([
+        "nmr", "setup", "--from-json", str(magnetic_doped_json),
+        "--defect-entry", "Nb_Fe_0", "--calc-type", "efg",
+        "--output-dir", str(tmp_path / "b"),
+    ]) == 0
+
+
+def test_setup_inherits_the_source_calculations_physics(magnetic_doped_json, tmp_path):
+    """The propagation half. Without it the generated INCAR had no ISPIN
+    at all, so VASP ran a 3-Fe cell non-spin-polarised."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    out = tmp_path / "efg"
+    assert cli.main([
+        "nmr", "setup", "--from-json", str(magnetic_doped_json),
+        "--defect-entry", "Nb_Fe_0", "--calc-type", "efg", "--output-dir", str(out),
+    ]) == 0
+    incar = Incar.from_file(out / "INCAR")
+    assert incar["ISPIN"] == 2
+    assert incar["MAGMOM"] == [0.0, 0.0, 4.0, 4.0, 4.0, 0.0, 0.0]
+    assert incar["ENCUT"] == 520.0
+    assert incar["LDAU"] is True
+    # ...and the tags that must not travel did not.
+    assert incar.get("NCORE") is None
+    assert incar.get("NSW") in (0, None)  # the technique's own, not the source's 200
+    assert incar["EDIFF"] == 1e-08  # this package's, not the source's 1e-05
+
+
+def test_setup_writes_a_provenance_sidecar(magnetic_doped_json, tmp_path):
+    """What was inherited and what was not, recorded beside the manifest
+    -- a sidecar rather than a manifest field, because the file route
+    cannot produce it and the adapter must not force seven modules to
+    grow a key."""
+    import yaml
+
+    out = tmp_path / "efg"
+    assert cli.main([
+        "nmr", "setup", "--from-json", str(magnetic_doped_json),
+        "--defect-entry", "Nb_Fe_0", "--calc-type", "efg", "--output-dir", str(out),
+    ]) == 0
+    payload = yaml.safe_load((out / "doped_provenance.yaml").read_text())
+    assert payload["magnetism"]["state"] == "magnetic"
+    assert "ISPIN" in payload["incar"]["inherited_from_source_calculation"]
+    skipped = " ".join(payload["incar"]["not_inherited"])
+    assert "NCORE" in skipped and "IBRION" in skipped
+
+
+def test_user_incar_still_beats_the_inherited_value(magnetic_doped_json, tmp_path):
+    """Priority: package defaults < source calculation < --incar. This is
+    also the only coherent way past the shielding guard -- deliberately
+    asking for the non-spin-polarised orbital term."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    out = tmp_path / "c"
+    assert cli.main([
+        "nmr", "setup", "--from-json", str(magnetic_doped_json),
+        "--defect-entry", "Nb_Fe_0", "--output-dir", str(out),
+        "--allow-magnetic", "--incar", "ISPIN=1",
+    ]) == 0
+    incar = Incar.from_file(out / "INCAR")
+    assert incar["ISPIN"] == 1  # the user's
+    assert incar["ENCUT"] == 520.0  # still the source's
+
+
+def test_file_route_inherits_nothing_and_writes_no_sidecar(cdte_contcar, tmp_path):
+    """The regression that matters: none of this reaches the plain
+    --structure route, which has no entry to inherit from."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    out = tmp_path / "plain"
+    assert cli.main(["nmr", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 0
+    assert not (out / "doped_provenance.yaml").exists()
+    assert "ISPIN" not in Incar.from_file(out / "INCAR")
