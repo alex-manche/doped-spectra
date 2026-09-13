@@ -77,6 +77,91 @@ Techniques that are unaffected are deliberately *not* guarded — an NMR
 shielding is a property of the converged density and is fine on a
 charged cell. Guarding everything would be as wrong as guarding nothing.
 
+## What the source calculation's INCAR unlocks
+
+An entry parsed from finished output carries the INCAR that produced it,
+at `calculation_metadata["run_metadata"]["defect_incar"]`. Two things
+follow.
+
+### Propagation: don't regenerate what the source already decided
+
+The same principle already applied to the POTCAR. This package's INCARs
+carry only what a *technique* needs plus a numerics base —
+`inputs._BASE` sets no `ISPIN`, no `MAGMOM`, no `LDAU*`, no `ENCUT` —
+because nothing here could previously know the system's electronic
+structure. On the `doped` route these are now inherited, **below** any
+`--incar` override:
+
+| Tag | Why it travels |
+|---|---|
+| `ISPIN` | Absent, VASP silently uses 1 — a different electronic structure, not a coarser one |
+| `MAGMOM` | Selects which magnetic state the SCF converges to |
+| `NUPDOWN` | A fixed total moment is a constraint on the state |
+| `ENCUT` | Left unset VASP takes the POTCAR's `ENMAX` |
+| `LDAU`, `LDAUTYPE`, `LDAUL`, `LDAUU`, `LDAUJ`, `LDAUPRINT` | +U changes the electronic structure outright |
+| `LMAXMIX` | VASP ties it to the `LDAU` block (4 for *d*, 6 for *f*) |
+
+And what deliberately does **not**, because a static property
+calculation is not the relaxation that produced the structure:
+
+- **relaxation control** (`IBRION`, `NSW`, `ISIF`, `EDIFFG`, `POTIM`) —
+  meaningless here, and each technique sets its own;
+- **numerics this package chooses per technique** (`EDIFF`, `NELM`,
+  `PREC`, `ALGO`, `LREAL`, mixing) — NMR uses `EDIFF=1e-8`, tighter than
+  a relaxation's;
+- **smearing** (`ISMEAR`, `SIGMA`) — a relaxation's `ISMEAR=-5` is wrong
+  for several of these;
+- **output flags** (`LWAVE`, `LCHARG`, `LORBIT`, `NEDOS`);
+- **parallelisation** (`NCORE`, `NPAR`, `KPAR`) — machine-specific, and
+  `NCORE` is forced to 1 on the PEAD/LEPSILON routes;
+- **`NELECT`** — follows from the charge state and the cell.
+
+Two cases warn rather than guess. A **hybrid-functional** source
+(`LHFCALC`/`HFSCREEN`/`AEXX`) is neither carried nor silently dropped:
+`LCHIMAG`'s GIPAW linear response is a semilocal implementation and
+`LEPSILON` is not compatible with hybrids at all, so the inputs written
+here are not at the source's level of theory and you should decide that
+deliberately. A **`MAGMOM` whose length does not match the target
+structure** is dropped while `ISPIN` is kept — a moment list for another
+cell is a different magnetic state, not a coarser input — and says so
+loudly, because keeping neither would reintroduce the silent
+non-spin-polarised run.
+
+Every setup on this route writes **`doped_provenance.yaml`** beside the
+technique manifest, listing what was inherited (with the reason) and what
+was not (with the reason). It is a sidecar rather than a manifest field
+because the file route cannot produce it, and the adapter must not force
+seven modules to grow a key.
+
+### The setup-time magnetism guard
+
+`nmr_validity` refuses `LCHIMAG` on a magnetic system by reading a
+**finished OUTCAR**, so it cannot help before the run. With the source
+INCAR available it can: `ISPIN=2` with non-zero `MAGMOM` means magnetic
+*on the source calculation's own authority*, and `spec nmr setup`
+refuses.
+
+**No element list is consulted, deliberately.** "Contains Fe, therefore
+magnetic" is wrong often enough to be dangerous — low-spin Fe(II) is
+diamagnetic, as is plenty of d-block chemistry in a strong field. What is
+decidable is narrower and firmer: what the calculation that produced this
+structure was told to do. `ISPIN=2` with an all-zero `MAGMOM` is read as
+non-magnetic, since that is how a deliberate non-magnetic check is run;
+`ISPIN=2` with no `MAGMOM` at all is `unknown`, not magnetic.
+
+Only the shielding route is refused — the EFG is a ground-state
+charge-density property and is fine on a magnet, and hyperfine *requires*
+one. With no source INCAR the guard degrades to a warning that names what
+it cannot determine.
+
+`--allow-magnetic` skips this entry-level check, but note it does not by
+itself produce a shielding run on a magnetic cell:
+`inputs.nmr_shielding_incar` independently refuses `ISPIN=2` with
+`LCHIMAG`, and `ISPIN=2` is now inherited. The coherent combination is
+`--allow-magnetic --incar ISPIN=1` — deliberately asking for the
+non-spin-polarised orbital term. (That existing guard had never been able
+to fire on this route before, because `ISPIN` was never set.)
+
 ## Where `doped` already does something — use `doped`
 
 Three overlaps were checked so they are documented rather than

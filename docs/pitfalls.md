@@ -54,6 +54,53 @@ whole reason the threshold exists. Use it to reproduce an
 already-published calculation that predates 6.6.0, not to make a job
 script simpler.
 
+## A guard that runs at parse time cannot save you at setup time
+
+`nmr_validity` refuses `LCHIMAG` on a magnetic system — but it works by
+reading occupations and local moments out of a **finished OUTCAR**, so it
+can say nothing at all before the calculation runs, which is exactly when
+it would save the hours.
+
+Worse, the setup side had a hole of its own. `inputs._BASE` sets **no
+`ISPIN`, no `MAGMOM`, no `LDAU*` and no `ENCUT`** — it carries only what a
+*technique* needs plus a numerics base, because until `doped` integration
+nothing here could know anything about the system's electronic structure.
+So `spec nmr setup` on Na₄Fe₃(PO₄)₂(P₂O₇) — 24 high-spin Fe(III), 4 μB
+each — wrote an INCAR with no `ISPIN` line. **VASP defaults to `ISPIN=1`.**
+The run completes without error and returns shieldings for a
+non-spin-polarised electronic structure that does not exist. That is a
+silent wrong answer, not a validity question, and no amount of parse-time
+checking prevents it.
+
+The information was never missing, only dropped in transit: the source
+calculation's INCAR had `ISPIN = 2` and
+`MAGMOM = 32*0.0 24*4.0 32*0.0 120*0.0`, and `doped` keeps it at
+`DefectEntry.calculation_metadata["run_metadata"]["defect_incar"]`.
+
+Both halves are now closed on the `doped` route
+([`doped_integration.md`](doped_integration.md)):
+
+- **Propagation.** `ISPIN`, `MAGMOM`, `NUPDOWN`, `ENCUT`, the `LDAU*`
+  block and `LMAXMIX` are carried over from the source calculation,
+  below any `--incar` override. Relaxation control, per-technique
+  numerics, smearing, output flags, parallelisation and `NELECT` are
+  deliberately not, each recorded with its reason in a
+  `doped_provenance.yaml` sidecar. Hybrid-functional tags **warn** rather
+  than being carried or dropped: `LCHIMAG`'s GIPAW response is a
+  semilocal implementation and `LEPSILON` refuses hybrids outright, so
+  inheriting them silently would misrepresent the level of theory.
+- **The guard.** If the source INCAR says `ISPIN=2` with non-zero
+  `MAGMOM`, the system is magnetic *on the source calculation's own
+  authority* and `spec nmr setup` refuses — no element list, no guessing.
+  Only the shielding route: the EFG is a charge-density property and is
+  fine on a magnet, hyperfine requires one.
+
+**On the plain `--structure` route none of this is knowable**, and the
+guard degrades to a warning that names what it cannot determine. It will
+mention d/f-block elements present, but explicitly as *not* a
+determination — low-spin Fe(II) is diamagnetic, and only the calculation
+can say. Set `ISPIN`/`MAGMOM` deliberately there.
+
 ## DFPT Born charges on a charged supercell
 
 `LEPSILON` with a charged defect supercell relies on a compensating
