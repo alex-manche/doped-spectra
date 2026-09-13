@@ -105,6 +105,80 @@ def _read_structure(path: str):
     return Structure.from_file(path)
 
 
+def _defect_context_from_args(args: argparse.Namespace, technique: str):
+    """The ``--from-json``/``--defect-entry`` route, or ``None`` when the
+    user is on the plain file route.
+
+    The two coexist by design: ``--structure`` remains the default and
+    needs no ``doped`` install, and this only takes over when a JSON is
+    named. ``doped`` is imported lazily inside ``from_doped``, so a user
+    without it sees no difference until they ask for this.
+    """
+    from_json = getattr(args, "from_json", None)
+    if not from_json:
+        return None
+
+    from .from_doped import defect_context, load_defect_entries
+
+    entries = load_defect_entries(from_json)
+    name = getattr(args, "defect_entry", None)
+    if not name:
+        raise CLIError(
+            f"--from-json {from_json} needs --defect-entry NAME to say which "
+            f"of its {len(entries)} defects to set up. Run 'spec list "
+            f"--from-json {from_json}' to see them."
+        )
+    if name not in entries:
+        close = [k for k in entries if k.startswith(name.rsplit("_", 1)[0])]
+        raise CLIError(
+            f"{name!r} is not in {from_json}. "
+            + (f"Did you mean one of {close}? " if close else "")
+            + f"Run 'spec list --from-json {from_json}' for the full list."
+        )
+
+    # A relaxed CONTCAR beats the entry's generated supercell when the
+    # user supplies both: doped's defect_supercell is the *unrelaxed*
+    # cell unless the entry came from parsed calculations, and site
+    # order is preserved by relaxation (see from_doped's docstring), so
+    # substituting it keeps every index meaningful.
+    relaxed = _read_structure(args.structure) if getattr(args, "structure", None) else None
+    context = defect_context(entries[name], structure=relaxed)
+
+    if not getattr(args, "allow_charged", False):
+        try:
+            context.check_technique(technique)
+        except ValueError as exc:
+            raise CLIError(str(exc)) from exc
+    return context
+
+
+def _setup_structure(args: argparse.Namespace, technique: str):
+    """Structure for a ``setup`` subcommand, from whichever route the
+    user chose -- and, on the ``doped`` route, the defect coordinates
+    they no longer have to type."""
+    context = _defect_context_from_args(args, technique)
+    if context is None:
+        if not getattr(args, "structure", None):
+            raise CLIError(
+                "one of --structure or --from-json is required "
+                "(--from-json also needs --defect-entry)"
+            )
+        return _read_structure(args.structure)
+
+    if (
+        getattr(args, "defect_frac_coords", None) is None
+        and context.defect_frac_coords is not None
+    ):
+        args.defect_frac_coords = list(context.defect_frac_coords)
+        _vprint(
+            args,
+            f"(from {context.label}: defect_frac_coords = "
+            f"{context.defect_frac_coords}, charge {context.charge_state:+d})",
+        )
+    args._defect_context = context
+    return context.structure
+
+
 def _parse_kpoints(spec: str):
     """``"gamma"`` (default, matching every technique's own Gamma-only
     default where one exists) or three space-separated integers, e.g.
@@ -317,7 +391,33 @@ def _add_common_setup_args(
     ``--kpoints gamma`` is still accepted -- Gamma-only just has to be asked
     for rather than inherited.
     """
-    parser.add_argument("--structure", required=True, help=structure_help)
+    # Not `required=True` any more: --from-json supplies the structure
+    # instead. Exactly one of the two routes has to be present, which
+    # _setup_structure enforces with a message naming both -- argparse's
+    # mutually-exclusive group would make --structure look optional in
+    # the help of every subcommand, and it is still the default route.
+    parser.add_argument("--structure", default=None, help=structure_help)
+    parser.add_argument(
+        "--from-json", default=None, metavar="FILE",
+        help="doped JSON (DefectThermodynamics, DefectsGenerator, or a dict of "
+             "DefectEntry) to take the structure, defect coordinates, charge "
+             "state and bulk reference from, instead of --structure/"
+             "--defect-frac-coords. Needs --defect-entry. Give --structure as "
+             "well to substitute a relaxed CONTCAR for the entry's own "
+             "(unrelaxed) supercell",
+    )
+    parser.add_argument(
+        "--defect-entry", default=None, metavar="NAME",
+        help="Which defect in --from-json to set up, e.g. 'v_Cd_0'. "
+             "List them with 'spec list --from-json FILE'",
+    )
+    parser.add_argument(
+        "--allow-charged", action="store_true",
+        help="Set up a technique this package refuses on a charged supercell "
+             "(IR/Raman: DFPT with a jellium background does not give the "
+             "physical Born charges). Only meaningful with --from-json, which "
+             "is what makes the charge state knowable",
+    )
     parser.add_argument("--output-dir", default=".", help="Where to write the inputs (default: current directory)")
     if not include_vasp_flags:
         parser.set_defaults(potcar=None, kpoints="gamma", encut=None, ispin=None, incar=None)
@@ -632,7 +732,7 @@ def _cmd_plot_generic(args: argparse.Namespace) -> int:
 def _cmd_ir_setup(args: argparse.Namespace) -> int:
     from . import ir
 
-    structure = _read_structure(args.structure)
+    structure = _setup_structure(args, "ir")
     kpoints = _parse_kpoints(args.kpoints)
     phonon_incar_settings = _incar_overrides_with_shortcuts(args)
     born_incar_settings = _parse_incar_overrides(args.born_incar)
@@ -731,7 +831,7 @@ def _build_mode_filter(args: argparse.Namespace, structure):
 def _cmd_raman_setup(args: argparse.Namespace) -> int:
     from . import ir, phonons, raman
 
-    structure = _read_structure(args.structure)
+    structure = _setup_structure(args, "raman")
     kpoints = _parse_kpoints(args.kpoints)
     raman_incar_settings = _incar_overrides_with_shortcuts(args)
 
@@ -796,7 +896,7 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
 def _cmd_nmr_setup(args: argparse.Namespace) -> int:
     from . import nmr
 
-    structure = _read_structure(args.structure)
+    structure = _setup_structure(args, "nmr")
     kpoints = _parse_kpoints(args.kpoints)
     incar_settings = _incar_overrides_with_shortcuts(args)
     quad_efg = args.quad_efg
@@ -929,7 +1029,7 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
 def _cmd_xps_setup(args: argparse.Namespace) -> int:
     from . import xps
 
-    structure = _read_structure(args.structure)
+    structure = _setup_structure(args, "xps")
     kpoints = _parse_kpoints(args.kpoints)
     incar_settings = _incar_overrides_with_shortcuts(args)
 
@@ -1098,7 +1198,7 @@ def _add_xps_parser(techniques: argparse._SubParsersAction) -> None:
 def _cmd_xas_setup(args: argparse.Namespace) -> int:
     from . import xas
 
-    structure = _read_structure(args.structure)
+    structure = _setup_structure(args, "xas")
 
     if args.backend == "feff":
         # Every VASP-only flag is rejected rather than ignored, matching
@@ -1782,7 +1882,7 @@ def _add_exafs_parser(techniques: argparse._SubParsersAction) -> None:
 def _cmd_optical_setup(args: argparse.Namespace) -> int:
     from . import optical
 
-    structure = _read_structure(args.structure)
+    structure = _setup_structure(args, "optical")
     kpoints = _parse_kpoints(args.kpoints)
     incar_settings = _incar_overrides_with_shortcuts(args)
 
@@ -1841,7 +1941,7 @@ def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
 def _cmd_photoemission_setup(args: argparse.Namespace) -> int:
     from . import photoemission
 
-    structure = _read_structure(args.structure)
+    structure = _setup_structure(args, "photoemission")
     kpoints = _parse_kpoints(args.kpoints)
     incar_settings = _incar_overrides_with_shortcuts(args)
 
@@ -2215,6 +2315,67 @@ def _add_info_parser(subparsers: argparse._SubParsersAction) -> None:
     info.set_defaults(func=_cmd_info)
 
 
+def _cmd_list(args: argparse.Namespace) -> int:
+    """``spec list --from-json FILE`` -- what to pass to --defect-entry.
+
+    Exists because ``--defect-entry`` needs a name the user has no way to
+    guess: doped's names carry the charge state (``v_Cd_0`` vs
+    ``v_Cd_-2``) and, for interstitials, a site descriptor
+    (``Cd_i_Td_Te2.81_0``).
+    """
+    from .from_doped import load_defect_entries, summarise_entries
+
+    try:
+        entries = load_defect_entries(args.from_json)
+    except (ValueError, ImportError) as exc:
+        raise CLIError(str(exc)) from exc
+
+    rows = summarise_entries(entries)
+    if args.charge is not None:
+        rows = [r for r in rows if r["charge_state"] == args.charge]
+    if not rows:
+        print(f"no defect entries in {args.from_json}" + (
+            f" with charge {args.charge:+d}" if args.charge is not None else ""))
+        return 0
+
+    width = max(len(r["name"]) for r in rows)
+    print(f"{'name':<{width}}  {'charge':>6}  {'sites':>5}  {'wyckoff':>7}  calculation")
+    print("-" * (width + 38))
+    for row in rows:
+        # "calculation" says what the file actually records -- an entry
+        # straight out of DefectsGenerator has no output attached -- and
+        # is deliberately not called "converged", which this cannot know.
+        if row["has_calculation"]:
+            energy = row["energy_eV"]
+            state = f"parsed (E = {energy:.3f} eV)" if energy is not None else "parsed"
+        else:
+            state = "generated only (no output)"
+        if row["is_shallow"]:
+            state += "  [shallow/PHS]"
+        print(
+            f"{row['name']:<{width}}  {row['charge_state']:>+6d}  "
+            f"{row['n_sites'] if row['n_sites'] is not None else '?':>5}  "
+            f"{row['wyckoff'] or '-':>7}  {state}"
+        )
+    print()
+    print(f"{len(rows)} entries. Pass one to --defect-entry, e.g.:")
+    print(f"    spec nmr setup --from-json {args.from_json} "
+          f"--defect-entry {rows[0]['name']} --output-dir nmr/")
+    return 0
+
+
+def _add_list_parser(subparsers: argparse._SubParsersAction) -> None:
+    listing = subparsers.add_parser(
+        "list",
+        help="List the defects in a doped JSON, with charge and whether output is attached",
+    )
+    listing.add_argument("--from-json", required=True, metavar="FILE",
+                         help="doped JSON written by DefectsGenerator/DefectThermodynamics")
+    listing.add_argument("--charge", type=int, default=None,
+                         help="Show only this charge state")
+    listing.set_defaults(func=_cmd_list)
+
+
 # ---------------------------------------------------------------------------
 # Top-level parser and entry point
 # ---------------------------------------------------------------------------
@@ -2244,6 +2405,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     _add_report_parser(subparsers)
     _add_info_parser(subparsers)
+    _add_list_parser(subparsers)
     return parser
 
 

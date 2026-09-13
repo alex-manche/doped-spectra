@@ -99,11 +99,23 @@ def test_missing_technique_exits_nonzero():
     assert excinfo.value.code != 0
 
 
-def test_missing_required_structure_flag_exits_nonzero():
-    parser = cli.build_parser()
-    with pytest.raises(SystemExit) as excinfo:
-        parser.parse_args(["ir", "setup"])  # no --structure
-    assert excinfo.value.code != 0
+def test_missing_structure_flag_exits_nonzero(tmp_path):
+    """``--structure`` stopped being ``required=True`` when
+    ``--from-json`` became an alternative source for it, so the
+    requirement moved from argparse into ``_setup_structure``.
+
+    The user-visible contract is unchanged -- exit code 2 -- and this
+    now tests that rather than which layer produced it. The message has
+    to name both routes, since "structure is required" would be wrong
+    advice for someone holding a doped JSON.
+    """
+    assert cli.main(["ir", "setup", "--output-dir", str(tmp_path)]) == 2
+
+
+def test_missing_structure_message_names_both_routes(tmp_path, capsys):
+    assert cli.main(["ir", "setup", "--output-dir", str(tmp_path)]) == 2
+    err = capsys.readouterr().err
+    assert "--structure" in err and "--from-json" in err
 
 
 def test_report_requires_at_least_one_defect_flag():
@@ -569,8 +581,16 @@ def test_nmr_parse_without_reference_or_defect_coords_exits_two(cdte_contcar, tm
 
 
 def test_argparse_usage_error_exits_via_system_exit():
+    """argparse's own SystemExit contract, on a flag that is still
+    argparse-required.
+
+    Was ``ir setup`` without ``--structure``; that is no longer an
+    argparse error (``--from-json`` can supply it instead), so this uses
+    ``optical setup`` without ``--kpoints``, which genuinely has no
+    default -- see _add_common_setup_args' kpoints_required.
+    """
     with pytest.raises(SystemExit) as excinfo:
-        cli.build_parser().parse_args(["ir", "setup"])  # missing --structure
+        cli.build_parser().parse_args(["optical", "setup", "--structure", "CONTCAR"])
     assert excinfo.value.code == 2
 
 
@@ -1609,3 +1629,148 @@ def test_plot_generic_labels_a_host_spectrum_by_its_filename(tmp_path):
     out = tmp_path / "fig.png"
     assert cli.main(["photoemission", "plot", "--input", str(path), "--output", str(out)]) == 0
     assert out.exists()
+
+
+# ---------------------------------------------------------------------------
+# The doped route: --from-json / --defect-entry, and `spec list`
+# ---------------------------------------------------------------------------
+#
+# The file route stays the default and must be unaffected; these check
+# both halves of that.
+
+
+@pytest.fixture
+def doped_json(tmp_path):
+    """A doped JSON holding one neutral and one charged v_Cd."""
+    pytest.importorskip("doped")
+    from doped.core import Defect, DefectEntry
+    from monty.serialization import dumpfn
+    from pymatgen.analysis.defects.core import Vacancy
+    from pymatgen.core.entries import ComputedStructureEntry
+
+    bulk = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    bulk.make_supercell([2, 2, 2])
+    defective = bulk.copy()
+    defective.remove_sites([0])
+    pmg_defect = Vacancy(structure=bulk, site=bulk[0])
+
+    entries = {}
+    for charge in (0, -2):
+        entry = DefectEntry(
+            defect=(
+                Defect.from_pmg_defect(pmg_defect)
+                if hasattr(Defect, "from_pmg_defect")
+                else pmg_defect
+            ),
+            charge_state=charge,
+            sc_entry=ComputedStructureEntry(defective, energy=-1.0),
+            sc_defect_frac_coords=(0.0, 0.0, 0.0),
+            name=f"v_Cd_{charge}",
+        )
+        entry.defect_supercell = defective
+        entry.bulk_supercell = bulk
+        entries[entry.name] = entry
+
+    path = tmp_path / "defects.json"
+    dumpfn(entries, str(path))
+    return path
+
+
+def test_list_shows_the_names_to_pass_to_defect_entry(doped_json, capsys):
+    assert cli.main(["list", "--from-json", str(doped_json)]) == 0
+    out = capsys.readouterr().out
+    assert "v_Cd_0" in out and "v_Cd_-2" in out
+    # Not called "converged": a JSON cannot say that.
+    assert "generated only (no output)" in out
+    assert "--defect-entry" in out  # the copy-pasteable next command
+
+
+def test_list_filters_by_charge(doped_json, capsys):
+    assert cli.main(["list", "--from-json", str(doped_json), "--charge", "-2"]) == 0
+    out = capsys.readouterr().out
+    assert "v_Cd_-2" in out and "v_Cd_0 " not in out
+
+
+def test_setup_from_json_matches_the_file_route_exactly(doped_json, tmp_path):
+    """The CLI-level version of test_from_doped's round trip: the two
+    routes must write the same directory."""
+    import filecmp
+
+    from doped_spectra.from_doped import defect_context, load_defect_entries
+
+    via_doped = tmp_path / "a"
+    assert cli.main([
+        "nmr", "setup", "--from-json", str(doped_json),
+        "--defect-entry", "v_Cd_0", "--output-dir", str(via_doped),
+    ]) == 0
+
+    contcar = tmp_path / "CONTCAR"
+    entry = load_defect_entries(doped_json)["v_Cd_0"]
+    defect_context(entry).structure.to(filename=str(contcar))
+    via_files = tmp_path / "b"
+    assert cli.main([
+        "nmr", "setup", "--structure", str(contcar), "--output-dir", str(via_files),
+    ]) == 0
+
+    names = sorted(p.name for p in via_doped.iterdir())
+    assert names == sorted(p.name for p in via_files.iterdir())
+    for name in names:
+        assert filecmp.cmp(via_doped / name, via_files / name, shallow=False), name
+
+
+def test_setup_from_json_refuses_ir_on_a_charged_cell(doped_json, tmp_path):
+    """The guard the charge state unlocks, through the CLI."""
+    assert cli.main([
+        "ir", "setup", "--from-json", str(doped_json),
+        "--defect-entry", "v_Cd_-2", "--output-dir", str(tmp_path / "ir"),
+    ]) == 2
+    assert cli.main([
+        "ir", "setup", "--from-json", str(doped_json), "--defect-entry", "v_Cd_-2",
+        "--output-dir", str(tmp_path / "ir2"), "--allow-charged",
+    ]) == 0
+
+
+def test_from_json_without_defect_entry_is_an_error(doped_json, tmp_path):
+    assert cli.main([
+        "nmr", "setup", "--from-json", str(doped_json), "--output-dir", str(tmp_path / "x"),
+    ]) == 2
+
+
+def test_unknown_defect_entry_names_the_near_misses(doped_json, tmp_path, capsys):
+    assert cli.main([
+        "nmr", "setup", "--from-json", str(doped_json),
+        "--defect-entry", "v_Cd_+9", "--output-dir", str(tmp_path / "y"),
+    ]) == 2
+    assert "v_Cd_0" in capsys.readouterr().err
+
+
+def test_setup_still_requires_a_structure_when_no_json_is_given(tmp_path):
+    """The regression that matters most: the file route is the default
+    and is unchanged. --structure stopped being argparse-required so
+    that --from-json could replace it, so the requirement has to be
+    enforced (and reported) by hand."""
+    assert cli.main(["nmr", "setup", "--output-dir", str(tmp_path / "z")]) == 2
+
+
+def test_relaxed_structure_overrides_the_entrys_generated_supercell(doped_json, tmp_path):
+    """--structure alongside --from-json substitutes a relaxed CONTCAR
+    while keeping the entry's coordinates and charge."""
+    from doped_spectra.from_doped import defect_context, load_defect_entries
+
+    entry = load_defect_entries(doped_json)["v_Cd_0"]
+    relaxed = defect_context(entry).structure.copy()
+    relaxed.translate_sites([5], [0.02, 0.0, 0.0], frac_coords=True)
+    contcar = tmp_path / "CONTCAR"
+    relaxed.to(filename=str(contcar))
+
+    out = tmp_path / "nmr"
+    assert cli.main([
+        "nmr", "setup", "--from-json", str(doped_json), "--defect-entry", "v_Cd_0",
+        "--structure", str(contcar), "--output-dir", str(out),
+    ]) == 0
+    import numpy as np
+
+    written = Structure.from_file(out / "POSCAR")
+    assert np.allclose(written.frac_coords, relaxed.frac_coords, atol=1e-6)
