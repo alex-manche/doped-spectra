@@ -129,6 +129,10 @@ choice): [`docs/techniques.md`](docs/techniques.md).
 - **Interactive notebooks** (run on test fixtures, no VASP needed):
   [`examples/`](examples/) — start with
   [`00_quickstart.ipynb`](examples/00_quickstart.ipynb).
+- **Driving it from a `doped` `DefectEntry`** instead of typing structures
+  and coordinates (`spec list`, `--from-json`/`--defect-entry`, the
+  site-indexing check, and which `doped` analyses *not* to duplicate):
+  [`docs/doped_integration.md`](docs/doped_integration.md).
 - **VASP pitfalls** hit while developing this package (`NCORE`, `NBANDS`,
   semi-core POTCARs, THz vs. cm⁻¹): [`docs/pitfalls.md`](docs/pitfalls.md).
 - **Architecture and design decisions** (module contract, plotting/style

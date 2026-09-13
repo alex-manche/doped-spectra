@@ -54,6 +54,22 @@ whole reason the threshold exists. Use it to reproduce an
 already-published calculation that predates 6.6.0, not to make a job
 script simpler.
 
+## DFPT Born charges on a charged supercell
+
+`LEPSILON` with a charged defect supercell relies on a compensating
+jellium background whose interaction with the lattice response is not
+well defined, so the Born effective charges it returns are **not the
+physical ones** — and they look perfectly reasonable. Compute IR/Raman
+intensities on the neutral defect (or the pristine cell) and state the
+approximation.
+
+This was documented and unenforceable for most of the package's life,
+because nothing here knew a supercell's charge state. Driving setup from
+a `doped` `DefectEntry` supplies it, and `spec ir setup --from-json ...`
+now **refuses** a charged entry (`--allow-charged` overrides) — see
+[`docs/doped_integration.md`](doped_integration.md). On the plain
+`--structure` route the charge is still unknown and still uncheckable.
+
 ## What surprises people in production
 
 In roughly the order they tend to bite:
