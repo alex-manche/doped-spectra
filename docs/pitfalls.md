@@ -54,6 +54,46 @@ whole reason the threshold exists. Use it to reproduce an
 already-published calculation that predates 6.6.0, not to make a job
 script simpler.
 
+## Warnings you can act on, and warnings you cannot
+
+The CLI hides `FutureWarning`/`DeprecationWarning` raised **outside**
+this package — a dependency's migration timetable (monty's `gcd` is
+scheduled for 2028) is not something a user of this tool can act on, and
+on a real command it appeared several times before the guard message
+that actually mattered. Hidden warnings are **counted and reported**:
+
+```
+(3 dependency deprecation warnings hidden; --show-all-warnings to see them)
+```
+
+Hiding without saying so would be worse than the noise. `--show-all-warnings`
+brings them all back and works wherever it is typed, before or after the
+subcommand.
+
+Kept, always: anything this package raises itself, and any deprecation
+attributed to **this** package — that one means *we* are calling
+something deprecated, which is ours to fix.
+
+**This is a CLI behaviour only.** `import doped_spectra` installs no
+filters and rewrites nothing; a library that edits its consumer's
+`warnings` state on import cannot be trusted in a pipeline.
+
+> **Why not `filterwarnings(module="monty.*")`?** Because it does not
+> work, and does so silently. `module` matches the file a warning is
+> *attributed* to, and `stacklevel` deliberately points that at the
+> **caller** — monty's `gcd` FutureWarning arrives labelled with
+> whatever called `gcd`, never with a monty path. The filter here is on
+> (category, originating file) instead, and
+> `tests/test_cli_output.py::test_module_name_filtering_would_not_have_worked`
+> pins the reason.
+
+The package's own messages are marked: refusals are framed between rules
+under `doped-spectra: refusing to proceed`, warnings are prefixed
+`doped-spectra: warning —`, in red and yellow when standard error is a
+terminal. Colour is off automatically for a pipe or a redirect, for
+`TERM=dumb`, and whenever `NO_COLOR` is set. The message text itself is
+reproduced verbatim — never re-wrapped or reworded.
+
 ## A guard that runs at parse time cannot save you at setup time
 
 `nmr_validity` refuses `LCHIMAG` on a magnetic system — but it works by
