@@ -104,8 +104,100 @@ __all__ = [
     "load_defect_entries",
     "for_calculation",
     "summarise_entries",
+    "source_incar",
+    "inherited_incar_settings",
+    "magnetic_state",
     "CHARGED_CELL_UNSUPPORTED",
+    "PROPAGATED_INCAR_TAGS",
+    "NOT_PROPAGATED",
 ]
+
+
+# ---------------------------------------------------------------------------
+# INCAR propagation
+# ---------------------------------------------------------------------------
+#
+# The same principle already applied to the POTCAR: do not regenerate what
+# the source calculation has already decided. This package's own INCARs
+# carry only what a *technique* needs (LCHIMAG, DQ, ICHIBARE...) plus a
+# numerics base; they say nothing about the system's electronic structure,
+# because until a DefectEntry was available nothing here could know it.
+#
+# That gap is not cosmetic. inputs._BASE sets no ISPIN, no MAGMOM, no
+# LDAU* and no ENCUT, so `spec nmr setup` on a 24-Fe(III) cell wrote an
+# INCAR with no ISPIN at all -- VASP defaults to ISPIN=1, the run
+# completes without error, and the shieldings it returns are for a
+# non-magnetic electronic structure that does not exist. A silent wrong
+# answer, not a refusal.
+
+PROPAGATED_INCAR_TAGS: dict[str, str] = {
+    "ISPIN": (
+        "whether the calculation is spin-polarised at all. Absent, VASP "
+        "silently uses ISPIN=1, which for a magnetic system is a "
+        "different electronic structure, not a coarser one"
+    ),
+    "MAGMOM": (
+        "the initial moments that select which magnetic state the SCF "
+        "converges to; ISPIN=2 without them starts from VASP's uniform "
+        "1.0 and can land in a different (often ferromagnetic or "
+        "collapsed) solution"
+    ),
+    "NUPDOWN": (
+        "a fixed total spin moment is a constraint on the state, not a "
+        "convergence aid -- dropping it silently changes which state is "
+        "being described"
+    ),
+    "ENCUT": (
+        "the basis-set size. Left unset VASP takes the POTCAR's ENMAX, "
+        "which is usually lower than a converged choice and differs from "
+        "whatever the source calculation was converged against"
+    ),
+    "LDAU": "+U is on or off -- it changes the electronic structure outright",
+    "LDAUTYPE": "which +U formulation; changing it changes the answer",
+    "LDAUL": "which angular-momentum channel U is applied to",
+    "LDAUU": "the U values themselves",
+    "LDAUJ": "the J values themselves",
+    "LDAUPRINT": "harmless, but carried with the rest of the LDAU block",
+    "LMAXMIX": (
+        "density-mixing cutoff, which VASP's own +U documentation ties to "
+        "the LDAU block (4 for d, 6 for f); leaving it at the default "
+        "with LDAU on is a known convergence trap"
+    ),
+}
+
+# Tags deliberately NOT propagated, grouped by why. Recorded rather than
+# silently dropped, because "the source INCAR had it and the generated one
+# does not" is exactly the kind of difference that needs a reason.
+NOT_PROPAGATED: dict[str, tuple[str, ...]] = {
+    "relaxation control -- meaningless in a static property calculation, "
+    "and each technique sets its own": (
+        "IBRION", "NSW", "ISIF", "EDIFFG", "POTIM", "NFREE",
+    ),
+    "numerics this package chooses deliberately per technique (e.g. NMR "
+    "uses EDIFF=1e-8, tighter than a relaxation's)": (
+        "EDIFF", "NELM", "NELMIN", "PREC", "ALGO", "LREAL", "ADDGRID", "AMIX",
+        "BMIX", "AMIX_MAG", "BMIX_MAG",
+    ),
+    "smearing, which the technique picks (a relaxation's ISMEAR=-5 is "
+    "wrong for several of these)": ("ISMEAR", "SIGMA"),
+    "output control, orthogonal to the physics": (
+        "LWAVE", "LCHARG", "LORBIT", "NEDOS", "LVHAR", "LVTOT", "LELF",
+    ),
+    "machine-specific parallelisation, not a property of the system (and "
+    "NCORE is forced to 1 for the PEAD/LEPSILON routes)": (
+        "NCORE", "NPAR", "KPAR", "LPLANE", "LSCALAPACK", "LSCALU",
+    ),
+    "electron count, which follows from the charge state and the cell -- "
+    "carrying a number computed for another cell would be wrong": (
+        "NELECT",
+    ),
+}
+
+# Hybrid-functional tags: propagating them would be physically right and
+# practically wrong, so they are neither carried nor ignored -- they warn.
+# LEPSILON is not compatible with hybrids at all (use LCALCEPS), and
+# LCHIMAG's GIPAW linear response is a semilocal-functional implementation.
+_HYBRID_TAGS = ("LHFCALC", "HFSCREEN", "AEXX", "AGGAC", "AEXX_", "PRECFOCK")
 
 # Techniques whose VASP route is not valid on a charged supercell.
 # Previously documented as a caveat in inputs.born_charges_incar and
@@ -148,32 +240,262 @@ class DefectContext:
     wyckoff: str | None = None
     is_shallow: bool | None = None
     entry_name: str | None = None
+    source_incar: dict = field(default_factory=dict)
+    inherited_incar: dict = field(default_factory=dict)
+    incar_provenance: dict = field(default_factory=dict)
     metadata: dict = field(default_factory=dict)
+
+    @property
+    def magnetism(self) -> tuple[str, str]:
+        """``(state, reason)`` -- see :func:`magnetic_state`."""
+        return magnetic_state(self.source_incar)
 
     @property
     def is_charged(self) -> bool:
         return self.charge_state != 0
 
-    def check_technique(self, technique: str) -> None:
-        """Raise if this defect's charge state makes ``technique``'s VASP
-        route invalid.
+    def check_technique(self, technique: str, *, calc_type: str | None = None) -> None:
+        """Raise if this defect makes ``technique``'s VASP route invalid.
 
-        Fails loudly rather than warning: the affected quantities (Born
-        charges, dielectric response) come back as plausible numbers, so
-        a warning would be attached to a result that looks fine.
+        Fails loudly rather than warning wherever the invalid route still
+        returns plausible numbers -- Born charges from DFPT on a charged
+        cell, shieldings from an orbital-only response on a magnet. A
+        warning attached to a result that looks fine gets scrolled past.
         """
-        if not self.is_charged:
+        if self.is_charged:
+            reason = CHARGED_CELL_UNSUPPORTED.get(technique)
+            if reason is not None:
+                raise ValueError(
+                    f"{self.label} has charge state {self.charge_state:+d}, and "
+                    f"{technique} is not valid on a charged supercell: {reason}. "
+                    "Compute it on the neutral defect (or the pristine cell) and "
+                    "state the approximation -- see inputs.born_charges_incar. "
+                    "Pass allow_charged=True to override if you have a reason to."
+                )
+        if technique == "nmr":
+            self.check_nmr_setup(calc_type)
+
+    def check_nmr_setup(self, calc_type: str | None) -> None:
+        """The setup-time counterpart of ``nmr_validity``'s parse-time
+        guard.
+
+        ``nmr_validity`` reads occupations and moments out of a finished
+        OUTCAR, so it can say nothing before the calculation has run --
+        which is exactly when it would be most useful, because the wrong
+        run still costs the hours. A ``DefectEntry`` parsed from output
+        closes that gap: the source calculation's own INCAR says whether
+        the system was treated as magnetic.
+
+        Only ``shielding`` (LCHIMAG) is refused. ``efg`` is a
+        ground-state charge-density property and is fine on a magnet;
+        ``hyperfine`` *requires* one. Guarding all three would be as
+        wrong as guarding none.
+        """
+        if calc_type not in (None, "shielding"):
             return
-        reason = CHARGED_CELL_UNSUPPORTED.get(technique)
-        if reason is None:
-            return
-        raise ValueError(
-            f"{self.label} has charge state {self.charge_state:+d}, and "
-            f"{technique} is not valid on a charged supercell: {reason}. "
-            "Compute it on the neutral defect (or the pristine cell) and "
-            "state the approximation -- see inputs.born_charges_incar. "
-            "Pass allow_charged=True to override if you have a reason to."
+        state, reason = self.magnetism
+
+        if state == "magnetic":
+            raise ValueError(
+                f"{self.label}: {reason}, so LCHIMAG is the wrong quantity "
+                "here. It computes the ORBITAL shielding only; on a magnetic "
+                "system the shift is dominated by the Fermi contact "
+                "interaction with the unpaired spin, which it does not "
+                "contain at all -- the result is not less accurate, it is "
+                "missing the dominant term. Use calc_type='hyperfine' "
+                "(+ 'efg' for quadrupolar nuclei), or pass "
+                "allow_magnetic=True if you specifically want the orbital "
+                "part. See docs/nmr_validity.md."
+            )
+
+        if state == "unknown":
+            elements = sorted(
+                {
+                    site.specie.symbol
+                    for site in self.structure
+                    if getattr(site.specie, "block", None) in ("d", "f")
+                }
+            )
+            hint = (
+                f" The structure contains {', '.join(elements)}, which *can* "
+                "carry a local moment -- but that is not a determination: "
+                "low-spin Fe(II) and plenty of other d-block chemistry is "
+                "diamagnetic, and only the calculation can say."
+                if elements
+                else ""
+            )
+            warnings.warn(
+                f"{self.label}: {reason}, so whether LCHIMAG is the right "
+                f"quantity here could not be checked.{hint} If the system is "
+                "magnetic, an LCHIMAG run will complete without error and "
+                "return orbital-only shieldings that look entirely normal "
+                "(see docs/nmr_validity.md). Set ISPIN/MAGMOM deliberately, "
+                "or parse this entry from finished output so the setting is "
+                "carried over.",
+                stacklevel=3,
+            )
+
+
+def source_incar(entry) -> dict:
+    """The INCAR of the calculation this entry was parsed from, or ``{}``.
+
+    ``doped`` stores it at
+    ``calculation_metadata["run_metadata"]["defect_incar"]`` (with the
+    bulk reference alongside as ``"bulk_incar"``), populated only when
+    the entry came from parsed VASP output -- a freshly generated entry
+    has an empty ``calculation_metadata``.
+
+    ``"INCAR"`` is also accepted as a key because ``doped`` 3.2.1 reads
+    ``run_metadata["INCAR"]`` in one place (``analysis.py``'s NUPDOWN
+    check) while writing ``"defect_incar"``, so the name is not entirely
+    settled upstream. Reading both costs nothing and means this does not
+    break if that is reconciled either way.
+    """
+    metadata = getattr(entry, "calculation_metadata", None) or {}
+    run = metadata.get("run_metadata") or {}
+    for key in ("defect_incar", "INCAR", "incar"):
+        incar = run.get(key)
+        if incar:
+            return {str(k).upper(): v for k, v in dict(incar).items()}
+    return {}
+
+
+def magnetic_state(incar: dict) -> tuple[str, str]:
+    """``(state, reason)`` from a source INCAR, where ``state`` is
+    ``"magnetic"``, ``"non_magnetic"`` or ``"unknown"``.
+
+    **Read off the source calculation's own settings, never guessed from
+    the composition.** "Contains Fe, therefore magnetic" is wrong often
+    enough to be dangerous -- low-spin Fe(II) is diamagnetic, and so is
+    plenty of 3d chemistry in a strong ligand field. What is decidable
+    here is narrower and firmer: what the calculation that produced this
+    structure was actually told to do.
+
+    ``ISPIN=2`` with any non-zero ``MAGMOM`` entry is taken as magnetic
+    on the source calculation's own authority. ``ISPIN=2`` with an
+    all-zero ``MAGMOM`` is *not*: that is how a deliberately
+    non-magnetic check is run.
+    """
+    if not incar:
+        return "unknown", "the entry carries no source INCAR (not parsed from output)"
+
+    ispin = incar.get("ISPIN")
+    try:
+        ispin = int(ispin) if ispin is not None else None
+    except (TypeError, ValueError):
+        ispin = None
+
+    if ispin is None:
+        return "unknown", "the source INCAR does not set ISPIN"
+    if ispin == 1:
+        return "non_magnetic", "the source calculation set ISPIN=1"
+
+    magmom = incar.get("MAGMOM")
+    if magmom is None:
+        return (
+            "unknown",
+            "the source calculation set ISPIN=2 but no MAGMOM, so whether it "
+            "converged to a magnetic state cannot be read off the INCAR",
         )
+    try:
+        values = [float(v) for v in (magmom if isinstance(magmom, (list, tuple)) else [magmom])]
+    except (TypeError, ValueError):
+        return "unknown", f"the source MAGMOM could not be interpreted ({magmom!r})"
+
+    if any(abs(v) > 1e-8 for v in values):
+        non_zero = sum(1 for v in values if abs(v) > 1e-8)
+        return (
+            "magnetic",
+            f"the source calculation set ISPIN=2 with {non_zero} non-zero "
+            f"MAGMOM entries (max {max(abs(v) for v in values):g} mu_B)",
+        )
+    return (
+        "non_magnetic",
+        "the source calculation set ISPIN=2 but every MAGMOM entry is zero",
+    )
+
+
+def inherited_incar_settings(entry, structure=None) -> tuple[dict, dict]:
+    """``(settings, provenance)`` -- the physical INCAR tags to carry over
+    from the source calculation, and a record of what happened to the rest.
+
+    ``settings`` slots in **below** any user ``--incar``/
+    ``incar_settings`` override and **above** this package's technique
+    defaults: the source calculation decided the physics, the technique
+    decides its own machinery, and the user overrides both.
+
+    ``MAGMOM`` is only carried when its length matches the target
+    structure. A moment list written for a different cell is not a
+    coarser input, it is a different magnetic state -- so a mismatch
+    drops it, keeps ``ISPIN``, and warns, rather than quietly handing
+    VASP the wrong initial state or losing the spin polarisation too.
+    """
+    incar = source_incar(entry)
+    provenance: dict = {
+        "source": "doped DefectEntry calculation_metadata",
+        "inherited": {},
+        "skipped": {},
+    }
+    if not incar:
+        provenance["source"] = None
+        provenance["skipped"]["*"] = (
+            "the entry carries no source INCAR (generated, not parsed from "
+            "output), so every setting comes from this package's defaults"
+        )
+        return {}, provenance
+
+    settings: dict = {}
+    for tag in PROPAGATED_INCAR_TAGS:
+        if tag not in incar:
+            continue
+        value = incar[tag]
+
+        if tag == "MAGMOM" and structure is not None:
+            values = value if isinstance(value, (list, tuple)) else [value]
+            if len(values) != len(structure):
+                provenance["skipped"][tag] = (
+                    f"the source MAGMOM has {len(values)} entries but the "
+                    f"structure has {len(structure)} sites -- a moment list "
+                    "for a different cell describes a different magnetic "
+                    "state, so it is dropped rather than reshaped"
+                )
+                warnings.warn(
+                    f"Not carrying MAGMOM over: the source calculation's has "
+                    f"{len(values)} entries and this structure has "
+                    f"{len(structure)} sites. ISPIN is still inherited, so "
+                    "the run will be spin-polarised but will start from "
+                    "VASP's default moments -- set MAGMOM explicitly unless "
+                    "you are certain that is what you want.",
+                    stacklevel=3,
+                )
+                continue
+
+        settings[tag] = value
+        provenance["inherited"][tag] = PROPAGATED_INCAR_TAGS[tag]
+
+    present_hybrid = [tag for tag in _HYBRID_TAGS if incar.get(tag)]
+    if present_hybrid:
+        provenance["skipped"]["hybrid"] = (
+            f"the source calculation used a hybrid functional ({', '.join(present_hybrid)}), "
+            "which is not carried over -- see the warning"
+        )
+        warnings.warn(
+            f"The source calculation used a hybrid functional "
+            f"({', '.join(present_hybrid)}), and these tags are NOT carried "
+            "over. LCHIMAG's GIPAW linear response is a semilocal "
+            "implementation and LEPSILON is not compatible with hybrids at "
+            "all (LCALCEPS is the finite-field alternative). The inputs "
+            "written here are semilocal, so they are not at the same level "
+            "of theory as the structure they were built from -- decide "
+            "deliberately rather than inheriting.",
+            stacklevel=3,
+        )
+
+    for reason, tags in NOT_PROPAGATED.items():
+        present = [tag for tag in tags if tag in incar]
+        if present:
+            provenance["skipped"][", ".join(present)] = reason
+    return settings, provenance
 
 
 def _require_doped(what: str):
@@ -248,6 +570,8 @@ def defect_context(entry, *, structure=None) -> DefectContext:
     )
 
     name = getattr(entry, "name", None) or "defect"
+    structure_for_magmom = _strip_oxidation_states(supercell)
+    inherited, provenance = inherited_incar_settings(entry, structure_for_magmom)
     return DefectContext(
         structure=_strip_oxidation_states(supercell),
         bulk_structure=_strip_oxidation_states(getattr(entry, "bulk_supercell", None)),
@@ -259,6 +583,9 @@ def defect_context(entry, *, structure=None) -> DefectContext:
         wyckoff=getattr(entry, "wyckoff", None),
         is_shallow=_safe_is_shallow(entry),
         entry_name=getattr(entry, "entry_id", None) or name,
+        source_incar=source_incar(entry),
+        inherited_incar=inherited,
+        incar_provenance=provenance,
         metadata={
             "doped_name": name,
             "charge_state": int(getattr(entry, "charge_state", 0)),
@@ -366,6 +693,9 @@ def for_calculation(
     technique: str | None = None,
     structure=None,
     allow_charged: bool = False,
+    allow_magnetic: bool = False,
+    inherit_incar: bool = True,
+    calc_type: str | None = None,
     **kwargs,
 ):
     """Call any ``generate_*_calculation`` with the arguments a
@@ -389,16 +719,48 @@ def for_calculation(
     if technique is None:
         module = getattr(generate, "__module__", "") or ""
         technique = module.rsplit(".", 1)[-1]
-    if not allow_charged:
-        context.check_technique(technique)
+    if technique == "nmr" and calc_type is None:
+        calc_type = kwargs.get("calc_type")
+    if not (allow_charged and allow_magnetic):
+        try:
+            context.check_technique(technique, calc_type=calc_type)
+        except ValueError:
+            charged_only = context.is_charged and technique in CHARGED_CELL_UNSUPPORTED
+            if not (allow_charged if charged_only else allow_magnetic):
+                raise
 
     parameters = inspect.signature(generate).parameters
+
+    # `calc_type` is a named parameter of THIS function (the guard needs
+    # it before the call), so it does not reach **kwargs on its own --
+    # forward it explicitly where the target accepts it. Without this,
+    # for_calculation(..., calc_type="efg") silently set up a *shielding*
+    # calculation, which is both wrong and hard to notice.
+    if calc_type is not None and "calc_type" in parameters:
+        kwargs.setdefault("calc_type", calc_type)
+
     supplied = {"structure": context.structure}
     if "defect_frac_coords" in parameters and context.defect_frac_coords is not None:
         supplied["defect_frac_coords"] = context.defect_frac_coords
 
     for key, value in supplied.items():
         kwargs.setdefault(key, value)
+
+    # Physics from the source calculation, below anything the caller
+    # passed explicitly: the source decided ISPIN/MAGMOM/LDAU/ENCUT, the
+    # technique decides its own machinery, the caller overrides both.
+    #
+    # Matched by suffix rather than by name: most techniques take one
+    # `incar_settings`, but IR takes `phonon_incar_settings` AND
+    # `born_incar_settings`, and a magnetic system needs ISPIN on both.
+    # Checking for the exact name silently skipped IR entirely.
+    if inherit_incar and context.inherited_incar:
+        for name in parameters:
+            if not name.endswith("incar_settings"):
+                continue
+            merged = dict(context.inherited_incar)
+            merged.update(kwargs.get(name) or {})
+            kwargs[name] = merged
 
     if context.is_shallow:
         warnings.warn(

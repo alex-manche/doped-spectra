@@ -298,3 +298,195 @@ def test_summary_does_not_call_a_generated_entry_parsed(entry):
     assert row["has_calculation"] is False
     assert row["energy_eV"] is None
     assert row["charge_state"] == 0
+
+
+# ---------------------------------------------------------------------------
+# INCAR propagation, and the setup-time magnetism guard
+# ---------------------------------------------------------------------------
+#
+# The failure this closes, observed on NFPP (Na4Fe3(PO4)2(P2O7) with 24
+# high-spin Fe(III)): `spec nmr setup` wrote an INCAR with NO ISPIN at
+# all, because inputs._BASE sets none. VASP defaults to ISPIN=1, the run
+# finishes without error, and the shieldings describe a non-magnetic
+# electronic structure that does not exist. Silent, not loud.
+#
+# The source calculation's INCAR had ISPIN=2 and MAGMOM=32*0 24*4 32*0
+# 120*0. The information existed and was thrown away in transit.
+
+
+def _with_source_incar(entry, **incar):
+    entry.calculation_metadata = {"run_metadata": {"defect_incar": dict(incar)}}
+    return entry
+
+
+MAGNETIC_INCAR = {
+    "ISPIN": 2,
+    "MAGMOM": [0.0] * 32 + [4.0] * 24 + [0.0] * 7,  # NFPP's own, truncated
+    "LDAU": True,
+    "LDAUU": [0, 4, 0, 0],
+    "LDAUL": [-1, 2, -1, -1],
+    "LMAXMIX": 4,
+    "ENCUT": 520.0,
+    # ...and tags that must NOT travel:
+    "IBRION": 2,
+    "NSW": 200,
+    "EDIFF": 1e-05,
+    "NCORE": 16,
+    "ISMEAR": -5,
+    "LWAVE": True,
+}
+
+
+def test_base_incar_really_sets_none_of_the_propagated_tags():
+    """The premise, asserted rather than trusted: if a future change gave
+    inputs._BASE an ISPIN, this whole mechanism would be papering over
+    something already fixed, and this test says so."""
+    from doped_spectra.inputs import nmr_shielding_incar
+
+    incar = nmr_shielding_incar()
+    for tag in ("ISPIN", "MAGMOM", "LDAU", "ENCUT"):
+        assert tag not in incar, tag
+
+
+def test_magnetism_is_read_from_the_source_incar_not_the_composition(entry):
+    """The explicit instruction: no hardcoded element list. The same
+    structure is magnetic or not according to what the calculation was
+    told to do, and nothing else."""
+    assert from_doped.magnetic_state({})[0] == "unknown"
+    assert from_doped.magnetic_state({"ISPIN": 1})[0] == "non_magnetic"
+    assert from_doped.magnetic_state({"ISPIN": 2, "MAGMOM": [0.0, 0.0]})[0] == "non_magnetic"
+    assert from_doped.magnetic_state({"ISPIN": 2, "MAGMOM": [0.0, 4.0]})[0] == "magnetic"
+    # ISPIN=2 with no MAGMOM is genuinely undetermined, not "magnetic".
+    assert from_doped.magnetic_state({"ISPIN": 2})[0] == "unknown"
+
+
+def test_nmr_shielding_is_refused_on_a_magnetic_entry(entry, tmp_path):
+    """LCHIMAG computes the orbital term only; on a magnet the shift is
+    dominated by Fermi contact, which it does not contain. Raises, for
+    the same reason the charged-cell guard raises: the run completes and
+    the numbers look normal."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    _with_source_incar(entry, **{"ISPIN": 2, "MAGMOM": [4.0] * len(entry.defect_supercell)})
+    context = from_doped.defect_context(entry)
+    assert context.magnetism[0] == "magnetic"
+
+    with pytest.raises(ValueError, match="LCHIMAG is the wrong quantity"):
+        from_doped.for_calculation(
+            entry, generate_nmr_calculation, technique="nmr", output_dir=tmp_path
+        )
+
+
+def test_efg_and_hyperfine_are_not_refused_on_a_magnetic_entry(entry, tmp_path):
+    """The EFG is a ground-state charge-density property and is fine on a
+    magnet; hyperfine *requires* one. Guarding all three calc types would
+    be as wrong as guarding none."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    _with_source_incar(entry, **{"ISPIN": 2, "MAGMOM": [4.0] * len(entry.defect_supercell)})
+
+    # EFG goes all the way through.
+    from_doped.for_calculation(
+        entry, generate_nmr_calculation, technique="nmr",
+        calc_type="efg", output_dir=tmp_path / "efg",
+    )
+
+    # Hyperfine stops for a *different* and entirely correct reason --
+    # it needs gyromagnetic ratios, and VASP's default of 1.0 per
+    # species would make every coupling meaningless. Asserted on the
+    # message, because "it raised" would pass even if the magnetism
+    # guard had wrongly fired here.
+    with pytest.raises(ValueError, match="requires ngyromag"):
+        from_doped.for_calculation(
+            entry, generate_nmr_calculation, technique="nmr",
+            calc_type="hyperfine", output_dir=tmp_path / "hyperfine",
+        )
+
+
+def test_unknown_magnetism_warns_and_names_what_it_cannot_know(entry, tmp_path):
+    """No source INCAR: warn, do not guess. The message may point at
+    d/f-block elements present, but must say that is not a
+    determination -- low-spin Fe(II) is diamagnetic."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    assert not entry.calculation_metadata  # generated, never parsed
+    with pytest.warns(UserWarning, match="could not be checked"):
+        from_doped.for_calculation(
+            entry, generate_nmr_calculation, technique="nmr", output_dir=tmp_path
+        )
+
+
+def test_propagated_tags_are_carried_and_the_rest_are_not(entry):
+    _with_source_incar(entry, **MAGNETIC_INCAR)
+    settings, provenance = from_doped.inherited_incar_settings(
+        entry, entry.defect_supercell
+    )
+
+    assert settings["ISPIN"] == 2
+    assert settings["ENCUT"] == 520.0
+    assert settings["LDAU"] is True
+    assert settings["LDAUU"] == [0, 4, 0, 0]
+    assert settings["LMAXMIX"] == 4
+
+    # Relaxation control, numerics and parallelisation stay behind...
+    for tag in ("IBRION", "NSW", "EDIFF", "NCORE", "ISMEAR", "LWAVE"):
+        assert tag not in settings, tag
+    # ...and each is recorded with a reason rather than silently dropped.
+    skipped = " ".join(provenance["skipped"]) + " ".join(provenance["skipped"].values())
+    for tag in ("IBRION", "NCORE", "EDIFF"):
+        assert tag in skipped, tag
+
+
+def test_magmom_of_the_wrong_length_is_dropped_not_reshaped(entry):
+    """A moment list written for a different cell is a different magnetic
+    state, not a coarser input. ISPIN survives -- losing that too would
+    reintroduce the silent non-spin-polarised run this exists to stop."""
+    _with_source_incar(entry, ISPIN=2, MAGMOM=[4.0] * 999)
+    with pytest.warns(UserWarning, match="Not carrying MAGMOM"):
+        settings, provenance = from_doped.inherited_incar_settings(
+            entry, entry.defect_supercell
+        )
+    assert "MAGMOM" not in settings
+    assert settings["ISPIN"] == 2
+    assert "MAGMOM" in provenance["skipped"]
+
+
+def test_hybrid_tags_warn_rather_than_being_inherited_or_ignored(entry):
+    """Propagating them would be physically right and practically wrong:
+    LCHIMAG's GIPAW response is semilocal and LEPSILON refuses hybrids
+    outright. So neither carried nor silently dropped."""
+    _with_source_incar(entry, ISPIN=1, LHFCALC=True, HFSCREEN=0.2, AEXX=0.25)
+    with pytest.warns(UserWarning, match="hybrid functional"):
+        settings, provenance = from_doped.inherited_incar_settings(
+            entry, entry.defect_supercell
+        )
+    assert "LHFCALC" not in settings
+    assert "hybrid" in provenance["skipped"]
+
+
+def test_inherited_settings_sit_below_an_explicit_override(entry, tmp_path):
+    """Priority: package defaults < source calculation < caller."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    _with_source_incar(entry, ISPIN=1, ENCUT=520.0)
+    from_doped.for_calculation(
+        entry, generate_nmr_calculation, technique="nmr",
+        output_dir=tmp_path, incar_settings={"ENCUT": 700.0},
+    )
+    from pymatgen.io.vasp.inputs import Incar
+
+    incar = Incar.from_file(tmp_path / "INCAR")
+    assert incar["ENCUT"] == 700.0  # the caller's
+    assert incar["ISPIN"] == 1  # the source calculation's
+
+
+def test_a_generated_entry_inherits_nothing_and_says_so(entry):
+    """The common case, and it must not pretend: an entry that was never
+    parsed from output carries no INCAR, so every setting is a default
+    and the provenance record says that explicitly."""
+    settings, provenance = from_doped.inherited_incar_settings(
+        entry, entry.defect_supercell
+    )
+    assert settings == {}
+    assert provenance["source"] is None
+    assert "*" in provenance["skipped"]
