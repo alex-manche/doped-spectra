@@ -2487,6 +2487,49 @@ _TECHNIQUE_BUILDERS = (
 )
 
 
+_SHOW_ALL_WARNINGS_HELP = (
+    "Show dependency deprecation warnings too. By default the CLI hides "
+    "FutureWarning/DeprecationWarning raised outside this package -- "
+    "someone else's migration timetable, which the user cannot act on -- "
+    "and reports how many were hidden"
+)
+
+
+def _add_warning_flag_everywhere(parser: argparse.ArgumentParser) -> None:
+    """Add ``--show-all-warnings`` to the top-level parser and to every
+    leaf subparser, so it works wherever it is typed.
+
+    ``default=argparse.SUPPRESS`` on the subparsers is the point: with a
+    normal ``default=False`` the subparser's default overwrites a value
+    already set by the top-level parser, so ``spec --show-all-warnings
+    nmr setup`` would silently lose the flag. SUPPRESS means the
+    attribute is simply not set when absent, leaving the outer value
+    intact.
+    """
+    parser.add_argument(
+        "--show-all-warnings", action="store_true", help=_SHOW_ALL_WARNINGS_HELP
+    )
+
+    def _recurse(node: argparse.ArgumentParser) -> None:
+        for action in node._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for sub in action.choices.values():
+                    if any(
+                        "--show-all-warnings" in (a.option_strings or [])
+                        for a in sub._actions
+                    ):
+                        continue
+                    sub.add_argument(
+                        "--show-all-warnings",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help=_SHOW_ALL_WARNINGS_HELP,
+                    )
+                    _recurse(sub)
+
+    _recurse(parser)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spec", description="doped-spectra command-line interface -- see 'spec info' first if something isn't working."
@@ -2499,6 +2542,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_report_parser(subparsers)
     _add_info_parser(subparsers)
     _add_list_parser(subparsers)
+    _add_warning_flag_everywhere(parser)
     return parser
 
 
@@ -2517,28 +2561,44 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    try:
-        # Applied around the one call, not inside each plot handler:
-        # styled_plot is already the single place the style is resolved
-        # and the file written, so this needs exactly one hook.
-        overrides = _figure_overrides_from_args(args)
-        if overrides is None:
-            return args.func(args)
-        from .plotting import figure_overrides
+    # Warning routing is installed here and nowhere else: it is a CLI
+    # presentation choice, and a library that rewrites its consumer's
+    # warnings filters on import is one you cannot put in a pipeline.
+    # A context manager so repeated main() calls in one interpreter --
+    # which is exactly how the test suite drives this -- leave no
+    # residue.
+    from ._cli_output import WarningRouter, format_error
 
-        with figure_overrides(overrides):
-            return args.func(args)
-    except CLIError as exc:
-        # A CLI-level problem (bad flag combination, etc.), not a VASP/
-        # physics one -- exit 2, matching argparse's own usage-error
-        # convention (a missing --structure also exits 2, via argparse
-        # itself) rather than 1 (any other exception, from the underlying
-        # Python API this CLI just calls into unchanged).
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    except Exception as exc:  # noqa: BLE001 -- top-level CLI boundary: print, don't traceback-dump
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+    with WarningRouter(show_all=getattr(args, "show_all_warnings", False)) as router:
+        try:
+            # Applied around the one call, not inside each plot handler:
+            # styled_plot is already the single place the style is resolved
+            # and the file written, so this needs exactly one hook.
+            overrides = _figure_overrides_from_args(args)
+            if overrides is None:
+                status = args.func(args)
+            else:
+                from .plotting import figure_overrides
+
+                with figure_overrides(overrides):
+                    status = args.func(args)
+        except CLIError as exc:
+            # A CLI-level problem (bad flag combination, etc.), not a VASP/
+            # physics one -- exit 2, matching argparse's own usage-error
+            # convention (a missing --structure also exits 2, via argparse
+            # itself) rather than 1 (any other exception, from the underlying
+            # Python API this CLI just calls into unchanged).
+            print(format_error(str(exc)), file=sys.stderr, end="")
+            status = 2
+        except Exception as exc:  # noqa: BLE001 -- top-level CLI boundary: print, don't traceback-dump
+            print(format_error(str(exc)), file=sys.stderr, end="")
+            status = 1
+
+        # After the command's own output, so it is the last thing on
+        # screen rather than a line scrolled past before the work began.
+        if router.note:
+            print(router.note, file=sys.stderr)
+    return status
 
 
 if __name__ == "__main__":

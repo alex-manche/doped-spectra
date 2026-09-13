@@ -95,3 +95,53 @@ def pytest_configure(config: pytest.Config) -> None:
             "tests skip instead of failing the whole session).",
             returncode=1,
         )
+
+
+@pytest.fixture
+def magnetic_json(tmp_path):
+    """A doped JSON with one magnetic entry (ISPIN=2 + non-zero MAGMOM in
+    the source INCAR) and one charged one -- the two refusals the CLI
+    demonstrates."""
+    pytest.importorskip("doped")
+    from doped.core import Defect, DefectEntry
+    from monty.serialization import dumpfn
+    from pymatgen.analysis.defects.core import Vacancy
+    from pymatgen.core import Lattice, Structure
+    from pymatgen.core.entries import ComputedStructureEntry
+
+    bulk = Structure(
+        Lattice.cubic(8.0), ["Na"] * 3 + ["Fe"] * 3 + ["O"] * 2,
+        [[i / 8, 0, 0] for i in range(8)],
+    )
+    defective = bulk.copy()
+    defective.remove_sites([0])
+    pmg_defect = Vacancy(structure=bulk, site=bulk[0])
+
+    def _entry(name, charge, incar=None):
+        entry = DefectEntry(
+            defect=(
+                Defect.from_pmg_defect(pmg_defect)
+                if hasattr(Defect, "from_pmg_defect")
+                else pmg_defect
+            ),
+            charge_state=charge,
+            sc_entry=ComputedStructureEntry(defective, energy=-1.0),
+            sc_defect_frac_coords=(0.0, 0.0, 0.0),
+            name=name,
+        )
+        entry.defect_supercell = defective
+        entry.bulk_supercell = bulk
+        if incar:
+            entry.calculation_metadata = {"run_metadata": {"defect_incar": incar}}
+        return entry
+
+    entries = {
+        "Nb_Fe_0": _entry(
+            "Nb_Fe_0", 0,
+            {"ISPIN": 2, "MAGMOM": [0.0, 0.0, 4.0, 4.0, 4.0, 0.0, 0.0], "ENCUT": 520.0},
+        ),
+        "v_Na_-2": _entry("v_Na_-2", -2),
+    }
+    path = tmp_path / "magnetic.json"
+    dumpfn(entries, str(path))
+    return path
