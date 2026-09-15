@@ -22,6 +22,8 @@ python presentation/make_figures.py --list-remote    # what BlueBEAR still owes
 | 1 | `01_ir_bulk_selection_rule.png` | `tests/data/CdTe_bulk_IR/` — real VASP 6.6.0 Phonopy force sets + LEPSILON Born charges, CdTe bulk 64 atoms | `python presentation/make_figures.py` | Perfect CdTe: 3 of 189 Γ-point modes are IR-active (139.3 cm⁻¹, 2.92 each, 8.76 total); the other 186 are exactly silent. |
 | 2 | `02_ir_raman_contrast.png` | as #1 (IR panel) + `examples/CdTe/cdte_figures/vCd0_raman.npz` (Raman panel: the 9 modes `raman.character_filter` selected on the dimer) | `python presentation/make_figures.py` | The headline. IR sees 139.3 cm⁻¹ and almost nothing at the dimer; Raman sees 153.6 cm⁻¹ carrying 81% of the intensity. Same cell, same frequency range, opposite verdicts. |
 | 3 | `03_raman_dimer_modes.png` | `examples/CdTe/cdte_figures/vCd0_raman.npz` | `python presentation/make_figures.py` | The 9 dimer-selected modes on a **linear** axis: 153.58 cm⁻¹ at 2334 is 9.6× the runner-up (111.1 cm⁻¹, 242.8), with an inset rescaling the other eight. |
+| 11 | `11_cost_families.png` | none — a schematic | `python presentation/make_figures.py` | The two cost families: IR/Raman/PL need the phonons (~6N VASP runs), XPS/NMR/photoemission are one static run each, and XAS sits outside VASP entirely. |
+| 12 | `12_metals_grid.png` | none — a schematic | `python presentation/make_figures.py` | Technique × material class in three states: XPS and XAS work on metals, four techniques hit *different* physical limits, and only NMR is refused by the code (VASP's own refusal). |
 | 4 | `04_nmr_vCd0_te_shieldings.png` | `tests/data/CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR` — real v_Cd(0) LCHIMAG, 63 atoms, ISPIN=1, LZORA; bulk Te reference from `tests/data/CdTe_bulk_LCHIMAG_OUTCAR` | `python presentation/make_figures.py` | The 32 Te sites of v_Cd(0) against the bulk Te line: the two dimer atoms sit ~39,800 ppm away — the largest single number in the project. |
 
 ### ⚠ Figure 4 does not reproduce the NMR numbers in the talk brief
@@ -105,3 +107,54 @@ already tight.
 **4 — Figure 03's log axis fought the message.** A log axis is precisely
 the transform that makes a 9.6× ratio look small. Now linear, with an
 inset rescaling the other eight modes so they stay readable.
+
+
+## Slides A and B: what was checked, and the one claim that did not hold
+
+Both schematics carry physics claims, so each was checked at a primary
+source before being drawn.
+
+**Confirmed verbatim.** VASP's `LCHIMAG` page: *"This method only works
+for non-metallic systems, i.e., that have a finite bandgap."* That is a
+refusal by the code, and `nmr_validity` reproduces it — hence the one
+red cell in the grid.
+
+**Did NOT confirm, and the slide says something narrower as a result.**
+The brief's wording was "Born effective charges are not defined in a
+metal — free electrons screen the field completely, LEPSILON returns
+nothing usable". Two problems:
+
+1. **VASP's `LEPSILON` page states no restriction on metals at all** — no
+   band-gap requirement, no mention of metals. Its only documented
+   incompatibility is with HF/hybrid functionals. So this is not a code
+   refusal, and the grid marks it amber (physical limit), not red.
+2. **"Not defined" is too strong.** Dreyer, Coh & Stengel, *Phys. Rev.
+   Lett.* **128**, 095901 (2022): *"In insulators, Born effective charges
+   describe the electrical polarization induced by the displacement of
+   individual atomic sublattices. Such a physical property is at first
+   sight irrelevant for metals and doped semiconductors, where the
+   macroscopic polarization is ill defined. Here we show that, in clean
+   conductors, going beyond the adiabatic approximation results in
+   nonadiabatic Born effective charges that are well defined in the
+   low-frequency limit."* Their sublattice sum is proportional to the
+   Drude weight rather than vanishing.
+
+So the accurate claim, and the one on the slide, is: **the static,
+adiabatic Born charge that `LEPSILON` computes is not a meaningful
+quantity in a metal, because the macroscopic polarisation it derives
+from is ill defined there** — not that no such concept exists. The
+mechanism is the ill-defined polarisation and the breakdown of the
+adiabatic approximation (the same paper: the adiabatic approximation
+*"generally breaks down in a metallic or doped semiconducting system"*),
+which is a sharper statement than "free electrons screen it out".
+
+**Stated as scope, not sourced, because they are definitional.** PL: no
+gap means no discrete localised levels to recombine between, so the 1D
+configuration-coordinate model has no premise. Photoemission: the
+physics is fine on a metal; what becomes approximate is *this package's*
+`occupied_only=True` truncation at E_F, since at finite temperature the
+Fermi–Dirac distribution smears occupancy across it.
+
+**XPS and XAS on metals** are marked as working: core-level binding
+energies and core-hole absorption are local properties needing no band
+gap, and FEFF's real-space multiple scattering was developed on metals.

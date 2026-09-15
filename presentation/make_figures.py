@@ -489,11 +489,186 @@ def fig_xanes_site37_vs_bulk(defect_dir: Path, bulk_dir: Path, outdir: Path) -> 
     return path
 
 
+# ---------------------------------------------------------------------------
+# Schematics (no calculation data -- these explain the method)
+# ---------------------------------------------------------------------------
+
+
+# NOTE Greek letters and symbols are written as mathtext ($\\varepsilon$,
+# $\\checkmark$, ...) rather than as literal unicode: the house font
+# (Montserrat) has no Greek block and no check/multiplication glyphs, so
+# literals render as empty boxes -- visible only once projected.
+def _box(ax, xy, w, h, text, *, face, edge, fontsize=13, weight="normal", text_colour=None):
+    from matplotlib.patches import FancyBboxPatch
+
+    ax.add_patch(
+        FancyBboxPatch(
+            xy, w, h, boxstyle="round,pad=0.012,rounding_size=0.02",
+            facecolor=face, edgecolor=edge, linewidth=2.0, zorder=2,
+        )
+    )
+    ax.text(
+        xy[0] + w / 2, xy[1] + h / 2, text, ha="center", va="center",
+        fontsize=fontsize, fontweight=weight, zorder=3,
+        color=text_colour if text_colour is not None else PALETTE["charcoal"],
+    )
+
+
+def fig_cost_families(outdir: Path) -> Path:
+    """Slide A's schematic: the two cost families, and XAS off to one side.
+
+    The split that actually decides what is affordable on 200 atoms is
+    not technique-by-technique -- it is whether a technique needs the
+    **phonons**. IR, Raman and PL do, so they cost one VASP run per
+    displacement (order 6N for a cell of N atoms, before symmetry
+    reduction); XPS, NMR and photoemission are single static runs on the
+    cell you already relaxed. XAS sits outside that arithmetic entirely
+    because on the FEFF route it never enters VASP at all.
+
+    Drawn rather than tabulated because the point is a shape: three
+    lanes of very different cost, from one starting box.
+    """
+    path = outdir / "11_cost_families.png"
+
+    with _slide(**{"figure.figsize": (11.0, 5.2)}):
+        fig, ax = plt.subplots()
+        ax.set_xlim(0, 10)
+        ax.set_ylim(0, 4.6)
+        ax.axis("off")
+
+        _box(ax, (3.3, 3.9), 3.4, 0.58, "relaxed defect supercell",
+             face="none", edge=PALETTE["charcoal"], fontsize=14, weight="bold")
+
+        lanes = (
+            (0.25, PALETTE["vermilion"], "needs phonons",
+             "6N displaced supercells\n(one VASP run each)",
+             ["IR   Born charges (LEPSILON)",
+              r"Raman   d$\varepsilon$/dQ, finite differences",
+              "PL   1D configuration coordinate"]),
+            (3.65, PALETTE["blue"], "single static run",
+             "one VASP run\non the cell you have",
+             ["XPS   core eigenvalues",
+              "NMR   LCHIMAG / LEFG",
+              "Photoemission   PDOS + cross-sections"]),
+            (7.05, PALETTE["grey"], "outside VASP",
+             "finite cluster per absorber\n(FEFF, no supercell)",
+             [r"XANES   $\mu$(E), full multiple scattering",
+              r"EXAFS   $\chi$(k), path expansion"]),
+        )
+        for x, colour, title, cost, members in lanes:
+            ax.annotate(
+                "", xy=(x + 1.35, 3.28), xytext=(5.0, 3.86),
+                arrowprops=dict(arrowstyle="-|>", color=colour, lw=2.4),
+            )
+            _box(ax, (x, 2.54), 2.86, 0.72, title + "\n" + cost,
+                 face="none", edge=colour, fontsize=11.5, weight="bold",
+                 text_colour=colour)
+            for i, member in enumerate(members):
+                ax.text(x + 0.05, 2.18 - 0.44 * i, member, fontsize=12,
+                        va="center", ha="left", color=PALETTE["charcoal"])
+
+        ax.text(1.6, 0.42,
+                r"cost $\approx$ 6N $\times$ one static" "\n"
+                "before symmetry reduction",
+                ha="center", va="center", fontsize=12.5, color=PALETTE["vermilion"])
+        ax.text(5.0, 0.52, r"cost $\approx$ one static",
+                ha="center", va="center", fontsize=12.5, color=PALETTE["blue"])
+        ax.text(8.4, 0.42, "seconds to minutes,\nno plane waves",
+                ha="center", va="center", fontsize=12.5, color=PALETTE["grey"])
+
+        fig.savefig(path, **_SAVE)
+        plt.close(fig)
+    return path
+
+
+# Slide B's grid. Three states, deliberately kept distinct -- the point of
+# the slide is that "it does not work on metals" is several different
+# statements, not one.
+_WORKS, _PHYSICS, _REFUSED = "works", "physics", "refused"
+
+# (technique, insulator, semiconductor, metal). Every "metal" verdict is
+# sourced in outline.md's slide B notes.
+_METAL_GRID = (
+    ("XPS  (core levels)", _WORKS, _WORKS, _WORKS),
+    ("XAS / EXAFS  (FEFF)", _WORKS, _WORKS, _WORKS),
+    ("Photoemission  (PDOS)", _WORKS, _WORKS, _PHYSICS),
+    ("IR  (Born charges)", _WORKS, _WORKS, _PHYSICS),
+    (r"Raman  (d$\varepsilon$/dQ)", _WORKS, _WORKS, _PHYSICS),
+    ("PL  (1D config. coord.)", _WORKS, _WORKS, _PHYSICS),
+    ("NMR  (LCHIMAG)", _WORKS, _WORKS, _REFUSED),
+)
+
+
+def fig_metal_grid(outdir: Path) -> Path:
+    """Slide B's schematic: technique x material class, three states.
+
+    Built so the nuance survives a glance, because the sentence people
+    remember is "it does not work on metals" and that sentence is wrong.
+    XPS and XAS work perfectly well; photoemission, IR, Raman and PL each
+    hit a *different* physical limit; only NMR is refused outright, and
+    that refusal is VASP's own rather than this package's.
+    """
+    path = outdir / "12_metals_grid.png"
+    columns = ("insulator", "semiconductor", "metal")
+    fills = {
+        _WORKS: (PALETTE["blue"], "works", None, r"$\checkmark$"),
+        _PHYSICS: (PALETTE["orange"], "physical limit", "//", "!"),
+        _REFUSED: (PALETTE["vermilion"], "refused by the code", "xx", r"$\times$"),
+    }
+
+    with _slide(**{"figure.figsize": (11.0, 5.4)}):
+        fig, ax = plt.subplots()
+        n_rows = len(_METAL_GRID)
+        # Column pitch > cell width: "semiconductor" is far wider than a
+        # 1.0-wide cell at header size, and at pitch 1.0 the three headers
+        # ran into each other.
+        pitch = 1.5
+        ax.set_xlim(-5.6, 3 * pitch + 0.2)
+        ax.set_ylim(-1.0, n_rows + 0.4)
+        ax.axis("off")
+
+        for j, column in enumerate(columns):
+            ax.text(j * pitch + 0.47, n_rows - 0.06, column, ha="center", va="bottom",
+                    fontsize=13, fontweight="bold", color=PALETTE["charcoal"])
+
+        for i, row in enumerate(_METAL_GRID):
+            label, states = row[0], row[1:]
+            y = n_rows - 1 - i
+            ax.text(-0.2, y + 0.5, label, ha="right", va="center",
+                    fontsize=13, color=PALETTE["charcoal"])
+            for j, state in enumerate(states):
+                colour, _text, hatch, mark = fills[state]
+                # Hatch and glyph as well as colour: projectors wash out a
+                # red/orange distinction, and so does colour-blindness.
+                ax.add_patch(
+                    plt.Rectangle((j * pitch + 0.03, y + 0.08), 0.88, 0.84,
+                                  facecolor=colour, edgecolor="none", hatch=hatch)
+                )
+                ax.text(j * pitch + 0.47, y + 0.5, mark, ha="center", va="center",
+                        fontsize=17, fontweight="bold", color="white")
+
+        for k, state in enumerate((_WORKS, _PHYSICS, _REFUSED)):
+            colour, text, hatch, _mark = fills[state]
+            x, y = k * 2.3 - 2.0, -0.62
+            ax.add_patch(
+                plt.Rectangle((x, y), 0.28, 0.28, facecolor=colour,
+                              edgecolor="none", hatch=hatch)
+            )
+            ax.text(x + 0.36, y + 0.14, text, ha="left", va="center",
+                    fontsize=12.5, color=PALETTE["charcoal"])
+
+        fig.savefig(path, **_SAVE)
+        plt.close(fig)
+    return path
+
+
 LOCAL_FIGURES = (
     fig_ir_selection_rule,
     fig_ir_raman_contrast,
     fig_raman_dominance,
     fig_nmr_dimer,
+    fig_cost_families,
+    fig_metal_grid,
 )
 
 

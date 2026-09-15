@@ -10,7 +10,10 @@ Figures are named as `make_figures.py` writes them; see
 settling before slide 3g.
 
 Timing: 2 + 3 + 8 + 3 + 2 + 2 = **20 min**, leaving questions to run over
-into the discussion slide 6 invites.
+into the discussion slide 6 invites. Sections **3b** and **3c** (method
+and metals, 4 min together) are marked optional and are the first thing
+to cut — they answer "how" and "when not", both of which the room can
+ask for.
 
 ---
 
@@ -228,6 +231,109 @@ the EXAFS carries the coordination argument by itself. Losing it costs
 ~40 seconds and nothing else.
 
 Close the section: seven observables, one bond, no free parameters.
+
+---
+
+## 3b. How each spectrum is obtained (2 min, 2 slides) — optional
+
+Sits between the case study and the portability section. **Cut both
+slides first if running long**: the room already believes the numbers by
+this point, and this is the "how", not the "what".
+
+### 3b.1 — Technique, quantity, method
+
+**Message.** Each technique is a different observable reached by a
+different VASP route; there is no single "spectrum" calculation.
+
+**Show.** A three-column table, no figure:
+
+| Technique | Quantity | Method |
+|---|---|---|
+| IR | I ∝ \|Σ_a Z\*_a · u_a\|² | finite-difference phonons + DFPT Born charges (`LEPSILON`) |
+| Raman | I ∝ \|∂ε/∂Q\|² | ε at geometries displaced along each mode, finite differences |
+| NMR | σ_iso, EFG | linear response to a magnetic field (`LCHIMAG`); field gradient (`LEFG`) |
+| XPS | ΔE_binding | core eigenvalues (`ICORELEVEL=1`) or an explicit core hole (`=2`) |
+| Photoemission | I(E) | PDOS weighted by photoionisation cross-sections (Yeh & Lindau 1985) |
+| XAS / EXAFS | μ(E), χ(k) | multiple scattering on a finite cluster (FEFF) — no supercell |
+| PL | I(ħω) | 1D configuration coordinate, Huang–Rhys, Franck–Condon |
+
+**Notes.** Do not read the table out. Point at two rows and move: **NMR**,
+because linear response is why a metal is refused two slides later; and
+**XAS**, because it is the one row that never enters VASP, which is what
+the next slide is about. The cross-section citation is on the slide
+because it is the one place this package's numbers depend on a tabulated
+experimental dataset rather than on the calculation.
+
+### 3b.2 — Two cost families, and one outsider
+
+**Message.** What decides whether a technique is affordable on 200 atoms
+is not the technique — it is whether it needs the **phonons**.
+
+**Show.** `11_cost_families.png`.
+
+**Notes.** IR, Raman and PL all go through the same displaced-supercell
+machinery: order 6N VASP runs for N atoms before symmetry reduction, so
+a 200-atom cell is a four-figure number of jobs. XPS, NMR and
+photoemission are each a *single static run* on the cell you already
+relaxed — same cost as one of those displacements. That is the whole
+reason the CdTe case study leads with vibrational results (they were the
+expensive ones) and why NFPP could be done at all.
+
+XAS is drawn apart on purpose: on the FEFF route it never enters VASP,
+so it scales with cluster radius rather than cell size and costs seconds
+to minutes. If someone asks "why two backends", this is the answer.
+
+---
+
+## 3c. Where this does not work: metals (2 min, 1 slide) — optional
+
+**Message.** "It does not work on metals" is **several different
+statements**, and they are not the same kind of statement. One is VASP
+refusing, several are physics, and two techniques are completely fine.
+
+**Show.** `12_metals_grid.png`.
+
+**Notes.** Take them in this order; the grid is built to be read that way.
+
+1. **XPS and XAS/EXAFS work perfectly well.** Say this *first*, or the
+   room generalises. Core-level binding energies and core-hole
+   absorption are local properties of an atom and its neighbours; they
+   need no band gap. FEFF's real-space multiple scattering was developed
+   and validated on metals in the first place.
+2. **NMR is refused outright, by VASP, not by us.** Its `LCHIMAG` page
+   states it flatly: *"This method only works for non-metallic systems,
+   i.e., that have a finite bandgap."* The physical reason is that the
+   induced current is not well defined when states cross E_F. This
+   package's `nmr_validity` guard reproduces the same refusal so it
+   fires before the run rather than after.
+3. **IR and Raman: a physical limit, not a refusal.** VASP will run
+   `LEPSILON` on a metal and hand you numbers. The quantity is the
+   problem: a Born effective charge is the polarisation induced by
+   displacing a sublattice, and *"such a physical property is at first
+   sight irrelevant for metals and doped semiconductors, where the
+   macroscopic polarization is ill defined"* (Dreyer, Coh & Stengel,
+   *Phys. Rev. Lett.* **128**, 095901 (2022)). Raman inherits it through
+   ε.
+4. **PL: the model's premise fails.** No gap means no discrete localised
+   levels to recombine between, so the 1D configuration-coordinate
+   picture has nothing to describe. The question does not arise.
+5. **Photoemission: conceptually fine; *our* truncation is what becomes
+   questionable.** The physics is sound on a metal — this is what UPS
+   measures. What is ours is `occupied_only=True`, a hard cut at E_F,
+   which on a gapped system is exact and on a metal is an approximation:
+   at finite temperature the Fermi–Dirac distribution smears occupancy
+   across E_F. Flag it as a known approximation, not a failure.
+
+**The correction worth making out loud, if asked:** "Born charges are
+not defined in a metal" is the version everyone repeats, including me
+until I checked, and it is too strong. The *static, adiabatic* Born
+charge that `LEPSILON` computes has no meaning there — but the same PRL
+shows that going beyond the adiabatic approximation gives **nonadiabatic
+Born effective charges that are well defined in the low-frequency
+limit**, whose sublattice sum is proportional to the Drude weight
+instead of vanishing. So the limit is on *this method*, not on the
+concept. That distinction is the kind of thing an SMTG audience will
+enjoy, and getting it wrong in front of them would be worse.
 
 ---
 
