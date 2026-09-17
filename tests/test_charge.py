@@ -8,12 +8,21 @@ visible -- it moves every spectrum by twice the right amount, in the
 wrong direction -- so it has to be pinned by redundancy rather than by
 reading, exactly like ``ir.born_charge_sum``.
 
-What is *not* testable here, and why: the full two-route cross-check (an
-entry carrying both ``corrections_metadata`` and its OUTCARs) needs a
-charged defect, and ``doped`` populates ``corrections_metadata`` only for
-parsed entries with a non-zero charge, a dielectric, and the right files.
-Every OUTCAR fixture in ``tests/data/`` is neutral, and the repo's
-``doped_json`` fixture is built in memory. See ``docs/roadmap.md``.
+Both routes now run on real output: the ``q = 0`` far-field average on
+the v_Cd(0)/bulk OUTCAR pair, and the ``q != 0`` FNV read on a real
+``DefectsParser`` entry for v_Cd(-2).
+
+Two things still are not, and neither is an oversight:
+
+* **The eFNV/Kumagai branch**, which is covered only by a synthetic
+  ``ExtendedFnvCorrection``. The real charged run has no "average
+  (electrostatic) potential at core" block in its OUTCAR -- the bulk
+  reference does, at identical INCAR settings -- so ``doped`` fell back to
+  FNV and there is no eFNV metadata to read.
+* **The two-route cross-check**, comparing an eFNV/FNV alignment against a
+  far-field average of the same pair. It needs both a charged entry's
+  ``corrections_metadata`` *and* core potentials in both OUTCARs, and the
+  charged run is missing the second. See ``docs/roadmap.md``.
 """
 
 from __future__ import annotations
@@ -36,6 +45,11 @@ _NFPP_OUTCAR = _DATA / "NFPP_bulk_LEFG_OUTCAR"
 # A core-hole cell: its modified POTCAR splits the absorber into its own
 # species, so it exercises the ions-per-type/ZVAL pairing hardest.
 _XAS_OUTCAR = _DATA / "CdTe_bulk_XAS_TeK_OUTCAR"
+# The real charged defect: v_Cd(-2) in CdTe, doped/ShakeNBreak-generated,
+# and the file the two charge_from_outcar bugs were found on. See
+# tests/data/README.md for its provenance.
+_VCD2_OUTCAR = _DATA / "CdTe_vCd-2_dNELECT_head_OUTCAR"
+_VCD2_JSON = _DATA / "CdTe_vCd-2_fnv_parsed.json"
 
 
 @pytest.fixture
@@ -123,24 +137,6 @@ def test_charge_from_outcar_refuses_a_non_integer_result(tmp_path):
         charge.charge_from_outcar(stub)
 
 
-# doped/ShakeNBreak name a charged defect's POSCAR after its charge state,
-# so every charged OUTCAR they produce carries this string -- twice, in the
-# title line and in the INCAR echo.
-#
-# Both shapes below are transcribed from real ShakeNBreak-written POSCARs
-# (its own test data, tests/data/vasp/CdTe/): the plain charged-defect
-# name "vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-1", and the distorted-structure
-# name "-55.0%_Bond__vac_1_Cd[0. 0. 0.]_-dNELECT=0__num_neighbours=2",
-# where dNELECT sits mid-string with no "_KV=-" prefix. The second matters
-# because a ShakeNBreak run directory is full of them, so the trap is not
-# confined to the undistorted calculation.
-_DNELECT_TITLE = "   POSCAR: vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-2\n"
-_DNELECT_ECHO = "   POSCAR =  vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-2\n"
-_DNELECT_DISTORTED = (
-    "   POSCAR =  -55.0%_Bond__vac_1_Cd[0. 0. 0.]_-dNELECT=-2__num_neighbours=2\n"
-)
-
-
 def _outcar_header(source: Path, keep_lines: int = 650) -> list[str]:
     """The header slice of a real OUTCAR: every line before the first
     ionic step, which is where all three charge fields live."""
@@ -148,64 +144,52 @@ def _outcar_header(source: Path, keep_lines: int = 650) -> list[str]:
         return [line for _, line in zip(range(keep_lines), handle)]
 
 
-@pytest.mark.skipif(not _VCD0_OUTCAR.exists(), reason=f"{_VCD0_OUTCAR} not present")
-def test_charge_from_outcar_on_a_charged_cell_named_dnelect(tmp_path):
-    """The first non-zero-charge test of this function, and the one that
-    catches a substring match on the POSCAR *title*.
+@pytest.mark.skipif(not _VCD2_OUTCAR.exists(), reason=f"{_VCD2_OUTCAR} not present")
+def test_charge_from_outcar_on_the_real_charged_defect():
+    """The function's only non-zero-charge test on real output, and the
+    file both of its bugs were found on: v_Cd(-2) in CdTe, 31 Cd + 32 Te,
+    NELECT 566 against a neutral 564.
 
-    Built from the real v_Cd(0) OUTCAR -- same composition as the file
-    this came from, 31 Cd + 32 Te -- with NELECT raised to 566 and
-    doped/ShakeNBreak's own naming restored: "..._KV=-dNELECT=-2" appears
-    before the real NELECT line, exactly as it does in a generated
-    charged defect.
-
-    ``"NELECT" in line`` matched that title, read the charge state as the
-    electron count, and returned 564 - (-2) = 566 in place of -2. Every
-    OUTCAR validated against until now was neutral, so none of them
-    carried the string -- the bug fired only on the files this function
-    exists for.
-
-    Both of ShakeNBreak's real naming shapes are included, including the
-    distorted-structure one where ``dNELECT`` sits mid-string with no
-    ``_KV=-`` prefix (see the constants above for where they come from).
-
-    TODO(real charged fixture): this is assembled from a real *neutral*
-    header plus real ShakeNBreak title lines, not lifted from a single
-    real charged OUTCAR. The genuine article --
-    ``V_Cd_Zenodo/vac_1_Cd_-2/vasp_ncl/OUTCAR`` (VASP 5.4.4, the doped
-    tutorial dataset) -- is not present in this environment, the same
-    status ``docs/techniques.md`` records for the other Zenodo archive.
-    Its first ~400 lines carry all three fields and would replace the
-    assembly here outright; see ``tests/data/README.md``.
+    ``"NELECT" in line`` matched the POSCAR *title* -- doped/ShakeNBreak
+    name a charged defect "vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-2", and that
+    string sits at lines 189 and 332, both before the real NELECT at 388.
+    The old regex captured -2 as the electron count and returned
+    564 - (-2) = 566 in place of -2. Every OUTCAR validated against before
+    this one was neutral, so none carried the string: the bug fired only
+    on the files this function exists for.
     """
-    lines = _outcar_header(_VCD0_OUTCAR)
-    rewritten = [
-        "     NELECT =     566.0000    total number of electrons\n"
-        if "total number of electrons" in line
-        else line
-        for line in lines
-    ]
-    charged = tmp_path / "OUTCAR"
-    charged.write_text(
-        _DNELECT_TITLE + _DNELECT_ECHO + _DNELECT_DISTORTED + "".join(rewritten)
-    )
-
-    text = charged.read_text()
-    # If these ever stop being present the test silently stops biting.
-    assert text.count("dNELECT=-2") == 3
+    text = _VCD2_OUTCAR.read_text()
+    # If the extract ever stops carrying the trap, this stops testing it.
+    assert text.count("dNELECT=-2") == 2
     assert text.index("dNELECT=-2") < text.index("total number of electrons")
 
-    assert charge.charge_from_outcar(charged) == -2
+    assert charge._scan_outcar_header(_VCD2_OUTCAR) == (566.0, [31, 32], [12.0, 6.0])
+    assert charge.charge_from_outcar(_VCD2_OUTCAR) == -2
 
 
-@pytest.mark.skipif(not _VCD0_OUTCAR.exists(), reason=f"{_VCD0_OUTCAR} not present")
+def test_charge_from_outcar_ignores_shakenbreaks_distorted_naming(tmp_path):
+    """ShakeNBreak's *distorted* structures are named differently --
+    "-55.0%_Bond__vac_1_Cd[0. 0. 0.]_-dNELECT=0__num_neighbours=2", with
+    dNELECT mid-string and no "_KV=-" prefix (shape taken from
+    ShakeNBreak's own test data). A run directory is full of those, so the
+    trap was never confined to the undistorted calculation, and the real
+    extract above only carries the other form.
+    """
+    lines = _outcar_header(_VCD2_OUTCAR)
+    decoy = "   POSCAR =  -55.0%_Bond__vac_1_Cd[0. 0. 0.]_-dNELECT=-2__num_neighbours=2\n"
+    distorted = tmp_path / "OUTCAR"
+    distorted.write_text(decoy + "".join(lines))
+    assert charge.charge_from_outcar(distorted) == -2
+
+
+@pytest.mark.skipif(not _VCD2_OUTCAR.exists(), reason=f"{_VCD2_OUTCAR} not present")
 def test_zval_is_read_from_the_summary_line_not_the_per_species_blocks(tmp_path):
     """The per-species POTCAR blocks carry ZVAL too ("POMASS = 112.411;
     ZVAL = 12.000  mass and valenz"), and there are as many of them as
     species. Only the summary line is wanted, and it is excluded by
     requiring the whole line to be "ZVAL = <numbers>" -- by construction,
     not by where the name happens to sit."""
-    lines = _outcar_header(_VCD0_OUTCAR)
+    lines = _outcar_header(_VCD2_OUTCAR)
     per_species = [l for l in lines if "ZVAL" in l and "POMASS" in l]
     summary = [l for l in lines if _ZVAL_SUMMARY_RE.fullmatch(l.rstrip("\n"))]
     assert len(per_species) == 2  # Cd and Te
@@ -220,13 +204,13 @@ def test_zval_is_read_from_the_summary_line_not_the_per_species_blocks(tmp_path)
         charge.charge_from_outcar(without_summary)
 
 
-@pytest.mark.skipif(not _VCD0_OUTCAR.exists(), reason=f"{_VCD0_OUTCAR} not present")
+@pytest.mark.skipif(not _VCD2_OUTCAR.exists(), reason=f"{_VCD2_OUTCAR} not present")
 def test_the_header_scan_stops_at_the_first_ionic_step(tmp_path):
     """A structural stop, not a line budget: NFPP's header alone runs to
     1127 lines, so any round number is either too small for some real file
     or large enough to be meaningless. Anything written after the first
     step must not be reachable -- here, a decoy NELECT line."""
-    lines = _outcar_header(_VCD0_OUTCAR)
+    lines = _outcar_header(_VCD2_OUTCAR)
     decoyed = tmp_path / "OUTCAR"
     decoyed.write_text(
         "".join(l for l in lines if "total number of electrons" not in l)
@@ -252,23 +236,20 @@ def _amputate_potcar_header(source: Path, destination: Path, keep_lines: int = 6
     destination.write_text("".join(l for l in head if "ZVAL" not in l))
 
 
-@pytest.mark.skipif(not _VCD0_OUTCAR.exists(), reason=f"{_VCD0_OUTCAR} not present")
+@pytest.mark.skipif(not _VCD2_OUTCAR.exists(), reason=f"{_VCD2_OUTCAR} not present")
 def test_charge_from_outcar_refuses_an_outcar_with_its_potcar_header_amputated(tmp_path):
-    """The real failure this regression exists for: an archived
-    ``vac_1_Cd_-2/vasp_ncl/OUTCAR``, pruned of its POTCAR header, made
-    charge_from_outcar return a number instead of refusing.
+    """The other real failure, on the same file: an archived copy of this
+    OUTCAR pruned of its POTCAR header made charge_from_outcar return a
+    number instead of refusing.
 
-    The control half matters as much as the refusal: the same slice with
-    its ZVAL lines intact must still give the right answer, so what is
-    being pinned is the amputation and not the slicing.
+    The control half matters as much as the refusal: the same file with
+    its ZVAL lines intact must still give -2, so what is being pinned is
+    the amputation and not the reading.
     """
-    intact = tmp_path / "intact_OUTCAR"
-    with open(_VCD0_OUTCAR, errors="replace") as handle:
-        intact.write_text("".join(line for _, line in zip(range(650), handle)))
-    assert charge.charge_from_outcar(intact) == 0
+    assert charge.charge_from_outcar(_VCD2_OUTCAR) == -2
 
     pruned = tmp_path / "pruned_OUTCAR"
-    _amputate_potcar_header(_VCD0_OUTCAR, pruned)
+    _amputate_potcar_header(_VCD2_OUTCAR, pruned)
     assert "NELECT" in pruned.read_text()  # the field that survives pruning
     assert "ZVAL" not in pruned.read_text()
 
@@ -465,6 +446,62 @@ def test_alignment_from_entry_freysoldt_takes_mean_alignments_as_is():
     alignment = charge.potential_alignment_from_entry(entry)
     assert alignment.method == "freysoldt_fnv"
     assert alignment.delta_v_eV == pytest.approx(0.08)
+
+
+@pytest.mark.skipif(not _VCD2_JSON.exists(), reason=f"{_VCD2_JSON} not present")
+def test_alignment_from_the_real_fnv_parsed_entry():
+    """The q != 0 route end to end on real doped output: v_Cd(-2) in CdTe
+    as DefectsParser wrote it, dielectric 9.13.
+
+    Three things are pinned at once, and the arithmetic between them is
+    what makes this more than a value check:
+
+    * ``corrections`` holds 0.737646 eV -- Madelung 0.683515 plus
+      alignment 0.054131, summed into one scalar *energy*. That is the
+      number this package must never read.
+    * ``mean_alignments`` is -0.0270655 eV: C itself, before the
+      multiplication by q. ``mean_alignments * q`` reproduces the
+      metadata's own ``potential`` term exactly, which is the proof that
+      what is being read is the potential and not the energy.
+    * FNV, not eFNV, because this run's OUTCAR has no "average
+      (electrostatic) potential at core" block for doped to build site
+      potentials from -- so the kumagai_efnv branch stays covered only by
+      a synthetic object (see the module docstring).
+
+    The entry also carries a real ``freysoldt_charge_correction_error``
+    key, so the ``*_error`` skip rule is exercised on genuine doped output
+    rather than only on a hand-built dict.
+    """
+    from monty.serialization import loadfn
+
+    pytest.importorskip("doped")
+    entry = loadfn(str(_VCD2_JSON))["vac_1_Cd_-2"]
+    assert entry.charge_state == -2
+
+    metadata = entry.corrections_metadata["freysoldt_charge_correction"]
+    assert set(entry.corrections_metadata) == {
+        "freysoldt_charge_correction",
+        "freysoldt_charge_correction_error",
+    }
+
+    alignment = charge.potential_alignment_from_entry(entry)
+    assert alignment.method == "freysoldt_fnv"
+    assert alignment.charge == -2
+    assert alignment.delta_v_eV == pytest.approx(-0.027065515891402225, abs=1e-12)
+
+    # C * q is the energy term doped recorded -- so this is C, not q*C.
+    assert alignment.delta_v_eV * entry.charge_state == pytest.approx(
+        metadata["potential"], abs=1e-12
+    )
+    # ...and Madelung + q*C is the scalar in `corrections`, the one that
+    # cannot be un-summed and is therefore never read.
+    assert metadata["electrostatic"] + metadata["potential"] == pytest.approx(
+        entry.corrections["freysoldt_charge_correction"], abs=1e-9
+    )
+    # The three axes agree to ~1e-6 eV, so the mean is not hiding a
+    # divergent direction.
+    per_axis = [float(v) for v in metadata["alignments"].values()]
+    assert max(per_axis) - min(per_axis) < 1e-5
 
 
 def test_alignment_from_entry_accepts_pymatgens_own_shorter_key():

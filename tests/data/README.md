@@ -32,8 +32,64 @@ Generated: **2026-08-12** (per each OUTCAR's own `executed on` timestamp).
 | `CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR` | CdTe with a **neutral Cd vacancy**, Cd31Te32 (63 atoms), `ISPIN=1`, `LZORA=T` | NMR shielding | Bulk CdTe is cubic: **span = skew = 0 on every site**, so it can distinguish neither the two summary columns nor a mislabelled Haeberlen axis. Generated 2026-09-11. |
 | `H_one_atom_LHYPERFINE_OUTCAR`, `H_two_atom_LHYPERFINE_OUTCAR` | one / two isolated H atoms in a 10 Å box, `ISPIN=2`, `LHYPERFINE=T` | NMR hyperfine | CdTe is diamagnetic and has no hyperfine coupling at all. Generated 2026-09-11. |
 | `NFPP_bulk_LEFG_OUTCAR` | **NFPP** — Na4Fe3(PO4)2(P2O7), Na32Fe24P32O120 (208 atoms), PBE+U (U=4 on Fe), `ISPIN=2`, static | NMR EFG | Cd and Te are both I=1/2: a perfect CdTe site has **no EFG signal to parse at all**. Generated 2026-09-11. |
+| `CdTe_vCd-2_dNELECT_head_OUTCAR`, `CdTe_vCd-2_fnv_parsed.json` | CdTe with a **−2 Cd vacancy**, Cd31Te32 (63 atoms), `NELECT=566` (neutral 564), `LSORBIT=T`, `NSW=0`/`IBRION=-1`, `LVHAR=T`, `LORBIT=11`, ENCUT 450 eV, single point with SOC | Potential alignment (`charge.py`) | Every other fixture here is **neutral**, and the two bugs this one caught fire only on charged cells. VASP **5.4.4.18Apr17**, executed **2020-05-09**. See below. |
 
 ## What each fixture pins, and why
+
+### `CdTe_vCd-2_dNELECT_head_OUTCAR` + `CdTe_vCd-2_fnv_parsed.json` (potential alignment)
+
+**Provenance.** A local copy of `V_Cd_Zenodo.tar.gz` held in the group's RDS
+project. The archive ships **no README, DOI or citation file**, so no DOI is
+recorded here — and none should be guessed at.
+
+Internal evidence of origin: the matching bulk calculation carries
+
+```
+originofCHGCAR = /rds/general/user/sk5419/home/Scratch/CdTe/
+                 perfect_supercell_a0.345/singlepointE450/SOCsinglepointE450
+```
+
+— Imperial College HPC, user `sk5419` (S. Kavanagh), i.e. the CdTe v_Cd dataset
+used by the `doped`/`ShakeNBreak` tutorials.
+
+The OUTCAR fixture is the **first 400 lines** of `vac_1_Cd_-2/vasp_ncl/OUTCAR`:
+everything up to but not including the first ionic step, which is where all
+three fields `charge.charge_from_outcar` reads live. The JSON is the **complete
+`DefectsParser` output** (`dielectric=9.13`, `subfolder="vasp_ncl"`) exactly as
+`doped` wrote it, `plot_data` included.
+
+**What they pin.** Two bugs in `charge.charge_from_outcar`, both of which fired
+*only* on charged cells and so slipped past seven neutral fixtures:
+
+1. **The POSCAR title.** `doped`/`ShakeNBreak` name a charged defect
+   `vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-2`, and that string appears at lines **189**
+   and **332** of the full file, both before the real `NELECT` at **388**. A
+   substring match on `"NELECT"` read the charge state as the electron count and
+   returned 564 − (−2) = **566** in place of −2. A second naming shape,
+   `..._-dNELECT=0__num_neighbours=...`, comes from ShakeNBreak's *distorted*
+   structures and is covered by an assembled fixture in `tests/test_charge.py`,
+   since this extract carries only the first form.
+2. **A pruned header.** An archived copy stripped of its POTCAR block left the
+   `ZVAL` summary line empty; an empty list passed every check and the function
+   returned `-NELECT`. `ions per type` (line 327) and the `ZVAL` summary (383)
+   are both in this extract, so removing either reproduces the failure.
+
+The JSON pins the charged alignment route: `corrections` holds the **total**
+0.737646 eV = Madelung 0.683515 + alignment 0.054131, a scalar energy that
+cannot be un-summed and is never read. `corrections_metadata`'s
+`mean_alignments` = **−0.027065515891402225 eV** is `C` itself, before the
+multiplication by `q` — and `C × q` reproduces the metadata's own `potential`
+term exactly, which is what proves the potential and not the energy is being
+read. The three axes agree to **1.4 × 10⁻⁶ eV**.
+
+**Why FNV and not eFNV.** This run's OUTCAR has **no "average (electrostatic)
+potential at core" block**, while the bulk reference does at identical INCAR
+settings, so `doped` had no site potentials to build an eFNV correction from and
+fell back to Freysoldt. The `kumagai_efnv` branch of
+`charge.potential_alignment_from_entry` therefore remains covered only by a
+synthetic `ExtendedFnvCorrection`, and the two-route cross-check (an alignment
+term against a far-field average of the same pair) is still not constructible —
+it needs core potentials in *both* OUTCARs. See `docs/roadmap.md`.
 
 ### `CdTe_bulk_LCHIMAG_OUTCAR` (NMR shielding)
 

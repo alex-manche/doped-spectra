@@ -49,18 +49,23 @@ Moved here from the README so the README itself stays a one-page overview.
       gets displaced is decided when `generate_raman_calculation` writes
       the directories.
     Potential alignment is wired for spectroscopy (`charge.py`,
-    `--alignment*` on `xps`/`xas parse`), with one gap that only a
-    calculation can close: **a charged-defect fixture**. The full
-    two-route cross-check — one entry carrying both `corrections_metadata`
-    and its own OUTCARs, so the eFNV/FNV alignment term can be compared
-    against a far-field average — is not constructible from
-    `tests/data/`, because every OUTCAR there is neutral and doped only
-    populates `corrections_metadata` for parsed, charged, dielectric-fed
-    entries. What it would take: a v_Cd(−1 or −2) plus its bulk, both
-    OUTCARs carrying the core-potential block, parsed by `DefectsParser`
-    with a dielectric and saved to JSON (~600 kB). Until then the sign
-    convention is pinned by redundancy at `q = 0` only, and
-    `charge.py`'s plausibility bounds are uncalibrated.
+    `--alignment*` on `xps`/`xas parse`) and both routes now run against
+    real output: the `q = 0` far-field average on the v_Cd(0)/bulk OUTCAR
+    pair, and the `q ≠ 0` FNV read on a real `DefectsParser` entry for
+    v_Cd(−2) (`tests/data/CdTe_vCd-2_fnv_parsed.json`). Two gaps remain,
+    and both need a calculation rather than code:
+    - **The eFNV/Kumagai branch**, covered only by a synthetic
+      `ExtendedFnvCorrection`. The charged run in `tests/data/` has no
+      "average (electrostatic) potential at core" block — its bulk
+      reference does, at identical INCAR settings — so `doped` fell back
+      to FNV and there is no eFNV metadata to read.
+    - **The two-route cross-check**, comparing an alignment term against a
+      far-field average of the same pair, which needs core potentials in
+      *both* OUTCARs. What it would take: a charged defect plus its bulk,
+      both with `LVHAR`-style core-potential output, parsed with a
+      dielectric. Until then the sign convention is pinned by redundancy
+      at `q = 0` only, and `charge.py`'s plausibility bounds stay
+      asserted rather than calibrated.
 
 11. **Automated bulk-vs-defect analysis** (`report.analyse_defect` +
     `windows.interesting_windows`/`default_broadening_fwhm`) — run on
