@@ -18,6 +18,7 @@ still unpinned -- see ``test_pin_against_real_outcar_final_state``.
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -127,6 +128,57 @@ def fake_potcar_path(tmp_path):
 # ---------------------------------------------------------------------------
 # Setup layer: initial_state
 # ---------------------------------------------------------------------------
+
+
+def _two_site_result() -> XPSResult:
+    """A minimal XPSResult; two of them are two *different* calculations as
+    far as core_level_shifts is concerned, which is what the cross-
+    supercell warning keys off."""
+    return XPSResult(
+        method="initial_state",
+        sites=[
+            XPSSiteResult(index=0, species="Cd", level="3d", binding_energy_eV=_REAL_CD_3D_BE, multiplicity=1),
+            XPSSiteResult(index=1, species="Cd", level="3d", binding_energy_eV=_REAL_CD_3D_BE + 0.4, multiplicity=1),
+        ],
+        structure=Structure.from_spacegroup(
+            "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+        ),
+    )
+
+
+def test_core_level_shifts_warns_when_referencing_another_supercell_unaligned():
+    """The gap this closes predates any charged-cell work: `spec xps parse
+    --reference <bulk dir>` has always compared two separate supercells
+    with alignment_shift=0 and said nothing. Two supercells do not share an
+    energy zero, so the offset rides on every shift."""
+    result = _two_site_result()
+    reference = _two_site_result()  # a *different* object: the bulk run
+
+    with pytest.warns(UserWarning, match="do not share an energy zero"):
+        core_level_shifts(result, reference, "3d")
+
+
+def test_core_level_shifts_is_quiet_when_self_referencing():
+    """Sites within one calculation already share an energy zero, so the
+    warning must not fire on the internal-referencing path -- which is the
+    recommended mode for defect work."""
+    result = _two_site_result()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        core_level_shifts(
+            result, result, "3d",
+            reference_radius=1.0, defect_frac_coords=(0.0, 0.0, 0.0),
+        )
+    assert not [w for w in caught if "energy zero" in str(w.message)]
+
+
+def test_core_level_shifts_is_quiet_once_an_alignment_is_given():
+    result = _two_site_result()
+    reference = _two_site_result()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        core_level_shifts(result, reference, "3d", alignment_shift=-0.21)
+    assert not [w for w in caught if "energy zero" in str(w.message)]
 
 
 def test_generate_xps_initial_state_layout(cdte, tmp_path):
@@ -401,7 +453,11 @@ def test_core_level_shifts_internal_bulk_reference_gives_zero_for_bulk_itself():
     defect_sites[0].binding_energy_eV = 102.5
     defect = XPSResult(method="initial_state", sites=defect_sites, structure=structure)
 
-    shifts = core_level_shifts(defect, bulk, level="3d")
+    # Cross-supercell referencing, so the unaligned warning is expected
+    # here (these are synthetic results on one shared structure, but
+    # core_level_shifts cannot know that -- see its own warning).
+    with pytest.warns(UserWarning, match="do not share an energy zero"):
+        shifts = core_level_shifts(defect, bulk, level="3d")
     assert shifts[0] == pytest.approx(2.5)
     assert shifts[1] == pytest.approx(0.0)  # unperturbed site referenced against bulk -> zero
 

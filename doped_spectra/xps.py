@@ -123,7 +123,12 @@ underlying issue (an arbitrary per-calculation energy reference). Rather
 than a second implementation, ``core_level_shifts``/``shifts_vs_distance``
 take an ``alignment_shift`` (eV, default 0.0) that the caller obtains from
 ``xas.core_level_shift_from_outcar`` (mean electrostatic potential at a
-reference site far from the defect, in *each* calculation being compared)
+reference site far from the defect, in *each* calculation being compared).
+Because that default is 0.0 and nothing forced a caller to change it,
+``core_level_shifts`` **warns** whenever ``reference`` is a different
+``XPSResult`` and no alignment was given -- the one combination that
+returns plausible, wrong numbers. Self-referencing does not warn; it needs
+no alignment
 and supplies here -- this module only *applies* that number, it does not
 recompute it. ``xas.core_level_shift_from_outcar`` is re-exported from
 here for convenience.
@@ -712,6 +717,30 @@ def core_level_shifts(
         calculation (``reference=result``, the default self-referencing
         case), which already share an energy zero.
     """
+    # Cross-supercell referencing with no alignment at all is the one
+    # combination that silently returns plausible, wrong numbers: the two
+    # calculations do not share an energy zero, so every shift carries
+    # their potential offset. It is the *default* of this signature, and
+    # the CLI never passed anything else, so it has to say so rather than
+    # rely on the docstring being read.
+    if (
+        isinstance(reference, XPSResult)
+        and reference is not result
+        and alignment_shift == 0.0
+    ):
+        warnings.warn(
+            "core_level_shifts: referencing against a separate XPSResult "
+            "(a different supercell) with alignment_shift=0. Two supercells "
+            "do not share an energy zero -- each calculation's eigenvalues "
+            "sit on its own arbitrary electrostatic reference -- so every "
+            "shift returned here carries that offset on top of the chemical "
+            "shift being measured. Pass alignment_shift= (see this "
+            "function's docstring, and xas.core_level_shift_from_outcar). "
+            "Self-referencing within one calculation (reference=result) "
+            "needs no alignment and does not warn.",
+            stacklevel=2,
+        )
+
     site_entries = [s for s in result.sites if s.level == level]
     if not site_entries:
         raise ValueError(f"No sites with level {level!r} in result")
