@@ -326,9 +326,10 @@ def test_alignment_from_outcars_on_the_real_neutral_pair(cdte_bulk, cdte_vcd):
     """Real v_Cd(0) against real bulk CdTe. Both neutral, so V_model = 0
     and the far-field average *is* C -- this is the route's exact domain,
     not an approximation to it."""
-    alignment = charge.potential_alignment_from_outcars(
-        _VCD0_OUTCAR, _BULK_OUTCAR, cdte_vcd, cdte_bulk, (0.0, 0.0, 0.0)
-    )
+    with pytest.warns(UserWarning, match="scatter by"):
+        alignment = charge.potential_alignment_from_outcars(
+            _VCD0_OUTCAR, _BULK_OUTCAR, cdte_vcd, cdte_bulk, (0.0, 0.0, 0.0)
+        )
 
     assert alignment.method == "outcar_far_field"
     assert alignment.charge == 0
@@ -345,14 +346,17 @@ def test_alignment_from_outcars_on_the_real_neutral_pair(cdte_bulk, cdte_vcd):
 def test_alignment_metadata_is_json_safe_and_carries_its_units(cdte_bulk, cdte_vcd):
     import json
 
-    alignment = charge.potential_alignment_from_outcars(
-        _VCD0_OUTCAR, _BULK_OUTCAR, cdte_vcd, cdte_bulk, (0.0, 0.0, 0.0)
-    )
+    with pytest.warns(UserWarning, match="scatter by"):
+        alignment = charge.potential_alignment_from_outcars(
+            _VCD0_OUTCAR, _BULK_OUTCAR, cdte_vcd, cdte_bulk, (0.0, 0.0, 0.0)
+        )
     md = alignment.as_metadata()
     assert md["aligned"] is True
     assert md["alignment_shift_eV"] == alignment.delta_v_eV
     assert md["alignment_method"] == "outcar_far_field"
     assert md["alignment_radius_ang"] == pytest.approx(6.48)
+    assert md["alignment_spread_eV"] == pytest.approx(alignment.spread_eV)
+    assert md["alignment_axis_range_eV"] is None  # FNV-only key
     json.dumps(md)
 
 
@@ -561,28 +565,110 @@ def test_implausible_alignment_warns_but_still_applies():
     assert alignment.delta_v_eV == pytest.approx(12.0)
 
 
-def test_a_charged_alignment_that_is_suspiciously_tiny_warns():
+def test_an_exactly_zero_alignment_warns():
+    """The only low-magnitude case worth flagging. A small C is the
+    healthy outcome -- it is what is left after the model potential is
+    subtracted, so the better the correction scheme works the smaller it
+    gets, and the real v_Cd(-2) fixture sits at 27 meV. But a value
+    indistinguishable from exactly zero means a field that was never
+    computed."""
     entry = _FakeEntry({"freysoldt": {"mean_alignments": 1e-9}})
-    with pytest.warns(UserWarning, match="read from the wrong place"):
+    with pytest.warns(UserWarning, match="indistinguishable from exactly zero"):
         charge.potential_alignment_from_entry(entry)
 
 
-def test_the_neutral_window_is_looser_at_the_bottom_and_tighter_at_the_top():
-    """0.1 eV is unremarkable between two neutral cells and would be
-    suspiciously small for a charged one; 0.8 eV is the other way round.
-    A single window could not say both."""
-    neutral = _FakeEntry({"freysoldt": {"mean_alignments": 0.1}}, charge_state=0)
+def test_a_small_but_real_alignment_does_not_warn():
+    """27 meV is the measured value on the real charged fixture. An
+    earlier lower bound of 0.05 eV would have warned on it, which is
+    backwards: it is the healthy case."""
+    entry = _FakeEntry({"freysoldt": {"mean_alignments": -0.027065515891402225}})
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        charge.potential_alignment_from_entry(neutral)
+        charge.potential_alignment_from_entry(entry)
     assert not [w for w in caught if "Potential alignment" in str(w.message)]
 
-    charged = _FakeEntry({"freysoldt": {"mean_alignments": 0.8}}, charge_state=-2)
+
+@pytest.mark.skipif(not _VCD2_JSON.exists(), reason=f"{_VCD2_JSON} not present")
+def test_spread_and_axis_range_on_the_real_fnv_entry():
+    """C's own error bar, on real output, from two different statistics.
+
+    ``spread_eV`` is doped's error estimate divided by |q| to put it back
+    in potential space: 5.63 meV against a C of 27.07 meV, i.e. 21%.
+    ``axis_range_eV`` is the peak-to-peak of the three per-axis estimates:
+    1.4e-6 eV, four orders of magnitude tighter, because planar averages
+    smooth what the within-window variance keeps.
+
+    Both are recorded; only the first drives a warning, since eFNV has no
+    per-axis counterpart.
+    """
+    from monty.serialization import loadfn
+
+    pytest.importorskip("doped")
+    entry = loadfn(str(_VCD2_JSON))["vac_1_Cd_-2"]
+    alignment = charge.potential_alignment_from_entry(entry)
+
+    error = entry.corrections_metadata["freysoldt_charge_correction_error"]
+    # doped records the error in *energy* space (times |q|); the alignment
+    # is a potential, so the two are only comparable after dividing.
+    assert alignment.spread_eV == pytest.approx(error / 2, abs=1e-12)
+    assert alignment.spread_eV == pytest.approx(0.005634968600286995, abs=1e-12)
+    assert alignment.axis_range_eV == pytest.approx(1.4261364591483527e-06, abs=1e-12)
+
+    # 21% scatter: real, but comfortably under the threshold, so quiet.
+    assert alignment.spread_eV / abs(alignment.delta_v_eV) == pytest.approx(0.208, abs=0.01)
+
+
+def test_a_spread_comparable_to_the_alignment_warns():
+    """The check that needs no calibration: C is a constant offset by
+    construction, so its own estimates have to agree. When they scatter by
+    as much as C itself, the far field is not flat -- and that is true
+    whatever C's magnitude happens to be, which is exactly what a
+    magnitude bound cannot say."""
+    entry = _FakeEntry({
+        "freysoldt": {"mean_alignments": 0.02, "alignments": {"0": 0.0, "1": 0.02, "2": 0.04}},
+        "freysoldt_error": 0.06,  # /|q|=2 -> 0.03 eV, larger than C itself
+    })
+    with pytest.warns(UserWarning, match=r"scatter by .* \(150% of the value\)"):
+        alignment = charge.potential_alignment_from_entry(entry)
+    assert alignment.spread_eV == pytest.approx(0.03)
+    assert alignment.axis_range_eV == pytest.approx(0.04)
+
+
+def test_a_tiny_spread_on_a_tiny_alignment_does_not_warn():
+    """The ratio alone would fire on two nearly identical cells, where C
+    and its scatter are both near zero. The absolute floor is what stops
+    that being reported as a problem."""
+    entry = _FakeEntry({
+        "freysoldt": {"mean_alignments": 0.0006},
+        "freysoldt_error": 0.0008,  # /2 = 0.4 meV: ratio 0.67, but below the floor
+    })
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        charge.potential_alignment_from_entry(charged)
+        charge.potential_alignment_from_entry(entry)
+    assert not [w for w in caught if "scatter by" in str(w.message)]
+
+
+def test_spread_is_absent_rather_than_invented_when_doped_recorded_none():
+    """No error key, no spread: the diagnostic is reported when it exists
+    and simply missing when it does not, never estimated from one number."""
+    entry = _FakeEntry({"freysoldt": {"mean_alignments": 0.02}})
+    alignment = charge.potential_alignment_from_entry(entry)
+    assert alignment.spread_eV is None
+    assert alignment.as_metadata()["alignment_spread_eV"] is None
+
+
+def test_the_upper_bound_is_tighter_for_a_neutral_pair():
+    """Only the upper bounds differ by charge, and they differ because the
+    two quantities do: at q != 0 C is a finite-size artefact, at q == 0 it
+    is the residual mismatch between two nearly identical cells, which has
+    no reason to reach a volt. There is no lower bound on either -- a
+    small C is the healthy case (see _ALIGNMENT_MAX_NEUTRAL_EV)."""
+    quiet = _FakeEntry({"freysoldt": {"mean_alignments": 0.8}}, charge_state=-2)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        charge.potential_alignment_from_entry(quiet)
     assert not [w for w in caught if "Potential alignment" in str(w.message)]
 
     loud = _FakeEntry({"freysoldt": {"mean_alignments": 0.8}}, charge_state=0)
-    with pytest.warns(UserWarning, match="two \\*neutral\\* cells"):
+    with pytest.warns(UserWarning, match=r"two \*neutral\* cells"):
         charge.potential_alignment_from_entry(loud)

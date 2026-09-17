@@ -64,6 +64,27 @@ signs. Everything this module returns is put in VASP's own un-negated
 convention, the one ``xas.core_level_shift_from_outcar`` already reads
 and ``xps.core_level_shifts``' ``alignment_shift`` already expects.
 
+Two diagnostics on the result
+-----------------------------
+``C`` is recorded with an error bar wherever one exists, as
+``alignment_spread_eV``: how much its own independent estimates disagree.
+``doped`` already computes that scatter on both schemes and in the same
+way -- FNV from the variance of the sampling window, eFNV from the
+standard error of ``diff_pot`` over the far-field sites, both multiplied
+by ``|q|`` -- so dividing by ``|q|`` puts it in the same space as ``C``.
+The far-field OUTCAR route computes the matching quantity itself. FNV
+additionally exposes ``alignment_axis_range_eV``, the peak-to-peak of its
+three per-axis estimates, which is sharper still but has no eFNV
+counterpart, so it is recorded and not warned on.
+
+The spread is the better of the two checks because it needs no constant
+to be believed: ``C`` is a constant offset by construction, so estimates
+of it from different directions or different sites must agree, and a
+scatter comparable to ``C`` itself says the far field is not flat
+whatever the magnitude. The magnitude check that remains has an **upper**
+bound only -- a small ``C`` means the correction scheme worked, and the
+one real charged fixture here sits at 27 meV.
+
 Scope
 -----
 Bookkeeping, like ``geometry.py``: this module knows about charges,
@@ -100,16 +121,34 @@ __all__ = [
 # against a real charged-defect supercell.
 _MIN_FAR_FIELD_SITES = 8
 
-# Plausible magnitudes for C, split by charge because the two cases are
-# genuinely different quantities of different size: at q != 0 it is a
-# finite-size artefact, at q == 0 it is the residual mismatch of energy
-# zero between two nearly identical cells. NEITHER bound is calibrated on
-# anything measured -- every OUTCAR fixture in this repo is neutral and
-# high-symmetry, which can confirm the arithmetic but says nothing about
-# the spread. Revisit on the first real charged defect.
+# Upper bounds on |C| only. There is deliberately no lower one: C is what
+# is *left* after the model potential is subtracted, so a small value is
+# the healthy case -- the better the correction scheme works, the smaller
+# it gets. An earlier guess of "0.05-0.5 eV for a charged cell" was simply
+# wrong in its lower half.
+#
+# Measured calibration point: the real v_Cd(-2) in CdTe
+# (tests/data/CdTe_vCd-2_fnv_parsed.json, FNV, dielectric 9.13) gives
+# C = -27.07 meV. So 27 meV is a *healthy* charged-cell value, not a
+# suspicious one. The upper bounds stay judgement calls -- nothing here
+# measures how large C can legitimately get -- but they are now at least
+# anchored below by a real number.
 _ALIGNMENT_MAX_NEUTRAL_EV = 0.5
-_ALIGNMENT_MIN_CHARGED_EV = 1e-3
 _ALIGNMENT_MAX_CHARGED_EV = 3.0
+# Not a lower plausibility bound: a floor to catch an exact zero, which
+# means a field that was never computed rather than an alignment that
+# happens to be small. 0.1 meV is far below any real value.
+_ALIGNMENT_NEAR_ZERO_EV = 1e-4
+
+# The real diagnostic, and the one that needs no constant to be believed:
+# how much the independent estimates of C disagree among themselves. Warn
+# when that spread becomes comparable to C -- a C whose own estimates
+# scatter is suspect at any magnitude. The fraction is calibrated on the
+# same real fixture, where spread/|C| = 0.21, so 0.5 leaves a factor of
+# ~2.4 of headroom. The absolute floor keeps a tiny-but-consistent C (two
+# nearly identical cells) from tripping the ratio on noise.
+_ALIGNMENT_SPREAD_FRACTION = 0.5
+_ALIGNMENT_SPREAD_FLOOR_EV = 1e-3
 
 # NELECT is a float in the OUTCAR; the neutral count is a sum of integer
 # ZVALs times integer counts. Anything further from an integer than this
@@ -177,6 +216,14 @@ class Alignment:
     charge: int | None = None
     radius_ang: float | None = None
     n_sites: int | None = None
+    # How much C's own independent estimates disagree, in eV, in the same
+    # (potential, not energy) space as delta_v_eV. See _spread_from_*.
+    spread_eV: float | None = None
+    # FNV only: the peak-to-peak of the three per-axis estimates. A
+    # sharper "do independent directions agree" signal than spread_eV
+    # (1.4e-6 eV against 5.6e-3 on the real fixture) but with no eFNV
+    # counterpart, so it is recorded and never warned on.
+    axis_range_eV: float | None = None
 
     def as_metadata(self) -> dict:
         """The ``Spectrum.metadata`` keys this alignment contributes.
@@ -192,6 +239,8 @@ class Alignment:
             "alignment_charge": self.charge,
             "alignment_radius_ang": self.radius_ang,
             "alignment_n_sites": self.n_sites,
+            "alignment_spread_eV": self.spread_eV,
+            "alignment_axis_range_eV": self.axis_range_eV,
         }
 
 
@@ -393,6 +442,17 @@ def _core_potentials(outcar_path: Path) -> np.ndarray:
     return np.asarray(potentials[-1], dtype=float)
 
 
+def _sem(values: np.ndarray) -> float:
+    """Standard error of the mean, matching what ``doped`` uses for its
+    own eFNV error estimate (``scipy.stats.sem``, i.e. the sample standard
+    deviation with one degree of freedom, over sqrt(n)). Zero for a single
+    value, where there is no scatter to measure."""
+    values = np.asarray(values, dtype=float)
+    if values.size < 2:
+        return 0.0
+    return float(values.std(ddof=1) / np.sqrt(values.size))
+
+
 def _charged_outcar_route_refusal(charge: int, source: str) -> ValueError:
     """The refusal that keeps ``C`` and ``C + <V_model>`` apart."""
     return ValueError(
@@ -415,37 +475,73 @@ def _charged_outcar_route_refusal(charge: int, source: str) -> ValueError:
     )
 
 
-def _warn_if_implausible(delta_v: float, charge: int | None, source: str) -> None:
-    """Range check in the spirit of ``ir.born_charge_sum``: a number that
-    far out is a confusion of reference or of unit, not a measurement."""
+def _warn_if_implausible(
+    delta_v: float,
+    charge: int | None,
+    source: str,
+    spread: float | None = None,
+) -> None:
+    """Two checks, in the spirit of ``ir.born_charge_sum``.
+
+    The magnitude check has an upper bound only: C is the residual left
+    after the model potential is subtracted, so a small value means the
+    correction scheme worked, not that something is wrong. Only an exact
+    zero is suspicious, and that is a separate, much lower floor.
+
+    The spread check is the better of the two, because it needs no
+    calibration at all: it asks whether C's own independent estimates
+    agree with each other. A C whose estimates scatter by as much as C
+    itself is unreliable at any magnitude, and that judgement is
+    self-contained -- it does not depend on knowing how big C "should" be
+    for this cell, which is exactly the thing no constant here knows.
+    """
     magnitude = abs(delta_v)
-    if charge == 0:
-        if magnitude <= _ALIGNMENT_MAX_NEUTRAL_EV:
-            return
-        detail = (
-            f"above {_ALIGNMENT_MAX_NEUTRAL_EV:g} eV for two *neutral* "
-            "cells, which usually means the two calculations do not share "
-            "an energy reference at all -- different POTCARs, different "
-            "ENCUT, or a bulk cell that is not the same cell"
+
+    if magnitude < _ALIGNMENT_NEAR_ZERO_EV:
+        warnings.warn(
+            f"Potential alignment from {source} came out at "
+            f"{delta_v:+.4g} eV, indistinguishable from exactly zero. A "
+            "real alignment is small but not that small -- this usually "
+            "means the field it was read from was never computed, or the "
+            "two inputs are the same calculation. Applied and recorded as "
+            "alignment_shift_eV anyway. Check it.",
+            stacklevel=3,
         )
     else:
-        if _ALIGNMENT_MIN_CHARGED_EV <= magnitude <= _ALIGNMENT_MAX_CHARGED_EV:
-            return
-        detail = (
-            f"outside {_ALIGNMENT_MIN_CHARGED_EV:g}-"
-            f"{_ALIGNMENT_MAX_CHARGED_EV:g} eV. Above that range usually "
-            "means the two calculations do not share an energy reference "
-            "at all; below it usually means the alignment term was read "
-            "from the wrong place, or the two inputs are the same "
-            "calculation"
+        limit = (
+            _ALIGNMENT_MAX_NEUTRAL_EV if charge == 0 else _ALIGNMENT_MAX_CHARGED_EV
         )
-    warnings.warn(
-        f"Potential alignment from {source} came out at {delta_v:+.4g} eV, "
-        f"{detail}. Applied and recorded as alignment_shift_eV anyway -- "
-        "this is a plausibility check, not a measurement, and its bounds "
-        "are not calibrated against anything (see charge.py). Check it.",
-        stacklevel=3,
-    )
+        if magnitude > limit:
+            kind = "two *neutral* cells" if charge == 0 else f"a q = {charge:+d} cell"
+            warnings.warn(
+                f"Potential alignment from {source} came out at "
+                f"{delta_v:+.4g} eV, above {limit:g} eV for {kind}. That "
+                "usually means the two calculations do not share an energy "
+                "reference at all -- different POTCARs, different ENCUT, or "
+                "a bulk cell that is not the same cell. Applied and "
+                "recorded as alignment_shift_eV anyway; this is an upper "
+                "plausibility bound, not a measurement. Check it.",
+                stacklevel=3,
+            )
+
+    if spread is None:
+        return
+    if spread > _ALIGNMENT_SPREAD_FLOOR_EV and spread > _ALIGNMENT_SPREAD_FRACTION * magnitude:
+        warnings.warn(
+            f"Potential alignment from {source} is {delta_v:+.4g} eV but "
+            f"its own independent estimates scatter by {spread:.3g} eV "
+            f"({spread / magnitude:.0%} of the value). C is a constant "
+            "offset by construction, so estimates of it taken from "
+            "different directions or different far-field sites should "
+            "agree closely; when they do not, the far field is not "
+            "actually flat -- the supercell is too small for the defect's "
+            "potential to have decayed, or the sampling region reaches "
+            "into it. Applied and recorded as alignment_shift_eV, with "
+            "the scatter in alignment_spread_eV. This check needs no "
+            "calibration: it compares the number against its own "
+            "uncertainty.",
+            stacklevel=3,
+        )
 
 
 def potential_alignment_from_outcars(
@@ -521,17 +617,26 @@ def potential_alignment_from_outcars(
 
     total_sites = 0
     weighted = 0.0
+    # Per-species standard errors, combined the way the weighted mean
+    # below combines the species themselves -- so the spread this route
+    # reports answers the same question as the eFNV/FNV one: how much do
+    # the individual far-field estimates of C disagree?
+    variances: list[tuple[float, float]] = []
     for symbol, defect_indices in defect_groups.items():
         bulk_indices = bulk_groups[symbol]
-        delta = float(
-            defect_pot[defect_indices].mean() - bulk_pot[bulk_indices].mean()
-        )
+        defect_values = defect_pot[defect_indices]
+        bulk_values = bulk_pot[bulk_indices]
+        delta = float(defect_values.mean() - bulk_values.mean())
         weighted += delta * len(defect_indices)
         total_sites += len(defect_indices)
+        variances.append((len(defect_indices), _sem(defect_values) ** 2 + _sem(bulk_values) ** 2))
     delta_v = weighted / total_sites
+    spread = float(
+        np.sqrt(sum((n / total_sites) ** 2 * var for n, var in variances))
+    )
 
     source = f"{defect_outcar} vs {bulk_outcar}"
-    _warn_if_implausible(delta_v, charge, source)
+    _warn_if_implausible(delta_v, charge, source, spread)
     return Alignment(
         delta_v_eV=delta_v,
         method="outcar_far_field",
@@ -539,12 +644,63 @@ def potential_alignment_from_outcars(
         charge=charge,
         radius_ang=radius,
         n_sites=total_sites,
+        spread_eV=spread,
     )
 
 
 # ---------------------------------------------------------------------------
 # The charged route: read C out of what doped already computed
 # ---------------------------------------------------------------------------
+
+
+def _spread_from_doped_error(metadata: dict, key: str, charge: int | None) -> float | None:
+    """C's own uncertainty, in potential space (eV), from the error
+    estimate ``doped`` already computed alongside the correction.
+
+    This is what makes the diagnostic uniform across both schemes without
+    re-deriving anything: ``doped`` builds both from the scatter of the
+    same far-field sample, and both in *energy* space, i.e. multiplied by
+    ``|q|`` --
+
+    * FNV: ``mean over axes of sqrt(variance of the sampling window)``
+      times ``|q|`` (``doped/core.py:425``).
+    * eFNV: ``sem(diff_pot over sites beyond the region radius)`` times
+      ``|q|`` (``doped/core.py:588``). Note this is doped's, not
+      pydefect's -- pydefect exposes only ``average_potential_diff``, the
+      mean, and no dispersion at all.
+
+    Dividing by ``|q|`` puts it back in the same space as ``delta_v_eV``,
+    which is the only space the two are comparable in.
+    """
+    error = metadata.get(f"{key}_error")
+    if error is None or not charge:
+        return None
+    try:
+        return abs(float(error)) / abs(int(charge))
+    except (TypeError, ValueError):
+        return None
+
+
+def _axis_range_from_fnv(payload: Any) -> float | None:
+    """Peak-to-peak of FNV's three per-axis alignment estimates.
+
+    Three independent looks at the same constant, one per lattice
+    direction, so their disagreement is the sharpest available statement
+    that the far field really is flat. Recorded but never warned on:
+    eFNV has no counterpart (it averages over sites, not directions), and
+    a check that fires on only one of two schemes is worse than one that
+    is merely recorded on both.
+    """
+    if not isinstance(payload, dict):
+        return None
+    alignments = payload.get("alignments")
+    if not isinstance(alignments, dict) or len(alignments) < 2:
+        return None
+    try:
+        values = [float(v) for v in alignments.values()]
+    except (TypeError, ValueError):
+        return None
+    return max(values) - min(values)
 
 
 def _alignment_from_correction_metadata(key: str, payload: Any, label: str) -> float:
@@ -654,10 +810,18 @@ def potential_alignment_from_entry(entry: Any, label: str | None = None) -> Alig
     delta_v = found[key]
     charge = getattr(entry, "charge_state", None)
     source = f"{label} corrections_metadata[{key!r}]"
-    _warn_if_implausible(delta_v, charge, source)
+    spread = _spread_from_doped_error(metadata, key, charge)
+    axis_range = (
+        _axis_range_from_fnv(metadata[key])
+        if _KNOWN_CORRECTION_KEYS[key] == "freysoldt_fnv"
+        else None
+    )
+    _warn_if_implausible(delta_v, charge, source, spread)
     return Alignment(
         delta_v_eV=delta_v,
         method=_KNOWN_CORRECTION_KEYS[key],
         source=source,
         charge=int(charge) if charge is not None else None,
+        spread_eV=spread,
+        axis_range_eV=axis_range,
     )

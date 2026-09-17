@@ -274,6 +274,29 @@ spectrum records a non-zero `cell_charge`: the artefact is of order a
 volt while the shifts being compared are of order 0.1 eV, so that overlay
 is not noisy, it is wrong.
 
+### How far to trust the number
+
+`alignment_spread_eV` records how much `C`'s own independent estimates
+disagree — across the three Cartesian axes for FNV, across far-field sites
+for eFNV, and across far-field sites in each cell for the OUTCAR route.
+`doped` already computes that scatter for both correction schemes, so
+nothing here re-derives it; it is only divided by `|q|` to put it back in
+potential space.
+
+That is the check worth reading, because it compares the number against
+its own uncertainty rather than against a guessed range: `C` is a constant
+offset by construction, so a scatter comparable to `C` itself means the
+far field is not flat — the supercell is too small, or the sampling region
+reaches into the defect. The real neutral v_Cd/bulk pair shipped here
+scatters by 53% of its own `C`, and says so: a 2×2×2 CdTe cell is small
+enough that the vacancy's potential has not decayed by the cell boundary.
+
+A **small** `C` is not a warning sign. It is the residual left after the
+model potential is subtracted, so it shrinks as the correction scheme
+works better — the real v_Cd(−2) fixture gives 27 meV. Only a value
+indistinguishable from exactly zero is flagged, and that means a field
+that was never computed. The magnitude bounds that remain are upper ones.
+
 ### Signs: the two libraries disagree, and it matters
 
 `doped` negates VASP's core potentials
