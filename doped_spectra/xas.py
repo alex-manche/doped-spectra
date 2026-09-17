@@ -848,6 +848,23 @@ def _isotropic_imaginary_spectrum(outcar_path: str | Path) -> tuple[np.ndarray, 
     return data.energies_eV, intensity
 
 
+def _best_effort_cell_charge(root: Path, manifest: dict, outcar_name: str) -> int | None:
+    """The net charge of the first entry's calculation, or ``None`` if it
+    cannot be had. Never raises: this only feeds ``require_aligned``'s
+    charged refusal, and a directory whose charge cannot be determined
+    must keep parsing exactly as it did before."""
+    from .charge import charge_from_outcar
+
+    try:
+        for entry in manifest["entries"]:
+            outcar = root / entry["dir"] / outcar_name
+            if outcar.exists():
+                return charge_from_outcar(outcar)
+    except Exception:  # noqa: BLE001 -- advisory metadata, see docstring
+        return None
+    return None
+
+
 def parse_xas_calculation(
     root: str | Path,
     outcar_name: str = "OUTCAR",
@@ -998,6 +1015,15 @@ def parse_xas_calculation(
         }
     else:
         alignment_md = {"aligned": False}
+        # Best-effort: record the cell's net charge so require_aligned can
+        # refuse an unaligned charged comparison without any caller having
+        # to pass a flag. Deliberately best-effort here, unlike in
+        # charge.py's own routing decisions -- a directory this package
+        # did not write, or an OUTCAR without the header fields, must
+        # still parse exactly as before.
+        cell_charge = _best_effort_cell_charge(root, manifest, outcar_name)
+        if cell_charge is not None:
+            alignment_md["cell_charge"] = cell_charge
 
     site_spectra: dict[int, Spectrum] = {}
     for entry in manifest["entries"]:
@@ -1160,10 +1186,30 @@ def align_spectra(
     if missing:
         raise ValueError(f"No alignment shift given for: {missing}")
 
+    # Two alignments are never additive: both are the same physical
+    # quantity -- the offset between this supercell's electrostatic zero
+    # and the bulk one -- computed two different ways, so applying both
+    # doubles it. Made impossible rather than documented.
+    for label, spectrum in spectra.items():
+        existing = spectrum.metadata.get("alignment_shift_eV")
+        if spectrum.metadata.get("aligned") and existing is not None:
+            raise ValueError(
+                f"{label} already carries an energy alignment of "
+                f"{existing:+.4f} eV (alignment_method="
+                f"{spectrum.metadata.get('alignment_method')!r}), and a "
+                f"second one of {shifts[label]:+.4f} eV was requested. "
+                "These are not additive: both are the same quantity, the "
+                "offset between this supercell's electrostatic zero and "
+                "the bulk one, arrived at two different ways. Applying "
+                "both would double it. Start from the unaligned Spectrum "
+                "and pass exactly one."
+            )
+
     aligned = {}
     for label, spectrum in spectra.items():
         shifted = spectrum.shifted(shifts[label])
         shifted.metadata["aligned"] = True
+        shifted.metadata["alignment_shift_eV"] = float(shifts[label])
         shifted.metadata["alignment_method"] = method
         if note is not None:
             shifted.metadata["alignment_note"] = note
@@ -1171,14 +1217,58 @@ def align_spectra(
     return aligned
 
 
-def require_aligned(spectra: dict[str, Spectrum], caller: str) -> None:
+def require_aligned(
+    spectra: dict[str, Spectrum], caller: str, charged: bool | None = None
+) -> None:
     """Shared guard for plotting.py's XAS comparison functions -- warns
     (does not raise) rather than silently plotting an unaligned overlay,
     see the module docstring. Public (not ``_require_aligned``): called
     from across a module boundary by ``plotting.py``, so it's part of this
     module's real API surface, not an internal helper reached into from
-    outside."""
+    outside.
+
+    ``charged`` promotes the warning to a refusal. ``None`` (the default)
+    reads it off each Spectrum's own ``metadata["cell_charge"]``, which
+    ``parse_xas_calculation`` records when it can deduce it (see
+    ``charge.charge_from_outcar``) -- so no caller has to thread a flag
+    through for the guard to fire. On a charged supercell the artefact is
+    of order a volt while the chemical signal being compared is of order
+    0.1 eV: an unaligned comparison there is not a noisy result, it is a
+    wrong one, so a warning that can be scrolled past is not enough.
+    """
     unaligned = [label for label, s in spectra.items() if not s.metadata.get("aligned")]
+    if not unaligned:
+        return
+
+    if charged is None:
+        charged_labels = [
+            label
+            for label in unaligned
+            if spectra[label].metadata.get("cell_charge")
+        ]
+    else:
+        charged_labels = list(unaligned) if charged else []
+
+    if charged_labels:
+        charges = {
+            label: spectra[label].metadata.get("cell_charge")
+            for label in charged_labels
+        }
+        raise ValueError(
+            f"{caller}: refusing to compare spectra from a charged "
+            f"supercell without a recorded potential alignment: {charges} "
+            "(label -> net charge). The energy zero of a charged cell is "
+            "displaced from the bulk one by of order a volt, while the "
+            "chemical shifts being compared here are of order 0.1 eV, so "
+            "this overlay would not be noisy, it would be wrong. Align "
+            "first -- charge.potential_alignment_from_entry on a "
+            "charge-corrected doped DefectEntry, or charge."
+            "manual_alignment / the CLI's --alignment with a value you "
+            "worked out yourself. If these cells are not actually "
+            "charged, the recorded cell_charge is wrong; pass "
+            "charged=False to override."
+        )
+
     if unaligned:
         warnings.warn(
             f"{caller}: comparing spectra without a recorded energy "

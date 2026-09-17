@@ -99,6 +99,95 @@ class CLIError(Exception):
     it specifically rather than a bare ``Exception``."""
 
 
+def _add_alignment_args(parser: argparse.ArgumentParser, *, with_outcars: bool) -> None:
+    """The ``--alignment*`` family, shared by ``xps parse`` and ``xas
+    parse``. Mutually exclusive by construction: they are three ways to
+    obtain one number, never three numbers to add up (see
+    ``charge.py``)."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--alignment", type=float, default=None, metavar="EV",
+        help="Potential alignment C (eV) to put this supercell's energies on the "
+             "bulk scale. On a charged cell this (or --alignment-from-entry) is the "
+             "only route -- see docs/pitfalls.md",
+    )
+    group.add_argument(
+        "--alignment-from-entry", nargs=2, default=None, metavar=("JSON", "NAME"),
+        help="Read C from a charge-corrected doped DefectEntry: the doped JSON and "
+             "the entry name (as 'spec list --from-json' prints them)",
+    )
+    if with_outcars:
+        group.add_argument(
+            "--alignment-from-outcars", nargs=2, default=None,
+            metavar=("DEFECT_OUTCAR", "BULK_OUTCAR"),
+            help="Compute C from the far field of two OUTCARs. NEUTRAL cells only: "
+                 "on a charged cell this route returns C + <V_model> rather than C "
+                 "and is refused",
+        )
+
+
+def _resolve_alignment(args: argparse.Namespace, structure, bulk_structure=None):
+    """``charge.Alignment`` or ``None`` from whichever ``--alignment*``
+    flag was given."""
+    from . import charge as charge_module
+
+    if getattr(args, "alignment", None) is not None:
+        return charge_module.manual_alignment(
+            args.alignment, source="--alignment on the command line"
+        )
+
+    pair = getattr(args, "alignment_from_entry", None)
+    if pair:
+        from .from_doped import load_defect_entries
+
+        json_path, name = pair
+        entries = load_defect_entries(json_path)
+        if name not in entries:
+            raise CLIError(
+                f"{name!r} is not in {json_path}. Run 'spec list --from-json "
+                f"{json_path}' for the full list."
+            )
+        return charge_module.potential_alignment_from_entry(entries[name], label=name)
+
+    outcars = getattr(args, "alignment_from_outcars", None)
+    if outcars:
+        if structure is None:
+            raise CLIError(
+                "--alignment-from-outcars needs --structure (the defect "
+                "supercell) to know which sites lie in the far field"
+            )
+        if getattr(args, "defect_frac_coords", None) is None:
+            raise CLIError(
+                "--alignment-from-outcars needs --defect-frac-coords to know "
+                "where the far field starts"
+            )
+        defect_outcar, bulk_outcar = outcars
+        if bulk_structure is None:
+            bulk_structure = _bulk_structure_beside(bulk_outcar)
+        return charge_module.potential_alignment_from_outcars(
+            defect_outcar, bulk_outcar, structure, bulk_structure,
+            args.defect_frac_coords,
+        )
+    return None
+
+
+def _bulk_structure_beside(outcar_path: str):
+    """The bulk cell that goes with ``bulk_outcar``, read from a CONTCAR
+    or POSCAR sitting next to it -- the standard VASP run-directory
+    layout, so this needs no flag of its own."""
+    directory = Path(outcar_path).parent
+    for name in ("CONTCAR", "POSCAR"):
+        candidate = directory / name
+        if candidate.exists():
+            return _read_structure(str(candidate))
+    raise CLIError(
+        f"--alignment-from-outcars needs the bulk cell's structure, and "
+        f"neither {directory / 'CONTCAR'} nor {directory / 'POSCAR'} "
+        "exists. The far-field average is taken per species, so the bulk "
+        "calculation's own structure is needed to say which site is which."
+    )
+
+
 def _read_structure(path: str):
     from pymatgen.core import Structure
 
@@ -1140,6 +1229,35 @@ def _cmd_xps_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup)
 
 
+def _refuse_unaligned_charged_xps(directory: str) -> None:
+    """Refuse a cross-supercell XPS comparison on a charged cell that was
+    given no alignment. Best-effort on the *detection* -- a directory
+    whose charge cannot be read keeps the old behaviour -- but strict once
+    the charge is known to be non-zero."""
+    from .charge import charge_from_outcar
+
+    outcar = Path(directory) / "OUTCAR"
+    if not outcar.exists():
+        return
+    try:
+        charge = charge_from_outcar(outcar)
+    except (ValueError, FileNotFoundError):
+        return
+    if charge == 0:
+        return
+    raise CLIError(
+        f"{outcar} is a charged supercell (q = {charge:+d}), and --reference "
+        "compares it against a separate calculation that does not share its "
+        "energy zero. On a charged cell that offset is of order a volt while "
+        "the core-level shifts being reported are of order 0.1 eV, so the "
+        "result would not be noisy, it would be wrong. Pass --alignment EV, "
+        "or --alignment-from-entry JSON NAME with a charge-corrected doped "
+        "entry. --alignment-from-outcars is not an option here: on a charged "
+        "cell the far-field average returns C + <V_model>, not C (see "
+        "docs/pitfalls.md)."
+    )
+
+
 def _cmd_xps_parse(args: argparse.Namespace) -> int:
     from . import xps
 
@@ -1151,6 +1269,15 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
 
     structure = _read_structure(args.structure) if args.structure else None
     result = xps.parse_xps_calculation(args.dir, levels=args.levels, structure=structure)
+
+    alignment = _resolve_alignment(args, structure)
+    # Cross-supercell referencing on a charged cell with no alignment is
+    # refused, not warned about: the artefact is of order a volt and the
+    # shifts being reported are of order 0.1 eV. The charge is deduced
+    # from this directory's own OUTCAR; a directory where it cannot be
+    # deduced keeps today's behaviour (xps.core_level_shifts' warning).
+    if args.reference and alignment is None:
+        _refuse_unaligned_charged_xps(args.dir)
 
     # An explicit --reference wins over --defect-frac-coords -- see nmr
     # parse's identical block for why (core_level_shifts ignores
@@ -1172,6 +1299,7 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
         shifts = xps.core_level_shifts(
             result, reference, level, reference_radius=args.reference_radius,
             defect_frac_coords=args.defect_frac_coords,
+            alignment_shift=alignment if alignment is not None else 0.0,
         )
         for site in result.sites:
             if site.level != level or site.index not in shifts:
@@ -1181,7 +1309,10 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
 
     spectrum = Spectrum(
         positions=positions, intensities=intensities, kind="xps", units="eV", is_stick=True,
-        metadata={"technique": "XPS", "quantity": "core_level_shift"},
+        metadata={
+            "technique": "XPS", "quantity": "core_level_shift",
+            **(alignment.as_metadata() if alignment is not None else {}),
+        },
     )
     # Built before anything is written, so an unusable --rows-output
     # combination fails with its own message instead of leaving a spectrum
@@ -1278,6 +1409,7 @@ def _add_xps_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--reference-radius", type=float, default=6.0)
     parse.add_argument("--output", default=None)
     parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON, for 'plot --mode distance'")
+    _add_alignment_args(parse, with_outcars=True)
     parse.set_defaults(func=_cmd_xps_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON, or a distance-table JSON (--mode distance)")
@@ -1373,10 +1505,44 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup)
 
 
+def _apply_alignment(spectrum, alignment):
+    """Shift a Spectrum by ``alignment`` and stamp its provenance.
+
+    Applied, not merely recorded: every downstream reader
+    (``plot_comparison``, ``report``, the JSON) uses ``positions``
+    directly, so a Spectrum that recorded a shift without taking it would
+    misreport its own axis.
+    """
+    existing = spectrum.metadata.get("alignment_shift_eV")
+    if spectrum.metadata.get("aligned") and existing is not None:
+        raise CLIError(
+            f"This spectrum already carries an energy alignment of "
+            f"{existing:+.4f} eV (alignment_method="
+            f"{spectrum.metadata.get('alignment_method')!r}); applying a "
+            f"second one of {alignment.delta_v_eV:+.4f} eV would double it. "
+            "The two are the same quantity by different routes, not two "
+            "corrections. Re-parse without --alignment, or drop the one "
+            "already recorded."
+        )
+    shifted = spectrum.shifted(alignment.delta_v_eV)
+    shifted.metadata.update(alignment.as_metadata())
+    return shifted
+
+
 def _cmd_xas_parse(args: argparse.Namespace) -> int:
     from . import xas
 
     result = xas.parse_xas_calculation(args.dir)
+    alignment = _resolve_alignment(args, None)
+    if alignment is not None:
+        result = {
+            **result,
+            "total": _apply_alignment(result["total"], alignment),
+            "sites": {
+                idx: _apply_alignment(spectrum, alignment)
+                for idx, spectrum in result["sites"].items()
+            },
+        }
     spectrum = result["total"]
     _require_matching_region(args, spectrum)
     output = args.output or str(Path(args.dir) / "xas_spectrum.json")
@@ -1891,6 +2057,7 @@ def _add_xas_region_parser(
         help="Report which backend wrote the directory, and whether its energies "
              "still need an alignment step",
     )
+    _add_alignment_args(parse, with_outcars=False)
     parse.set_defaults(func=_cmd_xas_parse, region=region)
 
     if is_generic:

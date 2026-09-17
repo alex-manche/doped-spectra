@@ -178,6 +178,7 @@ from ._manifest import read_manifest
 from .core import Spectrum
 from .geometry import distance_table, sites_within
 from .inputs import xps_initial_state_incar
+from .charge import Alignment
 from .vasp_binary import vasp_binary_for
 from .xas import (
     core_level_shift_from_outcar,
@@ -653,7 +654,7 @@ def core_level_shifts(
     level: str,
     reference_radius: float | None = None,
     defect_frac_coords: Sequence[float] | None = None,
-    alignment_shift: float = 0.0,
+    alignment_shift: "float | Alignment" = 0.0,
 ) -> dict[int, float]:
     """Per-site core-level shifts for one ``level``: ``{site_index:
     shift_eV}`` (only sites of ``result`` reporting that level -- a dict,
@@ -716,7 +717,15 @@ def core_level_shifts(
         here, and not needed at all when comparing sites *within* one
         calculation (``reference=result``, the default self-referencing
         case), which already share an energy zero.
+
+        Also accepts a ``charge.Alignment``, which is what
+        ``charge.potential_alignment_from_outcars`` (neutral cells) and
+        ``charge.potential_alignment_from_entry`` (charged ones) return --
+        its ``delta_v_eV`` is used. Same number either way; the object
+        just carries its own provenance.
     """
+    if hasattr(alignment_shift, "delta_v_eV"):
+        alignment_shift = alignment_shift.delta_v_eV
     # Cross-supercell referencing with no alignment at all is the one
     # combination that silently returns plausible, wrong numbers: the two
     # calculations do not share an energy zero, so every shift carries

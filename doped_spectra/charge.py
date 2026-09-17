@@ -1,0 +1,619 @@
+"""Potential alignment between a defect supercell and its bulk reference.
+
+What this is for
+----------------
+Every VASP calculation fixes its own electrostatic zero. Two supercells
+therefore put their eigenvalues on two different energy scales, and any
+quantity built by subtracting one calculation's one-electron energy from
+another's -- an XAS edge position, a cross-supercell core-level shift --
+carries that offset on top of the physics. The constant that puts them
+back on a common scale is the *potential alignment*.
+
+The decomposition, and why it decides everything else here
+----------------------------------------------------------
+The FNV/Kumagai schemes both posit, far from the defect::
+
+    V_def(r) - V_bulk(r) = V_model(r) + V_short(r) + C ,   V_short -> 0
+
+and then read ``C`` off as a far-field average. That is literally what
+the two implementations execute -- ``pymatgen.analysis.defects.
+corrections.freysoldt`` computes ``short = defavg - pureavg - v_R``
+followed by ``C = mean(short)`` in a window far from the defect, and
+``pydefect``'s eFNV computes ``diff_pot = potential - pc_potential``
+averaged over sites beyond a radius.
+
+``C`` is the alignment constant: the shift of the charged cell's energy
+zero relative to the bulk one. It is *not* the finite-size energy
+correction, which is ``E_Madelung + q*C`` and is a correction to a total
+energy, meant to repair a formation energy. A spectrum never wants
+``q*C``; it wants ``C``, in eV, subtracted from one-electron energies.
+
+So ``DefectEntry.corrections`` -- a flat dict of scalar *energies* that
+sums Madelung and alignment into one number -- is never read by this
+module. Only ``corrections_metadata``, which keeps the two apart.
+
+One quantity, two disjoint domains of validity
+----------------------------------------------
+Taking the naive far-field average of ``V_def - V_bulk`` straight out of
+two OUTCARs gives ``C + <V_model>_far``, not ``C``. That contamination is
+not a sign or unit convention to be fixed up: it is the image-charge term,
+it is not small, and it depends on the size and shape of the supercell.
+At ``q = 0`` it vanishes identically -- ``V_model == 0``, which is also why
+``pydefect`` sets ``pc_potential = 0`` for a neutral defect -- and the two
+expressions coincide.
+
+That fixes the method as a *consequence of the charge*, not a user choice:
+
+* ``q == 0``  -> the far-field OUTCAR route. Exact (no model term to
+  subtract), and the only one available, since ``doped`` skips finite-size
+  corrections for neutral defects altogether.
+* ``q != 0``  -> ``corrections_metadata`` (eFNV/Kumagai or FNV), or a value
+  the caller supplies. The OUTCAR route **refuses**: reproducing ``C``
+  from raw potentials would mean re-implementing an Ewald sum, which this
+  package does not do.
+
+Sign conventions, which differ between the two libraries
+--------------------------------------------------------
+``doped`` negates VASP's core potentials when it builds its own site
+potentials (``doped/utils/parsing.py:222``, ``return -1 * np.array
+(core_pots_list[-1])``), while ``pymatgen``'s FNV works on un-negated
+LOCPOT planar averages. The two *energy* terms agree
+(``-average_potential_diff * q`` for eFNV against ``+mean_alignment * q``
+for FNV) precisely because the two ``C``-like quantities have opposite
+signs. Everything this module returns is put in VASP's own un-negated
+convention, the one ``xas.core_level_shift_from_outcar`` already reads
+and ``xps.core_level_shifts``' ``alignment_shift`` already expects.
+
+Scope
+-----
+Bookkeeping, like ``geometry.py``: this module knows about charges,
+potentials and where to read them, and nothing about any technique. It
+imports neither ``xas`` nor ``xps``; they import it.
+"""
+
+from __future__ import annotations
+
+import re
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+from pymatgen.core import Structure
+
+from .geometry import sites_within
+
+__all__ = [
+    "Alignment",
+    "charge_from_outcar",
+    "far_field_site_indices",
+    "wigner_seitz_radius",
+    "potential_alignment_from_outcars",
+    "potential_alignment_from_entry",
+    "manual_alignment",
+]
+
+# A far-field average over a handful of atoms is dominated by whichever
+# ones they happen to be. Not calibrated against anything measured -- a
+# floor chosen for sanity, like ir._BORN_SUM_WARN_E, and worth revisiting
+# against a real charged-defect supercell.
+_MIN_FAR_FIELD_SITES = 8
+
+# Plausible magnitudes for C, split by charge because the two cases are
+# genuinely different quantities of different size: at q != 0 it is a
+# finite-size artefact, at q == 0 it is the residual mismatch of energy
+# zero between two nearly identical cells. NEITHER bound is calibrated on
+# anything measured -- every OUTCAR fixture in this repo is neutral and
+# high-symmetry, which can confirm the arithmetic but says nothing about
+# the spread. Revisit on the first real charged defect.
+_ALIGNMENT_MAX_NEUTRAL_EV = 0.5
+_ALIGNMENT_MIN_CHARGED_EV = 1e-3
+_ALIGNMENT_MAX_CHARGED_EV = 3.0
+
+# NELECT is a float in the OUTCAR; the neutral count is a sum of integer
+# ZVALs times integer counts. Anything further from an integer than this
+# means one of the two was not read correctly.
+_CHARGE_INTEGER_TOL = 0.05
+
+# Both NELECT and the ZVAL/ions-per-type summary sit in the OUTCAR header.
+_HEADER_SCAN_LINES = 3000
+
+_KNOWN_CORRECTION_KEYS = {
+    "kumagai_charge_correction": "kumagai_efnv",
+    "freysoldt_charge_correction": "freysoldt_fnv",
+    # pymatgen's own DefectEntry.get_freysoldt_correction writes the bare
+    # name (thermo.py), doped's writes the longer one (core.py). An entry
+    # can carry either depending on which code path corrected it.
+    "freysoldt": "freysoldt_fnv",
+}
+
+
+@dataclass(frozen=True)
+class Alignment:
+    """One potential-alignment constant and where it came from.
+
+    ``delta_v_eV`` is ``C`` in VASP's un-negated convention, in eV: the
+    number to *add* to the defect cell's one-electron energies to put them
+    on the bulk cell's scale. Named ``_eV`` rather than ``_V`` because the
+    whole existing chain (``xas.core_level_shift_from_outcar``,
+    ``xps.core_level_shifts``' ``alignment_shift``, ``Spectrum.shifted``)
+    is in eV and a second unit for the same number would be a trap; ``C``
+    in volts and ``e*C`` in eV are numerically the same value.
+    """
+
+    delta_v_eV: float
+    method: str  # "outcar_far_field" | "kumagai_efnv" | "freysoldt_fnv" | "manual"
+    source: str
+    charge: int | None = None
+    radius_ang: float | None = None
+    n_sites: int | None = None
+
+    def as_metadata(self) -> dict:
+        """The ``Spectrum.metadata`` keys this alignment contributes.
+
+        ``aligned`` is the existing tombstone ``xas.require_aligned``
+        reads; the rest are new and all carry their unit in the name.
+        """
+        return {
+            "aligned": True,
+            "alignment_shift_eV": self.delta_v_eV,
+            "alignment_method": self.method,
+            "alignment_source": self.source,
+            "alignment_charge": self.charge,
+            "alignment_radius_ang": self.radius_ang,
+            "alignment_n_sites": self.n_sites,
+        }
+
+
+def manual_alignment(delta_v_eV: float, source: str = "given by the caller") -> Alignment:
+    """An alignment the caller worked out elsewhere.
+
+    The documented escape hatch for a charged cell with no
+    ``corrections_metadata``: this package will not invent ``C``, but it
+    will apply and record one.
+    """
+    return Alignment(
+        delta_v_eV=float(delta_v_eV), method="manual", source=source
+    )
+
+
+# ---------------------------------------------------------------------------
+# Charge, deduced rather than declared
+# ---------------------------------------------------------------------------
+
+
+def _scan_outcar_header(outcar_path: Path) -> tuple[float | None, list[int] | None, list[float] | None]:
+    """``(NELECT, ions per type, ZVAL per type)`` from an OUTCAR header.
+
+    A bounded line scan rather than ``Outcar.__init__``: the values wanted
+    live in the first few dozen lines, ``_outcar.load_outcar_for_reading``
+    deliberately skips that eager parse (see its module docstring), and
+    ``read_pseudo_zval`` alone is not enough -- it returns ``{symbol:
+    zval}`` with no per-species *counts*, so it cannot be turned into an
+    electron total. ``ions per type`` and the summary ``ZVAL`` line are
+    both in POTCAR order, so they line up positionally without relying on
+    dict ordering.
+    """
+    nelect: float | None = None
+    ions: list[int] | None = None
+    zval: list[float] | None = None
+    with open(outcar_path, errors="replace") as handle:
+        for i, line in enumerate(handle):
+            if i >= _HEADER_SCAN_LINES:
+                break
+            if nelect is None and "NELECT" in line:
+                match = re.search(r"NELECT\s*=\s*([-\d.eE+]+)", line)
+                if match:
+                    nelect = float(match.group(1))
+            elif ions is None and "ions per type" in line:
+                try:
+                    ions = [int(x) for x in line.split("=")[1].split()]
+                except (IndexError, ValueError):
+                    ions = None
+            elif zval is None and re.match(r"\s*ZVAL\s*=", line):
+                try:
+                    zval = [float(x) for x in line.split("=")[1].split()]
+                except (IndexError, ValueError):
+                    zval = None
+            if nelect is not None and ions is not None and zval is not None:
+                break
+    return nelect, ions, zval
+
+
+def charge_from_outcar(outcar_path: str | Path) -> int:
+    """Net charge of the cell in ``outcar_path``, as ``doped`` states it:
+    ``+q`` for a cell missing electrons, ``-q`` for one that gained them
+    (so ``v_Cd_-2``, with two extra electrons, gives ``-2``).
+
+    Computed as ``sum(ions per type * ZVAL) - NELECT``, both read out of
+    the OUTCAR header. This is a *selection* input, not merely a guard:
+    the charge decides which alignment route is valid at all (see the
+    module docstring), so a failure to determine it raises rather than
+    defaulting to zero -- assuming neutral would silently pick the
+    far-field OUTCAR route on a charged cell, which is exactly the error
+    the split exists to prevent.
+    """
+    outcar_path = Path(outcar_path)
+    if not outcar_path.exists():
+        raise FileNotFoundError(outcar_path)
+
+    nelect, ions, zval = _scan_outcar_header(outcar_path)
+    missing = [
+        name
+        for name, value in (("NELECT", nelect), ("'ions per type'", ions), ("ZVAL", zval))
+        if value is None
+    ]
+    if missing:
+        raise ValueError(
+            f"Cannot determine the net charge of {outcar_path}: "
+            f"{', '.join(missing)} not found in the first "
+            f"{_HEADER_SCAN_LINES} lines. The charge selects which "
+            "potential-alignment route is valid, so this is not something "
+            "to guess at -- assuming neutral would pick the far-field "
+            "OUTCAR route, which is only correct at q = 0. Pass charge= "
+            "explicitly instead."
+        )
+    if len(ions) != len(zval):
+        raise ValueError(
+            f"Cannot determine the net charge of {outcar_path}: it lists "
+            f"{len(ions)} ion type(s) ('ions per type' = {ions}) but "
+            f"{len(zval)} ZVAL value(s) ({zval}). The two are written in "
+            "POTCAR order and must line up. Pass charge= explicitly."
+        )
+
+    neutral = float(sum(count * z for count, z in zip(ions, zval)))
+    charge = neutral - nelect
+    if abs(charge - round(charge)) > _CHARGE_INTEGER_TOL:
+        raise ValueError(
+            f"Cannot determine the net charge of {outcar_path}: "
+            f"sum(ions*ZVAL) = {neutral:g} and NELECT = {nelect:g} differ "
+            f"by {charge:+g}, which is not an integer to within "
+            f"{_CHARGE_INTEGER_TOL:g}. A supercell charge is an integer "
+            "number of electrons, so one of the two was misread. Pass "
+            "charge= explicitly."
+        )
+    return int(round(charge))
+
+
+# ---------------------------------------------------------------------------
+# The far field
+# ---------------------------------------------------------------------------
+
+
+def wigner_seitz_radius(structure: Structure) -> float:
+    """Radius (Angstrom) of the largest sphere inscribed in the cell --
+    the default far-field cutoff, matching ``pydefect``'s own default for
+    ``defect_region_radius`` (``doped.corrections.doped_make_efnv_
+    correction`` falls back to ``get_wigner_seitz_radius(lattice)``).
+
+    Computed here rather than imported from ``pydefect`` so that the
+    ``q = 0`` route stays usable without ``doped`` installed: half the
+    smallest interplanar spacing, ``d_i = 1/|b_i|`` with ``b`` the
+    reciprocal vectors without the ``2*pi``.
+    """
+    reciprocal = np.linalg.inv(np.asarray(structure.lattice.matrix, dtype=float)).T
+    spacings = 1.0 / np.linalg.norm(reciprocal, axis=1)
+    return float(spacings.min() / 2.0)
+
+
+def far_field_site_indices(
+    structure: Structure,
+    defect_frac_coords: Sequence[float],
+    radius: float | None = None,
+    minimum: int = _MIN_FAR_FIELD_SITES,
+) -> tuple[list[int], float]:
+    """``(indices, radius)`` -- every site *beyond* ``radius`` of
+    ``defect_frac_coords``, i.e. the complement of ``geometry.
+    sites_within``, plus the radius actually used.
+
+    ``radius=None`` uses ``wigner_seitz_radius(structure)``.
+    """
+    if radius is None:
+        radius = wigner_seitz_radius(structure)
+    near = set(sites_within(structure, defect_frac_coords, radius))
+    far = [i for i in range(len(structure)) if i not in near]
+    if len(far) < minimum:
+        raise ValueError(
+            f"Only {len(far)} of {len(structure)} sites lie beyond "
+            f"{radius:.3g} Angstrom of the defect at "
+            f"{tuple(float(x) for x in defect_frac_coords)}, which is too "
+            f"few for a meaningful far-field average (at least {minimum} "
+            "are needed). The supercell is too small for this alignment, "
+            "or the radius is too large. Either is a real limitation and "
+            "not a tolerance to loosen: an average over "
+            f"{len(far)} site(s) is dominated by whichever ones they "
+            "happen to be."
+        )
+    return far, float(radius)
+
+
+def _core_potentials(outcar_path: Path) -> np.ndarray:
+    """VASP's per-site "average (electrostatic) potential at core" at the
+    last ionic step, **un-negated** -- the same convention as
+    ``xas.core_level_shift_from_outcar``, which reads the same block.
+    ``doped`` negates it (``doped/utils/parsing.py:222``); this module
+    puts everything back in VASP's convention at the boundary instead of
+    carrying two.
+    """
+    from ._outcar import load_outcar_for_reading
+
+    outcar = load_outcar_for_reading(outcar_path)
+    potentials = outcar.read_avg_core_poten()
+    if not potentials:
+        raise ValueError(
+            f"No core-potential data found in {outcar_path} -- the "
+            '"average (electrostatic) potential at core" block is what '
+            "this alignment is computed from, and it is standard VASP "
+            "output present in any completed calculation."
+        )
+    return np.asarray(potentials[-1], dtype=float)
+
+
+def _charged_outcar_route_refusal(charge: int, source: str) -> ValueError:
+    """The refusal that keeps ``C`` and ``C + <V_model>`` apart."""
+    return ValueError(
+        f"{source} is a charged supercell (q = {charge:+d}), and the "
+        "far-field OUTCAR route is only valid at q = 0. Far from the "
+        "defect the two cells' potentials differ by "
+        "V_model + V_short + C, with V_short -> 0; averaging raw "
+        "(V_defect - V_bulk) therefore returns C + <V_model>, not C. The "
+        "extra term is the image-charge potential of the compensating "
+        "background -- it is not small, and it depends on the size and "
+        "shape of the supercell, so it cannot be absorbed into a "
+        "tolerance. At q = 0 it vanishes identically, which is why this "
+        "route is exact there and refused here. Instead: take C from a "
+        "doped DefectEntry that has been charge-corrected "
+        "(potential_alignment_from_entry, reading "
+        "corrections_metadata's eFNV/FNV alignment term), or pass the "
+        "value yourself (manual_alignment / --alignment). This package "
+        "will not re-implement the Ewald sum that would be needed to "
+        "compute V_model here."
+    )
+
+
+def _warn_if_implausible(delta_v: float, charge: int | None, source: str) -> None:
+    """Range check in the spirit of ``ir.born_charge_sum``: a number that
+    far out is a confusion of reference or of unit, not a measurement."""
+    magnitude = abs(delta_v)
+    if charge == 0:
+        if magnitude <= _ALIGNMENT_MAX_NEUTRAL_EV:
+            return
+        detail = (
+            f"above {_ALIGNMENT_MAX_NEUTRAL_EV:g} eV for two *neutral* "
+            "cells, which usually means the two calculations do not share "
+            "an energy reference at all -- different POTCARs, different "
+            "ENCUT, or a bulk cell that is not the same cell"
+        )
+    else:
+        if _ALIGNMENT_MIN_CHARGED_EV <= magnitude <= _ALIGNMENT_MAX_CHARGED_EV:
+            return
+        detail = (
+            f"outside {_ALIGNMENT_MIN_CHARGED_EV:g}-"
+            f"{_ALIGNMENT_MAX_CHARGED_EV:g} eV. Above that range usually "
+            "means the two calculations do not share an energy reference "
+            "at all; below it usually means the alignment term was read "
+            "from the wrong place, or the two inputs are the same "
+            "calculation"
+        )
+    warnings.warn(
+        f"Potential alignment from {source} came out at {delta_v:+.4g} eV, "
+        f"{detail}. Applied and recorded as alignment_shift_eV anyway -- "
+        "this is a plausibility check, not a measurement, and its bounds "
+        "are not calibrated against anything (see charge.py). Check it.",
+        stacklevel=3,
+    )
+
+
+def potential_alignment_from_outcars(
+    defect_outcar: str | Path,
+    bulk_outcar: str | Path,
+    defect_structure: Structure,
+    bulk_structure: Structure,
+    defect_frac_coords: Sequence[float],
+    radius: float | None = None,
+    charge: int | None = None,
+) -> Alignment:
+    """``C`` from the far field of two OUTCARs. **Neutral cells only.**
+
+    Averages ``V_defect - V_bulk`` over the sites beyond ``radius`` of the
+    defect, **per species**, then over species weighted by how many
+    far-field sites each has. Per species because Cd and Te core
+    potentials differ by far more than any alignment, so a mean over a
+    mixed set would depend on the species ratio rather than on the
+    physics; and independently in each cell rather than by pairing sites,
+    which makes a vacancy (one cell with one atom fewer) fall out
+    naturally -- the missing atom is at the defect centre, hence inside
+    the radius and excluded from both far fields anyway.
+
+    ``charge`` defaults to ``charge_from_outcar(defect_outcar)``. A
+    non-zero charge raises: see the module docstring, and
+    ``_charged_outcar_route_refusal`` for the message.
+    """
+    defect_outcar = Path(defect_outcar)
+    bulk_outcar = Path(bulk_outcar)
+
+    if charge is None:
+        charge = charge_from_outcar(defect_outcar)
+    if charge != 0:
+        raise _charged_outcar_route_refusal(charge, str(defect_outcar))
+
+    defect_pot = _core_potentials(defect_outcar)
+    bulk_pot = _core_potentials(bulk_outcar)
+    for path, potentials, structure in (
+        (defect_outcar, defect_pot, defect_structure),
+        (bulk_outcar, bulk_pot, bulk_structure),
+    ):
+        if len(potentials) != len(structure):
+            raise ValueError(
+                f"{path} reports core potentials for {len(potentials)} "
+                f"atoms, but the structure given for it has "
+                f"{len(structure)}. They must be the same calculation."
+            )
+
+    defect_far, radius = far_field_site_indices(
+        defect_structure, defect_frac_coords, radius
+    )
+    bulk_far, _ = far_field_site_indices(bulk_structure, defect_frac_coords, radius)
+
+    def _by_species(structure, indices):
+        grouped: dict[str, list[int]] = {}
+        for i in indices:
+            grouped.setdefault(structure[i].specie.symbol, []).append(i)
+        return grouped
+
+    defect_groups = _by_species(defect_structure, defect_far)
+    bulk_groups = _by_species(bulk_structure, bulk_far)
+
+    orphan = sorted(set(defect_groups) - set(bulk_groups))
+    if orphan:
+        raise ValueError(
+            f"Species {orphan} appear in the defect cell's far field but "
+            f"not in the bulk cell's, so there is nothing to reference "
+            "them against. The two cells must be the same host material, "
+            "and the far-field region must be the same region of space in "
+            "both -- check defect_frac_coords is the defect's position in "
+            "*both* cells' coordinates."
+        )
+
+    total_sites = 0
+    weighted = 0.0
+    for symbol, defect_indices in defect_groups.items():
+        bulk_indices = bulk_groups[symbol]
+        delta = float(
+            defect_pot[defect_indices].mean() - bulk_pot[bulk_indices].mean()
+        )
+        weighted += delta * len(defect_indices)
+        total_sites += len(defect_indices)
+    delta_v = weighted / total_sites
+
+    source = f"{defect_outcar} vs {bulk_outcar}"
+    _warn_if_implausible(delta_v, charge, source)
+    return Alignment(
+        delta_v_eV=delta_v,
+        method="outcar_far_field",
+        source=source,
+        charge=charge,
+        radius_ang=radius,
+        n_sites=total_sites,
+    )
+
+
+# ---------------------------------------------------------------------------
+# The charged route: read C out of what doped already computed
+# ---------------------------------------------------------------------------
+
+
+def _alignment_from_correction_metadata(key: str, payload: Any, label: str) -> float:
+    """``C`` out of one ``corrections_metadata`` entry, in VASP's
+    un-negated convention.
+
+    The two schemes disagree on sign, and the disagreement is real rather
+    than cosmetic: ``pydefect``'s eFNV energy term is
+    ``-average_potential_diff * q`` (``efnv_correction.py``) while
+    ``pymatgen``'s FNV is ``+mean_alignments * q`` (``freysoldt.py``).
+    Both energies are right, which forces the two potential quantities to
+    have opposite signs -- because ``doped`` feeds eFNV site potentials it
+    has already negated (``doped/utils/parsing.py:222``). So the eFNV
+    value is negated back here and the FNV value is taken as-is.
+    """
+    if _KNOWN_CORRECTION_KEYS[key] == "kumagai_efnv":
+        correction = payload.get("pydefect_ExtendedFnvCorrection") if isinstance(payload, dict) else None
+        if correction is None or not hasattr(correction, "average_potential_diff"):
+            raise ValueError(
+                f"{label}: corrections_metadata[{key!r}] does not hold a "
+                "pydefect ExtendedFnvCorrection object with an "
+                "average_potential_diff, so the alignment term cannot be "
+                "read out of it. If this entry was reloaded from JSON by "
+                "something other than monty's decoder, the object may "
+                "still be a plain dict."
+            )
+        # -1: back into VASP's un-negated convention, see the docstring.
+        return -float(correction.average_potential_diff)
+
+    if not isinstance(payload, dict) or "mean_alignments" not in payload:
+        raise ValueError(
+            f"{label}: corrections_metadata[{key!r}] has no "
+            "'mean_alignments' entry, which is where pymatgen's FNV "
+            "correction records the potential alignment term "
+            "(freysoldt.py builds it as mean(alignment_corrs) and then "
+            "multiplies by q to get the energy). Without it there is no "
+            "alignment constant to read."
+        )
+    return float(payload["mean_alignments"])
+
+
+def potential_alignment_from_entry(entry: Any, label: str | None = None) -> Alignment:
+    """``C`` from a ``doped`` ``DefectEntry`` that has been charge-corrected.
+
+    Reads ``corrections_metadata`` only. ``entry.corrections`` is
+    deliberately never touched: it holds ``E_Madelung + q*C`` summed into
+    one scalar energy, which is the wrong quantity for a spectrum and
+    cannot be un-summed.
+
+    ``corrections_metadata`` is populated only when the entry came from
+    parsed calculations, its charge state is non-zero, a dielectric was
+    supplied, and the right output files were present -- so an empty one
+    is the normal case, not an anomaly, and raises with that said.
+    """
+    label = label or getattr(entry, "name", None) or repr(entry)
+    metadata = getattr(entry, "corrections_metadata", None)
+    if not metadata:
+        raise ValueError(
+            f"{label} carries no corrections_metadata, so no potential "
+            "alignment can be read from it. doped populates it only when "
+            "the entry was parsed from finished calculations, has a "
+            "non-zero charge state, was given a dielectric constant, and "
+            "had the LOCPOTs or OUTCARs the correction needs -- an entry "
+            "built by DefectsGenerator, or any neutral entry, never has "
+            "it. For a neutral cell use potential_alignment_from_outcars; "
+            "for a charged one, either re-parse it with a dielectric or "
+            "pass the alignment yourself (manual_alignment)."
+        )
+
+    found: dict[str, float] = {}
+    for key, payload in metadata.items():
+        # doped stores its own error estimates alongside, under the same
+        # name plus a suffix (core.py). They are not correction entries
+        # and must not be mistaken for an unrecognised method.
+        if key.endswith("_error"):
+            continue
+        if key not in _KNOWN_CORRECTION_KEYS:
+            raise ValueError(
+                f"{label}: corrections_metadata contains {key!r}, which "
+                "this package does not know how to read a potential "
+                "alignment out of. Known keys: "
+                f"{sorted(_KNOWN_CORRECTION_KEYS)} (plus their '*_error' "
+                "companions, which are ignored). A new doped correction "
+                "method would look exactly like this, and quietly "
+                'reporting "no alignment available" would hide it -- so '
+                "this raises instead. If the alignment is not obtainable "
+                "from this entry, pass it explicitly (manual_alignment)."
+            )
+        found[key] = _alignment_from_correction_metadata(key, payload, label)
+
+    if not found:
+        raise ValueError(
+            f"{label}: corrections_metadata holds no recognised "
+            f"correction entry (keys: {sorted(metadata)}), only error "
+            "estimates or plotting data. Nothing to read an alignment "
+            "from."
+        )
+
+    # eFNV is doped's own recommended default and is tried first by its
+    # parser, so prefer it when an entry somehow carries both.
+    key = (
+        "kumagai_charge_correction"
+        if "kumagai_charge_correction" in found
+        else sorted(found)[0]
+    )
+    delta_v = found[key]
+    charge = getattr(entry, "charge_state", None)
+    source = f"{label} corrections_metadata[{key!r}]"
+    _warn_if_implausible(delta_v, charge, source)
+    return Alignment(
+        delta_v_eV=delta_v,
+        method=_KNOWN_CORRECTION_KEYS[key],
+        source=source,
+        charge=int(charge) if charge is not None else None,
+    )
