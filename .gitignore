@@ -25,3 +25,4 @@ OUTCAR
 # Graphify
 graphify-out/
 .ipynb_checkpoints/
+.agents/
