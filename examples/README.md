@@ -41,11 +41,22 @@ as well.
 
 - **[`feff_bluebear_submit.sh`](feff_bluebear_submit.sh)** — runs FEFF10
   (Apptainer container) once per `site-*/` directory written by
-  `spec xas setup --backend feff`, then tells you the `spec xas parse`
-  command to read the results back. Guards against being pointed at a
-  VASP (`ICORELEVEL=2`) directory by mistake. See
+  `spec xanes setup`/`spec exafs setup` (or `spec xas setup --backend
+  feff`), then tells you the `parse` command to read the results back.
+  Guards against being pointed at a VASP (`ICORELEVEL=2`) directory by
+  mistake. See
   [`../docs/backends.md`](../docs/backends.md) for what the FEFF backend
   does and why it exists alongside the VASP one.
+
+- **[`readme_gallery.py`](readme_gallery.py)** — regenerates
+  [`../assets/spectra/`](../assets/spectra), the **spectrum** gallery at
+  the top of the project README (IR/Raman on v$_{Cd}^0$, valence-band
+  photoemission of Na$_4$Fe$_3$(PO$_4$)$_2$(P$_2$O$_7$), and XANES/EXAFS
+  once a FEFF output directory is passed in). Real calculation output
+  only: a figure whose source data is absent is skipped with a message,
+  never synthesised — see
+  [`../assets/spectra/README.md`](../assets/spectra/README.md) for each
+  figure's provenance and which data this repository does not ship.
 
 - **[`style_gallery.py`](style_gallery.py)** — regenerates
   [`style_figures/`](style_figures): the palette card, a single spectrum,
