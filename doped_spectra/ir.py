@@ -26,8 +26,31 @@ Defect-specific notes
 - The defect breaks translational/point symmetry: expect activated modes and
   split degeneracies relative to the pristine cell. Keep the pristine-cell
   spectrum computed in the *same supercell* for a like-for-like comparison.
-- Charged defects: LEPSILON in a charged cell is ill-defined with jellium;
-  start with neutral charge states and document.
+- Charged defects: the two ingredients do not have the same standing. The
+  eigenvectors come from force constants -- derivatives of forces, which
+  are perfectly well defined in a charged periodic cell. The Born charges
+  come from the dielectric response, which is not: LEPSILON in a charged
+  cell answers a field problem that the compensating jellium background
+  makes ill-posed, and no post-hoc correction (potential alignment,
+  FNV/Kumagai) repairs it, because what is broken is the response itself
+  and not an energy zero. Nothing physical requires both to come from the
+  same calculation, so ``gamma_point_ir_spectrum(..., born_from=...)``
+  takes the modes from the charged cell and the Born charges (and
+  ``epsilon_electronic``, which comes with them) from a separate neutral
+  calculation of the same supercell -- ideally a single point at *this*
+  cell's geometry with NELECT set to the neutral count, since only the
+  occupation is out of reach and there is no reason to give up the
+  geometry too. That is an approximation, not a fix, and an uneven one:
+  frequencies are right everywhere, host-like lines are sound, and the
+  defect's own lines are where the borrowed Z* and the mode weight sit on
+  the same atoms and multiply. It warns, records the donor and both POSCAR
+  hashes in ``Spectrum.metadata``, and refuses a donor that is not the
+  same cell. Independently of it, ``born_charge_sum`` checks the acoustic
+  sum rule on whatever Born charges were used, on every path -- the only
+  charged-cell signal the parse half can see for itself, since
+  ``from_doped.CHARGED_CELL_UNSUPPORTED``'s refusal of ``ir setup``
+  (overridable with ``--allow-charged``) needs a ``doped`` ``DefectEntry``
+  and runs at setup.
 - Low symmetry means little to no displacement reduction: expect close to
   6*natoms displacement calculations (+/- x/y/z per atom) for a genuinely
   defective cell — budget accordingly.

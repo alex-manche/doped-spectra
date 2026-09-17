@@ -90,8 +90,12 @@ def born_charges_incar(user_incar_settings: dict | None = None) -> Incar:
     - LEPSILON is *not* compatible with hybrid functionals: use
       LCALCEPS=.TRUE. (finite electric field) instead.
     - For *charged* defect supercells DFPT with a jellium background is
-      delicate — a pragmatic first approach is to compute Born charges on the
-      pristine cell and/or neutral defect, and document the approximation.
+      delicate — the Born charges it returns are not the physical ones, and
+      no post-hoc correction repairs that. Compute them on a neutral cell
+      and combine them with the charged cell's own modes via
+      ``ir.gamma_point_ir_spectrum``'s ``born_from=`` (CLI:
+      ``spec ir parse --born-from``), which states the approximation,
+      records the donor, and refuses a donor that is not the same cell.
     - **NCORE**: this calculation sets ``LPEAD=True`` (needed for
       ``LEPSILON``), and VASP's own runtime message is explicit that "The
       PEAD routines do not work for NCORE /= 1" -- so ``NCORE`` is forced

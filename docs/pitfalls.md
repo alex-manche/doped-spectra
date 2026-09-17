@@ -155,7 +155,62 @@ because nothing here knew a supercell's charge state. Driving setup from
 a `doped` `DefectEntry` supplies it, and `spec ir setup --from-json ...`
 now **refuses** a charged entry (`--allow-charged` overrides) — see
 [`docs/doped_integration.md`](doped_integration.md). On the plain
-`--structure` route the charge is still unknown and still uncheckable.
+`--structure` route the charge is still unknown at setup.
+
+At **parse** time it is no longer uncheckable, on any route. `Σ_a Z*_a = 0`
+follows from translational invariance — translating every ion rigidly
+creates no dipole. In a charged cell that argument fails, because the
+jellium does not translate with the ions: the total force on
+ions+electrons in a uniform field is `q·E`, so the sum lands near the
+cell's net charge instead of zero. It is an integer-scale signal, not a
+precision one, and `gamma_point_ir_spectrum` records it as
+`metadata["born_charge_sum"]` on every path and warns past 0.25 e. On a
+neutral cell it is noise (this repo's real CdTe fixture gives 1.3 × 10⁻¹⁴).
+
+## Charged-cell IR: what you can still do
+
+The two ingredients of an IR spectrum do not have the same standing.
+Eigenvectors come from **force constants** — derivatives of forces, which
+are perfectly well defined in a charged periodic cell. Born charges come
+from the **dielectric response**, which is not. Nothing physical requires
+both to come from the same calculation:
+
+```bash
+# modes from the charged cell, Z* and eps_inf from a neutral reference
+spec ir parse --dir vCd-2/ir --born-from vCd-2/ir_neutral_Z
+```
+
+**The donor to use is not an independently relaxed neutral defect.** Z\*
+depends on the geometry *and* on the occupation. The occupation is what
+you cannot have; the geometry you can keep. So run the donor as a
+**single-point LEPSILON on the charged cell's own POSCAR**, with `NELECT`
+set to the neutral electron count and no relaxation — one error instead of
+two. As a side effect the cells then match exactly, and the compatibility
+check below never has to exercise its tolerance.
+
+`--born-from` **refuses** a donor whose atom count, species sequence or
+lattice differs, because Born charges are applied per atom by index and a
+silent ordering mismatch gives plausible, wrong intensities. The lattice
+is compared component by component, not on a/b/c/angles: Z\* tensors are
+Cartesian, so a merely rotated donor cell would hand over correctly
+indexed but wrongly oriented tensors. Displaced atoms only warn — two
+charge states must differ there — and the warning names a candidate
+permutation if one looks likely.
+
+What the result is good for: **identifying modes** — which lines appear,
+at what frequency, which are IR-active. Intensity is `|Σ_a Z*_a · X_j,a|²`,
+so a delocalised host-like mode samples bulk Z\* that are the same in
+either charge state and comes out sound, while a mode localised on the
+defect puts the Z\* error and the mode weight on the same atoms, where
+they multiply. Do not quote intensity ratios between defect lines. With
+`--nac`, the borrowed `eps_inf` means any LO-TO splitting taken from the
+Phonopy object downstream inherits the approximation too — it is not only
+an intensity question.
+
+One thing to check in the donor's own OUTCAR: at a relaxed *charged*
+geometry, the neutral system sits in a diabatic configuration. It can
+converge poorly, or to fractional occupations. That is visible in the
+output and is not something this package can guess at — look.
 
 ## What surprises people in production
 

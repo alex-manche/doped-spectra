@@ -77,6 +77,16 @@ Techniques that are unaffected are deliberately *not* guarded — an NMR
 shielding is a property of the converged density and is fine on a
 charged cell. Guarding everything would be as wrong as guarding nothing.
 
+The refusal is a **setup**-side guard, and it is not the end of the story:
+`spec ir parse --born-from` exists precisely so a charged cell can still
+yield an IR spectrum, by taking its modes from the charged cell and its
+Born charges from a neutral reference. See
+[`pitfalls.md`](pitfalls.md#charged-cell-ir-what-you-can-still-do) for what
+that does and does not buy you. The parse half also has a guard of its
+own that needs no `DefectEntry` at all — the acoustic sum rule on the Born
+charges, which lands near the cell's net charge rather than zero when
+LEPSILON ran on a charged cell.
+
 ## What the source calculation's INCAR unlocks
 
 An entry parsed from finished output carries the INCAR that produced it,

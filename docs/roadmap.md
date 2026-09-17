@@ -34,6 +34,20 @@ Moved here from the README so the README itself stays a one-page overview.
    fetched.
 10. Charged defects (jellium caveats), configurational averaging, and a
     `doped` `DefectEntry`-native API once the file-level API is stable.
+    IR is partly there: `ir.gamma_point_ir_spectrum`'s `born_from=` takes
+    the modes from the charged cell and the Born charges from a neutral
+    reference, and `born_charge_sum` flags a charged-cell LEPSILON on
+    every parse. Two deliberate non-goals of that work, kept here:
+    - **Per-atom Z\* sources** — bulk Z\* for host atoms, neutral-defect
+      Z\* for the defect's neighbours. Better physics, but it needs a
+      site-to-site map between two differently sized cells, i.e. exactly
+      the atom-index guessing `born_from` refuses to do.
+    - **The Raman analogue** — modes from the charged cell, deps/dQ from a
+      neutral cell displaced along those same eigenvectors. Not a parse
+      flag: Raman intensities come from `collect_dielectric_tensors`
+      /`_read_epsilon` (deps/dQ), never from Born charges, so which cell
+      gets displaced is decided when `generate_raman_calculation` writes
+      the directories.
 11. **Automated bulk-vs-defect analysis** (`report.analyse_defect` +
     `windows.interesting_windows`/`default_broadening_fwhm`) — run on
     whatever technique directories are actually available with no manual

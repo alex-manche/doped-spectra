@@ -160,7 +160,7 @@ far from every other, bulk-like site in the supercell — a combined shift
 **contrast of roughly 42,000 ppm** between the two dimer sites, against
 every far-from-defect site sitting within a few hundred ppm of zero. This
 is exactly the shape `windows.interesting_windows`'s outlier-detection
-method (used automatically by `spec report`, part 3.3) is built to catch
+method (used automatically by `spec report`, part 3.4) is built to catch
 with no threshold tuning: two points enormously far from the rest, no
 separate bulk calculation needed at all (NMR's own internal referencing
 already produces a shift spectrum, see `nmr.nmr_shifts`'s docstring).
@@ -189,7 +189,57 @@ spec photoemission plot --input vCd0/pdos/photoemission_spectrum.json \
     --bulk bulk/pdos/photoemission_spectrum.json --output vCd0_pdos.png
 ```
 
-### 3.3 Or: skip the manual `--fwhm`/`--xlim` tuning entirely
+### 3.3 v_Cd(−2): IR on a charged cell
+
+`spec ir setup --from-json` **refuses** a charged entry, and that refusal
+is right: DFPT on a charged supercell leans on a compensating jellium
+background, and the Born charges it returns are not the physical ones.
+
+But the refusal is about the *dielectric* half of the calculation. The
+eigenvectors come from force constants — derivatives of forces — which a
+net charge does not compromise at all. So run the displacements on the
+charged cell and take the Born charges from somewhere honest:
+
+```bash
+# 1. displacements on the charged cell (the guard is deliberate; override it)
+spec ir setup --from-json defects.json --defect-entry v_Cd_-2 \
+    --output-dir vCd-2/ir --potcar POTCAR --allow-charged
+# ... run only vCd-2/ir/phonon_displacements/disp-*/ with VASP ...
+
+# 2. the Z* donor: THIS cell's geometry, neutral electron count, no relaxation
+spec ir setup --structure vCd-2_CONTCAR --output-dir vCd-2/ir_neutral_Z \
+    --potcar POTCAR --born-incar NELECT=<neutral count>
+# ... run only vCd-2/ir_neutral_Z/born_charges/ with VASP ...
+
+# 3. modes from one, Z* from the other
+spec ir parse --dir vCd-2/ir --born-from vCd-2/ir_neutral_Z \
+    --output vCd-2/ir/spectrum.json
+```
+
+Step 2 is the part worth getting right. Z\* depends on the geometry *and*
+on the occupation; the occupation is what you cannot have, so keep the
+geometry — a single point at the charged cell's own coordinates, not an
+independently relaxed neutral defect. That is one approximation instead of
+two, and it makes the donor/receiver cells match exactly.
+
+What you get: **frequencies that are right everywhere**, host-like lines
+whose intensities are sound (they sample bulk Z\*, the same in either
+charge state), and defect lines whose intensities are the weak point — the
+Z\* error and the mode weight sit on the same atoms and multiply. Use it
+to say which modes appear and which are active, not to quote intensity
+ratios between defect lines. `spec ir parse` warns in these terms every
+time, and records the donor path, both POSCAR hashes and the warning text
+in the Spectrum JSON's metadata.
+
+Two things it checks for you: it **refuses** a donor whose atom count,
+species sequence or lattice differs (Born charges are applied per atom by
+index — a silent mismatch is plausible and wrong), and it reports
+`born_charge_sum`, the acoustic sum rule, which lands near the cell's net
+charge instead of zero when LEPSILON ran on a charged cell. That check
+runs on every parse, `--born-from` or not. See
+[`pitfalls.md`](pitfalls.md#charged-cell-ir-what-you-can-still-do).
+
+### 3.4 Or: skip the manual `--fwhm`/`--xlim` tuning entirely
 
 Once you have bulk and defect calculations for whichever techniques
 you've actually run, `spec report` parses all of them, works out on its

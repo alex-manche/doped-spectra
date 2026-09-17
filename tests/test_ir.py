@@ -668,6 +668,19 @@ def test_born_from_refuses_a_missing_directory(cdte, tmp_path):
         )
 
 
+def test_born_from_names_itself_when_the_donor_has_no_lepsilon_output(cdte, tmp_path):
+    """parse_born_charges's own "neither X nor Y found" message says
+    nothing about *which* directory was asked for, which is confusing when
+    two are in play -- so it gets prefixed."""
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    _ir_dir(cdte, donor, np.random.default_rng(6))  # no born written
+
+    with pytest.raises(FileNotFoundError, match="No LEPSILON output under born_from"):
+        gamma_point_ir_spectrum(receiver, drop_below_cm1=-1e9, born_from=donor)
+
+
 def test_born_from_refuses_when_the_donor_cell_cannot_be_checked(cdte, tmp_path):
     """No POSCAR and no phonopy_disp.yaml: the Born charges parse fine,
     but nothing says what order they are in. Refuse rather than assume --
