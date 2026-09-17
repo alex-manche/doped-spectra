@@ -1170,7 +1170,13 @@ def align_spectra(
         docstring's mean-electrostatic-potential method and its
         alternatives). Every key of ``spectra`` must appear here; this
         function only *applies* the shift and records that it happened, it
-        does not decide what the right shift is.
+        does not decide what the right shift is. ``charge.py`` is where
+        that decision lives now: ``potential_alignment_from_outcars`` for
+        a neutral cell, ``potential_alignment_from_entry`` for a charged
+        one (the far-field route is not valid there -- see that module's
+        docstring). Applying a second alignment to an already-aligned
+        Spectrum raises: the two are the same quantity by different
+        routes, not two corrections to add up.
     method
         Recorded in ``metadata["alignment_method"]`` -- free text
         describing what ``shifts`` came from, e.g.

@@ -48,6 +48,20 @@ Moved here from the README so the README itself stays a one-page overview.
       /`_read_epsilon` (deps/dQ), never from Born charges, so which cell
       gets displaced is decided when `generate_raman_calculation` writes
       the directories.
+    Potential alignment is wired for spectroscopy (`charge.py`,
+    `--alignment*` on `xps`/`xas parse`), with one gap that only a
+    calculation can close: **a charged-defect fixture**. The full
+    two-route cross-check — one entry carrying both `corrections_metadata`
+    and its own OUTCARs, so the eFNV/FNV alignment term can be compared
+    against a far-field average — is not constructible from
+    `tests/data/`, because every OUTCAR there is neutral and doped only
+    populates `corrections_metadata` for parsed, charged, dielectric-fed
+    entries. What it would take: a v_Cd(−1 or −2) plus its bulk, both
+    OUTCARs carrying the core-potential block, parsed by `DefectsParser`
+    with a dielectric and saved to JSON (~600 kB). Until then the sign
+    convention is pinned by redundancy at `q = 0` only, and
+    `charge.py`'s plausibility bounds are uncalibrated.
+
 11. **Automated bulk-vs-defect analysis** (`report.analyse_defect` +
     `windows.interesting_windows`/`default_broadening_fwhm`) — run on
     whatever technique directories are actually available with no manual

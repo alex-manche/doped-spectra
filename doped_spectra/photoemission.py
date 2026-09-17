@@ -283,6 +283,18 @@ public spectrum function here) subtracts that calculation's own
 ``Vasprun.efermi`` before returning; the raw value is preserved in
 ``metadata["efermi_eV"]``.
 
+That also settles the charged-supercell question this module is
+otherwise exposed to. The energy grid and ``efermi`` come from the *same*
+vasprun and carry the *same* arbitrary electrostatic zero, so ``E - E_F``
+is invariant under a rigid potential shift: the offset ``charge.py``
+exists to remove has already cancelled, and there is deliberately no
+``--alignment`` flag here -- adding one would double-count. Under
+``align_to_efermi=False`` (``--no-align``) nothing cancels and the
+caveat applies in full. A *separate* issue, which no alignment fixes: in
+a charged supercell VASP's ``E_F`` sits in the partly occupied defect
+level, so a Fermi-referenced spectrum there is on a well-defined scale
+that is not the bulk's -- see ``docs/pitfalls.md``.
+
 Occupied-only truncation -- read before trusting any spectrum from this module
 ------------------------------------------------------------------------------
 UPS/XPS/HAXPES only ever probe **occupied** electrons -- a photon knocks

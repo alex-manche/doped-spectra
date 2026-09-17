@@ -212,6 +212,95 @@ geometry, the neutral system sits in a diabatic configuration. It can
 converge poorly, or to fractional occupations. That is visible in the
 output and is not something this package can guess at — look.
 
+## Potential alignment on a charged supercell
+
+Every VASP calculation fixes its own electrostatic zero. Two supercells
+therefore put their eigenvalues on two different scales, and anything
+built by subtracting one calculation's one-electron energy from
+another's — an XAS edge position, a cross-supercell core-level shift —
+carries that offset on top of the physics.
+
+**The number you want is not the number the correction schemes report.**
+FNV and Kumagai both posit, far from the defect:
+
+    V_def(r) − V_bulk(r) = V_model(r) + V_short(r) + C ,   V_short → 0
+
+and read `C` off as a far-field average. `C` is the alignment constant:
+the displacement of the charged cell's energy zero. The finite-size
+*energy* correction is `E_Madelung + q·C`, and it repairs a formation
+energy. A spectrum wants `C`, in eV, subtracted from one-electron
+energies. It never wants `q·C`.
+
+So `doped_spectra.charge` never reads `DefectEntry.corrections` — a flat
+dict of scalar energies that sums the two together and cannot be
+un-summed. It reads `corrections_metadata`, which keeps them apart
+(`mean_alignments` for FNV, `average_potential_diff` for Kumagai's eFNV).
+
+### The charge chooses the method; you do not
+
+Averaging raw `V_def − V_bulk` out of two OUTCARs gives `C + ⟨V_model⟩`,
+not `C`. The extra term is the image-charge potential: not small, and
+dependent on the size and shape of the supercell. At `q = 0` it vanishes
+identically and the two coincide.
+
+| | route | why |
+|---|---|---|
+| `q = 0` | far field of two OUTCARs | exact there, and the only one available — `doped` skips finite-size corrections for neutral defects |
+| `q ≠ 0` | `corrections_metadata`, or a value you supply | the OUTCAR route **refuses**, naming the decomposition |
+
+```bash
+# neutral: compute C from the two calculations
+spec xps parse --dir vCd0/xps --reference bulk/xps \
+    --alignment-from-outcars vCd0/xps/OUTCAR bulk/xps/OUTCAR \
+    --defect-frac-coords 0 0 0 --structure vCd0_CONTCAR
+
+# charged: from a charge-corrected doped entry, or by hand
+spec xps parse --dir vCd-2/xps --reference bulk/xps \
+    --alignment-from-entry defects.json v_Cd_-2
+spec xps parse --dir vCd-2/xps --reference bulk/xps --alignment -0.31
+```
+
+This package will not re-implement the Ewald sum that computing
+`V_model` would need. On a charged cell with no `corrections_metadata`,
+it refuses and asks for the number.
+
+### Two alignments are never additive
+
+Both are the same quantity by different routes, so applying both doubles
+it. `xas.align_spectra` and the CLI both **refuse** a spectrum that
+already records `alignment_shift_eV`, rather than documenting the hazard.
+And `require_aligned` stops warning and starts **raising** when the
+spectrum records a non-zero `cell_charge`: the artefact is of order a
+volt while the shifts being compared are of order 0.1 eV, so that overlay
+is not noisy, it is wrong.
+
+### Signs: the two libraries disagree, and it matters
+
+`doped` negates VASP's core potentials
+(`doped.utils.parsing.get_core_potentials_from_outcar`), which is why
+pydefect's eFNV energy term is `−average_potential_diff · q` while
+pymatgen's FNV is `+mean_alignments · q`. Both energies are right, so the
+two potential quantities have opposite signs. `charge.py` puts everything
+back in VASP's own un-negated convention — the one
+`xas.core_level_shift_from_outcar` already reads — and a test pins that
+against a real OUTCAR, because a sign error here moves every spectrum by
+twice the right amount in the wrong direction without breaking anything
+visible.
+
+### Photoemission is immune, except under `--no-align`
+
+`photoemission parse` subtracts each calculation's own `E_F`, and the DOS
+grid and `E_F` come from the same vasprun and carry the same offset — so
+`E − E_F` is invariant under it and there is deliberately no
+`--alignment` flag there. Under `--no-align` nothing subtracts anything
+and the caveat above applies in full.
+
+A separate caveat, not an alignment problem and not fixed by any of this:
+in a charged supercell VASP's `E_F` sits in the partly occupied defect
+level, so a Fermi-referenced spectrum of a charged cell is on a
+well-defined scale that is **not** the bulk's. Look at where `E_F` landed
+before reading such a spectrum against a bulk one.
+
 ## What surprises people in production
 
 In roughly the order they tend to bite:

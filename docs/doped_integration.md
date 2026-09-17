@@ -96,6 +96,36 @@ The parse half also has a guard of its own that needs no `DefectEntry` at
 all — the acoustic sum rule on the Born charges, which lands near the
 cell's net charge rather than zero when LEPSILON ran on a charged cell.
 
+## What the corrections unlock — and what they do not
+
+A parsed, charge-corrected `DefectEntry` carries two dicts.
+`corrections` is a flat `{method: energy_eV}` holding the **total**
+finite-size correction, `E_Madelung + q·C`. That is the wrong quantity
+for a spectrum and it cannot be un-summed, so `doped_spectra.charge`
+never reads it.
+
+`corrections_metadata` keeps the two terms apart, and the alignment
+constant `C` is in there: `mean_alignments` for FNV
+(`pymatgen.analysis.defects.corrections.freysoldt` builds it as the mean
+over axes and *then* multiplies by `q`), `average_potential_diff` on the
+`pydefect_ExtendedFnvCorrection` object for Kumagai's eFNV. That is what
+`charge.potential_alignment_from_entry` reads, and what
+`spec xps parse --alignment-from-entry` reaches.
+
+Neither dict is populated routinely. `doped` fills them only when the
+entry came from **parsed calculations**, its **charge state is non-zero**
+(no finite-size correction is applied to a neutral defect at all), a
+**dielectric constant** was supplied, and the LOCPOTs or OUTCARs the
+correction needs were present. An entry from `DefectsGenerator` has
+neither. So an empty `corrections_metadata` is the normal case, not an
+anomaly, and the error message says so.
+
+One trap worth naming: doped writes an error estimate alongside each
+correction, under the same key plus `_error`. A reader that raises on
+every unrecognised key — which is the right instinct, since a new doped
+correction method must not be silently ignored — has to skip those first,
+or it fires on almost every genuinely corrected entry.
+
 ## What the source calculation's INCAR unlocks
 
 An entry parsed from finished output carries the INCAR that produced it,
