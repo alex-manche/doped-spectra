@@ -126,8 +126,19 @@ def test_charge_from_outcar_refuses_a_non_integer_result(tmp_path):
 # doped/ShakeNBreak name a charged defect's POSCAR after its charge state,
 # so every charged OUTCAR they produce carries this string -- twice, in the
 # title line and in the INCAR echo.
+#
+# Both shapes below are transcribed from real ShakeNBreak-written POSCARs
+# (its own test data, tests/data/vasp/CdTe/): the plain charged-defect
+# name "vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-1", and the distorted-structure
+# name "-55.0%_Bond__vac_1_Cd[0. 0. 0.]_-dNELECT=0__num_neighbours=2",
+# where dNELECT sits mid-string with no "_KV=-" prefix. The second matters
+# because a ShakeNBreak run directory is full of them, so the trap is not
+# confined to the undistorted calculation.
 _DNELECT_TITLE = "   POSCAR: vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-2\n"
 _DNELECT_ECHO = "   POSCAR =  vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-2\n"
+_DNELECT_DISTORTED = (
+    "   POSCAR =  -55.0%_Bond__vac_1_Cd[0. 0. 0.]_-dNELECT=-2__num_neighbours=2\n"
+)
 
 
 def _outcar_header(source: Path, keep_lines: int = 650) -> list[str]:
@@ -153,6 +164,19 @@ def test_charge_from_outcar_on_a_charged_cell_named_dnelect(tmp_path):
     OUTCAR validated against until now was neutral, so none of them
     carried the string -- the bug fired only on the files this function
     exists for.
+
+    Both of ShakeNBreak's real naming shapes are included, including the
+    distorted-structure one where ``dNELECT`` sits mid-string with no
+    ``_KV=-`` prefix (see the constants above for where they come from).
+
+    TODO(real charged fixture): this is assembled from a real *neutral*
+    header plus real ShakeNBreak title lines, not lifted from a single
+    real charged OUTCAR. The genuine article --
+    ``V_Cd_Zenodo/vac_1_Cd_-2/vasp_ncl/OUTCAR`` (VASP 5.4.4, the doped
+    tutorial dataset) -- is not present in this environment, the same
+    status ``docs/techniques.md`` records for the other Zenodo archive.
+    Its first ~400 lines carry all three fields and would replace the
+    assembly here outright; see ``tests/data/README.md``.
     """
     lines = _outcar_header(_VCD0_OUTCAR)
     rewritten = [
@@ -162,11 +186,13 @@ def test_charge_from_outcar_on_a_charged_cell_named_dnelect(tmp_path):
         for line in lines
     ]
     charged = tmp_path / "OUTCAR"
-    charged.write_text(_DNELECT_TITLE + _DNELECT_ECHO + "".join(rewritten))
+    charged.write_text(
+        _DNELECT_TITLE + _DNELECT_ECHO + _DNELECT_DISTORTED + "".join(rewritten)
+    )
 
     text = charged.read_text()
     # If these ever stop being present the test silently stops biting.
-    assert text.count("dNELECT=-2") == 2
+    assert text.count("dNELECT=-2") == 3
     assert text.index("dNELECT=-2") < text.index("total number of electrons")
 
     assert charge.charge_from_outcar(charged) == -2
