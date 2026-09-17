@@ -17,6 +17,7 @@ born_charges step, not a ``vasprun.xml``.
 
 from __future__ import annotations
 
+import json
 import warnings
 from pathlib import Path
 
@@ -397,6 +398,397 @@ def test_born_sum_warning_stays_quiet_within_the_threshold(cdte, tmp_path):
     assert not [w for w in caught if "sum to" in str(w.message)]
     assert spectrum.metadata["born_charge_sum"] == pytest.approx(0.1, abs=1e-6)
 
+
+
+# ---------------------------------------------------------------------------
+# born_from: modes from this cell, Born charges from another calculation
+# ---------------------------------------------------------------------------
+
+
+def _random_born(natoms, rng):
+    """Random Z*, recentred so the acoustic sum rule holds -- otherwise
+    every born_from test would also trip the sum-rule warning and stop
+    testing what it means to test."""
+    born = rng.normal(scale=0.5, size=(natoms, 3, 3))
+    return born - born.mean(axis=0, keepdims=True)
+
+
+def _ir_dir(structure, out, rng, born=None, epsilon=None):
+    """A generate_ir_calculation directory with finished (fake) outputs:
+    forces in every displacement dir, and a LEPSILON vasprun.xml in
+    born_charges/ unless ``born`` is None."""
+    info = generate_ir_calculation(structure, out, distance=0.01)
+    _write_fake_displacement_forces(info, len(structure), structure.frac_coords, rng)
+    if born is not None:
+        epsilon = np.eye(3) * 7.0 if epsilon is None else epsilon
+        (info["born_charges_dir"] / "vasprun.xml").write_text(
+            _fake_lepsilon_vasprun(born, epsilon)
+        )
+    return info
+
+
+def test_born_from_round_trip(cdte, tmp_path):
+    """The whole point, end to end: a directory with no Born charges of
+    its own, plus a second generated directory that has them.
+
+    The assertion is equality with the same LEPSILON output read locally.
+    born_from must change *where* the charges are read from and nothing
+    else -- not the forces, not the eigenvectors, not the arithmetic.
+    """
+    rng = np.random.default_rng(11)
+    natoms = len(cdte)
+    born = _random_born(natoms, rng)
+
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=born)
+
+    with pytest.warns(UserWarning):
+        borrowed = gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=donor
+        )
+
+    # Now give the receiver the identical LEPSILON output of its own.
+    (receiver / "born_charges" / "vasprun.xml").write_text(
+        _fake_lepsilon_vasprun(born, np.eye(3) * 7.0)
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        local = gamma_point_ir_spectrum(receiver, drop_below_cm1=-1e9)
+
+    np.testing.assert_array_equal(borrowed.positions, local.positions)
+    np.testing.assert_array_equal(borrowed.intensities, local.intensities)
+    assert borrowed.metadata["epsilon_electronic"] == local.metadata["epsilon_electronic"]
+
+
+def test_born_from_warns_and_names_what_is_and_is_not_approximated(cdte, tmp_path):
+    rng = np.random.default_rng(12)
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=_random_born(len(cdte), rng))
+
+    with pytest.warns(UserWarning, match="The frequencies are unaffected") as caught:
+        gamma_point_ir_spectrum(receiver, drop_below_cm1=-1e9, born_from=donor)
+    message = "\n".join(str(w.message) for w in caught)
+    assert str(donor) in message
+    assert "identify modes" in message
+    # No NAC here, so the LO-TO clause must NOT be present.
+    assert "LO-TO" not in message
+
+    with pytest.warns(UserWarning, match="LO-TO splitting") as caught_nac:
+        gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=donor, nac=True
+        )
+    assert "not only an intensity question" in "\n".join(
+        str(w.message) for w in caught_nac
+    )
+
+
+def test_born_from_names_an_ignored_local_lepsilon_output(cdte, tmp_path):
+    """Pointing at the wrong directory looks exactly like this, so the
+    warning says when it is overriding a finished local calculation."""
+    rng = np.random.default_rng(13)
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5), born=_random_born(len(cdte), rng))
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=_random_born(len(cdte), rng))
+
+    with pytest.warns(UserWarning, match="is being ignored") as caught:
+        gamma_point_ir_spectrum(receiver, drop_below_cm1=-1e9, born_from=donor)
+    assert "born_charges/vasprun.xml" in "\n".join(str(w.message) for w in caught)
+
+
+def test_born_from_metadata_records_donor_and_hashes(cdte, tmp_path):
+    from doped_spectra._files import poscar_sha256
+    from doped_spectra.phonons import phonopy_to_pmg
+
+    rng = np.random.default_rng(14)
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    info = _ir_dir(
+        cdte, donor, np.random.default_rng(6),
+        born=_random_born(len(cdte), rng), epsilon=np.eye(3) * 9.5,
+    )
+
+    with pytest.warns(UserWarning):
+        spectrum = gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=donor
+        )
+
+    md = spectrum.metadata
+    assert set(md) == _BASE_METADATA_KEYS | {
+        "born_from",
+        "born_from_cell",
+        "born_from_poscar_sha256",
+        "supercell_poscar_sha256",
+        "epsilon_electronic_from",
+        "born_approximation",
+    }
+    assert md["born_from"] == str(donor.resolve())
+    assert md["epsilon_electronic_from"] == str(donor.resolve())
+    assert md["born_from_cell"] == str((donor / "born_charges" / "POSCAR").resolve())
+    assert md["born_from_poscar_sha256"] == poscar_sha256(
+        phonopy_to_pmg(info["phonon"].supercell)
+    )
+    # Same cell here, so the two hashes agree -- what matters is that both
+    # are recorded, so a later reader can tell whether they did.
+    assert md["supercell_poscar_sha256"] == md["born_from_poscar_sha256"]
+    # epsilon followed the Born charges, as documented.
+    np.testing.assert_allclose(md["epsilon_electronic"], np.eye(3) * 9.5, atol=1e-7)
+    assert "identify modes" in md["born_approximation"]
+    # No POTCAR or OUTCAR in this synthetic donor, so no TITEL key -- the
+    # populated case is test_born_from_records_the_donors_potcar_titles.
+    assert "born_from_potcar_titel" not in md
+    # Everything must survive json.dumps -- this is what the CLI writes.
+    json.dumps(md)
+
+
+def _rotate_lattice(structure, matrix):
+    return Structure(
+        Lattice(structure.lattice.matrix @ matrix),
+        structure.species,
+        structure.frac_coords,
+    )
+
+
+def _swap_species(structure):
+    swapped = structure.copy()
+    swapped.replace(0, "Te")
+    swapped.replace(len(structure) - 1, "Cd")
+    return swapped
+
+
+_ROT_Z90 = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    [
+        pytest.param(
+            lambda s: s * (2, 1, 1), "atoms; the force constants in", id="atom_count"
+        ),
+        pytest.param(_swap_species, "same species sequence", id="species_sequence"),
+        pytest.param(
+            lambda s: Structure(Lattice.cubic(6.80), s.species, s.frac_coords),
+            "do not have the same lattice",
+            id="lattice_size",
+        ),
+        pytest.param(
+            lambda s: _rotate_lattice(s, _ROT_Z90),
+            "merely rotated relative to this one",
+            id="lattice_rotated",
+        ),
+    ],
+)
+def test_born_from_refuses_a_donor_that_is_not_the_same_cell(
+    cdte, tmp_path, mutate, expected
+):
+    """The four hard refusals, in one place.
+
+    ``lattice_rotated`` is the one that justifies comparing the lattice
+    component by component rather than on a/b/c/angles: a 90-degree
+    rotation about z leaves 6.48/6.48/6.48/90/90/90 completely unchanged,
+    and Born-charge tensors are Cartesian, so it would hand over correctly
+    indexed but wrongly oriented Z*.
+    """
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_donor"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    donor_structure = mutate(cdte)
+    _ir_dir(
+        donor_structure, donor, np.random.default_rng(6),
+        born=_random_born(len(donor_structure), np.random.default_rng(7)),
+    )
+
+    with pytest.raises(ValueError, match=expected):
+        gamma_point_ir_spectrum(receiver, drop_below_cm1=-1e9, born_from=donor)
+
+
+def test_born_from_atom_count_refusal_names_both_counts(cdte, tmp_path):
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_donor"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    big = cdte * (2, 1, 1)
+    _ir_dir(big, donor, np.random.default_rng(6), born=_random_born(len(big), np.random.default_rng(7)))
+
+    with pytest.raises(ValueError) as exc:
+        gamma_point_ir_spectrum(receiver, drop_below_cm1=-1e9, born_from=donor)
+    assert f"has {len(big)} atoms" in str(exc.value)
+    assert f"are for {len(cdte)}" in str(exc.value)
+
+
+def test_born_from_warns_on_displaced_atoms_and_flags_a_permutation(cdte, tmp_path):
+    """Same count, same species sequence, same lattice -- so none of the
+    refusals can see it. Two same-species atoms swapped in position is
+    exactly the silent-and-wrong case, and all this can do is name the
+    evidence."""
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_donor"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+
+    frac = cdte.frac_coords.copy()
+    cd_sites = [i for i, s in enumerate(cdte) if s.specie.symbol == "Cd"]
+    i, j = cd_sites[0], cd_sites[1]
+    frac[[i, j]] = frac[[j, i]]
+    permuted = Structure(cdte.lattice, cdte.species, frac)
+    _ir_dir(
+        permuted, donor, np.random.default_rng(6),
+        born=_random_born(len(permuted), np.random.default_rng(7)),
+    )
+
+    with pytest.warns(UserWarning, match="permuted atom ordering") as caught:
+        gamma_point_ir_spectrum(receiver, drop_below_cm1=-1e9, born_from=donor)
+    message = "\n".join(str(w.message) for w in caught)
+    assert "relaxed independently" in message
+    assert "NELECT" in message
+
+
+def test_born_from_refuses_the_lepsilon_directory_itself(cdte, tmp_path):
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=_random_born(len(cdte), np.random.default_rng(7)))
+
+    with pytest.raises(ValueError, match="IR calculation root") as exc:
+        gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=donor / "born_charges"
+        )
+    assert str(donor) in str(exc.value)
+
+
+def test_born_from_refuses_a_missing_directory(cdte, tmp_path):
+    receiver = tmp_path / "ir_charged"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=tmp_path / "nope"
+        )
+
+
+def test_born_from_refuses_when_the_donor_cell_cannot_be_checked(cdte, tmp_path):
+    """No POSCAR and no phonopy_disp.yaml: the Born charges parse fine,
+    but nothing says what order they are in. Refuse rather than assume --
+    that assumption is the entire risk of this feature."""
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=_random_born(len(cdte), np.random.default_rng(7)))
+    (donor / "born_charges" / "POSCAR").unlink()
+    (donor / "phonopy_disp.yaml").unlink()
+
+    with pytest.raises(ValueError, match="nothing to check the donor's atom ordering"):
+        gamma_point_ir_spectrum(receiver, drop_below_cm1=-1e9, born_from=donor)
+
+
+def test_born_from_falls_back_to_phonopy_disp_yaml_for_the_donor_cell(cdte, tmp_path):
+    """A finished calculation often arrives with an OUTCAR and no POSCAR
+    -- this repo's own real fixture, tests/data/CdTe_bulk_IR/, is exactly
+    that. Without this fallback it could not be used as a donor."""
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=_random_born(len(cdte), np.random.default_rng(7)))
+    (donor / "born_charges" / "POSCAR").unlink()
+
+    with pytest.warns(UserWarning):
+        spectrum = gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=donor
+        )
+    assert spectrum.metadata["born_from_cell"] == str(
+        (donor / "phonopy_disp.yaml").resolve()
+    )
+
+
+def test_born_from_records_the_donors_potcar_titles(cdte, tmp_path):
+    """Two identical cells run with Cd and with Cd_sv give Z* that are not
+    comparable, and the species-sequence check cannot see it (both say
+    "Cd"). Not a refusal -- the receiver's own pseudopotentials are not
+    reliably on disk to compare against -- so the donor's go in metadata."""
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=_random_born(len(cdte), np.random.default_rng(7)))
+    (donor / "born_charges" / "POTCAR").write_text(
+        "   TITEL  = PAW_PBE Cd_sv 06Sep2000\n"
+        "   some other line\n"
+        "   TITEL  = PAW_PBE Te 08Apr2002\n"
+    )
+
+    with pytest.warns(UserWarning):
+        spectrum = gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=donor
+        )
+    assert spectrum.metadata["born_from_potcar_titel"] == [
+        "PAW_PBE Cd_sv 06Sep2000",
+        "PAW_PBE Te 08Apr2002",
+    ]
+
+
+@pytest.mark.skipif(not _REAL_IR_DIR.exists(), reason=f"{_REAL_IR_DIR} not present")
+def test_donor_potcar_titles_read_from_a_real_outcar():
+    from doped_spectra.ir import _donor_potcar_titles
+
+    assert _donor_potcar_titles(_REAL_IR_DIR) == [
+        "PAW_PBE Cd 06Sep2000",
+        "PAW_PBE Te 08Apr2002",
+    ]
+
+
+def test_born_from_pointing_at_output_dir_is_a_no_op(cdte, tmp_path):
+    """Not an approximation, so it must not be described as one -- and it
+    must not add donor metadata either."""
+    out = tmp_path / "ir"
+    _ir_dir(cdte, out, np.random.default_rng(5), born=_random_born(len(cdte), np.random.default_rng(7)))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        spectrum = gamma_point_ir_spectrum(out, drop_below_cm1=-1e9, born_from=out)
+    assert not [w for w in caught if "are being taken from" in str(w.message)]
+    assert set(spectrum.metadata) == _BASE_METADATA_KEYS
+
+
+def test_born_from_none_is_unchanged(cdte, tmp_path):
+    """The regression. Passing born_from=None explicitly must be
+    indistinguishable from not passing it at all: same numbers, same
+    metadata keys, and no born_from warning anywhere."""
+    out = tmp_path / "ir"
+    _ir_dir(cdte, out, np.random.default_rng(5), born=_random_born(len(cdte), np.random.default_rng(7)))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        implicit = gamma_point_ir_spectrum(out, drop_below_cm1=-1e9)
+        explicit = gamma_point_ir_spectrum(out, drop_below_cm1=-1e9, born_from=None)
+
+    np.testing.assert_array_equal(implicit.positions, explicit.positions)
+    np.testing.assert_array_equal(implicit.intensities, explicit.intensities)
+    assert set(implicit.metadata) == set(explicit.metadata) == _BASE_METADATA_KEYS
+    # Matched on the warning's own words, not on the substring "born_from":
+    # tmp_path embeds the test name, and the imaginary-mode warning prints
+    # the directory, so that substring is in the output either way.
+    assert not [w for w in caught if "are being taken from" in str(w.message)]
+
+
+def test_born_from_warns_when_the_donor_itself_is_charged(cdte, tmp_path):
+    """The cell comparison cannot see this: a -1 donor for a -2 receiver
+    is the same cell in every checkable respect. The sum rule is what
+    catches it, and it must say the *donor* is the problem."""
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_donor"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    natoms = len(cdte)
+    born = _random_born(natoms, np.random.default_rng(7)) + np.eye(3) * (-1.0 / natoms)
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=born)
+
+    with pytest.warns(UserWarning, match="borrowed from") as caught:
+        spectrum = gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=donor
+        )
+    message = "\n".join(str(w.message) for w in caught)
+    assert "does not look like a neutral calculation either" in message
+    assert spectrum.metadata["born_charge_sum"] == pytest.approx(-1.0, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------

@@ -43,15 +43,21 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints
 
-from ._files import copy_potcar_if_needed
+from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
 from .inputs import born_charges_incar, phonon_incar
-from .phonons import THZ_TO_CM1, gamma_eigendisplacements, pmg_to_phonopy
+from .phonons import (
+    THZ_TO_CM1,
+    gamma_eigendisplacements,
+    phonopy_to_pmg,
+    pmg_to_phonopy,
+)
 from .vasp_binary import vasp_binary_for
 
 if TYPE_CHECKING:
     from phonopy import Phonopy
+    from phonopy.structure.atoms import PhonopyAtoms
 
 __all__ = [
     "ir_spectrum_from_arrays",
@@ -80,6 +86,26 @@ _MANIFEST_SCHEMA_VERSION = 1
 # equal and opposite to the precision VASP prints, so that fixture
 # confirms the rule but does not calibrate the noise floor.
 _BORN_SUM_WARN_E = 0.25
+
+# Tolerances for the born_from donor/receiver cell comparison. The lattice
+# is compared component by component (see _check_born_donor for why), with
+# np.isclose semantics: on a ~25 Angstrom supercell diagonal the rtol term
+# dominates (~0.12 Angstrom, loose enough for a cell-relaxed charge
+# state), and on a near-zero off-diagonal component it falls back to the
+# atol term, which is what catches a rotated or re-set cell.
+_BORN_LATTICE_RTOL = 5e-3
+_BORN_LATTICE_ATOL_ANG = 1e-2
+# Positions are *expected* to differ slightly, so this warns rather than
+# refusing. Set well below any real relaxation (a polaronic distortion is
+# 0.1-0.3 Angstrom, a dimer forming or breaking is past 1) and well above
+# the noise of the recommended recipe, which reuses this cell's own POSCAR
+# and so gives zero: anything above this means the donor was relaxed
+# independently, which is worth saying.
+_BORN_POSITION_WARN_ANG = 0.05
+# "Some other donor atom is sitting where this one should be" -- the
+# signature of a permuted atom ordering, which is the one failure the
+# refusals below cannot see.
+_BORN_PERMUTATION_HINT_ANG = 0.1
 
 
 def _phonopy_import_error() -> ImportError | None:
@@ -629,11 +655,323 @@ def _warn_if_born_sum_nonzero(
     warnings.warn(f"{where}{_BORN_SUM_WHY} {fix}", stacklevel=3)
 
 
+# ---------------------------------------------------------------------------
+# born_from: Born charges from a different calculation than the forces
+# ---------------------------------------------------------------------------
+
+
+def _check_born_from_layout(born_from: Path) -> None:
+    """``born_from`` must be an IR calculation *root* (the thing
+    ``generate_ir_calculation`` writes), not the LEPSILON directory inside
+    it -- that way ``parse_born_charges`` works on it unchanged and the
+    root's ``phonopy_disp.yaml`` is available as a fallback source for the
+    donor cell."""
+    if not born_from.exists():
+        raise FileNotFoundError(
+            f"born_from={born_from} does not exist. It must be a "
+            "generate_ir_calculation output directory -- the same kind of "
+            "directory as output_dir, containing a born_charges/ "
+            "subdirectory."
+        )
+    if (born_from / "born_charges").is_dir():
+        return
+    for name in ("vasprun.xml", "OUTCAR"):
+        if (born_from / name).exists():
+            raise ValueError(
+                f"born_from={born_from} looks like a LEPSILON calculation "
+                f"directory, not an IR calculation root: it has no "
+                f"born_charges/ subdirectory, but it does contain {name}. "
+                "born_from takes the same kind of directory as output_dir "
+                "-- the generate_ir_calculation root, which *contains* "
+                f"born_charges/. Pass {born_from.parent} instead."
+            )
+
+
+def _donor_cell(born_from: Path) -> tuple["PhonopyAtoms", Path]:
+    """The donor's undisplaced cell, plus the file it came from (named in
+    every error message below, since "which file do I fix" is the actual
+    question).
+
+    ``born_charges/POSCAR`` first: it is what the LEPSILON run actually
+    read, so it is the direct evidence for the atom ordering the parsed
+    Born charges are in. Read with ``phonopy.interface.vasp.read_vasp``
+    rather than pymatgen's POSCAR reader because ``write_vasp`` is what
+    wrote it. Falling back to ``phonopy_disp.yaml``'s supercell, which is
+    the same cell by construction (``generate_ir_calculation`` writes that
+    POSCAR *from* it) -- and is not a hypothetical fallback: this repo's
+    own real-output fixture, tests/data/CdTe_bulk_IR/, ships an OUTCAR and
+    no POSCAR at all, which is how a finished calculation often arrives.
+    """
+    _require_phonopy()
+    poscar = born_from / "born_charges" / "POSCAR"
+    if poscar.exists():
+        from phonopy.interface.vasp import read_vasp
+
+        return read_vasp(poscar), poscar
+
+    yaml_path = born_from / "phonopy_disp.yaml"
+    if yaml_path.exists():
+        import phonopy as phonopy_module
+
+        donor = phonopy_module.load(yaml_path, produce_fc=False, is_nac=False)
+        return donor.supercell, yaml_path
+
+    raise ValueError(
+        f"Cannot verify that born_from={born_from} is the same cell as the "
+        f"forces it will be combined with: neither {poscar} nor "
+        f"{yaml_path} exists, so there is nothing to check the donor's "
+        "atom ordering against. Borrowed Born charges are applied per "
+        "atom, by index -- a silent ordering mismatch gives plausible, "
+        "wrong intensities, which is the one failure mode this option "
+        "must not have. Copy the POSCAR the LEPSILON run actually used "
+        f"into {born_from / 'born_charges'}."
+    )
+
+
+def _min_image_distances(
+    donor: "PhonopyAtoms", receiver: "PhonopyAtoms"
+) -> np.ndarray:
+    """Per-index distance (Angstrom) between the two cells' atoms, under
+    the minimum-image convention. Only called once the lattices have been
+    checked to agree, so the receiver's cell is used for both; the naive
+    wrap to [-0.5, 0.5) is exact for the near-orthogonal supercells this
+    workflow targets.
+    """
+    delta = np.asarray(donor.scaled_positions) - np.asarray(receiver.scaled_positions)
+    delta -= np.round(delta)
+    return np.linalg.norm(delta @ np.asarray(receiver.cell), axis=1)
+
+
+def _permutation_clause(
+    donor: "PhonopyAtoms", receiver: "PhonopyAtoms", index: int
+) -> str:
+    """Does some *other* donor atom sit where receiver atom ``index``
+    is? That is what a permuted ordering looks like, and it is the one
+    thing the hard refusals cannot see -- same count, same species
+    sequence, same lattice. Reported as evidence, not as a verdict:
+    a large enough real relaxation can produce the same pattern, so this
+    names what was found and leaves the call to the reader.
+    """
+    delta = np.asarray(donor.scaled_positions) - np.asarray(
+        receiver.scaled_positions
+    )[index]
+    delta -= np.round(delta)
+    distances = np.linalg.norm(delta @ np.asarray(receiver.cell), axis=1)
+    distances[index] = np.inf
+    j = int(np.argmin(distances))
+    if distances[j] < _BORN_PERMUTATION_HINT_ANG:
+        return (
+            f"donor atom {j} ({donor.symbols[j]}) sits {distances[j]:.3g} "
+            f"Angstrom from this cell's atom {index}, which is what a "
+            "permuted atom ordering looks like."
+        )
+    return (
+        f"no other donor atom sits closer to this cell's atom {index} than "
+        "its own index does, which is what a plain relaxation looks like."
+    )
+
+
+def _check_born_donor(
+    receiver: "PhonopyAtoms",
+    donor: "PhonopyAtoms",
+    born: np.ndarray,
+    output_dir: Path,
+    born_from: Path,
+    donor_cell_path: Path,
+) -> None:
+    """Refuse a donor that is not the same cell; warn about the one
+    difference a legitimate donor is allowed to have.
+
+    Compared on ``PhonopyAtoms`` rather than on converted pymatgen
+    ``Structure``s even though ``_files.poscar_sha256`` needs the
+    conversion anyway: keeping it out of the trust path means a conversion
+    quirk can at worst make a recorded hash confusing, never make a
+    compatibility check pass when it should not.
+
+    Count, species sequence and lattice raise; per-atom positions only
+    warn. That split is not arbitrary -- two charge states of the same
+    defect *must* differ in their relaxed positions, so making that an
+    error would refuse the legitimate case, whereas none of the other
+    three can differ for any good reason.
+    """
+    n_recv = len(receiver.symbols)
+    n_cell = len(donor.symbols)
+    n_born = born.shape[0]
+
+    if n_born != n_cell:
+        raise ValueError(
+            f"born_from={born_from} is internally inconsistent: "
+            f"{donor_cell_path} has {n_cell} atoms, but the LEPSILON "
+            f"output there returned Born charges for {n_born}. One of the "
+            "two is not from the calculation you think it is."
+        )
+
+    if n_born != n_recv:
+        raise ValueError(
+            f"born_from={born_from} has {n_born} atoms; the force "
+            f"constants in {output_dir} are for {n_recv}. Born charges are "
+            "applied per atom, in supercell order, so the two must be the "
+            "same cell -- this is not a tolerance question. The donor must "
+            "be the same defect supercell in a different charge state; a "
+            "pristine or differently-sized cell is not accepted (see "
+            "gamma_point_ir_spectrum's docstring)."
+        )
+
+    for i, (donor_symbol, recv_symbol) in enumerate(
+        zip(donor.symbols, receiver.symbols)
+    ):
+        if donor_symbol != recv_symbol:
+            raise ValueError(
+                f"born_from={born_from} and {output_dir} do not have the "
+                f"same species sequence: first difference at atom index "
+                f"{i} -- {donor_symbol} in {donor_cell_path}, "
+                f"{recv_symbol} in {output_dir}'s supercell. Born charges "
+                "are matched to atoms by index, not by species, so this "
+                f"would put {donor_symbol}'s Z* tensor on a {recv_symbol} "
+                "atom. The donor must be the same supercell -- same sites, "
+                "same order -- in a different charge state."
+            )
+
+    donor_cell = np.asarray(donor.cell, dtype=float)
+    recv_cell = np.asarray(receiver.cell, dtype=float)
+    close = np.isclose(
+        donor_cell, recv_cell,
+        rtol=_BORN_LATTICE_RTOL, atol=_BORN_LATTICE_ATOL_ANG,
+    )
+    if not close.all():
+        diff = np.abs(donor_cell - recv_cell)
+        diff[close] = -np.inf  # rank only the components that actually failed
+        r, c = np.unravel_index(int(np.argmax(diff)), diff.shape)
+        raise ValueError(
+            f"born_from={born_from} and {output_dir} do not have the same "
+            f"lattice: largest component difference "
+            f"{abs(donor_cell[r, c] - recv_cell[r, c]):.4g} Angstrom at "
+            f"row {r}, column {c} ({donor_cell[r, c]:.6g} vs "
+            f"{recv_cell[r, c]:.6g}), past the tolerance "
+            f"(rtol={_BORN_LATTICE_RTOL:g}, "
+            f"atol={_BORN_LATTICE_ATOL_ANG:g} Angstrom). The comparison is "
+            "component by component rather than on a/b/c/angles on "
+            "purpose: Born-charge tensors are Cartesian, so a donor cell "
+            "merely rotated relative to this one would give correctly "
+            "indexed but wrongly oriented Z*. A donor whose lattice "
+            "differs at all was relaxed independently -- rerun it as a "
+            "single-point LEPSILON on *this* cell's POSCAR with NELECT set "
+            "to the neutral electron count, no relaxation: Z* depends on "
+            "geometry and on occupation, and only the occupation is out of "
+            f"reach here. Donor lattice read from {donor_cell_path}."
+        )
+
+    distances = _min_image_distances(donor, receiver)
+    i_max = int(np.argmax(distances))
+    if distances[i_max] > _BORN_POSITION_WARN_ANG:
+        warnings.warn(
+            f"born_from={born_from}: the donor's atoms sit up to "
+            f"{distances[i_max]:.3g} Angstrom from the corresponding atoms "
+            f"of {output_dir}'s supercell (largest at atom index {i_max}, "
+            f"{receiver.symbols[i_max]}), so the donor was relaxed "
+            "independently. That still works, but it stacks a geometry "
+            "error on top of the occupation error that is unavoidable "
+            "here: the better donor is a single-point LEPSILON on this "
+            "cell's own POSCAR with NELECT set to the neutral electron "
+            "count. Check too that this is a relaxation and not a "
+            f"reordering -- {_permutation_clause(donor, receiver, i_max)}",
+            stacklevel=3,
+        )
+
+
+def _born_approximation_text(
+    output_dir: Path, born_from: Path, nac: bool, local_lepsilon: Path | None
+) -> str:
+    """What is being assumed, in the terms that decide whether a reader
+    may use the result. Shared verbatim between the runtime warning and
+    ``metadata["born_approximation"]``, so the JSON carries exactly what
+    was warned about rather than a paraphrase of it.
+    """
+    text = (
+        f"Born effective charges and the electronic dielectric tensor for "
+        f"{output_dir} are being taken from {born_from}, not from "
+        f"{output_dir / 'born_charges'}. The frequencies are unaffected: "
+        "they come from force constants, which are perfectly well defined "
+        "in a charged periodic cell. The intensities are not uniformly "
+        "affected either. Intensity is |Sum_a Z*_a . X_j,a|^2, so for a "
+        "delocalised host-like mode the eigendisplacement spreads over the "
+        "whole supercell and the Z* far from the defect are the bulk ones "
+        "in either charge state -- those lines are sound. For a mode "
+        "localised on the defect, the error in Z* and the weight of the "
+        "mode sit on the same atoms and multiply. So use this to identify "
+        "modes -- which lines appear, at what frequency, which are active "
+        "-- rather than to quote intensity ratios between defect lines."
+    )
+    if nac:
+        text += (
+            " nac=True as well: nac_params is built from the same borrowed "
+            "Born charges and eps_infinity, so any LO-TO splitting taken "
+            "from the returned Phonopy object inherits the approximation "
+            "too -- this is not only an intensity question."
+        )
+    if local_lepsilon is not None:
+        text += (
+            f" Note that a finished LEPSILON output also exists at "
+            f"{local_lepsilon} and is being ignored."
+        )
+    return text
+
+
+# How far into a VASP OUTCAR/POTCAR to look for TITEL lines. They live in
+# the header (lines 39 and 106 of this repo's own real born_charges/OUTCAR),
+# so this is a generous bound that keeps the scan cheap on a 280 kB file.
+_TITEL_SCAN_LINES = 2000
+
+
+def _donor_potcar_titles(born_from: Path) -> list[str] | None:
+    """The donor's ``TITEL`` strings, if a POTCAR or OUTCAR happens to be
+    there -- ``None`` otherwise.
+
+    Recorded rather than checked, and not worth a parser of its own. The
+    gap it half-covers is real: two identical cells run with ``Cd`` and
+    with ``Cd_sv`` give Z* that are not comparable, and nothing in
+    ``_check_born_donor`` can see that -- the species sequence is ``Cd``
+    either way. But a refusal would need the receiver's pseudopotentials
+    too, which are not reliably on disk next to its force output, so this
+    puts the donor's in metadata and leaves the comparison to a reader who
+    has both.
+    """
+    born_dir = born_from / "born_charges"
+    for name in ("POTCAR", "OUTCAR"):
+        path = born_dir / name
+        if not path.exists():
+            continue
+        titles: list[str] = []
+        with open(path, errors="replace") as f:
+            for i, line in enumerate(f):
+                if i >= _TITEL_SCAN_LINES:
+                    break
+                if "TITEL" in line and "=" in line:
+                    value = line.split("=", 1)[1].strip()
+                    if value and value not in titles:
+                        titles.append(value)
+        if titles:
+            return titles
+    return None
+
+
+def _local_lepsilon_output(output_dir: Path) -> Path | None:
+    """A finished LEPSILON output in ``output_dir``'s own born_charges/,
+    if there is one -- worth naming when born_from overrides it, since
+    "I pointed at the wrong directory" looks exactly like this."""
+    born_dir = output_dir / "born_charges"
+    for name in ("vasprun.xml", "OUTCAR"):
+        if (born_dir / name).exists():
+            return born_dir / name
+    return None
+
+
 def gamma_point_ir_spectrum(
     output_dir: str | Path,
     drop_below_cm1: float = 5.0,
     nac: bool = False,
     metadata: dict | None = None,
+    born_from: str | Path | None = None,
 ) -> Spectrum:
     """End-to-end IR post-processing of a completed ``generate_ir_calculation``
     directory: parse forces -> force constants -> Gamma-point frequencies and
@@ -662,6 +1000,52 @@ def gamma_point_ir_spectrum(
         object for downstream reuse (e.g. picking a propagation direction
         to inspect the LO-TO splitting for reflectivity/polarised work,
         which is out of scope for this stick spectrum).
+    born_from
+        Read the Born charges from *this* completed IR calculation
+        directory instead of from ``output_dir/born_charges/``. ``None``
+        (default) is the existing behaviour, unchanged in every respect.
+
+        What this is for: on a charged defect the two ingredients of an IR
+        spectrum do not have the same standing. The eigenvectors come from
+        force constants -- derivatives of forces -- which are perfectly
+        well defined in a charged periodic cell. The Born charges come
+        from the dielectric response, which is not: LEPSILON in a charged
+        cell answers a field problem that the compensating jellium
+        background makes ill-posed, and no post-hoc correction (potential
+        alignment, FNV/Kumagai) repairs it, because what is broken is the
+        response and not an energy zero. Nothing physical requires both to
+        come from the same calculation, so this takes the modes from the
+        charged cell and the Born charges from a neutral reference.
+
+        What it costs: intensity is ``|Sum_a Z*_a . X_j,a|^2``. A
+        delocalised host-like mode spreads over the whole supercell, where
+        the Z* are the bulk ones in either charge state -- those lines are
+        sound. A mode localised on the defect puts the error in Z* and the
+        weight of the mode on the same atoms, where they multiply. The
+        frequencies are right everywhere. Use the result to identify modes,
+        not to quote intensity ratios between defect lines.
+
+        The donor to use: the same defect supercell, *at this cell's
+        geometry*, with NELECT set to the neutral electron count and no
+        relaxation -- a single-point LEPSILON on this cell's own POSCAR.
+        Z* depends on geometry and on occupation; only the occupation is
+        out of reach, so there is no reason to give up the geometry too by
+        borrowing from an independently relaxed neutral cell. (Caveat
+        worth checking in the donor's OUTCAR: at a relaxed-charged
+        geometry the neutral system sits in a diabatic configuration and
+        can converge poorly or to fractional occupations.)
+
+        ``born_from`` names the IR calculation *root* -- the directory
+        ``generate_ir_calculation`` writes, which contains
+        ``born_charges/`` -- not the LEPSILON directory itself. Pointing
+        at a donor that is not the same cell (atom count, species
+        sequence, or lattice) raises; a donor whose atoms have merely
+        moved warns. Passing ``output_dir`` itself is a no-op.
+
+        Out of scope, deliberately: mixing sources per atom (bulk Z* for
+        host atoms, neutral-defect Z* for the defect's neighbours). That
+        needs a site-to-site map between two differently sized cells,
+        which is exactly the indexing this function refuses to guess at.
 
     Notes
     -----
@@ -672,17 +1056,87 @@ def gamma_point_ir_spectrum(
     only charged-cell check the parse half can make on its own -- the
     guard in ``from_doped.CHARGED_CELL_UNSUPPORTED`` runs at setup and
     needs a ``doped`` ``DefectEntry`` to know the charge at all.
+
+    ``epsilon_electronic`` follows the Born charges: ``parse_born_charges``
+    returns both from the same LEPSILON run, and there would be no sense
+    in splitting them. With ``nac=True`` that matters beyond intensities --
+    ``nac_params`` is built from both, so any LO-TO splitting derived from
+    the returned ``Phonopy`` object downstream inherits the approximation
+    as well. At a bare Gamma point it changes nothing in *this* Spectrum
+    (see ``nac`` above), but it does the moment a propagation direction is
+    picked.
+
+    With a donor, ``metadata`` also carries ``born_from``,
+    ``born_from_cell``, ``born_from_poscar_sha256``,
+    ``supercell_poscar_sha256``, ``epsilon_electronic_from`` and
+    ``born_approximation`` (the text of the runtime warning, verbatim), so
+    the compatibility check can be replayed from the Spectrum JSON alone.
+    ``born_from_potcar_titel`` joins them when the donor has a POTCAR or
+    OUTCAR to read them from: two identical cells run with ``Cd`` and with
+    ``Cd_sv`` give Z* that are not comparable, and the species-sequence
+    check cannot see that (see ``_donor_potcar_titles``). None of these
+    keys appear when ``born_from`` is ``None``.
     """
     output_dir = Path(output_dir)
     phonon = parse_force_sets(output_dir)
-    born, epsilon = parse_born_charges(output_dir)
 
-    # Integer-scale check that this LEPSILON run was on a neutral cell --
-    # see born_charge_sum. Runs on every path, including this default one:
-    # it is the only thing in the parse half that can notice a charged
-    # cell at all (the charge-state guard in from_doped lives at setup).
+    # A donor that *is* output_dir is not an approximation and must not be
+    # described as one -- the warning below would be false, so this is
+    # folded back into the default path before anything else looks at it.
+    if born_from is not None and Path(born_from).resolve() == output_dir.resolve():
+        born_from = None
+
+    donor_metadata: dict = {}
+    if born_from is None:
+        born, epsilon = parse_born_charges(output_dir)
+        born_source: Path = output_dir
+    else:
+        born_from = Path(born_from)
+        _check_born_from_layout(born_from)
+        try:
+            born, epsilon = parse_born_charges(born_from)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"No LEPSILON output under born_from={born_from}: {exc}"
+            ) from exc
+        donor, donor_cell_path = _donor_cell(born_from)
+        _check_born_donor(
+            phonon.supercell, donor, born, output_dir, born_from, donor_cell_path
+        )
+        approximation = _born_approximation_text(
+            output_dir, born_from, nac, _local_lepsilon_output(output_dir)
+        )
+        warnings.warn(approximation, stacklevel=2)
+        donor_metadata = {
+            "born_from": str(born_from.resolve()),
+            "born_from_cell": str(donor_cell_path.resolve()),
+            # poscar_sha256 hashes pymatgen's re-serialisation of a
+            # Structure, so these are comparable to the other techniques'
+            # manifest hashes -- not to `sha256sum born_charges/POSCAR`.
+            # The conversion happens only here, never in the compatibility
+            # checks above (see _check_born_donor).
+            "born_from_poscar_sha256": poscar_sha256(phonopy_to_pmg(donor)),
+            "supercell_poscar_sha256": poscar_sha256(
+                phonopy_to_pmg(phonon.supercell)
+            ),
+            "epsilon_electronic_from": str(born_from.resolve()),
+            "born_approximation": approximation,
+        }
+        donor_titles = _donor_potcar_titles(born_from)
+        if donor_titles is not None:
+            donor_metadata["born_from_potcar_titel"] = donor_titles
+        born_source = born_from
+
+    # Integer-scale check that the LEPSILON run these Z* came from was on
+    # a neutral cell -- see born_charge_sum. Runs on every path, including
+    # the default one: it is the only thing in the parse half that can
+    # notice a charged cell at all (the charge-state guard in from_doped
+    # lives at setup), and on the born_from path it is what catches a
+    # donor that is itself charged, which the cell comparison cannot see.
     zstar_sum = born_charge_sum(born)
-    _warn_if_born_sum_nonzero(zstar_sum, output_dir, borrowed=False)
+    _warn_if_born_sum_nonzero(
+        zstar_sum, born_source, borrowed=born_from is not None
+    )
 
     if nac:
         # `born` is already the full per-atom, symmetry-unreduced set from
@@ -744,6 +1198,7 @@ def gamma_point_ir_spectrum(
         "epsilon_electronic": epsilon.tolist(),
         "born_charge_sum": zstar_sum,
         "nac": nac,
+        **donor_metadata,
         **(metadata or {}),
     }
     return ir_spectrum_from_arrays(

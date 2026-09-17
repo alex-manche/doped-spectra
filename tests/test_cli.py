@@ -1728,6 +1728,96 @@ def test_setup_from_json_matches_the_file_route_exactly(doped_json, tmp_path):
         assert filecmp.cmp(via_doped / name, via_files / name, shallow=False), name
 
 
+# ---------------------------------------------------------------------------
+# ir parse --born-from: the parse-side counterpart of the setup-side
+# charged-cell guard below. See doped_spectra/ir.py's module docstring.
+# ---------------------------------------------------------------------------
+
+
+def _finish_ir_dir(structure_path, out, seed, with_born):
+    """Run `spec ir setup` and fill the directory with fake but
+    format-correct VASP output, reusing tests/test_ir.py's writers so
+    there is one definition of what a fake vasprun.xml looks like."""
+    import numpy as np
+    from pymatgen.core import Structure
+
+    from test_ir import _fake_forces_vasprun, _fake_lepsilon_vasprun
+
+    assert cli.main([
+        "ir", "setup", "--structure", str(structure_path), "--output-dir", str(out),
+    ]) == 0
+
+    structure = Structure.from_file(str(structure_path))
+    rng = np.random.default_rng(seed)
+    for d in sorted((out / "phonon_displacements").glob("disp-*")):
+        forces = rng.normal(scale=0.02, size=(len(structure), 3))
+        (d / "vasprun.xml").write_text(
+            _fake_forces_vasprun(forces, structure.frac_coords)
+        )
+    if with_born:
+        born = rng.normal(scale=0.5, size=(len(structure), 3, 3))
+        born -= born.mean(axis=0, keepdims=True)
+        (out / "born_charges" / "vasprun.xml").write_text(
+            _fake_lepsilon_vasprun(born, np.eye(3) * 7.0)
+        )
+    return out
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_born_from_round_trip(cdte_contcar, tmp_path):
+    pytest.importorskip("phonopy")
+    receiver = _finish_ir_dir(cdte_contcar, tmp_path / "ir_charged", 5, with_born=False)
+    donor = _finish_ir_dir(cdte_contcar, tmp_path / "ir_neutral", 6, with_born=True)
+
+    spectrum_path = tmp_path / "spectrum.json"
+    assert cli.main([
+        "ir", "parse", "--dir", str(receiver), "--born-from", str(donor),
+        "--output", str(spectrum_path),
+    ]) == 0
+
+    data = json.loads(spectrum_path.read_text())
+    assert data["metadata"]["born_from"] == str(donor.resolve())
+    assert data["metadata"]["epsilon_electronic_from"] == str(donor.resolve())
+    assert "identify modes" in data["metadata"]["born_approximation"]
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_without_born_from_writes_no_donor_metadata(cdte_contcar, tmp_path):
+    pytest.importorskip("phonopy")
+    out = _finish_ir_dir(cdte_contcar, tmp_path / "ir", 5, with_born=True)
+
+    spectrum_path = tmp_path / "spectrum.json"
+    assert cli.main([
+        "ir", "parse", "--dir", str(out), "--output", str(spectrum_path),
+    ]) == 0
+
+    metadata = json.loads(spectrum_path.read_text())["metadata"]
+    assert "born_from" not in metadata
+    assert "born_approximation" not in metadata
+    # The sum-rule diagnostic, by contrast, is written on every path.
+    assert metadata["born_charge_sum"] == pytest.approx(0.0, abs=1e-7)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_born_from_refuses_an_incompatible_cell(
+    cdte_contcar, cdte_supercell_contcar, tmp_path, capsys
+):
+    """Exit 1, not 2: a data/physics problem, the same status every other
+    failure from the underlying Python API gets (see cli.main)."""
+    pytest.importorskip("phonopy")
+    receiver = _finish_ir_dir(cdte_contcar, tmp_path / "ir_charged", 5, with_born=False)
+    donor = _finish_ir_dir(
+        cdte_supercell_contcar, tmp_path / "ir_bulk", 6, with_born=True
+    )
+
+    assert cli.main([
+        "ir", "parse", "--dir", str(receiver), "--born-from", str(donor),
+    ]) == 1
+    err = capsys.readouterr().err
+    assert "has 64 atoms" in err
+    assert "are for 8" in err
+
+
 def test_setup_from_json_refuses_ir_on_a_charged_cell(doped_json, tmp_path):
     """The guard the charge state unlocks, through the CLI."""
     assert cli.main([
