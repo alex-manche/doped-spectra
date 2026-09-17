@@ -978,6 +978,37 @@ def _donor_potcar_titles(born_from: Path) -> list[str] | None:
     return None
 
 
+def _local_born_sum(output_dir: Path) -> float | None:
+    """``born_charge_sum`` of ``output_dir``'s *own* born_charges/, or
+    ``None`` if it cannot be had. Only used on the ``born_from`` path,
+    where that directory is otherwise never read.
+
+    The point is the *difference* between this and the donor's sum.
+    ``_BORN_SUM_WARN_E`` is an uncalibrated judgement: the only real
+    fixture here sums to zero by point-group symmetry (Td, with
+    Z*(Cd) = -Z*(Te) exactly), not by measurement, so it says nothing
+    about the noise floor on a low-symmetry defect cell -- and the residual
+    is a sum over N atoms, so if it is systematic rather than random a
+    200-atom supercell could clear 0.25 e while being perfectly neutral.
+    Two calculations on the same cell with the same settings share most of
+    that residual, so it largely cancels in the difference while the charge
+    does not. Recorded, never acted on: no threshold, no warning, no effect
+    on any intensity. It is a measurement to read out of the JSON once
+    there are real charged-defect numbers to calibrate against.
+
+    Best-effort by design. A damaged local file must never cost the user a
+    valid donor, so every failure is swallowed and the keys are simply
+    absent -- the broad except is the point, not an oversight: a truncated
+    OUTCAR can fail in pymatgen in more ways than are worth enumerating
+    (the reason ``_outcar.load_outcar_for_reading`` exists at all).
+    """
+    try:
+        born_local, _ = parse_born_charges(output_dir)
+        return born_charge_sum(born_local)
+    except Exception:  # noqa: BLE001 -- best-effort diagnostic, see docstring
+        return None
+
+
 def _local_lepsilon_output(output_dir: Path) -> Path | None:
     """A finished LEPSILON output in ``output_dir``'s own born_charges/,
     if there is one -- worth naming when born_from overrides it, since
@@ -1094,6 +1125,11 @@ def gamma_point_ir_spectrum(
     ``supercell_poscar_sha256``, ``epsilon_electronic_from`` and
     ``born_approximation`` (the text of the runtime warning, verbatim), so
     the compatibility check can be replayed from the Spectrum JSON alone.
+    ``born_charge_sum_local`` and ``born_charge_sum_delta`` (local minus
+    borrowed) join them when ``output_dir`` has a LEPSILON output of its
+    own -- recorded, never acted on, because the difference of two sums
+    over the same cell cancels most of the numerical residual that makes
+    ``born_charge_sum`` alone hard to threshold (see ``_local_born_sum``).
     ``born_from_potcar_titel`` joins them when the donor has a POTCAR or
     OUTCAR to read them from: two identical cells run with ``Cd`` and with
     ``Cd_sv`` give Z* that are not comparable, and the species-sequence
@@ -1110,6 +1146,7 @@ def gamma_point_ir_spectrum(
         born_from = None
 
     donor_metadata: dict = {}
+    local_lepsilon: Path | None = None  # only looked for on the donor path
     if born_from is None:
         born, epsilon = parse_born_charges(output_dir)
         born_source: Path = output_dir
@@ -1126,8 +1163,9 @@ def gamma_point_ir_spectrum(
         _check_born_donor(
             phonon.supercell, donor, born, output_dir, born_from, donor_cell_path
         )
+        local_lepsilon = _local_lepsilon_output(output_dir)
         approximation = _born_approximation_text(
-            output_dir, born_from, nac, _local_lepsilon_output(output_dir)
+            output_dir, born_from, nac, local_lepsilon
         )
         warnings.warn(approximation, stacklevel=2)
         donor_metadata = {
@@ -1160,6 +1198,18 @@ def gamma_point_ir_spectrum(
     _warn_if_born_sum_nonzero(
         zstar_sum, born_source, borrowed=born_from is not None
     )
+
+    # With a donor *and* a local LEPSILON output, record both sums and
+    # their difference -- the difference is the better charge estimator,
+    # since two runs on the same cell share most of their sum-rule
+    # residual. See _local_born_sum. Nothing is warned about or acted on
+    # here, and a failure leaves both keys absent rather than costing the
+    # user a valid donor.
+    if born_from is not None and local_lepsilon is not None:
+        local_sum = _local_born_sum(output_dir)
+        if local_sum is not None:
+            donor_metadata["born_charge_sum_local"] = local_sum
+            donor_metadata["born_charge_sum_delta"] = local_sum - zstar_sum
 
     if nac:
         # `born` is already the full per-atom, symmetry-unreduced set from

@@ -750,6 +750,61 @@ def test_donor_potcar_titles_read_from_a_real_outcar():
     ]
 
 
+def test_born_from_records_the_local_born_sum_and_the_difference(cdte, tmp_path):
+    """On the born_from path the local born_charges/ is otherwise never
+    read, so the difference of the two sums -- the better charge estimator,
+    since two runs on the same cell share most of their sum-rule residual
+    -- would not exist anywhere. Recorded only; nothing warns on it."""
+    natoms = len(cdte)
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+
+    # Receiver: a "-2 cell" as jellium would report it. Donor: neutral.
+    local_born = _random_born(natoms, np.random.default_rng(21)) + np.eye(3) * (
+        -2.0 / natoms
+    )
+    _ir_dir(cdte, receiver, np.random.default_rng(5), born=local_born)
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=_random_born(natoms, np.random.default_rng(22)))
+
+    with pytest.warns(UserWarning):
+        spectrum = gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=donor
+        )
+
+    md = spectrum.metadata
+    assert md["born_charge_sum"] == pytest.approx(0.0, abs=1e-6)  # the donor's
+    assert md["born_charge_sum_local"] == pytest.approx(-2.0, abs=1e-6)
+    assert md["born_charge_sum_delta"] == pytest.approx(-2.0, abs=1e-6)
+    json.dumps(md)
+
+
+def test_born_from_is_unaffected_by_an_unreadable_local_lepsilon(cdte, tmp_path):
+    """A damaged local file must never cost a valid donor. The two
+    diagnostic keys go missing; nothing else changes and nothing warns
+    about it."""
+    natoms = len(cdte)
+    receiver = tmp_path / "ir_charged"
+    donor = tmp_path / "ir_neutral"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    _ir_dir(cdte, donor, np.random.default_rng(6), born=_random_born(natoms, np.random.default_rng(22)))
+
+    # Present enough for _local_lepsilon_output to find it, truncated
+    # enough that parsing it cannot work.
+    (receiver / "born_charges" / "vasprun.xml").write_text("<modeling><calcul")
+
+    with pytest.warns(UserWarning, match="is being ignored") as caught:
+        spectrum = gamma_point_ir_spectrum(
+            receiver, drop_below_cm1=-1e9, born_from=donor
+        )
+
+    md = spectrum.metadata
+    assert "born_charge_sum_local" not in md
+    assert "born_charge_sum_delta" not in md
+    # The donor was used normally, and nothing complained about the file.
+    assert md["born_from"] == str(donor.resolve())
+    assert not [w for w in caught if "born_charge_sum_local" in str(w.message)]
+
+
 def test_born_from_pointing_at_output_dir_is_a_no_op(cdte, tmp_path):
     """Not an approximation, so it must not be described as one -- and it
     must not add donor metadata either."""
