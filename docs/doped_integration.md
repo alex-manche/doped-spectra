@@ -77,15 +77,24 @@ Techniques that are unaffected are deliberately *not* guarded — an NMR
 shielding is a property of the converged density and is fine on a
 charged cell. Guarding everything would be as wrong as guarding nothing.
 
-The refusal is a **setup**-side guard, and it is not the end of the story:
-`spec ir parse --born-from` exists precisely so a charged cell can still
-yield an IR spectrum, by taking its modes from the charged cell and its
-Born charges from a neutral reference. See
-[`pitfalls.md`](pitfalls.md#charged-cell-ir-what-you-can-still-do) for what
-that does and does not buy you. The parse half also has a guard of its
-own that needs no `DefectEntry` at all — the acoustic sum rule on the Born
-charges, which lands near the cell's net charge rather than zero when
-LEPSILON ran on a charged cell.
+The refusal is a **setup**-side guard, and it is not the end of the story
+— so it no longer reads like one. For IR it now spells out the way
+forward: set up with `--allow-charged` and run only the displacements,
+take the Born charges from a donor (this cell's own POSCAR, `NELECT` at
+the neutral count, single-point LEPSILON, no relaxation), and parse with
+`spec ir parse --born-from`. See
+[`pitfalls.md`](pitfalls.md#charged-cell-ir-what-you-can-still-do) for
+what that does and does not buy you.
+
+The two techniques share a reason and no longer share advice, which is the
+point: Raman's refusal says explicitly that IR's way out does **not**
+transfer. Raman intensities come from dε/dQ, so which cell gets displaced
+is decided at setup — there is no parse-time flag that could rescue it,
+and offering one would be a wrong answer.
+
+The parse half also has a guard of its own that needs no `DefectEntry` at
+all — the acoustic sum rule on the Born charges, which lands near the
+cell's net charge rather than zero when LEPSILON ran on a charged cell.
 
 ## What the source calculation's INCAR unlocks
 

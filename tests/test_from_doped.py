@@ -239,6 +239,43 @@ def test_ir_is_refused_on_a_charged_supercell(entry, tmp_path):
     )
 
 
+def test_the_ir_refusal_gives_the_whole_recipe(entry):
+    """The message used to end at "compute it on the neutral defect and
+    state the approximation", which stopped being useful advice the moment
+    ir.gamma_point_ir_spectrum grew born_from=. A refusal that names a way
+    forward has to name all of it -- including the part that is easiest to
+    get wrong, which is that the donor is a single point at *this* cell's
+    geometry, not an independently relaxed neutral defect."""
+    entry.charge_state = -2
+    context = from_doped.defect_context(entry)
+
+    with pytest.raises(ValueError) as exc:
+        context.check_technique("ir")
+    message = str(exc.value)
+
+    assert "--allow-charged" in message      # step 1
+    assert "NELECT" in message               # step 2, the part people miss
+    assert "no relaxation" in message
+    assert "--born-from" in message          # step 3
+    assert "docs/pitfalls.md" in message     # where the long version lives
+
+
+def test_the_raman_refusal_says_why_irs_way_out_does_not_transfer(entry):
+    """Same reason string, deliberately different advice: Raman
+    intensities come from deps/dQ, so which cell is displaced is a setup
+    decision. Offering --born-from here would be a wrong answer."""
+    entry.charge_state = -2
+    context = from_doped.defect_context(entry)
+
+    with pytest.raises(ValueError) as exc:
+        context.check_technique("raman")
+    message = str(exc.value)
+
+    assert "does not transfer" in message
+    assert "deps/dQ" in message
+    assert "--born-from" not in message
+
+
 def test_the_guard_only_covers_techniques_that_actually_break(entry, tmp_path):
     """NMR on a charged cell is fine -- the shielding is a property of
     the converged density. Guarding everything would be as wrong as

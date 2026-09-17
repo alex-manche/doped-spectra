@@ -218,6 +218,34 @@ CHARGED_CELL_UNSUPPORTED: dict[str, str] = {
     ),
 }
 
+# What to actually do about it, per technique. Separate from the reason
+# above because the two techniques no longer have the same answer: IR can
+# take its modes and its Born charges from different calculations, Raman
+# cannot. Kept to a few lines -- this is a terminal error, and the full
+# recipe with its caveats lives in docs/pitfalls.md.
+_CHARGED_CELL_ADVICE: dict[str, str] = {
+    "ir": (
+        "Its *modes* still are, though -- force constants are perfectly "
+        "well defined in a charged cell. So: set this up with "
+        "allow_charged=True (CLI: --allow-charged) and run only its "
+        "phonon_displacements/; get the Born charges from a donor "
+        "calculation -- this cell's own POSCAR, NELECT at the neutral "
+        "electron count, single-point LEPSILON, no relaxation; then parse "
+        "with ir.gamma_point_ir_spectrum(..., born_from=<donor>) (CLI: "
+        "spec ir parse --born-from <donor>). Recipe and caveats: "
+        "docs/pitfalls.md, 'Charged-cell IR: what you can still do'."
+    ),
+    "raman": (
+        "Compute it on the neutral defect (or the pristine cell) and state "
+        "the approximation -- see inputs.born_charges_incar. IR's way out "
+        "(born_from=, modes from one calculation and Born charges from "
+        "another) does not transfer: Raman intensities come from deps/dQ, "
+        "so which cell gets displaced is decided here, at setup, not at "
+        "parse. Pass allow_charged=True to override if you have a reason "
+        "to."
+    ),
+}
+
 
 @dataclass(frozen=True)
 class DefectContext:
@@ -265,12 +293,17 @@ class DefectContext:
         if self.is_charged:
             reason = CHARGED_CELL_UNSUPPORTED.get(technique)
             if reason is not None:
+                advice = _CHARGED_CELL_ADVICE.get(
+                    technique,
+                    "Compute it on the neutral defect (or the pristine cell) "
+                    "and state the approximation -- see "
+                    "inputs.born_charges_incar. Pass allow_charged=True to "
+                    "override if you have a reason to.",
+                )
                 raise ValueError(
                     f"{self.label} has charge state {self.charge_state:+d}, and "
                     f"{technique} is not valid on a charged supercell: {reason}. "
-                    "Compute it on the neutral defect (or the pristine cell) and "
-                    "state the approximation -- see inputs.born_charges_incar. "
-                    "Pass allow_charged=True to override if you have a reason to."
+                    f"{advice}"
                 )
         if technique == "nmr":
             self.check_nmr_setup(calc_type)
