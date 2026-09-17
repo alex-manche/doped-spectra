@@ -17,6 +17,7 @@ born_charges step, not a ``vasprun.xml``.
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -27,11 +28,25 @@ phonopy = pytest.importorskip("phonopy")
 yaml = pytest.importorskip("yaml")
 
 from doped_spectra.ir import (  # noqa: E402
+    born_charge_sum,
     gamma_point_ir_spectrum,
     generate_ir_calculation,
     parse_born_charges,
     parse_force_sets,
 )
+
+# The metadata gamma_point_ir_spectrum writes on its own, with no donor
+# involved. Asserted as an *exact* set wherever it appears below: the
+# born_from work added keys, and the thing worth locking is that none of
+# them leak onto the default path (the born_from-only keys are checked
+# separately, in test_born_from_metadata_records_donor_and_hashes).
+_BASE_METADATA_KEYS = {
+    "technique",
+    "n_displacement_calcs",
+    "epsilon_electronic",
+    "born_charge_sum",
+    "nac",
+}
 
 _REAL_IR_DIR = Path(__file__).parent / "data" / "CdTe_bulk_IR"
 
@@ -169,6 +184,11 @@ def test_full_round_trip(cdte, tmp_path):
     assert np.all(np.isfinite(spectrum.intensities))
     assert spectrum.metadata["n_displacement_calcs"] == len(info["displacement_dirs"])
     assert spectrum.metadata["nac"] is False
+    assert set(spectrum.metadata) == _BASE_METADATA_KEYS
+    # The fake Born charges above were recentred, so the sum rule holds --
+    # to the "%.8f" the fake vasprun.xml round-trips through, same reason
+    # the born/epsilon comparisons above are atol-only.
+    assert spectrum.metadata["born_charge_sum"] == pytest.approx(0.0, abs=1e-7)
 
 
 def _write_fake_displacement_forces(info, natoms, frac_coords, rng, scale=0.02):
@@ -296,6 +316,87 @@ def test_pin_against_real_outcar(tmp_path):
     silent = ~active
     assert silent.sum() == 186
     np.testing.assert_allclose(spectrum.intensities[silent], 0.0, atol=1e-6)
+
+    # Real neutral output: the acoustic sum rule on the Born charges holds
+    # to machine precision here (1.3e-14 -- cubic CdTe's Z*(Cd)/Z*(Te) are
+    # equal and opposite to the precision VASP prints), so this pins both
+    # born_charge_sum's own arithmetic and the fact that it stays quiet on
+    # a neutral cell. See _BORN_SUM_WARN_E for why this value does *not*
+    # calibrate the warning threshold's noise floor.
+    assert spectrum.metadata["born_charge_sum"] == pytest.approx(0.0, abs=1e-9)
+    assert set(spectrum.metadata) == _BASE_METADATA_KEYS
+
+
+# ---------------------------------------------------------------------------
+# Acoustic sum rule on the Born charges: the one charged-cell signal the
+# parse half can see for itself (see ir.born_charge_sum).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _REAL_IR_DIR.exists(), reason=f"{_REAL_IR_DIR} not present")
+def test_born_charge_sum_is_zero_on_the_real_neutral_fixture():
+    born, _ = parse_born_charges(_REAL_IR_DIR)
+    assert born_charge_sum(born) == pytest.approx(0.0, abs=1e-9)
+
+
+def test_born_charge_sum_is_an_integer_away_when_a_charge_is_added():
+    """The arithmetic, independent of any VASP output: shifting every
+    atom's Z* by q/natoms moves the sum by exactly q."""
+    rng = np.random.default_rng(7)
+    born = rng.normal(scale=0.5, size=(16, 3, 3))
+    born -= born.mean(axis=0, keepdims=True)
+    assert born_charge_sum(born) == pytest.approx(0.0, abs=1e-12)
+    assert born_charge_sum(born + np.eye(3) / 16) == pytest.approx(1.0, abs=1e-12)
+    assert born_charge_sum(born - 2 * np.eye(3) / 16) == pytest.approx(-2.0, abs=1e-12)
+
+
+def test_gamma_point_ir_spectrum_warns_when_the_born_charges_do_not_sum_to_zero(
+    cdte, tmp_path
+):
+    """The charged-cell diagnostic on the default path -- no born_from
+    involved. Phrased on the nearest integer, not on the sign: see
+    _warn_if_born_sum_nonzero."""
+    rng = np.random.default_rng(3)
+    out = tmp_path / "ir"
+    info = generate_ir_calculation(cdte, out, distance=0.01)
+    natoms = len(cdte)
+    _write_fake_displacement_forces(info, natoms, cdte.frac_coords, rng)
+
+    born = rng.normal(scale=0.5, size=(natoms, 3, 3))
+    born -= born.mean(axis=0, keepdims=True)
+    born += np.eye(3) * (-2.0 / natoms)  # a -2 cell, as jellium would show it
+    (info["born_charges_dir"] / "vasprun.xml").write_text(
+        _fake_lepsilon_vasprun(born, np.eye(3) * 7.0)
+    )
+
+    with pytest.warns(UserWarning, match=r"sum to -2\.000 e, not 0"):
+        spectrum = gamma_point_ir_spectrum(out, drop_below_cm1=-1e9)
+
+    assert spectrum.metadata["born_charge_sum"] == pytest.approx(-2.0, abs=1e-6)
+
+
+def test_born_sum_warning_stays_quiet_within_the_threshold(cdte, tmp_path):
+    """0.1 e of sum-rule violation is what a converged neutral cell
+    actually looks like; the warning must not fire on it."""
+    rng = np.random.default_rng(4)
+    out = tmp_path / "ir"
+    info = generate_ir_calculation(cdte, out, distance=0.01)
+    natoms = len(cdte)
+    _write_fake_displacement_forces(info, natoms, cdte.frac_coords, rng)
+
+    born = rng.normal(scale=0.5, size=(natoms, 3, 3))
+    born -= born.mean(axis=0, keepdims=True)
+    born += np.eye(3) * (0.1 / natoms)
+    (info["born_charges_dir"] / "vasprun.xml").write_text(
+        _fake_lepsilon_vasprun(born, np.eye(3) * 7.0)
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        spectrum = gamma_point_ir_spectrum(out, drop_below_cm1=-1e9)
+    assert not [w for w in caught if "sum to" in str(w.message)]
+    assert spectrum.metadata["born_charge_sum"] == pytest.approx(0.1, abs=1e-6)
+
 
 
 # ---------------------------------------------------------------------------

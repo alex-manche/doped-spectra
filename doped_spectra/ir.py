@@ -60,6 +60,7 @@ __all__ = [
     "read_ir_manifest",
     "parse_force_sets",
     "parse_born_charges",
+    "born_charge_sum",
     "gamma_point_ir_spectrum",
 ]
 
@@ -68,6 +69,17 @@ __all__ = [
 _IDENTITY = np.eye(3, dtype=int)
 
 _MANIFEST_SCHEMA_VERSION = 1
+
+# How far Sum_a Z*_a may sit from zero before ``_warn_if_born_sum_nonzero``
+# says so, in units of e. The quantity it guards is an integer away from
+# zero when it is wrong (see ``born_charge_sum``), so this only has to
+# separate "numerical noise on a neutral cell" from "+/-1": violations of
+# the sum rule on a genuinely neutral calculation run ~0.01-0.1 e, and the
+# one real neutral fixture in this repo (tests/data/CdTe_bulk_IR/) gives
+# 1.3e-14 -- exactly zero, because cubic CdTe's Z*(Cd) and Z*(Te) are
+# equal and opposite to the precision VASP prints, so that fixture
+# confirms the rule but does not calibrate the noise floor.
+_BORN_SUM_WARN_E = 0.25
 
 
 def _phonopy_import_error() -> ImportError | None:
@@ -537,6 +549,86 @@ def parse_born_charges(
     return born, np.asarray(outcar.dielectric_tensor)
 
 
+def born_charge_sum(born: np.ndarray) -> float:
+    """``Tr(Sum_a Z*_a) / 3`` -- the isotropic part of the Born effective
+    charges summed over every atom, in units of e.
+
+    Should be zero, and the reason it should be is the acoustic sum rule:
+    translating every ion rigidly through the cell creates no dipole, so
+    the per-atom dipole derivatives have to cancel. In a *charged*
+    supercell that argument does not hold, because the compensating
+    jellium background does not translate with the ions -- the total force
+    on the ions+electrons in a uniform field is ``q*E`` rather than zero,
+    and the sum comes out near the cell's net charge instead. So this is
+    an integer-scale diagnostic, not a precision one: on a neutral cell it
+    is numerical noise (1.3e-14 on this repo's own real fixture), and when
+    it is wrong it is wrong by about one electron.
+
+    Deliberately reported and warned about here rather than inside
+    ``parse_born_charges``, which stays a pure parser -- the diagnostic
+    belongs where the physics is assembled (``gamma_point_ir_spectrum``),
+    which is also why ``report._adapt_ir`` inherits it without
+    ``report.py`` knowing anything about it.
+
+    Only the isotropic part: an anisotropic Z* still has to sum to zero
+    component by component, but the trace is what carries the net-charge
+    signal and is the number worth putting in metadata. ``born.sum
+    (axis=0)`` is available to any caller that wants the full tensor.
+    """
+    return float(np.trace(np.asarray(born, dtype=float).sum(axis=0)) / 3.0)
+
+
+# The physics half of the two warnings below, identical in both and stated
+# once: why a non-zero sum points at a charged cell rather than at sloppy
+# convergence.
+_BORN_SUM_WHY = (
+    "The acoustic sum rule Sum_a Z*_a = 0 follows from translational "
+    "invariance -- translating every ion rigidly creates no dipole. In a "
+    "charged supercell that argument fails, because the compensating "
+    "jellium background does not translate with the ions: the total force "
+    "on ions+electrons in a uniform field is q*E, so the sum lands near "
+    "the cell's net charge instead of zero. A sum a whole electron away "
+    "from zero therefore points at LEPSILON having been run on a charged "
+    "cell, where the dielectric response itself is ill-defined and the "
+    "Z* are not the physical ones -- no post-hoc correction (potential "
+    "alignment, FNV/Kumagai) repairs that, because what is broken is the "
+    "response, not an energy zero."
+)
+
+
+def _warn_if_born_sum_nonzero(
+    total: float, source: Path, *, borrowed: bool
+) -> None:
+    """Warn when ``born_charge_sum`` is an integer-scale distance from
+    zero. Phrased on ``abs(total)`` and the nearest integer only: that the
+    sum comes out near ``+q`` rather than ``-q`` is a sign convention this
+    package has not verified against VASP's output, so nothing here
+    depends on it.
+    """
+    if abs(total) <= _BORN_SUM_WARN_E:
+        return
+    nearest = int(round(total))
+    where = (
+        f"Born effective charges borrowed from {source} sum to "
+        f"{total:+.3f} e, not 0 (nearest integer: {nearest:+d}) -- so the "
+        "donor does not look like a neutral calculation either. "
+        if borrowed
+        else f"Born effective charges from {source} sum to {total:+.3f} e, "
+        f"not 0 (nearest integer: {nearest:+d}). "
+    )
+    fix = (
+        "born_from is meant to point at a *neutral* reference: a donor in "
+        "another non-zero charge state swaps one ill-defined dielectric "
+        "response for another rather than removing the problem."
+        if borrowed
+        else "Take the Born charges from a neutral calculation of the same "
+        "supercell instead, via born_from= (CLI: --born-from) -- see "
+        "gamma_point_ir_spectrum's docstring for what that does and does "
+        "not fix."
+    )
+    warnings.warn(f"{where}{_BORN_SUM_WHY} {fix}", stacklevel=3)
+
+
 def gamma_point_ir_spectrum(
     output_dir: str | Path,
     drop_below_cm1: float = 5.0,
@@ -570,9 +662,27 @@ def gamma_point_ir_spectrum(
         object for downstream reuse (e.g. picking a propagation direction
         to inspect the LO-TO splitting for reflectivity/polarised work,
         which is out of scope for this stick spectrum).
+
+    Notes
+    -----
+    ``metadata["born_charge_sum"]`` records ``born_charge_sum(born)``, the
+    acoustic-sum-rule check on the Born charges actually used. It should
+    be numerical noise; an integer-scale value means the LEPSILON run was
+    on a charged cell and warns (see ``born_charge_sum``). This is the
+    only charged-cell check the parse half can make on its own -- the
+    guard in ``from_doped.CHARGED_CELL_UNSUPPORTED`` runs at setup and
+    needs a ``doped`` ``DefectEntry`` to know the charge at all.
     """
+    output_dir = Path(output_dir)
     phonon = parse_force_sets(output_dir)
     born, epsilon = parse_born_charges(output_dir)
+
+    # Integer-scale check that this LEPSILON run was on a neutral cell --
+    # see born_charge_sum. Runs on every path, including this default one:
+    # it is the only thing in the parse half that can notice a charged
+    # cell at all (the charge-state guard in from_doped lives at setup).
+    zstar_sum = born_charge_sum(born)
+    _warn_if_born_sum_nonzero(zstar_sum, output_dir, borrowed=False)
 
     if nac:
         # `born` is already the full per-atom, symmetry-unreduced set from
@@ -632,6 +742,7 @@ def gamma_point_ir_spectrum(
     md = {
         "n_displacement_calcs": len(phonon.dataset["first_atoms"]),
         "epsilon_electronic": epsilon.tolist(),
+        "born_charge_sum": zstar_sum,
         "nac": nac,
         **(metadata or {}),
     }
