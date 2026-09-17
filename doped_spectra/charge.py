@@ -194,6 +194,14 @@ def _scan_outcar_header(outcar_path: Path) -> tuple[float | None, list[int] | No
     electron total. ``ions per type`` and the summary ``ZVAL`` line are
     both in POTCAR order, so they line up positionally without relying on
     dict ordering.
+
+    A field that is present but carries no values -- a line truncated by
+    whatever pruned the file -- comes back ``None``, exactly like an
+    absent one. An empty list would otherwise pass every ``is None``
+    check downstream, make ``sum()`` over the pairing zero, and turn the
+    charge into ``-NELECT``: a plausible-looking integer that is simply
+    wrong. Real case: an archived ``vac_1_Cd_-2/vasp_ncl/OUTCAR`` stripped
+    of its POTCAR header gave -566 instead of -2.
     """
     nelect: float | None = None
     ions: list[int] | None = None
@@ -208,12 +216,12 @@ def _scan_outcar_header(outcar_path: Path) -> tuple[float | None, list[int] | No
                     nelect = float(match.group(1))
             elif ions is None and "ions per type" in line:
                 try:
-                    ions = [int(x) for x in line.split("=")[1].split()]
+                    ions = [int(x) for x in line.split("=")[1].split()] or None
                 except (IndexError, ValueError):
                     ions = None
             elif zval is None and re.match(r"\s*ZVAL\s*=", line):
                 try:
-                    zval = [float(x) for x in line.split("=")[1].split()]
+                    zval = [float(x) for x in line.split("=")[1].split()] or None
                 except (IndexError, ValueError):
                     zval = None
             if nelect is not None and ions is not None and zval is not None:
@@ -239,20 +247,27 @@ def charge_from_outcar(outcar_path: str | Path) -> int:
         raise FileNotFoundError(outcar_path)
 
     nelect, ions, zval = _scan_outcar_header(outcar_path)
-    missing = [
-        name
-        for name, value in (("NELECT", nelect), ("'ions per type'", ions), ("ZVAL", zval))
-        if value is None
-    ]
+    fields = {
+        "NELECT (the electron count)": nelect,
+        "'ions per type' (the atom count per species)": ions,
+        "the summary 'ZVAL' line (valence electrons per species)": zval,
+    }
+    missing = [name for name, value in fields.items() if value is None]
     if missing:
         raise ValueError(
             f"Cannot determine the net charge of {outcar_path}: "
-            f"{', '.join(missing)} not found in the first "
-            f"{_HEADER_SCAN_LINES} lines. The charge selects which "
-            "potential-alignment route is valid, so this is not something "
-            "to guess at -- assuming neutral would pick the far-field "
-            "OUTCAR route, which is only correct at q = 0. Pass charge= "
-            "explicitly instead."
+            f"{'; '.join(missing)} -- absent, or present but carrying no "
+            f"values, in the first {_HEADER_SCAN_LINES} lines. That "
+            "usually means the file is truncated, or was pruned for "
+            "archiving: 'ZVAL' and the per-species masses live in the "
+            "POTCAR header block, which is the first thing stripped to "
+            "shrink an OUTCAR, while NELECT and 'ions per type' are "
+            "written elsewhere and survive. The charge selects which "
+            "potential-alignment route is valid, so it is not guessed at "
+            "-- treating the missing piece as zero would make this return "
+            "-NELECT, a plausible integer that is simply wrong. Pass "
+            "charge= explicitly, or point at an unpruned OUTCAR for this "
+            "calculation."
         )
     if len(ions) != len(zval):
         raise ValueError(

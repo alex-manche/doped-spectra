@@ -122,6 +122,68 @@ def test_charge_from_outcar_refuses_a_non_integer_result(tmp_path):
         charge.charge_from_outcar(stub)
 
 
+def _amputate_potcar_header(source: Path, destination: Path, keep_lines: int = 650) -> None:
+    """A pruned-for-archiving OUTCAR, built from a real one: the header
+    slice that carries all three fields, with every ZVAL line dropped.
+
+    That is what stripping the POTCAR block does -- it takes the
+    per-species ``POMASS =...; ZVAL =...`` lines and the summary ``ZVAL``
+    line with it, while NELECT and 'ions per type' are written elsewhere
+    and survive. Derived from real VASP text rather than hand-written, so
+    the line shapes are the ones that actually occur.
+    """
+    with open(source, errors="replace") as handle:
+        head = [line for _, line in zip(range(keep_lines), handle)]
+    destination.write_text("".join(l for l in head if "ZVAL" not in l))
+
+
+@pytest.mark.skipif(not _VCD0_OUTCAR.exists(), reason=f"{_VCD0_OUTCAR} not present")
+def test_charge_from_outcar_refuses_an_outcar_with_its_potcar_header_amputated(tmp_path):
+    """The real failure this regression exists for: an archived
+    ``vac_1_Cd_-2/vasp_ncl/OUTCAR``, pruned of its POTCAR header, made
+    charge_from_outcar return a number instead of refusing.
+
+    The control half matters as much as the refusal: the same slice with
+    its ZVAL lines intact must still give the right answer, so what is
+    being pinned is the amputation and not the slicing.
+    """
+    intact = tmp_path / "intact_OUTCAR"
+    with open(_VCD0_OUTCAR, errors="replace") as handle:
+        intact.write_text("".join(line for _, line in zip(range(650), handle)))
+    assert charge.charge_from_outcar(intact) == 0
+
+    pruned = tmp_path / "pruned_OUTCAR"
+    _amputate_potcar_header(_VCD0_OUTCAR, pruned)
+    assert "NELECT" in pruned.read_text()  # the field that survives pruning
+    assert "ZVAL" not in pruned.read_text()
+
+    with pytest.raises(ValueError) as exc:
+        charge.charge_from_outcar(pruned)
+    message = str(exc.value)
+    assert "ZVAL" in message          # which field is missing
+    assert "truncated" in message or "pruned" in message
+    assert "charge=" in message       # what to do instead
+
+
+def test_charge_from_outcar_refuses_fields_that_are_present_but_empty(tmp_path):
+    """The hole the archived file fell through, in isolation.
+
+    An empty list is not ``None``, so it passed every check: the
+    length comparison held (0 == 0), the sum over an empty pairing was
+    zero, and ``0 - NELECT`` came out an integer. The function returned
+    ``-NELECT`` -- a plausible-looking charge for a 63-atom cell, and
+    simply wrong.
+    """
+    stub = tmp_path / "OUTCAR"
+    stub.write_text(
+        "   NELECT =     566.0000    total number of electrons\n"
+        "   ions per type =\n"
+        "   ZVAL   =\n"
+    )
+    with pytest.raises(ValueError, match="carrying no values"):
+        charge.charge_from_outcar(stub)
+
+
 def test_charge_from_outcar_refuses_mismatched_type_counts(tmp_path):
     stub = tmp_path / "OUTCAR"
     stub.write_text(
