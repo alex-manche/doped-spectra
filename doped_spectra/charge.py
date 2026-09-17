@@ -116,8 +116,37 @@ _ALIGNMENT_MAX_CHARGED_EV = 3.0
 # means one of the two was not read correctly.
 _CHARGE_INTEGER_TOL = 0.05
 
-# Both NELECT and the ZVAL/ions-per-type summary sit in the OUTCAR header.
-_HEADER_SCAN_LINES = 3000
+# The header ends where the first ionic/electronic step begins, and all
+# three fields are written before it (checked against every OUTCAR fixture
+# here: the first "Iteration" banner lands at line 873 against a NELECT at
+# 504, 1781 against 1127, and so on). A structural stop rather than a line
+# budget -- NFPP's header alone is 1127 lines, so any round number is
+# either too small for some real file or large enough to be arbitrary.
+_FIRST_IONIC_STEP = "Iteration"
+# Backstop only, for a truncated file that never reaches a first step:
+# far above any real header, so it never decides anything on a good file.
+_HEADER_SCAN_LIMIT = 100_000
+
+# VASP writes each of the three fields in a fixed shape, and each pattern
+# is anchored to that shape rather than to a substring. The reason is a
+# real bug, not tidiness: doped/ShakeNBreak name a charged defect's POSCAR
+# "..._KV=-dNELECT=-2", so "NELECT" in line matched the *title* of exactly
+# the files this function exists for, read the charge state as the
+# electron count, and returned 564 - (-2) = 566 in place of -2. Every
+# OUTCAR that had been validated against was neutral, so none carried the
+# string.
+#
+# NELECT must start a field (not be the tail of "dNELECT"), and its line
+# must carry VASP's own trailing description -- two independent guards,
+# either of which alone rejects the POSCAR title.
+_NELECT_RE = re.compile(r"(?:^|\s)NELECT\s*=\s*([-+]?\d+(?:\.\d*)?(?:[eEdD][-+]?\d+)?)")
+_NELECT_CONTEXT = "total number of electrons"
+# The per-species POTCAR blocks also carry ZVAL ("POMASS = 112.411; ZVAL
+# = 12.000  mass and valenz"); only the summary line is wanted. Requiring
+# the whole line to be "ZVAL = <numbers>" excludes those by construction
+# rather than by the accident of where the name sits.
+_ZVAL_SUMMARY_RE = re.compile(r"\s*ZVAL\s*=((?:\s+[-+]?\d+(?:\.\d*)?)+)\s*\Z")
+_IONS_PER_TYPE_RE = re.compile(r"\s*ions per type\s*=((?:\s+\d+)+)\s*\Z")
 
 _KNOWN_CORRECTION_KEYS = {
     "kumagai_charge_correction": "kumagai_efnv",
@@ -186,14 +215,17 @@ def manual_alignment(delta_v_eV: float, source: str = "given by the caller") -> 
 def _scan_outcar_header(outcar_path: Path) -> tuple[float | None, list[int] | None, list[float] | None]:
     """``(NELECT, ions per type, ZVAL per type)`` from an OUTCAR header.
 
-    A bounded line scan rather than ``Outcar.__init__``: the values wanted
-    live in the first few dozen lines, ``_outcar.load_outcar_for_reading``
-    deliberately skips that eager parse (see its module docstring), and
-    ``read_pseudo_zval`` alone is not enough -- it returns ``{symbol:
-    zval}`` with no per-species *counts*, so it cannot be turned into an
-    electron total. ``ions per type`` and the summary ``ZVAL`` line are
-    both in POTCAR order, so they line up positionally without relying on
-    dict ordering.
+    A line scan rather than ``Outcar.__init__``: ``_outcar.
+    load_outcar_for_reading`` deliberately skips that eager parse (see its
+    module docstring), and ``read_pseudo_zval`` alone is not enough -- it
+    returns ``{symbol: zval}`` with no per-species *counts*, so it cannot
+    be turned into an electron total. ``ions per type`` and the summary
+    ``ZVAL`` line are both in POTCAR order, so they line up positionally
+    without relying on dict ordering.
+
+    Stops at the first ionic step (see ``_FIRST_IONIC_STEP``), and matches
+    each field against VASP's own line shape rather than against a
+    substring (see ``_NELECT_RE`` for the bug that forced this).
 
     A field that is present but carries no values -- a line truncated by
     whatever pruned the file -- comes back ``None``, exactly like an
@@ -207,23 +239,18 @@ def _scan_outcar_header(outcar_path: Path) -> tuple[float | None, list[int] | No
     ions: list[int] | None = None
     zval: list[float] | None = None
     with open(outcar_path, errors="replace") as handle:
-        for i, line in enumerate(handle):
-            if i >= _HEADER_SCAN_LINES:
+        for i, raw in enumerate(handle):
+            if i >= _HEADER_SCAN_LIMIT or _FIRST_IONIC_STEP in raw:
                 break
-            if nelect is None and "NELECT" in line:
-                match = re.search(r"NELECT\s*=\s*([-\d.eE+]+)", line)
+            line = raw.rstrip("\n")
+            if nelect is None and _NELECT_CONTEXT in line:
+                match = _NELECT_RE.search(line)
                 if match:
                     nelect = float(match.group(1))
-            elif ions is None and "ions per type" in line:
-                try:
-                    ions = [int(x) for x in line.split("=")[1].split()] or None
-                except (IndexError, ValueError):
-                    ions = None
-            elif zval is None and re.match(r"\s*ZVAL\s*=", line):
-                try:
-                    zval = [float(x) for x in line.split("=")[1].split()] or None
-                except (IndexError, ValueError):
-                    zval = None
+            elif ions is None and (match := _IONS_PER_TYPE_RE.fullmatch(line)):
+                ions = [int(x) for x in match.group(1).split()] or None
+            elif zval is None and (match := _ZVAL_SUMMARY_RE.fullmatch(line)):
+                zval = [float(x) for x in match.group(1).split()] or None
             if nelect is not None and ions is not None and zval is not None:
                 break
     return nelect, ions, zval
@@ -257,7 +284,8 @@ def charge_from_outcar(outcar_path: str | Path) -> int:
         raise ValueError(
             f"Cannot determine the net charge of {outcar_path}: "
             f"{'; '.join(missing)} -- absent, or present but carrying no "
-            f"values, in the first {_HEADER_SCAN_LINES} lines. That "
+            "values, in the header (everything before the first ionic "
+            "step). That "
             "usually means the file is truncated, or was pruned for "
             "archiving: 'ZVAL' and the per-species masses live in the "
             "POTCAR header block, which is the first thing stripped to "

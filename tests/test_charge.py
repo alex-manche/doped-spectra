@@ -26,6 +26,7 @@ import pytest
 from pymatgen.core import Lattice, Structure
 
 from doped_spectra import charge
+from doped_spectra.charge import _ZVAL_SUMMARY_RE
 from doped_spectra.xas import core_level_shift_from_outcar
 
 _DATA = Path(__file__).parent / "data"
@@ -120,6 +121,94 @@ def test_charge_from_outcar_refuses_a_non_integer_result(tmp_path):
     )
     with pytest.raises(ValueError, match="not an integer to within"):
         charge.charge_from_outcar(stub)
+
+
+# doped/ShakeNBreak name a charged defect's POSCAR after its charge state,
+# so every charged OUTCAR they produce carries this string -- twice, in the
+# title line and in the INCAR echo.
+_DNELECT_TITLE = "   POSCAR: vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-2\n"
+_DNELECT_ECHO = "   POSCAR =  vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-2\n"
+
+
+def _outcar_header(source: Path, keep_lines: int = 650) -> list[str]:
+    """The header slice of a real OUTCAR: every line before the first
+    ionic step, which is where all three charge fields live."""
+    with open(source, errors="replace") as handle:
+        return [line for _, line in zip(range(keep_lines), handle)]
+
+
+@pytest.mark.skipif(not _VCD0_OUTCAR.exists(), reason=f"{_VCD0_OUTCAR} not present")
+def test_charge_from_outcar_on_a_charged_cell_named_dnelect(tmp_path):
+    """The first non-zero-charge test of this function, and the one that
+    catches a substring match on the POSCAR *title*.
+
+    Built from the real v_Cd(0) OUTCAR -- same composition as the file
+    this came from, 31 Cd + 32 Te -- with NELECT raised to 566 and
+    doped/ShakeNBreak's own naming restored: "..._KV=-dNELECT=-2" appears
+    before the real NELECT line, exactly as it does in a generated
+    charged defect.
+
+    ``"NELECT" in line`` matched that title, read the charge state as the
+    electron count, and returned 564 - (-2) = 566 in place of -2. Every
+    OUTCAR validated against until now was neutral, so none of them
+    carried the string -- the bug fired only on the files this function
+    exists for.
+    """
+    lines = _outcar_header(_VCD0_OUTCAR)
+    rewritten = [
+        "     NELECT =     566.0000    total number of electrons\n"
+        if "total number of electrons" in line
+        else line
+        for line in lines
+    ]
+    charged = tmp_path / "OUTCAR"
+    charged.write_text(_DNELECT_TITLE + _DNELECT_ECHO + "".join(rewritten))
+
+    text = charged.read_text()
+    # If these ever stop being present the test silently stops biting.
+    assert text.count("dNELECT=-2") == 2
+    assert text.index("dNELECT=-2") < text.index("total number of electrons")
+
+    assert charge.charge_from_outcar(charged) == -2
+
+
+@pytest.mark.skipif(not _VCD0_OUTCAR.exists(), reason=f"{_VCD0_OUTCAR} not present")
+def test_zval_is_read_from_the_summary_line_not_the_per_species_blocks(tmp_path):
+    """The per-species POTCAR blocks carry ZVAL too ("POMASS = 112.411;
+    ZVAL = 12.000  mass and valenz"), and there are as many of them as
+    species. Only the summary line is wanted, and it is excluded by
+    requiring the whole line to be "ZVAL = <numbers>" -- by construction,
+    not by where the name happens to sit."""
+    lines = _outcar_header(_VCD0_OUTCAR)
+    per_species = [l for l in lines if "ZVAL" in l and "POMASS" in l]
+    summary = [l for l in lines if _ZVAL_SUMMARY_RE.fullmatch(l.rstrip("\n"))]
+    assert len(per_species) == 2  # Cd and Te
+    assert len(summary) == 1
+
+    # Dropping only the summary line must break it, even with both
+    # per-species lines still there.
+    without_summary = tmp_path / "OUTCAR"
+    without_summary.write_text("".join(l for l in lines if l not in summary))
+    assert "ZVAL" in without_summary.read_text()
+    with pytest.raises(ValueError, match="ZVAL"):
+        charge.charge_from_outcar(without_summary)
+
+
+@pytest.mark.skipif(not _VCD0_OUTCAR.exists(), reason=f"{_VCD0_OUTCAR} not present")
+def test_the_header_scan_stops_at_the_first_ionic_step(tmp_path):
+    """A structural stop, not a line budget: NFPP's header alone runs to
+    1127 lines, so any round number is either too small for some real file
+    or large enough to be meaningless. Anything written after the first
+    step must not be reachable -- here, a decoy NELECT line."""
+    lines = _outcar_header(_VCD0_OUTCAR)
+    decoyed = tmp_path / "OUTCAR"
+    decoyed.write_text(
+        "".join(l for l in lines if "total number of electrons" not in l)
+        + "--------------------------- Iteration      1(   1)  ---------------------------\n"
+        + "   NELECT =     999.0000    total number of electrons\n"
+    )
+    with pytest.raises(ValueError, match="NELECT"):
+        charge.charge_from_outcar(decoyed)
 
 
 def _amputate_potcar_header(source: Path, destination: Path, keep_lines: int = 650) -> None:
