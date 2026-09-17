@@ -614,6 +614,114 @@ def _write_fake_xps_outcar(path, natoms: int, eigenvalue: float = -11.9) -> None
     path.write_text(header + "\n".join(lines) + "\n")
 
 
+def _charge_header(natoms: int, cd: int, te: int, nelect: float) -> str:
+    """The OUTCAR header lines charge.charge_from_outcar reads."""
+    return (
+        f"   NELECT =     {nelect:.4f}    total number of electrons\n"
+        f"   ions per type =              {cd}  {te}\n"
+        "   ZVAL   =  12.00  6.00\n"
+    )
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_xps_parse_alignment_is_applied_and_recorded(vcd_contcar, tmp_path):
+    output_dir = tmp_path / "xps_out"
+    bulk_dir = tmp_path / "bulk_xps"
+    structure = Structure.from_file(str(vcd_contcar))
+    for d in (output_dir, bulk_dir):
+        assert cli.main([
+            "xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(d),
+        ]) == 0
+        _write_fake_xps_outcar(d / "OUTCAR", len(structure))
+
+    plain = tmp_path / "plain.json"
+    shifted = tmp_path / "shifted.json"
+    common = ["xps", "parse", "--dir", str(output_dir), "--reference", str(bulk_dir)]
+    assert cli.main([*common, "--output", str(plain)]) == 0
+    assert cli.main([*common, "--alignment", "-0.25", "--output", str(shifted)]) == 0
+
+    plain_data = json.loads(plain.read_text())
+    shifted_data = json.loads(shifted.read_text())
+
+    assert "alignment_shift_eV" not in plain_data["metadata"]
+    assert shifted_data["metadata"]["alignment_shift_eV"] == pytest.approx(-0.25)
+    assert shifted_data["metadata"]["alignment_method"] == "manual"
+    assert shifted_data["metadata"]["aligned"] is True
+    # The shift is applied to result's binding energies before referencing,
+    # and the reference is a separate calculation -- so every shift moves.
+    for before, after in zip(plain_data["positions"], shifted_data["positions"]):
+        assert after == pytest.approx(before - 0.25)
+
+
+def test_xps_parse_refuses_a_charged_cell_without_an_alignment(vcd_contcar, tmp_path):
+    """The refusal the charge unlocks at parse time: --reference compares
+    two supercells, and on a charged one the offset is of order a volt."""
+    output_dir = tmp_path / "xps_out"
+    bulk_dir = tmp_path / "bulk_xps"
+    structure = Structure.from_file(str(vcd_contcar))
+    n_cd = sum(1 for s in structure if s.specie.symbol == "Cd")
+    n_te = len(structure) - n_cd
+    neutral = 12 * n_cd + 6 * n_te
+
+    for d in (output_dir, bulk_dir):
+        assert cli.main([
+            "xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(d),
+        ]) == 0
+        _write_fake_xps_outcar(d / "OUTCAR", len(structure))
+
+    # Two extra electrons: a q = -2 cell.
+    outcar = output_dir / "OUTCAR"
+    outcar.write_text(_charge_header(len(structure), n_cd, n_te, neutral + 2) + outcar.read_text())
+
+    assert cli.main([
+        "xps", "parse", "--dir", str(output_dir), "--reference", str(bulk_dir),
+        "--output", str(tmp_path / "x.json"),
+    ]) == 2
+
+    # ...and the documented escape hatch gets through.
+    assert cli.main([
+        "xps", "parse", "--dir", str(output_dir), "--reference", str(bulk_dir),
+        "--alignment", "-0.31", "--output", str(tmp_path / "y.json"),
+    ]) == 0
+    metadata = json.loads((tmp_path / "y.json").read_text())["metadata"]
+    assert metadata["alignment_shift_eV"] == pytest.approx(-0.31)
+
+
+def test_xps_charged_refusal_names_the_charge_and_the_way_out(
+    vcd_contcar, tmp_path, capsys
+):
+    output_dir = tmp_path / "xps_out"
+    bulk_dir = tmp_path / "bulk_xps"
+    structure = Structure.from_file(str(vcd_contcar))
+    n_cd = sum(1 for s in structure if s.specie.symbol == "Cd")
+    n_te = len(structure) - n_cd
+    for d in (output_dir, bulk_dir):
+        cli.main(["xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(d)])
+        _write_fake_xps_outcar(d / "OUTCAR", len(structure))
+    outcar = output_dir / "OUTCAR"
+    outcar.write_text(
+        _charge_header(len(structure), n_cd, n_te, 12 * n_cd + 6 * n_te + 2)
+        + outcar.read_text()
+    )
+
+    assert cli.main([
+        "xps", "parse", "--dir", str(output_dir), "--reference", str(bulk_dir),
+    ]) == 2
+    err = capsys.readouterr().err
+    assert "q = -2" in err
+    assert "--alignment" in err
+    assert "C + <V_model>" in err
+
+
+def test_alignment_flags_are_mutually_exclusive(tmp_path):
+    """Three ways to obtain one number, never three numbers to add up."""
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args([
+            "xps", "parse", "--dir", str(tmp_path),
+            "--alignment", "-0.2", "--alignment-from-outcars", "a", "b",
+        ])
+
+
 def test_xps_end_to_end_via_cli_only(vcd_contcar, tmp_path):
     output_dir = tmp_path / "xps_out"
     rc = cli.main(

@@ -55,9 +55,9 @@ That fixes the method as a *consequence of the charge*, not a user choice:
 Sign conventions, which differ between the two libraries
 --------------------------------------------------------
 ``doped`` negates VASP's core potentials when it builds its own site
-potentials (``doped/utils/parsing.py:222``, ``return -1 * np.array
-(core_pots_list[-1])``), while ``pymatgen``'s FNV works on un-negated
-LOCPOT planar averages. The two *energy* terms agree
+potentials (``doped.utils.parsing.get_core_potentials_from_outcar``,
+``return -1 * np.array(core_pots_list[-1])`` at parsing.py:221), while
+``pymatgen``'s FNV works on un-negated LOCPOT planar averages. The two *energy* terms agree
 (``-average_potential_diff * q`` for eFNV against ``+mean_alignment * q``
 for FNV) precisely because the two ``C``-like quantities have opposite
 signs. Everything this module returns is put in VASP's own un-negated
@@ -332,7 +332,7 @@ def _core_potentials(outcar_path: Path) -> np.ndarray:
     """VASP's per-site "average (electrostatic) potential at core" at the
     last ionic step, **un-negated** -- the same convention as
     ``xas.core_level_shift_from_outcar``, which reads the same block.
-    ``doped`` negates it (``doped/utils/parsing.py:222``); this module
+    ``doped`` negates it (``get_core_potentials_from_outcar``, parsing.py:221); this module
     puts everything back in VASP's convention at the boundary instead of
     carrying two.
     """
@@ -514,7 +514,8 @@ def _alignment_from_correction_metadata(key: str, payload: Any, label: str) -> f
     ``pymatgen``'s FNV is ``+mean_alignments * q`` (``freysoldt.py``).
     Both energies are right, which forces the two potential quantities to
     have opposite signs -- because ``doped`` feeds eFNV site potentials it
-    has already negated (``doped/utils/parsing.py:222``). So the eFNV
+    has already negated (``get_core_potentials_from_outcar``,
+    parsing.py:221). So the eFNV
     value is negated back here and the FNV value is taken as-is.
     """
     if _KNOWN_CORRECTION_KEYS[key] == "kumagai_efnv":

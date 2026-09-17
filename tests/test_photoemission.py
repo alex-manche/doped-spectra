@@ -778,3 +778,44 @@ def test_plot_photoemission_regimes_smoke(monkeypatch, cdte):
 )
 def test_pin_against_real_pdos_vasprun():
     raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# Why photoemission needs no --alignment (see doped_spectra/charge.py)
+# ---------------------------------------------------------------------------
+
+
+def test_fermi_alignment_cancels_a_rigid_potential_shift():
+    """A property, not an accident, and one an "improvement" to the Fermi
+    alignment could quietly break.
+
+    Every VASP calculation fixes its own electrostatic zero, and the
+    offset between two of them is what ``charge.py`` exists to remove. But
+    the DOS grid and ``efermi`` come from the *same* vasprun and therefore
+    carry the *same* offset, so ``E - E_F`` is invariant under it. That is
+    why ``photoemission parse`` has no ``--alignment`` flag: adding one
+    would be a pure double-count on the default path.
+
+    ``--no-align`` is the exception -- nothing subtracts anything there --
+    which is exactly what the second half of this test pins.
+    """
+    from doped_spectra.photoemission import _finalise_spectrum
+
+    energies = np.linspace(-6.0, 2.0, 41)
+    densities = np.exp(-((energies + 2.0) ** 2))
+    efermi = 0.35
+    delta_v = -0.72  # a rigid shift of this calculation's potential zero
+
+    def _pdos(shift):
+        return {"Cd": {"energy": energies + shift, "s": densities.copy()}}
+
+    aligned = _finalise_spectrum(_pdos(0.0), efermi, True, True, {})
+    shifted = _finalise_spectrum(_pdos(delta_v), efermi + delta_v, True, True, {})
+    np.testing.assert_allclose(aligned.positions, shifted.positions, atol=1e-12)
+    np.testing.assert_allclose(aligned.intensities, shifted.intensities, atol=1e-12)
+
+    # Without the Fermi reference the offset survives in full, which is
+    # the one case where the charged-cell caveat does apply.
+    raw = _finalise_spectrum(_pdos(0.0), efermi, False, True, {})
+    raw_shifted = _finalise_spectrum(_pdos(delta_v), efermi + delta_v, False, True, {})
+    assert not np.allclose(raw.positions, raw_shifted.positions, atol=1e-6)

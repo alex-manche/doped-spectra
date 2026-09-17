@@ -40,6 +40,7 @@ yaml = pytest.importorskip("yaml")
 _REAL_XAS_OUTCAR = Path(__file__).parent / "data" / "CdTe_bulk_XAS_TeK_OUTCAR"
 _REAL_XAS_MANIFEST = Path(__file__).parent / "data" / "CdTe_bulk_XAS_manifest.yaml"
 
+from doped_spectra.core import Spectrum  # noqa: E402
 from doped_spectra.inputs import xas_sch_incar  # noqa: E402
 from doped_spectra.xas import (  # noqa: E402
     align_spectra,
@@ -142,6 +143,55 @@ def fake_potcar_path(tmp_path):
 # ---------------------------------------------------------------------------
 # Site enumeration (item 7: pristine + v_Cd multiplicities)
 # ---------------------------------------------------------------------------
+
+
+def test_require_aligned_refuses_a_charged_cell_rather_than_warning():
+    """On a charged supercell the artefact is of order a volt while the
+    edge shifts being compared are of order 0.1 eV, so a warning that can
+    be scrolled past is not enough. The charge comes off the Spectrum's
+    own metadata, which parse_xas_calculation records -- no caller has to
+    thread a flag through plotting for this to fire."""
+    charged = Spectrum(
+        positions=np.array([1.0, 2.0]), intensities=np.array([1.0, 1.0]),
+        kind="xas", units="eV", is_stick=False, metadata={"aligned": False, "cell_charge": -2},
+    )
+    with pytest.raises(ValueError, match="refusing to compare spectra from a charged"):
+        require_aligned({"defect": charged}, "test")
+
+
+def test_require_aligned_still_only_warns_on_a_neutral_cell():
+    """The existing behaviour, unchanged: an unaligned neutral comparison
+    is questionable, not wrong."""
+    neutral = Spectrum(
+        positions=np.array([1.0, 2.0]), intensities=np.array([1.0, 1.0]),
+        kind="xas", units="eV", is_stick=False, metadata={"aligned": False, "cell_charge": 0},
+    )
+    with pytest.warns(UserWarning, match="without a recorded energy alignment"):
+        require_aligned({"defect": neutral}, "test")
+
+
+def test_require_aligned_charged_override_is_explicit():
+    charged = Spectrum(
+        positions=np.array([1.0, 2.0]), intensities=np.array([1.0, 1.0]),
+        kind="xas", units="eV", is_stick=False, metadata={"aligned": False, "cell_charge": -2},
+    )
+    with pytest.warns(UserWarning):
+        require_aligned({"defect": charged}, "test", charged=False)
+
+
+def test_align_spectra_refuses_to_align_twice():
+    """Two alignments are the same quantity by different routes, not two
+    corrections. Applying both would double it, so it is made impossible
+    rather than documented."""
+    spectrum = Spectrum(
+        positions=np.array([1.0, 2.0]), intensities=np.array([1.0, 1.0]),
+        kind="xas", units="eV", is_stick=False, metadata={},
+    )
+    once = align_spectra({"a": spectrum}, {"a": -0.2})
+    assert once["a"].metadata["alignment_shift_eV"] == pytest.approx(-0.2)
+
+    with pytest.raises(ValueError, match="not additive"):
+        align_spectra(once, {"a": -0.3})
 
 
 def test_inequivalent_sites_pristine(cdte):
