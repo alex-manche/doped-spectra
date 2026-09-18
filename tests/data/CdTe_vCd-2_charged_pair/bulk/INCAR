@@ -1,0 +1,14 @@
+SYSTEM = CdTe bulk supercell, SCF static for eFNV
+ENCUT  = 450
+EDIFF  = 1E-6
+ISMEAR = 0
+SIGMA  = 0.05
+NSW    = 0
+IBRION = -1
+NELM   = 200
+ISPIN  = 1
+LREAL  = Auto
+NWRITE = 2
+LVHAR  = .TRUE.
+LWAVE  = .FALSE.
+LCHARG = .FALSE.
