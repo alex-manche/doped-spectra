@@ -92,7 +92,17 @@ secondary view.
   machinery, ``generate_xps_calculation(method="final_state", ...)``
   calls ``xas.generate_xas_calculation`` directly (see its source, not
   just its docstring, to see there's no reimplementation) and re-labels
-  the result as ``xps_manifest.yaml`` with the level recorded per entry.
+  the result as ``xps_manifest.yaml`` with the level recorded per entry --
+  ``write_manifest=False`` on that call, so the directory carries exactly
+  one manifest rather than answering to two technique readers at once.
+
+  One consequence of the reuse is easy to miss and expensive: the split
+  gives the written POSCAR ``NTYP + 1`` species and reorders its atoms,
+  so any per-species (``LDAUU``...) or per-atom (``MAGMOM``) INCAR
+  setting the caller passed for the *input* cell no longer describes it.
+  ``xas.remap_incar_for_absorber_split`` rewrites them, and raises
+  naming the tag when it cannot -- an unrewritten ``LDAUU`` leaves the
+  absorbing atom, the one the calculation is about, with no Hubbard U.
   ``xas.py``'s ``edge`` shorthand ("K", "L1", "L23", ...) is extended
   (``inputs.xas_sch_incar``) with the M/N-shell entries ("M45"=3d,
   "N45"=4d, ...) this module's target levels need -- one shared edge/
@@ -365,20 +375,23 @@ def _generate_final_state(
         symprec=symprec,
         incar_settings=incar_settings,
         kpoints=kpoints,
+        # This directory is an *XPS* calculation that reuses XAS's core-hole
+        # machinery, so it gets one manifest, xps_manifest.yaml, written
+        # below. Leaving xas_manifest.yaml alongside it made the directory
+        # answer to two technique readers at once, which read_manifest has
+        # no way to arbitrate.
+        write_manifest=False,
     )
 
     entries = [{**entry, "level": level} for entry in xas_info["entries"]]
 
     # vasp_binary is computed once, inside generate_xas_calculation (from
-    # the KPOINTS/INCAR it actually wrote) -- read back from its own
-    # manifest rather than re-deriving it here, since this function never
-    # sees the resolved Incar/Kpoints objects directly (xas.py builds them
-    # internally, per the module docstring's part 2 reuse-not-reimplement
-    # policy).
-    import yaml
-
-    xas_manifest = yaml.safe_load(Path(xas_info["manifest_path"]).read_text())
-    vasp_binary = xas_manifest["provenance"].get("vasp_binary")
+    # the KPOINTS/INCAR it actually wrote) and returned -- this function
+    # never sees the resolved Incar/Kpoints objects directly (xas.py builds
+    # them internally, per the module docstring's part 2
+    # reuse-not-reimplement policy), so it is taken from the return value
+    # rather than re-derived.
+    vasp_binary = xas_info.get("vasp_binary")
 
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,

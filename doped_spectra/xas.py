@@ -407,6 +407,139 @@ def write_absorber_poscar(
     }
 
 
+# INCAR tags whose value is one entry per *species*, in POTCAR order --
+# so splitting the absorber into its own block makes them one entry
+# short. Length alone cannot always tell these apart from per-atom tags
+# (a cell with one atom per species has NTYP == NIONS), so the known ones
+# are named.
+_PER_SPECIES_INCAR_TAGS = ("LDAUL", "LDAUU", "LDAUJ", "ROPT")
+# ...and one entry per *atom*, in POSCAR order, so the split's reordering
+# sends them to the wrong atoms. MAGMOM may also be 3*NIONS (noncollinear).
+_PER_ATOM_INCAR_TAGS = ("MAGMOM", "M_CONSTR")
+
+
+def absorber_split_permutation(
+    n_sites: int, absorber_index: int, site_order: Sequence[int]
+) -> list[int]:
+    """File position -> index in the *original* structure.
+
+    Composes the two reorderings the split performs:
+    ``make_absorber_structure`` moves the absorber to the end, and
+    ``write_absorber_poscar`` then groups by species block
+    (``site_order``, in that reordered structure's index space). Anything
+    written per atom for the original cell has to travel through both.
+    """
+    original_of_reordered = [i for i in range(n_sites) if i != absorber_index]
+    original_of_reordered.append(absorber_index)
+    return [original_of_reordered[r] for r in site_order]
+
+
+def remap_incar_for_absorber_split(
+    settings: dict,
+    structure: Structure,
+    absorber_index: int,
+    blocks: list[tuple[str, int]],
+    site_order: Sequence[int],
+) -> dict:
+    """Rewrite per-species and per-atom INCAR settings for the split cell.
+
+    The absorber becomes its own species block, so the written POSCAR has
+    ``NTYP + 1`` species and its atoms in a different order than the cell
+    the caller's settings were written for. Left alone, ``LDAUU`` is one
+    value short -- the absorber's own block silently gets no Hubbard U,
+    which is the very atom the calculation is about -- and ``MAGMOM``
+    points at the wrong atoms in every directory.
+
+    Per-species tags have the absorbed species' entry duplicated (both
+    blocks are the same element, so they take the same value); per-atom
+    tags are permuted. Anything list-valued that is neither, or whose
+    kind cannot be told from its length, **raises naming the tag**: this
+    package would rather stop than write an INCAR whose numbers refer to
+    a cell that no longer exists.
+    """
+    from pymatgen.io.vasp.inputs import Incar, Poscar
+
+    if not settings:
+        return dict(settings or {})
+
+    original_symbols = Poscar(structure).site_symbols
+    new_symbols = [symbol for symbol, _ in blocks]
+    n_sites = len(structure)
+    permutation = absorber_split_permutation(n_sites, absorber_index, site_order)
+
+    by_symbol: dict[str, int] = {}
+    for position, symbol in enumerate(original_symbols):
+        if symbol in by_symbol:
+            raise ValueError(
+                f"The input structure lists {symbol} as more than one "
+                "species block, so a per-species INCAR setting cannot be "
+                "matched to it unambiguously. Merge the blocks, or pass "
+                "the affected tags already expanded for the split cell."
+            )
+        by_symbol[symbol] = position
+
+    def _per_species(tag: str, values: list) -> list:
+        if len(values) != len(original_symbols):
+            raise ValueError(
+                f"{tag} has {len(values)} values but the input structure "
+                f"has {len(original_symbols)} species "
+                f"({', '.join(original_symbols)}). Splitting the absorber "
+                "into its own block needs a per-species tag to have "
+                "exactly one value per input species, so this one cannot "
+                "be rewritten for the split cell."
+            )
+        return [values[by_symbol[symbol]] for symbol in new_symbols]
+
+    def _per_atom(tag: str, values: list) -> list:
+        if len(values) == n_sites:
+            return [values[i] for i in permutation]
+        if len(values) == 3 * n_sites:
+            triples = [values[3 * i : 3 * i + 3] for i in range(n_sites)]
+            return [v for i in permutation for v in triples[i]]
+        raise ValueError(
+            f"{tag} has {len(values)} values, which is neither one per "
+            f"atom ({n_sites}) nor three per atom ({3 * n_sites}) for this "
+            "structure, so it cannot be reordered for the split cell."
+        )
+
+    remapped: dict = {}
+    for tag, value in settings.items():
+        expanded = Incar.proc_val(tag, value) if isinstance(value, str) else value
+        if not isinstance(expanded, (list, tuple)):
+            remapped[tag] = value  # scalar: the split does not touch it
+            continue
+        expanded = list(expanded)
+
+        if tag in _PER_SPECIES_INCAR_TAGS:
+            remapped[tag] = _per_species(tag, expanded)
+        elif tag in _PER_ATOM_INCAR_TAGS:
+            remapped[tag] = _per_atom(tag, expanded)
+        elif len(expanded) == len(original_symbols) and len(expanded) == n_sites:
+            raise ValueError(
+                f"{tag} has {len(expanded)} values, and this structure has "
+                f"{n_sites} atoms in {len(original_symbols)} species -- the "
+                "same number, so there is no way to tell whether it is a "
+                "per-species or a per-atom setting. Splitting the absorber "
+                "changes both, in different ways. Set it as a scalar, or "
+                "pass it already expanded for the split cell."
+            )
+        elif len(expanded) == len(original_symbols):
+            remapped[tag] = _per_species(tag, expanded)
+        elif len(expanded) in (n_sites, 3 * n_sites):
+            remapped[tag] = _per_atom(tag, expanded)
+        else:
+            raise ValueError(
+                f"{tag} is a list of {len(expanded)} values, which matches "
+                f"neither this structure's {len(original_symbols)} species "
+                f"nor its {n_sites} atoms. Splitting the absorber into its "
+                "own species block changes both counts, and this package "
+                "will not write a tag it cannot rewrite correctly -- it "
+                "would refer to a cell that no longer exists. Set it as a "
+                "scalar, or pass it already expanded for the split cell."
+            )
+    return remapped
+
+
 def write_absorber_potcar(
     potcar_path: str | Path,
     blocks: list[tuple[str, int]],
@@ -483,6 +616,7 @@ def generate_xas_calculation(
     scf_radius: float | None = None,
     feff_spectrum: str = "XANES",
     feff_tags: dict | None = None,
+    write_manifest: bool = True,
 ) -> dict:
     """Write one calculation per inequivalent ``absorber_species`` site (or
     per truncation bucket, see the module docstring), plus
@@ -707,9 +841,17 @@ def generate_xas_calculation(
         reordered, absorber_idx = make_absorber_structure(structure, idx)
         info = write_absorber_poscar(reordered, absorber_idx, d / "POSCAR")
         write_absorber_potcar(potcar_path, info["blocks"], d / "POTCAR")
+        # The POSCAR just written has NTYP+1 species and its atoms in a
+        # different order, so any per-species or per-atom setting the
+        # caller gave for the *input* cell no longer describes it. See
+        # remap_incar_for_absorber_split -- and note it raises rather than
+        # writing a tag it cannot rewrite.
         incar = xas_sch_incar(
             clnt=info["clnt"], edge=edge, cl_z=cl_z, method=method, nelect=nelect,
-            nbands=nbands, user_incar_settings=incar_settings,
+            nbands=nbands,
+            user_incar_settings=remap_incar_for_absorber_split(
+                incar_settings, structure, idx, info["blocks"], info["site_order"]
+            ),
         )
         incar.write_file(d / "INCAR")
         kpts.write_file(d / "KPOINTS")
@@ -812,15 +954,20 @@ def generate_xas_calculation(
         "provenance": provenance,
         "entries": entries,
     }
-    manifest_path = output_dir / "xas_manifest.yaml"
-    import yaml
+    manifest_path = output_dir / "xas_manifest.yaml" if write_manifest else None
+    if write_manifest:
+        import yaml
 
-    with open(manifest_path, "w") as f:
-        yaml.safe_dump(manifest, f, sort_keys=False)
+        with open(manifest_path, "w") as f:
+            yaml.safe_dump(manifest, f, sort_keys=False)
 
     result = {"manifest_path": manifest_path, "entries": entries, "backend": backend}
     if backend == "vasp":
         result["nbands"] = nbands
+        # Returned as well as recorded, so a caller that re-labels this
+        # directory as its own technique (xps.py's final_state route) can
+        # have it without reading a manifest it is about to replace.
+        result["vasp_binary"] = vasp_binary
     return result
 
 

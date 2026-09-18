@@ -21,6 +21,8 @@ from __future__ import annotations
 import warnings
 from pathlib import Path
 
+import yaml
+
 import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
@@ -303,7 +305,13 @@ def test_generate_xps_final_state_layout_and_incar(cdte, fake_potcar_path, tmp_p
     assert manifest["provenance"]["method"] == "final_state"
     assert manifest["provenance"]["level"] == "3d"
     assert manifest["provenance"]["edge"] == "M45"
-    assert (tmp_path / "xps" / "xas_manifest.yaml").exists()  # the reused xas.py output
+    # NOT the reused xas.py manifest: this directory is an XPS
+    # calculation that borrows XAS's core-hole machinery, and a directory
+    # carrying both answers to two technique readers at once, which
+    # read_manifest has no way to arbitrate. generate_xas_calculation is
+    # called with write_manifest=False; what it used to be read for
+    # (vasp_binary) now comes back in its return value.
+    assert not (tmp_path / "xps" / "xas_manifest.yaml").exists()
     # vasp_binary is computed by (and read back from) the reused
     # xas.generate_xas_calculation call, not re-derived here.
     assert manifest["provenance"]["vasp_binary"] == "vasp_gam"
@@ -754,3 +762,139 @@ def test_pin_against_real_outcar_initial_state(tmp_path):
 )
 def test_pin_against_real_outcar_final_state():
     raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# final_state: the absorber split changes NTYP and the atom order, so the
+# caller's per-species / per-atom INCAR settings have to travel with it
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def three_species(tmp_path):
+    """Nb8 O16 Li1, written Nb / O / Li -- three species, so a per-species
+    tag has three values and the split must make it four, and 25 atoms so
+    a per-atom tag can be told apart from a per-species one by length."""
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    species = ["Nb"] * 8 + ["O"] * 16 + ["Li"]
+    structure = Structure(Lattice.cubic(12.0), species, rng.random((25, 3)))
+    return structure
+
+
+@pytest.fixture
+def three_species_potcar(tmp_path):
+    from test_xas import _fake_potcar
+
+    path = tmp_path / "POTCAR"
+    path.write_text(_fake_potcar({"Nb": 13.0, "O": 6.0, "Li": 3.0}))
+    return path
+
+
+def _final_state(structure, potcar, out, **incar):
+    from doped_spectra.xps import generate_xps_calculation
+
+    return generate_xps_calculation(
+        structure, out, method="final_state", absorber_species="Nb",
+        level="3d", potcar_path=potcar, max_radius=None,
+        incar_settings=incar or None,
+    )
+
+
+def test_final_state_duplicates_per_species_tags_for_the_split_absorber(
+    three_species, three_species_potcar, tmp_path
+):
+    """The absorber gets its own species block, so LDAU* need NTYP+1
+    values. Left alone they stay at NTYP and the absorber -- the one atom
+    the calculation is about -- silently gets no Hubbard U."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    out = tmp_path / "fs"
+    _final_state(
+        three_species, three_species_potcar, out,
+        LDAUL="2 -1 -1", LDAUU="4.0 0.0 0.0", LDAUJ="0.0 0.0 0.0",
+    )
+    site_dir = sorted(out.glob("site-*"))[0]
+
+    species_line = (site_dir / "POSCAR").read_text().splitlines()[5].split()
+    assert species_line == ["Nb", "Nb", "O", "Li"]  # four blocks
+
+    incar = Incar.from_file(site_dir / "INCAR")
+    assert incar["LDAUL"] == [2, 2, -1, -1]
+    assert incar["LDAUU"] == [4.0, 4.0, 0.0, 0.0]
+    assert incar["LDAUJ"] == [0.0, 0.0, 0.0, 0.0]
+
+
+def test_final_state_reorders_per_atom_tags_onto_the_right_atoms(
+    three_species, three_species_potcar, tmp_path
+):
+    """MAGMOM is per atom in POSCAR order, and the split moves the
+    absorber to its own trailing block. Written unchanged it names a
+    different atom in every directory."""
+    from pymatgen.io.vasp.inputs import Incar, Poscar
+
+    # One marked atom, the *last* Nb, so a wrong permutation is visible.
+    marked = 7
+    magmom = " ".join("1.0" if i == marked else "0.0" for i in range(len(three_species)))
+
+    out = tmp_path / "fs"
+    info = _final_state(three_species, three_species_potcar, out, MAGMOM=magmom)
+
+    for entry in info["entries"]:
+        if entry["dir"] is None:
+            continue
+        site_dir = out / entry["dir"]
+        incar = Incar.from_file(site_dir / "INCAR")
+        written = Poscar.from_file(str(site_dir / "POSCAR")).structure
+
+        assert len(incar["MAGMOM"]) == len(three_species)
+        hot = [i for i, m in enumerate(incar["MAGMOM"]) if m == 1.0]
+        assert len(hot) == 1
+        # The moment must still sit on the same physical atom -- matched by
+        # coordinates, since its index changed.
+        np.testing.assert_allclose(
+            written[hot[0]].frac_coords, three_species[marked].frac_coords, atol=1e-9
+        )
+
+
+def test_final_state_raises_rather_than_writing_a_tag_it_cannot_remap(
+    three_species, three_species_potcar, tmp_path
+):
+    """A list whose length matches neither the species count nor the atom
+    count cannot be rewritten for the split cell, and writing it unchanged
+    would leave numbers describing a cell that no longer exists."""
+    with pytest.raises(ValueError, match="LDAUU"):
+        _final_state(
+            three_species, three_species_potcar, tmp_path / "fs",
+            LDAUU="4.0 0.0",  # two values for three species
+        )
+
+
+def test_final_state_leaves_scalar_incar_settings_alone(
+    three_species, three_species_potcar, tmp_path
+):
+    from pymatgen.io.vasp.inputs import Incar
+
+    out = tmp_path / "fs"
+    _final_state(three_species, three_species_potcar, out, ENCUT=520, LREAL="Auto")
+    incar = Incar.from_file(sorted(out.glob("site-*"))[0] / "INCAR")
+    assert incar["ENCUT"] == 520
+    assert incar["LREAL"] == "Auto"
+
+
+def test_final_state_writes_exactly_one_manifest(
+    three_species, three_species_potcar, tmp_path
+):
+    """It reuses xas.generate_xas_calculation's machinery, which used to
+    leave its own xas_manifest.yaml behind: a directory answering to two
+    technique readers at once, which read_manifest cannot arbitrate."""
+    out = tmp_path / "fs"
+    info = _final_state(three_species, three_species_potcar, out)
+
+    assert sorted(p.name for p in out.glob("*.yaml")) == ["xps_manifest.yaml"]
+    # ...and the value that used to be read back out of the XAS manifest
+    # is still recorded.
+    manifest = yaml.safe_load((out / "xps_manifest.yaml").read_text())
+    assert manifest["provenance"]["vasp_binary"]
+    assert info["manifest_path"].name == "xps_manifest.yaml"

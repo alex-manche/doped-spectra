@@ -434,6 +434,32 @@ from finished output**. A generated entry carries no INCAR, and the
 `--structure` route has no entry at all — on either, a hybrid source is
 invisible and nothing fires.
 
+## Per-species and per-atom INCAR tags under a core-hole split
+
+`xps setup --method final_state` (and `xas setup`, which it reuses) writes
+a POSCAR where the absorbing atom is **split out into its own species
+block** — `Nb Nb O Li / 63 1 160 1` for what came in as `Nb O Li / 64 160
+1`. That is what lets VASP put the core hole on one atom, and it has two
+consequences for anything you passed with `--incar`:
+
+- **Per-species tags** (`LDAUL`, `LDAUU`, `LDAUJ`, `ROPT`) need one value
+  per species, and there is now one more species. Written unchanged,
+  `LDAUU = 4.0 0.0 0.0` leaves the absorber's own block with **no Hubbard
+  U** — on the very atom the calculation exists to describe.
+- **Per-atom tags** (`MAGMOM`, `M_CONSTR`) are in POSCAR order, and the
+  split reorders the atoms. Written unchanged, the moments land on
+  different atoms, differently in every site directory.
+
+Both are rewritten for you: the absorbed species' entry is duplicated,
+and per-atom values are permuted through the same reordering the POSCAR
+got. A list-valued tag that is neither — or whose kind cannot be told
+from its length, which happens when a cell has as many species as atoms —
+**raises, naming the tag**, rather than being written as-is. A tag
+describing a cell that no longer exists is exactly the kind of plausible,
+wrong input this package refuses to produce.
+
+Scalars are untouched, so `--incar ENCUT=520` needs no thought.
+
 ## What surprises people in production
 
 In roughly the order they tend to bite:
