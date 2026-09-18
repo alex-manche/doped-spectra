@@ -362,6 +362,59 @@ level, so a Fermi-referenced spectrum of a charged cell is on a
 well-defined scale that is **not** the bulk's. Look at where `E_F` landed
 before reading such a spectrum against a bulk one.
 
+## A hybrid structure probed by a semilocal route
+
+`spec ... setup --from-json` **refuses** `nmr` (shielding), `ir` and
+`raman` when the entry was parsed from a hybrid calculation.
+`--allow-mixed-theory` overrides it.
+
+The reason is not bookkeeping. A structure relaxed with a hybrid is not
+the same structure a semilocal functional would have produced, and for a
+polaron the distortion that localises the carrier is precisely what the
+functional decides. Probing that geometry with a semilocal route gives a
+spectrum of a state *neither* functional predicts — and it comes back
+looking entirely normal, which is what makes it worth a refusal rather
+than a warning.
+
+**Which routes have no hybrid implementation**, each checked against VASP's
+own restrictions rather than assumed:
+
+| technique | why |
+|---|---|
+| NMR **shielding** | `LCHIMAG`'s GIPAW linear response is a semilocal implementation; `inputs.nmr_shielding_incar` rejects `LHFCALC` for the same reason |
+| IR | Born charges need `LEPSILON`, and DFPT does not support HF or hybrid functionals |
+| Raman | the same `LEPSILON` response, on 6N displacements instead of one cell |
+
+**And which are deliberately not guarded.** NMR **hyperfine** *allows*
+hybrids on purpose — they are the usual choice in the paramagnetic-NMR
+literature and the functional changes the answer, so `nmr_hyperfine_incar`
+accepts `LHFCALC`. NMR **EFG** is a ground-state charge-density property
+with no linear response involved. XPS, XAS, optical, photoemission and PL
+have no hybrid restriction at all. For those, the existing warning that
+the hybrid tags were not carried over is the right response: the route is
+valid, only the level of theory differs.
+
+**What to do instead** is in the refusal itself. `LCALCEPS` (finite field)
+is the hybrid-compatible route to the Born charges: several times the cost
+of one DFPT run, which is affordable for IR's single `born_charges/`
+calculation — the displacements need no dielectric response at all — and
+usually prohibitive for Raman's 6N of them. Otherwise re-relax with the
+functional you intend to probe with, and report both.
+
+**The reverse direction — a hybrid probe on a semilocal structure — is not
+refused**, and the asymmetry is deliberate. There, the structure is a
+fixed input and nothing silently re-decides it; "hybrid property at a
+semilocal geometry" is standard, visible practice. Where the *route* has
+no hybrid implementation it is an error for a different reason, and one
+VASP itself would raise: `nmr_shielding_incar` and `born_charges_incar`
+both reject `LHFCALC` in `user_incar_settings`.
+
+**Detection has the same blind spot as the charge guard.** It reads the
+source calculation's INCAR, which `doped` stores only for entries **parsed
+from finished output**. A generated entry carries no INCAR, and the
+`--structure` route has no entry at all — on either, a hybrid source is
+invisible and nothing fires.
+
 ## What surprises people in production
 
 In roughly the order they tend to bite:

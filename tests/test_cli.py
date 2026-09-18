@@ -1926,6 +1926,75 @@ def test_ir_parse_born_from_refuses_an_incompatible_cell(
     assert "are for 8" in err
 
 
+@pytest.fixture
+def hybrid_json(tmp_path):
+    """A doped JSON whose entry was parsed from a *hybrid* calculation."""
+    pytest.importorskip("doped")
+    from doped.core import Defect, DefectEntry
+    from monty.serialization import dumpfn
+    from pymatgen.analysis.defects.core import Vacancy
+    from pymatgen.core.entries import ComputedStructureEntry
+
+    bulk = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    bulk.make_supercell([2, 2, 2])
+    defective = bulk.copy()
+    defective.remove_sites([0])
+    pmg_defect = Vacancy(structure=bulk, site=bulk[0])
+
+    entry = DefectEntry(
+        defect=(
+            Defect.from_pmg_defect(pmg_defect)
+            if hasattr(Defect, "from_pmg_defect")
+            else pmg_defect
+        ),
+        charge_state=0,
+        sc_entry=ComputedStructureEntry(defective, energy=-1.0),
+        sc_defect_frac_coords=(0.0, 0.0, 0.0),
+        name="v_Cd_0",
+    )
+    entry.defect_supercell = defective
+    entry.bulk_supercell = bulk
+    entry.calculation_metadata = {
+        "run_metadata": {"defect_incar": {"LHFCALC": True, "AEXX": 0.25}}
+    }
+    path = tmp_path / "hybrid.json"
+    dumpfn({"v_Cd_0": entry}, str(path))
+    return path
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_setup_from_json_refuses_ir_on_a_hybrid_structure(hybrid_json, tmp_path, capsys):
+    """A structure relaxed with a hybrid, probed by LEPSILON, which has no
+    hybrid implementation. Refused rather than warned about: the geometry
+    encodes the functional's decision."""
+    assert cli.main([
+        "ir", "setup", "--from-json", str(hybrid_json), "--defect-entry", "v_Cd_0",
+        "--output-dir", str(tmp_path / "ir"),
+    ]) == 2
+    err = capsys.readouterr().err
+    assert "LHFCALC, AEXX" in err
+    assert "--allow-mixed-theory" in err
+
+    assert cli.main([
+        "ir", "setup", "--from-json", str(hybrid_json), "--defect-entry", "v_Cd_0",
+        "--output-dir", str(tmp_path / "ir2"), "--allow-mixed-theory",
+    ]) == 0
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_setup_from_json_allows_xps_on_a_hybrid_structure(hybrid_json, tmp_path):
+    """XPS has no hybrid restriction, so it is not guarded. The existing
+    "these tags are not carried over" warning still fires -- a warning is
+    the right response where the route is valid and only the level of
+    theory differs."""
+    assert cli.main([
+        "xps", "setup", "--from-json", str(hybrid_json), "--defect-entry", "v_Cd_0",
+        "--output-dir", str(tmp_path / "xps"),
+    ]) == 0
+
+
 def test_setup_from_json_refuses_ir_on_a_charged_cell(doped_json, tmp_path):
     """The guard the charge state unlocks, through the CLI."""
     assert cli.main([

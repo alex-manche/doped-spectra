@@ -88,7 +88,12 @@ def born_charges_incar(user_incar_settings: dict | None = None) -> Incar:
 
     Caveats:
     - LEPSILON is *not* compatible with hybrid functionals: use
-      LCALCEPS=.TRUE. (finite electric field) instead.
+      LCALCEPS=.TRUE. (finite electric field) instead. ``LHFCALC=.TRUE.``
+      in ``user_incar_settings`` is therefore **rejected** here, the same
+      way ``nmr_shielding_incar`` rejects it for LCHIMAG -- both are
+      linear-response tags VASP does not implement for exact exchange.
+      (The counterpart guard, a hybrid *structure* probed semilocally,
+      is ``from_doped.MIXED_THEORY_UNSUPPORTED``.)
     - For *charged* defect supercells DFPT with a jellium background is
       delicate — the Born charges it returns are not the physical ones, and
       no post-hoc correction repairs that. Compute them on a neutral cell
@@ -105,6 +110,19 @@ def born_charges_incar(user_incar_settings: dict | None = None) -> Incar:
       Also applies to ``raman_dielectric_incar``, which delegates here.
     """
     user = dict(user_incar_settings or {})
+    if user.get("LHFCALC"):
+        raise ValueError(
+            "LEPSILON does not support hybrid functionals (LHFCALC=.TRUE.): "
+            "VASP's own documentation states DFPT does not support HF or "
+            "hybrid functionals, the same restriction that makes "
+            "nmr_shielding_incar reject LCHIMAG+LHFCALC. LCALCEPS=.TRUE. "
+            "(finite field) is the hybrid-compatible route to the Born "
+            "charges -- several times the cost of one DFPT run, which is "
+            "affordable for IR's single born_charges/ calculation and "
+            "usually prohibitive for Raman's 6N displaced cells. Otherwise "
+            "use a semi-local (PBE(+U)) functional for the dielectric "
+            "response."
+        )
     ncore = user.get("NCORE")
     if ncore is not None and ncore != 1:
         warnings.warn(

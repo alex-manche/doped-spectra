@@ -239,6 +239,117 @@ def test_ir_is_refused_on_a_charged_supercell(entry, tmp_path):
     )
 
 
+# ---------------------------------------------------------------------------
+# Mixed theory: a hybrid structure probed by a semilocal route
+# ---------------------------------------------------------------------------
+
+
+def _hybrid(entry):
+    """An entry whose source calculation used a hybrid, i.e. one parsed
+    from output that carried LHFCALC."""
+    entry.calculation_metadata = {
+        "run_metadata": {"defect_incar": {"LHFCALC": True, "AEXX": 0.25, "ENCUT": 450}}
+    }
+    return from_doped.defect_context(entry)
+
+
+def test_hybrid_source_is_detected_from_the_source_incar(entry):
+    context = _hybrid(entry)
+    assert context.is_hybrid_source
+    assert context.hybrid_tags == ("LHFCALC", "AEXX")
+
+
+@pytest.mark.parametrize(
+    ("technique", "calc_type"),
+    [("nmr", "shielding"), ("ir", None), ("raman", None)],
+)
+def test_semilocal_only_techniques_are_refused_on_a_hybrid_structure(
+    entry, technique, calc_type
+):
+    """A hybrid geometry read by a semilocal probe describes a state
+    neither functional predicts -- and for a polaron the distortion that
+    localises it is exactly what the functional decided. The result looks
+    normal, so this refuses rather than warns."""
+    context = _hybrid(entry)
+    with pytest.raises(ValueError) as exc:
+        context.check_technique(technique, calc_type=calc_type)
+    message = str(exc.value)
+    assert "LHFCALC, AEXX" in message          # which tags, not just "a hybrid"
+    assert "--allow-mixed-theory" in message   # the way out
+    assert "polaron" in message                # why it is a refusal
+
+
+@pytest.mark.parametrize(
+    ("technique", "calc_type"),
+    [
+        pytest.param("nmr", "efg", id="efg_is_a_ground_state_property"),
+        pytest.param("nmr", "hyperfine", id="hyperfine_allows_hybrids_on_purpose"),
+        pytest.param("xps", None, id="xps"),
+        pytest.param("optical", None, id="optical"),
+        pytest.param("photoemission", None, id="photoemission"),
+        pytest.param("xas", None, id="xas"),
+    ],
+)
+def test_techniques_that_are_fine_with_a_hybrid_structure(entry, technique, calc_type):
+    """The list is narrow on purpose, and each exclusion is checked
+    against the code rather than assumed: nmr_hyperfine_incar *allows*
+    LHFCALC deliberately (hybrids are the usual choice in the
+    paramagnetic-NMR literature), EFG needs no linear response, and none
+    of the others has a hybrid restriction at all."""
+    _hybrid(entry).check_technique(technique, calc_type=calc_type)
+
+
+def test_the_mixed_theory_refusal_names_what_to_do_instead(entry):
+    """Like the charged-cell one, it has to teach: LCALCEPS exists and is
+    affordable for IR's one dielectric calculation but not for Raman's
+    6N of them, and that difference decides what a reader should do."""
+    context = _hybrid(entry)
+    with pytest.raises(ValueError) as ir_exc:
+        context.check_technique("ir")
+    with pytest.raises(ValueError) as raman_exc:
+        context.check_technique("raman")
+
+    assert "LCALCEPS" in str(ir_exc.value)
+    assert "expensive but not impossible" in str(ir_exc.value)
+    assert "6N displaced cells" in str(raman_exc.value)
+    assert "prohibitive" in str(raman_exc.value)
+
+    with pytest.raises(ValueError) as nmr_exc:
+        context.check_technique("nmr", calc_type="shielding")
+    # It has to say which *other* NMR routes still work.
+    assert "efg" in str(nmr_exc.value)
+
+
+def test_allow_mixed_theory_is_an_override_not_a_wall(entry, tmp_path):
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    hybrid_entry = entry
+    _hybrid(hybrid_entry)
+    with pytest.raises(ValueError, match="no hybrid route"):
+        from_doped.for_calculation(
+            hybrid_entry, generate_nmr_calculation, technique="nmr",
+            calc_type="shielding", output_dir=tmp_path / "refused",
+        )
+    from_doped.for_calculation(
+        hybrid_entry, generate_nmr_calculation, technique="nmr",
+        calc_type="shielding", allow_mixed_theory=True,
+        output_dir=tmp_path / "forced",
+    )
+
+
+def test_charge_is_refused_before_theory_when_both_apply(entry):
+    """check_technique tests charge first, so a charged *and* hybrid entry
+    is refused for its charge -- and _override_for reproduces that order
+    rather than inferring it, so --allow-charged is the flag that answers
+    it."""
+    entry.charge_state = -2
+    context = _hybrid(entry)
+    with pytest.raises(ValueError, match="charge state -2"):
+        context.check_technique("ir")
+    assert from_doped._override_for(context, "ir", None, True, False, False)
+    assert not from_doped._override_for(context, "ir", None, False, False, True)
+
+
 def test_the_ir_refusal_gives_the_whole_recipe(entry):
     """The message used to end at "compute it on the neutral defect and
     state the approximation", which stopped being useful advice the moment

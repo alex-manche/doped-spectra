@@ -128,6 +128,22 @@ or it fires on almost every genuinely corrected entry.
 
 ## What the source calculation's INCAR unlocks
 
+The same INCAR that supplies `ISPIN`/`MAGMOM`/`LDAU*`/`ENCUT` also says
+which *functional* produced the structure, and that turns a second caveat
+into a guard: `nmr` (shielding), `ir` and `raman` are **refused** on an
+entry parsed from a hybrid calculation, with `--allow-mixed-theory` as the
+override. See [`pitfalls.md`](pitfalls.md#a-hybrid-structure-probed-by-a-semilocal-route)
+for which routes are affected, which are deliberately not, and why the
+reverse direction is only a warning.
+
+Both guards share a blind spot worth stating once: they read
+`calculation_metadata["run_metadata"]["defect_incar"]`, which `doped`
+populates only for entries parsed from finished output. A generated entry
+has no INCAR and the `--structure` route has no entry, so neither the
+charge nor the functional is knowable there.
+
+
+
 An entry parsed from finished output carries the INCAR that produced it,
 at `calculation_metadata["run_metadata"]["defect_incar"]`. Two things
 follow.

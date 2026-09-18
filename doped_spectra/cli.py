@@ -208,7 +208,7 @@ def _defect_context_from_args(args: argparse.Namespace, technique: str):
         return None
 
     from .from_doped import (
-        CHARGED_CELL_UNSUPPORTED,
+        _override_for,
         defect_context,
         load_defect_entries,
     )
@@ -241,13 +241,16 @@ def _defect_context_from_args(args: argparse.Namespace, technique: str):
     try:
         context.check_technique(technique, calc_type=calc_type)
     except ValueError as exc:
-        charged = context.is_charged and technique in CHARGED_CELL_UNSUPPORTED
-        override = (
-            getattr(args, "allow_charged", False)
-            if charged
-            else getattr(args, "allow_magnetic", False)
-        )
-        if not override:
+        # Which flag answers which refusal is decided in one place, in
+        # from_doped, so the CLI and the Python API cannot drift apart.
+        if not _override_for(
+            context,
+            technique,
+            calc_type,
+            getattr(args, "allow_charged", False),
+            getattr(args, "allow_magnetic", False),
+            getattr(args, "allow_mixed_theory", False),
+        ):
             raise CLIError(str(exc)) from exc
     return context
 
@@ -599,6 +602,12 @@ def _add_common_setup_args(
              "(IR/Raman: DFPT with a jellium background does not give the "
              "physical Born charges). Only meaningful with --from-json, which "
              "is what makes the charge state knowable",
+    )
+    parser.add_argument(
+        "--allow-mixed-theory", action="store_true",
+        help="Set up a semilocal calculation on a structure relaxed with a hybrid "
+             "functional. Refused by default for nmr (shielding), ir and raman, whose "
+             "VASP routes have no hybrid implementation -- see docs/pitfalls.md",
     )
     parser.add_argument("--output-dir", default=".", help="Where to write the inputs (default: current directory)")
     if not include_vasp_flags:

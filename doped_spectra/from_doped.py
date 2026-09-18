@@ -199,6 +199,74 @@ NOT_PROPAGATED: dict[str, tuple[str, ...]] = {
 # LCHIMAG's GIPAW linear response is a semilocal-functional implementation.
 _HYBRID_TAGS = ("LHFCALC", "HFSCREEN", "AEXX", "AGGAC", "AEXX_", "PRECFOCK")
 
+# Techniques whose VASP route has no hybrid-functional implementation, so
+# that a structure relaxed with a hybrid can only be probed semilocally.
+# That is not a mismatched label on the same number: for a polaron, the
+# distortion that localises it is precisely what the functional decides,
+# so a hybrid geometry read by a semilocal probe describes a state neither
+# functional predicts -- and it comes back looking entirely normal.
+#
+# Deliberately NOT here, each checked against the code rather than assumed:
+# NMR hyperfine (``inputs.nmr_hyperfine_incar`` *allows* LHFCALC on
+# purpose -- hybrids are the usual choice in the paramagnetic-NMR
+# literature and the functional changes the answer, so it is the caller's
+# call); NMR EFG (a ground-state charge-density property, no linear
+# response involved); and XPS/XAS/optical/photoemission/PL, none of which
+# has a hybrid restriction. See _MIXED_THEORY_NMR_CALC_TYPES.
+MIXED_THEORY_UNSUPPORTED: dict[str, str] = {
+    "nmr": (
+        "NMR shielding is computed with LCHIMAG, whose GIPAW linear "
+        "response is a semilocal implementation -- VASP rejects it "
+        "together with a hybrid, and inputs.nmr_shielding_incar raises on "
+        "LHFCALC for the same reason"
+    ),
+    "ir": (
+        "IR needs Born effective charges from LEPSILON, and VASP's own "
+        "documentation states DFPT does not support HF or hybrid "
+        "functionals -- so the inputs written here are necessarily "
+        "semilocal"
+    ),
+    "raman": (
+        "Raman needs the same LEPSILON dielectric response as IR, on 6N "
+        "displacements rather than one cell"
+    ),
+}
+
+# Only the shielding route is semilocal-only; EFG and hyperfine are not.
+# Same per-calc_type split the magnetic guard already makes in
+# check_nmr_setup, for the same reason: "nmr" is three different
+# calculations wearing one name.
+_MIXED_THEORY_NMR_CALC_TYPES = ("shielding",)
+
+# What to do instead, per technique -- the counterpart of
+# _CHARGED_CELL_ADVICE. A refusal that only forbids leaves the user with
+# a hybrid structure and no route at all.
+_MIXED_THEORY_ADVICE: dict[str, str] = {
+    "nmr": (
+        "Either re-relax this defect with the semilocal functional you "
+        "intend to probe with, and report both, or keep the hybrid "
+        "geometry and say plainly that the shieldings are PBE@hybrid. "
+        "calc_type='efg' and the hyperfine route are unaffected -- "
+        "neither uses GIPAW linear response, and nmr_hyperfine_incar "
+        "accepts LHFCALC deliberately."
+    ),
+    "ir": (
+        "LCALCEPS (finite field) is the hybrid-compatible alternative to "
+        "LEPSILON for the Born charges, at several times the cost of one "
+        "DFPT run -- affordable for the single born_charges/ calculation, "
+        "and the displacements themselves need no dielectric response at "
+        "all, so a hybrid IR run is expensive but not impossible. The "
+        "cheaper honest route is to re-relax semilocally."
+    ),
+    "raman": (
+        "LCALCEPS would have to run on all 6N displaced cells rather than "
+        "one, which is usually prohibitive. Re-relax semilocally, or "
+        "report the Raman spectrum as a semilocal calculation on a hybrid "
+        "geometry and treat the mode frequencies with corresponding "
+        "caution."
+    ),
+}
+
 # Techniques whose VASP route is not valid on a charged supercell.
 # Previously documented as a caveat in inputs.born_charges_incar and
 # never checkable, because nothing in this package knew the charge.
@@ -282,6 +350,18 @@ class DefectContext:
     def is_charged(self) -> bool:
         return self.charge_state != 0
 
+    @property
+    def hybrid_tags(self) -> tuple[str, ...]:
+        """Hybrid tags the *source* calculation set, in ``_HYBRID_TAGS``
+        order. Empty when the entry carries no INCAR at all, which is the
+        case for every generated (unparsed) entry -- see
+        ``check_technique`` for what that means for the guard."""
+        return tuple(tag for tag in _HYBRID_TAGS if self.source_incar.get(tag))
+
+    @property
+    def is_hybrid_source(self) -> bool:
+        return bool(self.hybrid_tags)
+
     def check_technique(self, technique: str, *, calc_type: str | None = None) -> None:
         """Raise if this defect makes ``technique``'s VASP route invalid.
 
@@ -305,6 +385,26 @@ class DefectContext:
                     f"{technique} is not valid on a charged supercell: {reason}. "
                     f"{advice}"
                 )
+        if self.is_hybrid_source:
+            reason = MIXED_THEORY_UNSUPPORTED.get(technique)
+            if technique == "nmr" and calc_type not in _MIXED_THEORY_NMR_CALC_TYPES:
+                reason = None  # EFG and hyperfine are fine with hybrids
+            if reason is not None:
+                tags = ", ".join(self.hybrid_tags)
+                raise ValueError(
+                    f"{self.label} was relaxed with a hybrid functional "
+                    f"({tags}), and {technique} has no hybrid route: "
+                    f"{reason}. The inputs written here would be semilocal, "
+                    "so they would probe a structure the semilocal "
+                    "functional does not itself predict -- for a polaron, "
+                    "the distortion that localises it is exactly what the "
+                    "functional decides, so the result comes back looking "
+                    "normal and is not. "
+                    + _MIXED_THEORY_ADVICE.get(technique, "")
+                    + " Pass allow_mixed_theory=True (CLI: "
+                    "--allow-mixed-theory) to override."
+                )
+
         if technique == "nmr":
             self.check_nmr_setup(calc_type)
 
@@ -719,6 +819,35 @@ def summarise_entries(entries: dict[str, Any]) -> list[dict]:
     return sorted(rows, key=lambda r: (r["name"].rsplit("_", 1)[0], r["charge_state"]))
 
 
+def _override_for(
+    context,
+    technique: str | None,
+    calc_type: str | None,
+    allow_charged: bool,
+    allow_magnetic: bool,
+    allow_mixed_theory: bool,
+) -> bool:
+    """Which ``allow_*`` flag answers the refusal ``check_technique``
+    just raised.
+
+    Shared by ``for_calculation`` and the CLI so the two cannot drift:
+    three guards now fire from one method, and matching the wrong flag to
+    a refusal would either wave through something the user did not
+    authorise or refuse something they did.
+
+    Order matters. ``check_technique`` tests charge first, so a charged
+    *and* hybrid entry is refused for its charge and must be answerable
+    by ``allow_charged`` -- the same order is reproduced here rather than
+    inferred.
+    """
+    if context.is_charged and technique in CHARGED_CELL_UNSUPPORTED:
+        return allow_charged
+    if context.is_hybrid_source and technique in MIXED_THEORY_UNSUPPORTED:
+        if technique != "nmr" or calc_type in _MIXED_THEORY_NMR_CALC_TYPES:
+            return allow_mixed_theory
+    return allow_magnetic
+
+
 def for_calculation(
     entry,
     generate: Callable,
@@ -727,6 +856,7 @@ def for_calculation(
     structure=None,
     allow_charged: bool = False,
     allow_magnetic: bool = False,
+    allow_mixed_theory: bool = False,
     inherit_incar: bool = True,
     calc_type: str | None = None,
     **kwargs,
@@ -758,8 +888,8 @@ def for_calculation(
         try:
             context.check_technique(technique, calc_type=calc_type)
         except ValueError:
-            charged_only = context.is_charged and technique in CHARGED_CELL_UNSUPPORTED
-            if not (allow_charged if charged_only else allow_magnetic):
+            if not _override_for(context, technique, calc_type, allow_charged,
+                                 allow_magnetic, allow_mixed_theory):
                 raise
 
     parameters = inspect.signature(generate).parameters
