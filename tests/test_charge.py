@@ -8,21 +8,18 @@ visible -- it moves every spectrum by twice the right amount, in the
 wrong direction -- so it has to be pinned by redundancy rather than by
 reading, exactly like ``ir.born_charge_sum``.
 
-Both routes now run on real output: the ``q = 0`` far-field average on
-the v_Cd(0)/bulk OUTCAR pair, and the ``q != 0`` FNV read on a real
-``DefectsParser`` entry for v_Cd(-2).
+Every route now runs on real output: the ``q = 0`` far-field average on
+the v_Cd(0)/bulk OUTCAR pair, the ``q != 0`` FNV read on an archived
+``DefectsParser`` entry, and the ``q != 0`` eFNV read on a pair
+recomputed with ``LVHAR=.TRUE.`` so both schemes could be run on the same
+potentials (``tests/data/CdTe_vCd-2_charged_pair/``).
 
-Two things still are not, and neither is an oversight:
-
-* **The eFNV/Kumagai branch**, which is covered only by a synthetic
-  ``ExtendedFnvCorrection``. The real charged run has no "average
-  (electrostatic) potential at core" block in its OUTCAR -- the bulk
-  reference does, at identical INCAR settings -- so ``doped`` fell back to
-  FNV and there is no eFNV metadata to read.
-* **The two-route cross-check**, comparing an eFNV/FNV alignment against a
-  far-field average of the same pair. It needs both a charged entry's
-  ``corrections_metadata`` *and* core potentials in both OUTCARs, and the
-  charged run is missing the second. See ``docs/roadmap.md``.
+That pair also settles the sign convention by redundancy rather than by
+reading: eFNV and FNV compute ``C`` by different routes and agree in
+sign, -14.755 meV against -7.530 meV. One arm of that comparison is a
+recorded constant rather than a replay -- FNV needs the two LOCPOTs,
+48 MB each -- and ``test_the_two_schemes_agree_in_sign_and_magnitude``
+says so, along with how to reproduce it.
 """
 
 from __future__ import annotations
@@ -50,6 +47,19 @@ _XAS_OUTCAR = _DATA / "CdTe_bulk_XAS_TeK_OUTCAR"
 # tests/data/README.md for its provenance.
 _VCD2_OUTCAR = _DATA / "CdTe_vCd-2_dNELECT_head_OUTCAR"
 _VCD2_JSON = _DATA / "CdTe_vCd-2_fnv_parsed.json"
+# The charged pair recomputed so that *both* correction schemes could run
+# on the same potentials: static PBE SCF, LVHAR=.TRUE., 2026-09-18. See
+# tests/data/README.md.
+_PAIR = _DATA / "CdTe_vCd-2_charged_pair"
+_PAIR_DEFECT_OUTCAR = _PAIR / "defect" / "OUTCAR"
+_PAIR_BULK_OUTCAR = _PAIR / "bulk" / "OUTCAR"
+_PAIR_JSON = _PAIR / "parsed_entry.json"
+
+# FNV's C for this same pair, pinned rather than recomputed: the Freysoldt
+# scheme needs the two LOCPOTs (48 MB each), which cannot be shipped. Both
+# numbers were produced once from the same potentials -- see the module
+# docstring and tests/data/README.md for how to reproduce this arm.
+_PAIR_FNV_DELTA_V_EV = -0.007529786113336999
 
 
 @pytest.fixture
@@ -550,6 +560,132 @@ def test_manual_alignment_is_the_escape_hatch():
     assert alignment.delta_v_eV == pytest.approx(-0.21)
     assert alignment.method == "manual"
     assert alignment.as_metadata()["aligned"] is True
+
+
+# ---------------------------------------------------------------------------
+# The two-route cross-check, on one pair of real calculations
+# ---------------------------------------------------------------------------
+
+
+def _pair_entry():
+    from monty.serialization import loadfn
+
+    pytest.importorskip("doped")
+    return loadfn(str(_PAIR_JSON))["v_Cd_-2"]
+
+
+@pytest.mark.skipif(not _PAIR_JSON.exists(), reason=f"{_PAIR_JSON} not present")
+def test_alignment_from_the_real_efnv_parsed_entry():
+    """The eFNV/Kumagai branch on real output, which until this fixture
+    existed was covered only by a synthetic ExtendedFnvCorrection.
+
+    What made it possible: the archived charged run had no "average
+    (electrostatic) potential at core" block, so doped had no site
+    potentials and fell back to FNV. This pair was recomputed with
+    LVHAR=.TRUE. so both schemes could run on the same potentials.
+    """
+    entry = _pair_entry()
+    assert entry.charge_state == -2
+    assert set(entry.corrections_metadata) == {
+        "kumagai_charge_correction",
+        "kumagai_charge_correction_error",
+    }
+
+    alignment = charge.potential_alignment_from_entry(entry)
+    assert alignment.method == "kumagai_efnv"
+    assert alignment.charge == -2
+    assert alignment.delta_v_eV == pytest.approx(-0.014754826648457880, abs=1e-12)
+    assert alignment.spread_eV == pytest.approx(0.00297945330555051, abs=1e-12)
+    # eFNV averages over sites, not directions, so there is no per-axis
+    # counterpart to record.
+    assert alignment.axis_range_eV is None
+
+    efnv = entry.corrections_metadata["kumagai_charge_correction"][
+        "pydefect_ExtendedFnvCorrection"
+    ]
+    # The sign flip, stated as an identity rather than as a value.
+    assert alignment.delta_v_eV == pytest.approx(-efnv.average_potential_diff)
+    assert efnv.point_charge_correction == pytest.approx(0.6838856430390526, abs=1e-9)
+    assert entry.corrections["kumagai_charge_correction"] == pytest.approx(
+        0.7133952963359684, abs=1e-9
+    )
+
+
+@pytest.mark.skipif(
+    not _PAIR_DEFECT_OUTCAR.exists(), reason=f"{_PAIR_DEFECT_OUTCAR} not present"
+)
+def test_the_outcar_route_refuses_this_pair_even_though_it_could_read_it():
+    """Both OUTCARs here *do* carry core potentials -- unlike the archived
+    run -- so the far-field route could compute a number. It refuses
+    anyway, because at q != 0 that number would be C + <V_model> rather
+    than C, and the two differ by the image-charge term. The refusal is
+    about validity, not about missing data, and the message has to say
+    which.
+    """
+    assert charge.charge_from_outcar(_PAIR_DEFECT_OUTCAR) == -2
+    assert charge.charge_from_outcar(_PAIR_BULK_OUTCAR) == 0
+    for outcar in (_PAIR_DEFECT_OUTCAR, _PAIR_BULK_OUTCAR):
+        assert "average (electrostatic) potential at core" in outcar.read_text()
+
+    defect = Structure.from_file(str(_PAIR / "defect" / "POSCAR"))
+    bulk = Structure.from_file(str(_PAIR / "bulk" / "POSCAR"))
+    with pytest.raises(ValueError) as exc:
+        charge.potential_alignment_from_outcars(
+            _PAIR_DEFECT_OUTCAR, _PAIR_BULK_OUTCAR, defect, bulk, (0.0, 0.0, 0.0)
+        )
+    message = str(exc.value)
+    assert "the far-field OUTCAR route is only valid at q = 0" in message
+    assert "C + <V_model>" in message
+
+
+@pytest.mark.skipif(not _PAIR_JSON.exists(), reason=f"{_PAIR_JSON} not present")
+def test_the_two_schemes_agree_in_sign_and_magnitude():
+    """The redundancy that settles the sign convention by measurement.
+
+    eFNV and FNV compute C by genuinely different routes -- site
+    potentials beyond a Wigner-Seitz radius against planar averages in a
+    window, negated potentials against un-negated ones -- so agreement
+    between them is evidence about the convention, not a tautology. They
+    give -14.755 meV and -7.530 meV: the **same sign**. Under the opposite
+    reading of doped's negation eFNV would land at +14.755 meV, and every
+    spectrum aligned through that branch would move the wrong way.
+
+    **One arm is pinned, not replayed.** FNV needs the two LOCPOTs (48 MB
+    each), which are not shippable, so its C is the recorded constant
+    ``_PAIR_FNV_DELTA_V_EV``. Both numbers were produced once from the
+    same potentials; ``tests/data/README.md`` records how to reproduce
+    that arm (LVHAR=.TRUE., then ``get_freysoldt_correction`` with
+    ``defect_locpot``/``bulk_locpot`` passed by hand -- parsing does not
+    load them when it takes the eFNV route).
+
+    The assertion is agreement *within the dispersions*, not equality to a
+    tight tolerance, and that is the honest form: the two differ by
+    7.2 meV against a site-to-site scatter of 17 meV and a standard error
+    of 3.0 meV. Demanding more would be demanding that a 64-atom supercell
+    know its own alignment better than it does.
+    """
+    import numpy as np
+
+    entry = _pair_entry()
+    efnv_alignment = charge.potential_alignment_from_entry(entry)
+    dv_efnv = efnv_alignment.delta_v_eV
+    dv_fnv = _PAIR_FNV_DELTA_V_EV
+
+    assert np.sign(dv_efnv) == np.sign(dv_fnv)
+
+    efnv = entry.corrections_metadata["kumagai_charge_correction"][
+        "pydefect_ExtendedFnvCorrection"
+    ]
+    far = [s.diff_pot for s in efnv.sites if s.distance > efnv.defect_region_radius]
+    site_scatter = float(np.std(far, ddof=1))
+    difference = abs(dv_efnv - dv_fnv)
+
+    # Well inside the site-to-site scatter the two schemes sample, and a
+    # couple of standard errors of the mean -- which is what "the same
+    # number, measured two ways, in a cell this size" looks like.
+    assert difference < site_scatter
+    assert difference < 4 * efnv_alignment.spread_eV
+    assert difference == pytest.approx(0.007225, abs=1e-5)
 
 
 # ---------------------------------------------------------------------------

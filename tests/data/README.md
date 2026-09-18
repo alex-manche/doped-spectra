@@ -33,8 +33,61 @@ Generated: **2026-08-12** (per each OUTCAR's own `executed on` timestamp).
 | `H_one_atom_LHYPERFINE_OUTCAR`, `H_two_atom_LHYPERFINE_OUTCAR` | one / two isolated H atoms in a 10 Å box, `ISPIN=2`, `LHYPERFINE=T` | NMR hyperfine | CdTe is diamagnetic and has no hyperfine coupling at all. Generated 2026-09-11. |
 | `NFPP_bulk_LEFG_OUTCAR` | **NFPP** — Na4Fe3(PO4)2(P2O7), Na32Fe24P32O120 (208 atoms), PBE+U (U=4 on Fe), `ISPIN=2`, static | NMR EFG | Cd and Te are both I=1/2: a perfect CdTe site has **no EFG signal to parse at all**. Generated 2026-09-11. |
 | `CdTe_vCd-2_dNELECT_head_OUTCAR`, `CdTe_vCd-2_fnv_parsed.json` | CdTe with a **−2 Cd vacancy**, Cd31Te32 (63 atoms), `NELECT=566` (neutral 564), `LSORBIT=T`, `NSW=0`/`IBRION=-1`, `LVHAR=T`, `LORBIT=11`, ENCUT 450 eV, single point with SOC | Potential alignment (`charge.py`) | Every other fixture here is **neutral**, and the two bugs this one caught fire only on charged cells. VASP **5.4.4.18Apr17**, executed **2020-05-09**. See below. |
+| `CdTe_vCd-2_charged_pair/` (`bulk/` and `defect/`, each `OUTCAR`+`POSCAR`+`INCAR`+`KPOINTS`, plus `parsed_entry.json`) | CdTe 64 atoms + v_Cd(−2), Cd31Te32, `NELECT=566`, static PBE SCF, ENCUT 450, Γ-centred 2×2×2, **`LVHAR=.TRUE.`** | Potential alignment, eFNV branch + two-route cross-check | The archived charged run has no core-potential block, so `doped` could only take the FNV route. This pair was **recomputed so both schemes run on the same potentials**. VASP **6.6.0**, executed **2026-09-18**. See below. |
 
 ## What each fixture pins, and why
+
+### `CdTe_vCd-2_charged_pair/` (potential alignment: eFNV, and the sign settled by measurement)
+
+**Provenance.** Geometries from the same `V_Cd_Zenodo.tar.gz` as the fixture
+above (see there — no DOI is recorded, and none should be guessed at). The
+calculations themselves are **new**: a static PBE SCF pair run on
+**2026-09-18** with VASP 6.6.0, ENCUT 450, Γ-centred 2×2×2, `NSW=0`/`IBRION=-1`,
+and — the point of redoing them — **`LVHAR=.TRUE.`**, so that both OUTCARs carry
+the "average (electrostatic) potential at core" block. The archived run does
+not, which is why `doped` had no site potentials there and fell back to
+Freysoldt. `parsed_entry.json` is the `DefectsParser` output for the pair
+(`dielectric=9.13`), which takes the eFNV route.
+
+**What it pins.**
+
+* **The eFNV/Kumagai branch of `charge.potential_alignment_from_entry`**, until
+  now covered only by a synthetic `ExtendedFnvCorrection`:
+  `C = −14.754826648457880 meV` (= −`average_potential_diff`),
+  `spread_eV = 2.979 meV`, point-charge term `0.6838856430390526 eV`, total
+  `0.7133952963359684 eV`.
+* **That the far-field OUTCAR route refuses here anyway.** Both OUTCARs *do*
+  carry core potentials, so the route could compute a number — it declines
+  because at `q ≠ 0` that number is `C + ⟨V_model⟩`, not `C`. The refusal is
+  about validity, not about missing data, and the test asserts the message says
+  which.
+* **The sign convention, by redundancy rather than by reading.** eFNV and FNV
+  arrive at `C` by genuinely different routes — site potentials beyond a
+  Wigner-Seitz radius against planar averages in a window, negated potentials
+  against un-negated ones — and give **−14.755 meV** and **−7.530 meV**: the
+  same sign. Under the opposite reading of doped's negation
+  (`get_core_potentials_from_outcar`, `parsing.py:221`) eFNV would land at
+  +14.755 meV, and every spectrum aligned through that branch would move the
+  wrong way.
+
+**One arm is pinned, not replayed — and how to redo it.** FNV needs the two
+`LOCPOT`s (48 MB each), which are not shippable, so its `C` lives in
+`tests/test_charge.py` as the constant `_PAIR_FNV_DELTA_V_EV`. Both numbers were
+produced once from the same potentials. To reproduce: rerun this pair keeping
+the `LOCPOT`s (`LVHAR=.TRUE.` already writes them), then call
+`doped.corrections.get_freysoldt_correction` with `defect_locpot`/`bulk_locpot`
+passed **by hand** — parsing does not load them when it takes the eFNV route.
+Recorded FNV values: `mean_alignments = −0.007529786113336999 eV` (axes
+−0.0075300 / −0.0075128 / −0.0075466), `electrostatic = 0.683515 eV`, total
+≈ 0.699 eV.
+
+**Why the agreement is stated as a tolerance and not an equality.** The two
+differ by **7.2 meV**, against a site-to-site scatter of **17 meV** across the
+33 far-field sites and a standard error of **3.0 meV**. That is what "the same
+number, measured two ways, in a 64-atom cell" looks like; demanding tighter
+agreement would be demanding that the cell know its own alignment better than it
+does. See `docs/pitfalls.md` — this is a supercell-size criterion, and a more
+demanding one than energy convergence.
 
 ### `CdTe_vCd-2_dNELECT_head_OUTCAR` + `CdTe_vCd-2_fnv_parsed.json` (potential alignment)
 

@@ -297,6 +297,30 @@ works better — the real v_Cd(−2) fixture gives 27 meV. Only a value
 indistinguishable from exactly zero is flagged, and that means a field
 that was never computed. The magnitude bounds that remain are upper ones.
 
+### How well a 64-atom cell knows its own alignment: about 10 meV
+
+This is a supercell-size criterion, and it binds harder than energy
+convergence does. Three independent diagnostics on the CdTe fixtures here
+all land in the same place:
+
+| diagnostic | value |
+|---|---|
+| far-field site scatter, neutral v_Cd/bulk pair | 53% of its own `C` |
+| eFNV standard error, charged pair | 20% of `C` (3.0 meV on 14.8) |
+| eFNV against FNV, same charged pair | 7.2 meV apart |
+
+So in a 64-atom supercell the potential alignment is known to **roughly
+ten meV**, and no amount of SCF convergence improves that — the limit is
+that the defect's potential has not decayed by the cell boundary, not
+that the electronic structure is under-converged.
+
+What that means in practice: 10 meV is comfortably below an XPS chemical
+shift of a few tenths of an eV, so cross-supercell core-level shifts on a
+cell this size are fine. It is *not* below a line you intend to quote at
+meV resolution. If you need that, the supercell has to grow — and grow for
+this reason, which is a different and usually more demanding criterion
+than the one you converged `ENCUT` and the k-mesh against.
+
 ### Signs: the two libraries disagree, and it matters
 
 `doped` negates VASP's core potentials

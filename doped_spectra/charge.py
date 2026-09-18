@@ -716,7 +716,19 @@ def _alignment_from_correction_metadata(key: str, payload: Any, label: str) -> f
     has already negated (``get_core_potentials_from_outcar``,
     parsing.py:221). So the eFNV
     value is negated back here and the FNV value is taken as-is.
+
+    That reading is now backed by a direct measurement: running both
+    schemes on the same charged pair gives the same sign for ``C`` (see
+    the comment at the negation itself).
     """
+    # The -1 below is confirmed by measurement, not only by reading
+    # doped's source: on tests/data/CdTe_vCd-2_charged_pair/ -- a static
+    # PBE SCF pair recomputed 2026-09-18 with LVHAR=.TRUE. precisely so
+    # both schemes could run on the same potentials -- eFNV gives
+    # C = -14.755 meV and FNV gives C = -7.530 meV, the *same sign*.
+    # Without the negation eFNV would come out at +14.755 meV, opposite to
+    # FNV, which is exactly what a spectrum shifted the wrong way looks
+    # like. See test_the_two_schemes_agree_in_sign_and_magnitude.
     if _KNOWN_CORRECTION_KEYS[key] == "kumagai_efnv":
         correction = payload.get("pydefect_ExtendedFnvCorrection") if isinstance(payload, dict) else None
         if correction is None or not hasattr(correction, "average_potential_diff"):

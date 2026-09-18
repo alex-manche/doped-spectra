@@ -50,22 +50,20 @@ Moved here from the README so the README itself stays a one-page overview.
       the directories.
     Potential alignment is wired for spectroscopy (`charge.py`,
     `--alignment*` on `xps`/`xas parse`) and both routes now run against
-    real output: the `q = 0` far-field average on the v_Cd(0)/bulk OUTCAR
-    pair, and the `q ≠ 0` FNV read on a real `DefectsParser` entry for
-    v_Cd(−2) (`tests/data/CdTe_vCd-2_fnv_parsed.json`). Two gaps remain,
-    and both need a calculation rather than code:
-    - **The eFNV/Kumagai branch**, covered only by a synthetic
-      `ExtendedFnvCorrection`. The charged run in `tests/data/` has no
-      "average (electrostatic) potential at core" block — its bulk
-      reference does, at identical INCAR settings — so `doped` fell back
-      to FNV and there is no eFNV metadata to read.
-    - **The two-route cross-check**, comparing an alignment term against a
-      far-field average of the same pair, which needs core potentials in
-      *both* OUTCARs. What it would take: a charged defect plus its bulk,
-      both with `LVHAR`-style core-potential output, parsed with a
-      dielectric. Until then the sign convention is pinned by redundancy
-      at `q = 0` only, and `charge.py`'s plausibility bounds stay
-      asserted rather than calibrated.
+    real output, on all three routes: the `q = 0` far-field average on the
+    v_Cd(0)/bulk OUTCAR pair, the `q ≠ 0` FNV read on an archived
+    `DefectsParser` entry, and the `q ≠ 0` eFNV read on a pair recomputed
+    with `LVHAR=.TRUE.` (`tests/data/CdTe_vCd-2_charged_pair/`) so both
+    schemes could run on the same potentials. The two schemes agree in
+    sign, which settles the negation convention by measurement rather
+    than by reading doped's source. One arm of that comparison is a
+    recorded constant rather than a replay, because FNV needs the two
+    48 MB LOCPOTs; `tests/data/README.md` records how to reproduce it.
+    What is left is a *physical* limit rather than a coverage gap: in a
+    64-atom cell the alignment is known to about 10 meV (see
+    `docs/pitfalls.md`), so `charge.py`'s upper plausibility bounds stay
+    judgement calls — nothing here measures how large `C` can legitimately
+    get, only how well it is known once computed.
 
 11. **Automated bulk-vs-defect analysis** (`report.analyse_defect` +
     `windows.interesting_windows`/`default_broadening_fwhm`) — run on
