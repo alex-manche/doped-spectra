@@ -255,6 +255,23 @@ def _defect_context_from_args(args: argparse.Namespace, technique: str):
     return context
 
 
+def _stash_u_sweep_ldau(args: argparse.Namespace, structure) -> None:
+    """Build this sweep point's ``LDAU*`` now that the structure -- and
+    with it the POTCAR species order -- is known.
+
+    Hooked into ``_setup_structure`` and consumed by
+    ``_incar_overrides_with_shortcuts`` because those are the two helpers
+    *every* setup handler calls, in that order (checked across all of
+    them), so the sweep needs no per-technique wiring and cannot be
+    forgotten by a technique added later.
+    """
+    point = getattr(args, "_u_sweep_point", None)
+    if point is None:
+        return
+    element, u_value = point
+    args._u_sweep_ldau = _ldau_settings(structure, element, u_value)
+
+
 def _setup_structure(args: argparse.Namespace, technique: str):
     """Structure for a ``setup`` subcommand, from whichever route the
     user chose -- and, on the ``doped`` route, the defect coordinates
@@ -266,7 +283,9 @@ def _setup_structure(args: argparse.Namespace, technique: str):
                 "one of --structure or --from-json is required "
                 "(--from-json also needs --defect-entry)"
             )
-        return _read_structure(args.structure)
+        structure = _read_structure(args.structure)
+        _stash_u_sweep_ldau(args, structure)
+        return structure
 
     if (
         getattr(args, "defect_frac_coords", None) is None
@@ -287,6 +306,7 @@ def _setup_structure(args: argparse.Namespace, technique: str):
             + ", ".join(f"{k}={v}" for k, v in context.inherited_incar.items())
             + ")",
         )
+    _stash_u_sweep_ldau(args, context.structure)
     return context.structure
 
 
@@ -373,7 +393,8 @@ def _incar_overrides_with_shortcuts(args: argparse.Namespace) -> dict:
     ``--ispin``) folded in -- both are just sugar for ``--incar
     ENCUT=...``/``--incar ISPIN=...``, not a separate mechanism, so an
     explicit ``--incar ENCUT=...`` always wins if both are given."""
-    overrides = _parse_incar_overrides(args.incar)
+    overrides = dict(getattr(args, "_u_sweep_ldau", None) or {})
+    overrides.update(_parse_incar_overrides(args.incar))
     if getattr(args, "encut", None) is not None:
         overrides.setdefault("ENCUT", args.encut)
     if getattr(args, "ispin", None) is not None:
@@ -510,6 +531,208 @@ def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
     return path
 
 
+# ---------------------------------------------------------------------------
+# --u-sweep: the same calculation at several Hubbard U values
+# ---------------------------------------------------------------------------
+
+_U_SWEEP_MANIFEST = "u_sweep_manifest.yaml"
+_U_SWEEP_SCHEMA_VERSION = 1
+# LDAUL per block. A p- or s-block element with a U is not a
+# conservative choice, it is a meaningless one, so it is refused rather
+# than silently written as -1.
+_LDAUL_FOR_BLOCK = {"d": 2, "f": 3}
+
+
+def _parse_u_sweep(spec: str) -> tuple[str, list[float]]:
+    """``"Fe:0,2,4,6"`` -> ``("Fe", [0.0, 2.0, 4.0, 6.0])``.
+
+    One element per sweep on purpose: two swept elements would be a cross
+    product, which is a different (and much more expensive) thing to ask
+    for and should be asked for explicitly.
+    """
+    element, separator, values = spec.partition(":")
+    element = element.strip()
+    if not separator or not element:
+        raise CLIError(
+            f"--u-sweep expects ELEMENT:U1,U2,... (e.g. 'Fe:0,2,4,6'), got "
+            f"{spec!r}. The element is required because LDAUU is a value "
+            "per species, so there is no way to guess which one the sweep "
+            "is over."
+        )
+    try:
+        parsed = [float(v) for v in values.split(",") if v.strip()]
+    except ValueError:
+        raise CLIError(f"--u-sweep U values must be numbers, got {values!r}") from None
+    if len(parsed) < 2:
+        raise CLIError(
+            f"--u-sweep needs at least two U values to sweep between, got "
+            f"{parsed}. For a single value use --incar LDAUU=..."
+        )
+    if len(set(parsed)) != len(parsed):
+        raise CLIError(f"--u-sweep has repeated U values: {parsed}")
+    return element, parsed
+
+
+def _ldau_settings(structure, element: str, u_value: float) -> dict:
+    """``LDAU*`` for one point of the sweep, as per-species lists.
+
+    The lists are built in ``Poscar(structure).site_symbols`` order --
+    the order pymatgen itself writes the POSCAR and POTCAR in -- rather
+    than from a sorted set or the order the element was named in. Getting
+    that wrong applies U to the wrong element and changes nothing
+    visible, which is the failure this ordering exists to prevent.
+    """
+    from pymatgen.core.periodic_table import Element
+    from pymatgen.io.vasp.inputs import Poscar
+
+    symbols = Poscar(structure).site_symbols
+    if element not in symbols:
+        raise CLIError(
+            f"--u-sweep is over {element}, which is not in this structure "
+            f"({', '.join(symbols)})."
+        )
+    block = Element(element).block
+    if block not in _LDAUL_FOR_BLOCK:
+        raise CLIError(
+            f"--u-sweep is over {element}, a {block}-block element. "
+            "A Hubbard U corrects the self-interaction of localised d or f "
+            "states; there is no meaningful LDAUL for anything else."
+        )
+    orbital = _LDAUL_FOR_BLOCK[block]
+    return {
+        "LDAU": True,
+        "LDAUTYPE": 2,
+        "LDAUL": [orbital if s == element else -1 for s in symbols],
+        "LDAUU": [u_value if s == element else 0.0 for s in symbols],
+        "LDAUJ": [0.0 for _ in symbols],
+        "LDAUPRINT": 1,
+    }
+
+
+def _u_sweep_subdir(root: Path, u_value: float) -> Path:
+    return root / f"U_{u_value:g}"
+
+
+def _run_u_sweep_setup(args: argparse.Namespace) -> int:
+    """One full technique directory per U value, plus a manifest.
+
+    Re-invokes the technique's own setup handler once per value with a
+    copy of ``args`` -- so every technique gets the sweep without a line
+    of its own, and what each subdirectory contains is exactly what a
+    plain setup at that U would have written.
+    """
+    import copy as _copy
+
+    element, values = _parse_u_sweep(args.u_sweep)
+    root = Path(args.output_dir)
+    entries = []
+    for u_value in values:
+        child = _copy.copy(args)
+        child.u_sweep = None  # the child runs as an ordinary setup
+        child._u_sweep_point = (element, u_value)
+        child.output_dir = str(_u_sweep_subdir(root, u_value))
+        status = args.func(child)
+        if status:
+            return status
+        entries.append({"u_eV": u_value, "dir": _u_sweep_subdir(root, u_value).name})
+
+    if args.dry_run:
+        return 0
+
+    import yaml
+
+    manifest = {
+        "schema_version": _U_SWEEP_SCHEMA_VERSION,
+        "provenance": {
+            "generated_by": "doped_spectra.cli --u-sweep",
+            "element": element,
+            "stage": getattr(args, "stage", None),
+        },
+        "entries": entries,
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    manifest_path = root / _U_SWEEP_MANIFEST
+    with open(manifest_path, "w") as handle:
+        yaml.safe_dump(manifest, handle, sort_keys=False)
+    print(f"Wrote {len(entries)} U points under {root}/ (manifest: {manifest_path})")
+    return 0
+
+
+def _read_u_sweep_manifest(root: Path) -> dict:
+    from ._manifest import read_manifest
+
+    return read_manifest(
+        root / _U_SWEEP_MANIFEST,
+        _U_SWEEP_SCHEMA_VERSION,
+        not_found_hint="run the setup stage with --u-sweep first",
+    )
+
+
+def _run_u_sweep_parse(args: argparse.Namespace) -> int:
+    """Parse every U point and collect the spectra into one JSON.
+
+    Each subdirectory is parsed by the technique's own handler, exactly
+    as it would be on its own, so the per-point outputs are the ordinary
+    ones. The extra deliverable is ``u_sweep_spectra.json``: ``{label:
+    Spectrum}`` keyed by U, which is the shape ``plotting.plot_comparison``
+    already takes -- the point of a sweep is the overlay, and building it
+    by hand from N files is the tedious part.
+    """
+    import copy as _copy
+
+    root = Path(args.dir)
+    manifest = _read_u_sweep_manifest(root)
+    element = manifest["provenance"]["element"]
+
+    spectra = {}
+    for entry in manifest["entries"]:
+        child = _copy.copy(args)
+        child.u_sweep = False
+        child.dir = str(root / entry["dir"])
+        child.output = None  # each point writes its own default-named JSON
+        status = args.func(child)
+        if status:
+            return status
+        written = _only_spectrum_json(root / entry["dir"])
+        label = f"{element} U = {entry['u_eV']:g} eV"
+        spectra[label] = json.loads(written.read_text())
+
+    combined = root / "u_sweep_spectra.json"
+    combined.write_text(json.dumps(spectra, indent=2, default=_json_default))
+    print(f"Wrote {combined} ({len(spectra)} U points)")
+    return 0
+
+
+def _only_spectrum_json(directory: Path) -> Path:
+    """The spectrum JSON a parse handler just wrote into ``directory``.
+
+    Found rather than predicted: each technique names its own default
+    output (``ir_spectrum.json``, ``xps_spectrum.json``, ...), and
+    hard-coding that mapping here would be a second place to keep in step
+    with every handler.
+    """
+    candidates = sorted(directory.glob("*_spectrum.json"))
+    if len(candidates) != 1:
+        raise CLIError(
+            f"Expected exactly one *_spectrum.json in {directory} after "
+            f"parsing it, found {len(candidates)}: "
+            f"{[c.name for c in candidates]}. --u-sweep collects whatever "
+            "the technique's own parse wrote, so it cannot tell which of "
+            "several is the one to collect."
+        )
+    return candidates[0]
+
+
+def _dispatch(args: argparse.Namespace) -> int:
+    """``args.func(args)``, or the U sweep around it."""
+    sweep = getattr(args, "u_sweep", None)
+    if not sweep:
+        return args.func(args)
+    if getattr(args, "stage", None) == "setup":
+        return _run_u_sweep_setup(args)
+    return _run_u_sweep_parse(args)
+
+
 def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict]) -> int:
     """Call ``setup_callable(output_dir)`` (a thin closure around the
     real ``generate_*_calculation``) -- redirected to a throwaway
@@ -608,6 +831,12 @@ def _add_common_setup_args(
         help="Set up a semilocal calculation on a structure relaxed with a hybrid "
              "functional. Refused by default for nmr (shielding), ir and raman, whose "
              "VASP routes have no hybrid implementation -- see docs/pitfalls.md",
+    )
+    parser.add_argument(
+        "--u-sweep", default=None, metavar="ELEMENT:U1,U2,...",
+        help="Write one full input directory per Hubbard U value (e.g. 'Fe:0,2,4,6'), "
+             "under --output-dir, plus a manifest the parse stage reads back with its "
+             "own --u-sweep. LDAUL/LDAUU/LDAUJ are built in POTCAR species order",
     )
     parser.add_argument("--output-dir", default=".", help="Where to write the inputs (default: current directory)")
     if not include_vasp_flags:
@@ -970,6 +1199,11 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--born-from", default=None, metavar="DIR", help="Take the Born charges and eps_inf from this IR calculation directory instead of --dir's own born_charges/ -- for a charged cell, whose modes are well defined but whose dielectric response is not (see gamma_point_ir_spectrum's docstring)")
     parse.add_argument("--drop-below", type=float, default=5.0, help="Discard modes below this frequency (cm^-1)")
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/ir_spectrum.json)")
+    parse.add_argument(
+        "--u-sweep", action="store_true",
+        help="--dir is a --u-sweep root: parse every U point and also write "
+             "u_sweep_spectra.json, the {label: Spectrum} overlay",
+    )
     parse.set_defaults(func=_cmd_ir_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -1075,6 +1309,11 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--dir", required=True, help="generate_raman_calculation output directory")
     parse.add_argument("--structure", default=None, help="Undisplaced structure, for a POSCAR-hash integrity check")
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/raman_spectrum.json)")
+    parse.add_argument(
+        "--u-sweep", action="store_true",
+        help="--dir is a --u-sweep root: parse every U point and also write "
+             "u_sweep_spectra.json, the {label: Spectrum} overlay",
+    )
     parse.set_defaults(func=_cmd_raman_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -1207,6 +1446,11 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--reference-radius", type=float, default=6.0, help="Internal-referencing radius (Angstrom); ignored when --reference is given")
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/nmr_spectrum.json)")
     parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON (needs --structure and --defect-frac-coords), for 'plot --mode distance'")
+    parse.add_argument(
+        "--u-sweep", action="store_true",
+        help="--dir is a --u-sweep root: parse every U point and also write "
+             "u_sweep_spectra.json, the {label: Spectrum} overlay",
+    )
     parse.set_defaults(func=_cmd_nmr_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON, or a distance-table JSON (--mode distance)")
@@ -1419,6 +1663,11 @@ def _add_xps_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--output", default=None)
     parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON, for 'plot --mode distance'")
     _add_alignment_args(parse, with_outcars=True)
+    parse.add_argument(
+        "--u-sweep", action="store_true",
+        help="--dir is a --u-sweep root: parse every U point and also write "
+             "u_sweep_spectra.json, the {label: Spectrum} overlay",
+    )
     parse.set_defaults(func=_cmd_xps_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON, or a distance-table JSON (--mode distance)")
@@ -2067,6 +2316,11 @@ def _add_xas_region_parser(
              "still need an alignment step",
     )
     _add_alignment_args(parse, with_outcars=False)
+    parse.add_argument(
+        "--u-sweep", action="store_true",
+        help="--dir is a --u-sweep root: parse every U point and also write "
+             "u_sweep_spectra.json, the {label: Spectrum} overlay",
+    )
     parse.set_defaults(func=_cmd_xas_parse, region=region)
 
     if is_generic:
@@ -2198,6 +2452,11 @@ def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--quantity", choices=("absorption", "eels", "reflectivity"), default="absorption")
     parse.add_argument("--component", default="isotropic", help="'isotropic' (default), 'xx', 'yy', or 'zz'")
     parse.add_argument("--output", default=None)
+    parse.add_argument(
+        "--u-sweep", action="store_true",
+        help="--dir is a --u-sweep root: parse every U point and also write "
+             "u_sweep_spectra.json, the {label: Spectrum} overlay",
+    )
     parse.set_defaults(func=_cmd_optical_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -2266,6 +2525,11 @@ def _add_photoemission_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--gaussian", type=_float_or_none, default=0.3, help="Gaussian broadening FWHM (eV); 'none' disables it (default: 0.3)")
     parse.add_argument("--lorentzian", type=_float_or_none, default=None, help="Lorentzian broadening FWHM (eV) (default: none)")
     parse.add_argument("--output", default=None)
+    parse.add_argument(
+        "--u-sweep", action="store_true",
+        help="--dir is a --u-sweep root: parse every U point and also write "
+             "u_sweep_spectra.json, the {label: Spectrum} overlay",
+    )
     parse.set_defaults(func=_cmd_photoemission_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -2366,6 +2630,11 @@ def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--npoints", type=int, default=2000, help="Number of points on the output energy grid (default: 2000)")
     parse.add_argument("--output", default=None)
     parse.add_argument("--verbose", action="store_true")
+    parse.add_argument(
+        "--u-sweep", action="store_true",
+        help="--dir is a --u-sweep root: parse every U point and also write "
+             "u_sweep_spectra.json, the {label: Spectrum} overlay",
+    )
     parse.set_defaults(func=_cmd_pl_parse)
 
     plot = stages.add_parser("plot", help="Plot a PL Spectrum JSON")
@@ -2755,12 +3024,12 @@ def main(argv: list[str] | None = None) -> int:
             # and the file written, so this needs exactly one hook.
             overrides = _figure_overrides_from_args(args)
             if overrides is None:
-                status = args.func(args)
+                status = _dispatch(args)
             else:
                 from .plotting import figure_overrides
 
                 with figure_overrides(overrides):
-                    status = args.func(args)
+                    status = _dispatch(args)
         except CLIError as exc:
             # A CLI-level problem (bad flag combination, etc.), not a VASP/
             # physics one -- exit 2, matching argparse's own usage-error

@@ -18,6 +18,9 @@ are deliberately two different exit codes.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+
+import yaml
 
 import pytest
 from pymatgen.core import Lattice, Structure
@@ -2184,3 +2187,138 @@ def test_file_route_inherits_nothing_and_writes_no_sidecar(cdte_contcar, tmp_pat
     assert cli.main(["nmr", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 0
     assert not (out / "doped_provenance.yaml").exists()
     assert "ISPIN" not in Incar.from_file(out / "INCAR")
+
+
+# ---------------------------------------------------------------------------
+# --u-sweep: the same calculation at several Hubbard U values
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def nio_contcar(tmp_path):
+    """Rock-salt NiO, written O-first so that the swept element is *not*
+    the first species -- which is what makes the LDAUU ordering test
+    able to fail."""
+    lattice = Lattice.cubic(4.2)
+    structure = Structure(lattice, ["O", "Ni"], [[0.5, 0.5, 0.5], [0, 0, 0]])
+    structure.make_supercell([2, 2, 2])
+    path = tmp_path / "NiO_CONTCAR"
+    structure.to(filename=str(path))
+    return path
+
+
+def _incar_values(path, tag):
+    for line in Path(path).read_text().splitlines():
+        if line.strip().startswith(f"{tag} "):
+            return line.split("=", 1)[1].split()
+    return None
+
+
+def test_u_sweep_writes_one_directory_per_value_and_a_manifest(nio_contcar, tmp_path):
+    out = tmp_path / "sweep"
+    assert cli.main([
+        "xps", "setup", "--structure", str(nio_contcar),
+        "--output-dir", str(out), "--u-sweep", "Ni:0,4,8",
+    ]) == 0
+
+    assert sorted(d.name for d in out.glob("U_*")) == ["U_0", "U_4", "U_8"]
+    # Each is a complete, ordinary technique directory.
+    for name in ("INCAR", "KPOINTS", "POSCAR", "xps_manifest.yaml"):
+        assert (out / "U_4" / name).exists()
+
+    manifest = yaml.safe_load((out / "u_sweep_manifest.yaml").read_text())
+    assert manifest["provenance"]["element"] == "Ni"
+    assert [e["u_eV"] for e in manifest["entries"]] == [0.0, 4.0, 8.0]
+
+
+def test_u_sweep_writes_ldauu_in_potcar_species_order(nio_contcar, tmp_path):
+    """The failure this ordering exists to prevent: LDAUU is positional,
+    so putting the swept element's value in the wrong slot applies U to
+    the other element and changes nothing visible. This structure is
+    written O-first, so a naive "swept element goes first" would put U on
+    oxygen."""
+    out = tmp_path / "sweep"
+    cli.main([
+        "xps", "setup", "--structure", str(nio_contcar),
+        "--output-dir", str(out), "--u-sweep", "Ni:0,6",
+    ])
+
+    from pymatgen.io.vasp.inputs import Poscar
+
+    order = Poscar(Structure.from_file(str(nio_contcar))).site_symbols
+    assert order == ["O", "Ni"]  # the premise of the test
+    assert _incar_values(out / "U_6" / "INCAR", "LDAUU") == ["0.0", "6.0"]
+    assert _incar_values(out / "U_6" / "INCAR", "LDAUL") == ["-1", "2"]
+    assert _incar_values(out / "U_0" / "INCAR", "LDAUU") == ["0.0", "0.0"]
+
+
+def test_u_sweep_leaves_an_explicit_incar_override_on_top(nio_contcar, tmp_path):
+    """The sweep sets the U; the user still outranks it on everything
+    else, including LDAUJ."""
+    out = tmp_path / "sweep"
+    cli.main([
+        "xps", "setup", "--structure", str(nio_contcar), "--output-dir", str(out),
+        "--u-sweep", "Ni:0,4", "--incar", "LDAUJ=[0.0, 1.0]",
+    ])
+    assert _incar_values(out / "U_4" / "INCAR", "LDAUJ") == ["0.0", "1.0"]
+
+
+@pytest.mark.parametrize(
+    ("spec", "fragment"),
+    [
+        ("Ni", "ELEMENT:U1,U2"),
+        ("Ni:4", "at least two U values"),
+        ("Ni:0,4,4", "repeated U values"),
+        ("Ni:0,x", "must be numbers"),
+        ("Fe:0,4", "not in this structure"),
+        ("O:0,4", "p-block element"),
+    ],
+)
+def test_u_sweep_refuses_a_spec_it_cannot_honour(
+    nio_contcar, tmp_path, capsys, spec, fragment
+):
+    """Including the two that are physics rather than syntax: a U on an
+    element that is not there, and a U on a p-block element, where there
+    is no localised shell for it to correct."""
+    assert cli.main([
+        "xps", "setup", "--structure", str(nio_contcar),
+        "--output-dir", str(tmp_path / "sweep"), "--u-sweep", spec,
+    ]) == 2
+    assert fragment in capsys.readouterr().err
+
+
+def test_u_sweep_parse_aggregates_every_point(vcd_contcar, tmp_path):
+    """On the v_Cd CdTe cell the rest of the XPS tests use, so what is
+    being exercised is the sweep and not this technique's own
+    referencing. Cd is d-block, so it is a legitimate thing to sweep."""
+    out = tmp_path / "sweep"
+    assert cli.main([
+        "xps", "setup", "--structure", str(vcd_contcar),
+        "--output-dir", str(out), "--u-sweep", "Cd:0,4",
+    ]) == 0
+    structure = Structure.from_file(str(vcd_contcar))
+    for directory in out.glob("U_*"):
+        _write_fake_xps_outcar(directory / "OUTCAR", len(structure))
+
+    assert cli.main([
+        "xps", "parse", "--dir", str(out), "--u-sweep",
+        "--structure", str(vcd_contcar), "--defect-frac-coords", "0", "0", "0",
+    ]) == 0
+
+    # Each point still gets its own ordinary output...
+    assert (out / "U_0" / "xps_spectrum.json").exists()
+    assert (out / "U_4" / "xps_spectrum.json").exists()
+    # ...and the overlay is the extra deliverable, in the {label: Spectrum}
+    # shape plot_comparison already takes.
+    combined = json.loads((out / "u_sweep_spectra.json").read_text())
+    assert sorted(combined) == ["Cd U = 0 eV", "Cd U = 4 eV"]
+    assert "positions" in combined["Cd U = 4 eV"]
+
+
+def test_u_sweep_parse_needs_the_setup_manifest(tmp_path, capsys):
+    (tmp_path / "notasweep").mkdir()
+    assert cli.main([
+        "xps", "parse", "--dir", str(tmp_path / "notasweep"), "--u-sweep",
+        "--defect-frac-coords", "0", "0", "0",
+    ]) == 1
+    assert "run the setup stage with --u-sweep first" in capsys.readouterr().err

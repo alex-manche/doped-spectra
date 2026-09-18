@@ -451,6 +451,40 @@ XANES on this system, and no EXAFS at all. So the XAS module without FEFF
 is real but limited, and `spec info` says so up front rather than letting
 you find out at the point of plotting nothing.
 
+## 4b. `--u-sweep`: the same spectrum at several Hubbard U values
+
+`+U` changes the electronic structure outright, and for a transition-metal
+oxide it changes the spectrum with it. `--u-sweep` runs the same
+calculation at several U values so the answer's sensitivity is visible
+rather than assumed — available on **every** technique's setup and parse.
+
+```bash
+spec xps setup --structure NiO_CONTCAR --output-dir sweep --u-sweep Ni:0,2,4,6
+# -> sweep/U_0/, sweep/U_2/, sweep/U_4/, sweep/U_6/, each a complete
+#    ordinary input directory, plus sweep/u_sweep_manifest.yaml
+
+# ... run each sweep/U_*/ with VASP ...
+
+spec xps parse --dir sweep --u-sweep --structure NiO_CONTCAR --defect-frac-coords 0 0 0
+# -> each point's own xps_spectrum.json, plus sweep/u_sweep_spectra.json,
+#    a {label: Spectrum} map ready for plot_comparison
+```
+
+The syntax is `ELEMENT:U1,U2,...`, and the element is required rather than
+inferred: `LDAUU` is one value **per species in POTCAR order**, so there is
+no way to guess which one a bare list of numbers is for — and putting the
+value in the wrong slot applies `U` to the wrong element without changing
+anything visible. The lists are built from `Poscar(structure).site_symbols`,
+the same order pymatgen writes the POSCAR and POTCAR in.
+
+Refused rather than silently accepted: an element that is not in the
+structure, and an element outside the d- and f-blocks, where there is no
+localised shell for a Hubbard term to correct. Your own `--incar` still
+outranks the sweep on everything except the swept `LDAUU` itself.
+
+One element per sweep. Two would be a cross product, which is a different
+and much more expensive thing to ask for and should be asked for as such.
+
 ## 5. Pitfalls actually hit while developing this package
 
 Moved to its own page, [`pitfalls.md`](pitfalls.md), so it can be linked
