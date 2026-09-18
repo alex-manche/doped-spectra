@@ -365,7 +365,10 @@ def test_alignment_metadata_is_json_safe_and_carries_its_units(cdte_bulk, cdte_v
     assert md["alignment_shift_eV"] == alignment.delta_v_eV
     assert md["alignment_method"] == "outcar_far_field"
     assert md["alignment_radius_ang"] == pytest.approx(6.48)
-    assert md["alignment_spread_eV"] == pytest.approx(alignment.spread_eV)
+    assert md["alignment_spread_sem_eV"] == pytest.approx(alignment.spread_sem_eV)
+    assert md["alignment_spread_sd_eV"] == pytest.approx(alignment.spread_sd_eV)
+    # The optimistic bar is the smaller one, always.
+    assert alignment.spread_sem_eV < alignment.spread_sd_eV
     assert md["alignment_axis_range_eV"] is None  # FNV-only key
     json.dumps(md)
 
@@ -595,7 +598,10 @@ def test_alignment_from_the_real_efnv_parsed_entry():
     assert alignment.method == "kumagai_efnv"
     assert alignment.charge == -2
     assert alignment.delta_v_eV == pytest.approx(-0.014754826648457880, abs=1e-12)
-    assert alignment.spread_eV == pytest.approx(0.00297945330555051, abs=1e-12)
+    assert alignment.spread_sem_eV == pytest.approx(0.00297945330555051, abs=1e-12)
+    # doped records the standard error here; the scatter it was computed
+    # over is 17.1 meV, larger than C itself.
+    assert alignment.spread_sd_eV == pytest.approx(0.017116, abs=1e-5)
     # eFNV averages over sites, not directions, so there is no per-axis
     # counterpart to record.
     assert alignment.axis_range_eV is None
@@ -684,7 +690,7 @@ def test_the_two_schemes_agree_in_sign_and_magnitude():
     # couple of standard errors of the mean -- which is what "the same
     # number, measured two ways, in a cell this size" looks like.
     assert difference < site_scatter
-    assert difference < 4 * efnv_alignment.spread_eV
+    assert difference < 4 * efnv_alignment.spread_sem_eV
     assert difference == pytest.approx(0.007225, abs=1e-5)
 
 
@@ -728,14 +734,16 @@ def test_a_small_but_real_alignment_does_not_warn():
 def test_spread_and_axis_range_on_the_real_fnv_entry():
     """C's own error bar, on real output, from two different statistics.
 
-    ``spread_eV`` is doped's error estimate divided by |q| to put it back
-    in potential space: 5.63 meV against a C of 27.07 meV, i.e. 21%.
-    ``axis_range_eV`` is the peak-to-peak of the three per-axis estimates:
-    1.4e-6 eV, four orders of magnitude tighter, because planar averages
-    smooth what the within-window variance keeps.
+    doped's own error estimate for FNV is a *standard deviation* -- 5.63
+    meV, from the variance of the sampling window -- not a standard error,
+    which is what it records for eFNV. The window size is in the metadata
+    (``nobs = 15``), so the standard error follows: 1.46 meV. Both are
+    recorded, and the difference between the two statistics is exactly
+    what made them look consistent across branches when they were not.
 
-    Both are recorded; only the first drives a warning, since eFNV has no
-    per-axis counterpart.
+    ``axis_range_eV`` is the peak-to-peak of the three per-axis estimates:
+    1.4e-6 eV, four orders of magnitude tighter than either, because
+    planar averages smooth what the within-window variance keeps.
     """
     from monty.serialization import loadfn
 
@@ -746,12 +754,21 @@ def test_spread_and_axis_range_on_the_real_fnv_entry():
     error = entry.corrections_metadata["freysoldt_charge_correction_error"]
     # doped records the error in *energy* space (times |q|); the alignment
     # is a potential, so the two are only comparable after dividing.
-    assert alignment.spread_eV == pytest.approx(error / 2, abs=1e-12)
-    assert alignment.spread_eV == pytest.approx(0.005634968600286995, abs=1e-12)
+    # doped's recorded number is the standard deviation on this branch.
+    assert alignment.spread_sd_eV == pytest.approx(error / 2, abs=1e-12)
+    assert alignment.spread_sd_eV == pytest.approx(0.005634968600286995, abs=1e-12)
+    payload = entry.corrections_metadata["freysoldt_charge_correction"]
+    nobs = payload["plot_data"]["0"]["pot_corr_uncertainty_md"]["stats"]["nobs"]
+    assert nobs == 15
+    assert alignment.spread_sem_eV == pytest.approx(
+        alignment.spread_sd_eV / np.sqrt(nobs), abs=1e-12
+    )
     assert alignment.axis_range_eV == pytest.approx(1.4261364591483527e-06, abs=1e-12)
 
-    # 21% scatter: real, but comfortably under the threshold, so quiet.
-    assert alignment.spread_eV / abs(alignment.delta_v_eV) == pytest.approx(0.208, abs=0.01)
+    # The warning runs on the standard error, so it stays quiet at 5.4%;
+    # on the standard deviation the same entry would read 21%.
+    assert alignment.spread_sem_eV / abs(alignment.delta_v_eV) == pytest.approx(0.054, abs=0.005)
+    assert alignment.spread_sd_eV / abs(alignment.delta_v_eV) == pytest.approx(0.208, abs=0.01)
 
 
 def test_a_spread_comparable_to_the_alignment_warns():
@@ -761,12 +778,23 @@ def test_a_spread_comparable_to_the_alignment_warns():
     whatever C's magnitude happens to be, which is exactly what a
     magnitude bound cannot say."""
     entry = _FakeEntry({
-        "freysoldt": {"mean_alignments": 0.02, "alignments": {"0": 0.0, "1": 0.02, "2": 0.04}},
-        "freysoldt_error": 0.06,  # /|q|=2 -> 0.03 eV, larger than C itself
+        "freysoldt": {
+            "mean_alignments": 0.02,
+            "alignments": {"0": 0.0, "1": 0.02, "2": 0.04},
+            # nobs is what turns doped's recorded standard deviation into
+            # the standard error the check runs on: 0.24/|q|=2 -> sd 0.12,
+            # over 4 points -> sem 0.06, three times C itself.
+            "plot_data": {
+                str(i): {"pot_corr_uncertainty_md": {"stats": {"nobs": 4}}}
+                for i in range(3)
+            },
+        },
+        "freysoldt_error": 0.24,
     })
-    with pytest.warns(UserWarning, match=r"scatter by .* \(150% of the value\)"):
+    with pytest.warns(UserWarning, match=r"scatter by .* \(300% of the value\)"):
         alignment = charge.potential_alignment_from_entry(entry)
-    assert alignment.spread_eV == pytest.approx(0.03)
+    assert alignment.spread_sd_eV == pytest.approx(0.12)
+    assert alignment.spread_sem_eV == pytest.approx(0.06)
     assert alignment.axis_range_eV == pytest.approx(0.04)
 
 
@@ -775,8 +803,13 @@ def test_a_tiny_spread_on_a_tiny_alignment_does_not_warn():
     and its scatter are both near zero. The absolute floor is what stops
     that being reported as a problem."""
     entry = _FakeEntry({
-        "freysoldt": {"mean_alignments": 0.0006},
-        "freysoldt_error": 0.0008,  # /2 = 0.4 meV: ratio 0.67, but below the floor
+        "freysoldt": {
+            "mean_alignments": 0.0006,
+            # 16 window points: sd 0.4 meV -> sem 0.1 meV, a ratio of 0.17
+            # and below the absolute floor either way.
+            "plot_data": {"0": {"pot_corr_uncertainty_md": {"stats": {"nobs": 16}}}},
+        },
+        "freysoldt_error": 0.0008,
     })
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -789,8 +822,9 @@ def test_spread_is_absent_rather_than_invented_when_doped_recorded_none():
     and simply missing when it does not, never estimated from one number."""
     entry = _FakeEntry({"freysoldt": {"mean_alignments": 0.02}})
     alignment = charge.potential_alignment_from_entry(entry)
-    assert alignment.spread_eV is None
-    assert alignment.as_metadata()["alignment_spread_eV"] is None
+    assert alignment.spread_sem_eV is None
+    assert alignment.spread_sd_eV is None
+    assert alignment.as_metadata()["alignment_spread_sem_eV"] is None
 
 
 def test_the_upper_bound_is_tighter_for_a_neutral_pair():

@@ -54,7 +54,8 @@ Freysoldt. `parsed_entry.json` is the `DefectsParser` output for the pair
 * **The eFNV/Kumagai branch of `charge.potential_alignment_from_entry`**, until
   now covered only by a synthetic `ExtendedFnvCorrection`:
   `C = −14.754826648457880 meV` (= −`average_potential_diff`),
-  `spread_eV = 2.979 meV`, point-charge term `0.6838856430390526 eV`, total
+  `spread_sem_eV = 2.979 meV` against a site-to-site `spread_sd_eV` of
+  17.1 meV, point-charge term `0.6838856430390526 eV`, total
   `0.7133952963359684 eV`.
 * **That the far-field OUTCAR route refuses here anyway.** Both OUTCARs *do*
   carry core potentials, so the route could compute a number — it declines

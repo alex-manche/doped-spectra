@@ -276,12 +276,26 @@ is not noisy, it is wrong.
 
 ### How far to trust the number
 
-`alignment_spread_eV` records how much `C`'s own independent estimates
-disagree — across the three Cartesian axes for FNV, across far-field sites
-for eFNV, and across far-field sites in each cell for the OUTCAR route.
-`doped` already computes that scatter for both correction schemes, so
-nothing here re-derives it; it is only divided by `|q|` to put it back in
-potential space.
+`C` comes with **two** error bars, and which one you read matters:
+
+| key | what it is | on the charged pair |
+|---|---|---|
+| `alignment_spread_sem_eV` | standard error of the mean | 3.0 meV (20% of `C`) |
+| `alignment_spread_sd_eV` | scatter of the individual estimates | 17.1 meV (116% of `C`) |
+
+The standard error assumes the far-field sites are independent samples.
+They are not: the residual varies systematically with distance from the
+defect, because the model potential does not follow the real one exactly
+— across this pair's far field the site potential climbs from 0.118 to
+0.209 V between 7.1 and 11.3 Å. Thirty-three correlated sites are not
+thirty-three measurements, so the standard error is **optimistic** and
+the standard deviation **pessimistic**. The honest answer is between
+them, which is why the ~10 meV quoted below is right and neither bar says
+it alone.
+
+(`doped` records one estimate per scheme, but not the same statistic — a
+standard deviation for FNV, a standard error for eFNV. Each branch here
+derives the missing one from metadata that is already present.)
 
 That is the check worth reading, because it compares the number against
 its own uncertainty rather than against a guessed range: `C` is a constant

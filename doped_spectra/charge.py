@@ -66,13 +66,25 @@ and ``xps.core_level_shifts``' ``alignment_shift`` already expects.
 
 Two diagnostics on the result
 -----------------------------
-``C`` is recorded with an error bar wherever one exists, as
-``alignment_spread_eV``: how much its own independent estimates disagree.
-``doped`` already computes that scatter on both schemes and in the same
-way -- FNV from the variance of the sampling window, eFNV from the
-standard error of ``diff_pot`` over the far-field sites, both multiplied
-by ``|q|`` -- so dividing by ``|q|`` puts it in the same space as ``C``.
-The far-field OUTCAR route computes the matching quantity itself. FNV
+``C`` is recorded with **two** error bars, both in potential space:
+``alignment_spread_sem_eV`` (standard error of the mean) and
+``alignment_spread_sd_eV`` (scatter of the individual estimates). They
+differ by roughly ``sqrt(n)``, and a reader needs both -- the standard
+error assumes independent samples, and far-field sites are not
+independent, because the residual varies systematically with distance
+from the defect. So the standard error is optimistic, the standard
+deviation pessimistic, and the truth sits between: on this repo's charged
+pair, between 3.0 and 17.1 meV on a ``C`` of 14.8 meV.
+
+``doped`` records one estimate per scheme but **not the same statistic**
+-- a standard deviation for FNV, a standard error for eFNV -- so each
+branch derives the other from what the metadata already carries (the
+window size ``nobs``, or the sites themselves); see
+``_spreads_from_correction_metadata``. The far-field OUTCAR route
+computes both itself.
+
+The warning runs on the standard error, the optimistic of the two, so
+tripping it is a strong signal rather than a marginal one. FNV
 additionally exposes ``alignment_axis_range_eV``, the peak-to-peak of its
 three per-axis estimates, which is sharper still but has no eFNV
 counterpart, so it is recorded and not warned on.
@@ -216,9 +228,12 @@ class Alignment:
     charge: int | None = None
     radius_ang: float | None = None
     n_sites: int | None = None
-    # How much C's own independent estimates disagree, in eV, in the same
-    # (potential, not energy) space as delta_v_eV. See _spread_from_*.
-    spread_eV: float | None = None
+    # Two error bars on C, both in eV and both in the same (potential,
+    # not energy) space as delta_v_eV. They differ by roughly sqrt(n) and
+    # a reader needs both: see _spread_from_doped_error for why neither
+    # alone is the answer.
+    spread_sem_eV: float | None = None   # standard error of the mean
+    spread_sd_eV: float | None = None    # scatter of the individual estimates
     # FNV only: the peak-to-peak of the three per-axis estimates. A
     # sharper "do independent directions agree" signal than spread_eV
     # (1.4e-6 eV against 5.6e-3 on the real fixture) but with no eFNV
@@ -239,7 +254,8 @@ class Alignment:
             "alignment_charge": self.charge,
             "alignment_radius_ang": self.radius_ang,
             "alignment_n_sites": self.n_sites,
-            "alignment_spread_eV": self.spread_eV,
+            "alignment_spread_sem_eV": self.spread_sem_eV,
+            "alignment_spread_sd_eV": self.spread_sd_eV,
             "alignment_axis_range_eV": self.axis_range_eV,
         }
 
@@ -442,6 +458,12 @@ def _core_potentials(outcar_path: Path) -> np.ndarray:
     return np.asarray(potentials[-1], dtype=float)
 
 
+def _variance(values: np.ndarray) -> float:
+    """Sample variance (one degree of freedom); zero for a single value."""
+    values = np.asarray(values, dtype=float)
+    return float(values.var(ddof=1)) if values.size > 1 else 0.0
+
+
 def _sem(values: np.ndarray) -> float:
     """Standard error of the mean, matching what ``doped`` uses for its
     own eFNV error estimate (``scipy.stats.sem``, i.e. the sample standard
@@ -537,9 +559,11 @@ def _warn_if_implausible(
             "actually flat -- the supercell is too small for the defect's "
             "potential to have decayed, or the sampling region reaches "
             "into it. Applied and recorded as alignment_shift_eV, with "
-            "the scatter in alignment_spread_eV. This check needs no "
-            "calibration: it compares the number against its own "
-            "uncertainty.",
+            "both error bars in alignment_spread_sem_eV and "
+            "alignment_spread_sd_eV. The check runs on the standard error, "
+            "the optimistic of the two -- so tripping it is a strong "
+            "signal. It needs no calibration: it compares the number "
+            "against its own uncertainty.",
             stacklevel=3,
         )
 
@@ -622,6 +646,7 @@ def potential_alignment_from_outcars(
     # reports answers the same question as the eFNV/FNV one: how much do
     # the individual far-field estimates of C disagree?
     variances: list[tuple[float, float]] = []
+    site_variances: list[tuple[int, float]] = []
     for symbol, defect_indices in defect_groups.items():
         bulk_indices = bulk_groups[symbol]
         defect_values = defect_pot[defect_indices]
@@ -630,13 +655,26 @@ def potential_alignment_from_outcars(
         weighted += delta * len(defect_indices)
         total_sites += len(defect_indices)
         variances.append((len(defect_indices), _sem(defect_values) ** 2 + _sem(bulk_values) ** 2))
+        site_variances.append(
+            (len(defect_indices), _variance(defect_values) + _variance(bulk_values))
+        )
     delta_v = weighted / total_sites
-    spread = float(
+    spread_sem = float(
         np.sqrt(sum((n / total_sites) ** 2 * var for n, var in variances))
+    )
+    # The scatter of a *single* site's estimate, pooled within species --
+    # the same quantity eFNV's site standard deviation reports, and the
+    # pessimistic end of the error bar (see
+    # _spreads_from_correction_metadata).
+    pooled_weight = sum(max(n - 1, 0) for n, _ in site_variances)
+    spread_sd = (
+        float(np.sqrt(sum(max(n - 1, 0) * var for n, var in site_variances) / pooled_weight))
+        if pooled_weight
+        else None
     )
 
     source = f"{defect_outcar} vs {bulk_outcar}"
-    _warn_if_implausible(delta_v, charge, source, spread)
+    _warn_if_implausible(delta_v, charge, source, spread_sem)
     return Alignment(
         delta_v_eV=delta_v,
         method="outcar_far_field",
@@ -644,7 +682,8 @@ def potential_alignment_from_outcars(
         charge=charge,
         radius_ang=radius,
         n_sites=total_sites,
-        spread_eV=spread,
+        spread_sem_eV=spread_sem,
+        spread_sd_eV=spread_sd,
     )
 
 
@@ -653,32 +692,87 @@ def potential_alignment_from_outcars(
 # ---------------------------------------------------------------------------
 
 
-def _spread_from_doped_error(metadata: dict, key: str, charge: int | None) -> float | None:
-    """C's own uncertainty, in potential space (eV), from the error
-    estimate ``doped`` already computed alongside the correction.
+def _spreads_from_correction_metadata(
+    metadata: dict, key: str, payload: Any, charge: int | None
+) -> tuple[float | None, float | None]:
+    """``(sem, sd)`` for ``C``, both in potential space (eV).
 
-    This is what makes the diagnostic uniform across both schemes without
-    re-deriving anything: ``doped`` builds both from the scatter of the
-    same far-field sample, and both in *energy* space, i.e. multiplied by
-    ``|q|`` --
+    ``doped`` records one error estimate per scheme, but **not the same
+    statistic** -- which is easy to miss, and was missed here until a
+    charged pair made the two comparable:
 
-    * FNV: ``mean over axes of sqrt(variance of the sampling window)``
-      times ``|q|`` (``doped/core.py:425``).
-    * eFNV: ``sem(diff_pot over sites beyond the region radius)`` times
-      ``|q|`` (``doped/core.py:588``). Note this is doped's, not
-      pydefect's -- pydefect exposes only ``average_potential_diff``, the
-      mean, and no dispersion at all.
+    * FNV (``doped/core.py:425``): ``mean over axes of sqrt(variance of
+      the sampling window)``, i.e. a **standard deviation**, times ``|q|``.
+      The per-axis sample size is in the metadata (``nobs``), so the
+      standard error follows by dividing by ``sqrt(nobs)``.
+    * eFNV (``doped/core.py:588``): ``sem(diff_pot over far-field sites)``
+      -- doped's own comment says "standard error of the mean" -- times
+      ``|q|``. The sites are on the object, so the standard deviation
+      follows from them directly.
 
-    Dividing by ``|q|`` puts it back in the same space as ``delta_v_eV``,
-    which is the only space the two are comparable in.
+    Both are recorded because neither alone is the answer. The standard
+    error assumes independent samples, and far-field sites are not
+    independent: the residual varies systematically with distance from
+    the defect, because the model potential does not follow the real one
+    exactly. So ``n`` correlated sites are worth fewer than ``n``
+    measurements, the standard error is optimistic, the standard
+    deviation is pessimistic, and the honest uncertainty sits between them
+    -- on this repo's own charged pair, between 3.0 and 17.1 meV on a
+    ``C`` of 14.8 meV.
+
+    Dividing by ``|q|`` puts both back in the same space as
+    ``delta_v_eV``, which is the only space they are comparable in.
     """
     error = metadata.get(f"{key}_error")
     if error is None or not charge:
+        return None, None
+    try:
+        recorded = abs(float(error)) / abs(int(charge))
+    except (TypeError, ValueError):
+        return None, None
+
+    if _KNOWN_CORRECTION_KEYS[key] == "kumagai_efnv":
+        # doped's number is the standard error; recover the scatter from
+        # the sites it was computed over.
+        correction = payload.get("pydefect_ExtendedFnvCorrection") if isinstance(payload, dict) else None
+        far = _efnv_far_field_diff_pot(correction)
+        sd = float(np.std(far, ddof=1)) if far is not None and len(far) > 1 else None
+        return recorded, sd
+
+    # FNV: doped's number is the standard deviation; nobs is recorded
+    # per axis, so the standard error follows.
+    nobs = _fnv_window_size(payload)
+    sem = recorded / np.sqrt(nobs) if nobs and nobs > 1 else None
+    return (float(sem) if sem is not None else None), recorded
+
+
+def _efnv_far_field_diff_pot(correction: Any) -> list[float] | None:
+    """The ``diff_pot`` values ``average_potential_diff`` averages: the
+    sites beyond the defect region radius, and nothing closer."""
+    if correction is None or not hasattr(correction, "sites"):
         return None
     try:
-        return abs(float(error)) / abs(int(charge))
-    except (TypeError, ValueError):
+        return [
+            float(site.diff_pot)
+            for site in correction.sites
+            if site.distance > correction.defect_region_radius
+        ]
+    except (AttributeError, TypeError, ValueError):
         return None
+
+
+def _fnv_window_size(payload: Any) -> int | None:
+    """Points in FNV's sampling window, from the per-axis ``nobs`` its
+    own uncertainty statistics record. The three axes share a window
+    length, so the first one that reports it speaks for all."""
+    if not isinstance(payload, dict):
+        return None
+    for axis in (payload.get("plot_data") or {}).values():
+        try:
+            return int(axis["pot_corr_uncertainty_md"]["stats"]["nobs"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
 
 
 def _axis_range_from_fnv(payload: Any) -> float | None:
@@ -822,18 +916,19 @@ def potential_alignment_from_entry(entry: Any, label: str | None = None) -> Alig
     delta_v = found[key]
     charge = getattr(entry, "charge_state", None)
     source = f"{label} corrections_metadata[{key!r}]"
-    spread = _spread_from_doped_error(metadata, key, charge)
+    sem, sd = _spreads_from_correction_metadata(metadata, key, metadata[key], charge)
     axis_range = (
         _axis_range_from_fnv(metadata[key])
         if _KNOWN_CORRECTION_KEYS[key] == "freysoldt_fnv"
         else None
     )
-    _warn_if_implausible(delta_v, charge, source, spread)
+    _warn_if_implausible(delta_v, charge, source, sem)
     return Alignment(
         delta_v_eV=delta_v,
         method=_KNOWN_CORRECTION_KEYS[key],
         source=source,
         charge=int(charge) if charge is not None else None,
-        spread_eV=spread,
+        spread_sem_eV=sem,
+        spread_sd_eV=sd,
         axis_range_eV=axis_range,
     )
