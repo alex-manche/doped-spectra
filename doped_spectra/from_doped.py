@@ -316,6 +316,25 @@ _CHARGED_CELL_ADVICE: dict[str, str] = {
 
 
 @dataclass(frozen=True)
+class TechniqueViolation:
+    """One reason a technique's VASP route is invalid for this defect,
+    and the single flag that waives *that* reason.
+
+    Guards are collected rather than raised one at a time, because
+    raising on the first made the order of the checks an invisible
+    dependency between them: an entry that was both charged and hybrid
+    was refused for its charge, so ``allow_charged`` waved through a
+    second objection the user had never been shown. A flag that names one
+    reason must never disable a guard that names another.
+    """
+
+    kind: str  # "charged" | "mixed_theory" | "magnetic"
+    override: str  # the keyword argument that waives it
+    cli_flag: str  # and its command-line spelling
+    message: str  # the full, self-contained explanation
+
+
+@dataclass(frozen=True)
 class DefectContext:
     """Everything this package's setup/parse functions need, extracted
     from one ``DefectEntry``.
@@ -362,14 +381,18 @@ class DefectContext:
     def is_hybrid_source(self) -> bool:
         return bool(self.hybrid_tags)
 
-    def check_technique(self, technique: str, *, calc_type: str | None = None) -> None:
-        """Raise if this defect makes ``technique``'s VASP route invalid.
+    def technique_violations(
+        self, technique: str, *, calc_type: str | None = None
+    ) -> tuple[TechniqueViolation, ...]:
+        """**Every** reason ``technique``'s VASP route is invalid here, not
+        just the first.
 
-        Fails loudly rather than warning wherever the invalid route still
-        returns plausible numbers -- Born charges from DFPT on a charged
-        cell, shieldings from an orbital-only response on a magnet. A
-        warning attached to a result that looks fine gets scrolled past.
+        Each carries its own waiver, so waiving one never waives another.
+        The magnetic "unknown" case stays a warning and is emitted by
+        ``check_nmr_setup``; only the determinations appear here.
         """
+        violations: list[TechniqueViolation] = []
+
         if self.is_charged:
             reason = CHARGED_CELL_UNSUPPORTED.get(technique)
             if reason is not None:
@@ -380,33 +403,107 @@ class DefectContext:
                     "inputs.born_charges_incar. Pass allow_charged=True to "
                     "override if you have a reason to.",
                 )
-                raise ValueError(
-                    f"{self.label} has charge state {self.charge_state:+d}, and "
-                    f"{technique} is not valid on a charged supercell: {reason}. "
-                    f"{advice}"
+                violations.append(
+                    TechniqueViolation(
+                        kind="charged",
+                        override="allow_charged",
+                        cli_flag="--allow-charged",
+                        message=(
+                            f"{self.label} has charge state "
+                            f"{self.charge_state:+d}, and {technique} is not "
+                            f"valid on a charged supercell: {reason}. {advice}"
+                        ),
+                    )
                 )
+
         if self.is_hybrid_source:
             reason = MIXED_THEORY_UNSUPPORTED.get(technique)
             if technique == "nmr" and calc_type not in _MIXED_THEORY_NMR_CALC_TYPES:
                 reason = None  # EFG and hyperfine are fine with hybrids
             if reason is not None:
                 tags = ", ".join(self.hybrid_tags)
-                raise ValueError(
-                    f"{self.label} was relaxed with a hybrid functional "
-                    f"({tags}), and {technique} has no hybrid route: "
-                    f"{reason}. The inputs written here would be semilocal, "
-                    "so they would probe a structure the semilocal "
-                    "functional does not itself predict -- for a polaron, "
-                    "the distortion that localises it is exactly what the "
-                    "functional decides, so the result comes back looking "
-                    "normal and is not. "
-                    + _MIXED_THEORY_ADVICE.get(technique, "")
-                    + " Pass allow_mixed_theory=True (CLI: "
-                    "--allow-mixed-theory) to override."
+                violations.append(
+                    TechniqueViolation(
+                        kind="mixed_theory",
+                        override="allow_mixed_theory",
+                        cli_flag="--allow-mixed-theory",
+                        message=(
+                            f"{self.label} was relaxed with a hybrid "
+                            f"functional ({tags}), and {technique} has no "
+                            f"hybrid route: {reason}. The inputs written here "
+                            "would be semilocal, so they would probe a "
+                            "structure the semilocal functional does not "
+                            "itself predict -- for a polaron, the distortion "
+                            "that localises it is exactly what the functional "
+                            "decides, so the result comes back looking normal "
+                            "and is not. "
+                            + _MIXED_THEORY_ADVICE.get(technique, "")
+                            + " Pass allow_mixed_theory=True (CLI: "
+                            "--allow-mixed-theory) to override."
+                        ),
+                    )
                 )
 
         if technique == "nmr":
-            self.check_nmr_setup(calc_type)
+            magnetic = self._magnetic_violation(calc_type)
+            if magnetic is not None:
+                violations.append(magnetic)
+
+        return tuple(violations)
+
+    def check_technique(
+        self,
+        technique: str,
+        *,
+        calc_type: str | None = None,
+        allow_charged: bool = False,
+        allow_magnetic: bool = False,
+        allow_mixed_theory: bool = False,
+    ) -> None:
+        """Raise if this defect makes ``technique``'s VASP route invalid,
+        for every reason the caller has not explicitly waived.
+
+        Fails loudly rather than warning wherever the invalid route still
+        returns plausible numbers -- Born charges from DFPT on a charged
+        cell, shieldings from an orbital-only response on a magnet, a
+        semilocal probe of a hybrid geometry. A warning attached to a
+        result that looks fine gets scrolled past.
+
+        The waivers are taken here rather than applied by the caller
+        afterwards: with three guards firing from one method, "which flag
+        answers which refusal" is the part that goes wrong, and it is not
+        something two call sites should each work out.
+        """
+        waived = {
+            "allow_charged": allow_charged,
+            "allow_magnetic": allow_magnetic,
+            "allow_mixed_theory": allow_mixed_theory,
+        }
+        # Emitted even when nothing is refused: it says what could *not*
+        # be determined, which is not a violation.
+        if technique == "nmr":
+            self._warn_if_magnetism_unknown(calc_type)
+
+        remaining = [
+            violation
+            for violation in self.technique_violations(technique, calc_type=calc_type)
+            if not waived[violation.override]
+        ]
+        if not remaining:
+            return
+        if len(remaining) == 1:
+            raise ValueError(remaining[0].message)
+
+        numbered = "\n\n".join(
+            f"({i}) {violation.message}" for i, violation in enumerate(remaining, 1)
+        )
+        flags = " ".join(violation.cli_flag for violation in remaining)
+        raise ValueError(
+            f"{self.label}: {technique} cannot be set up here for "
+            f"{len(remaining)} independent reasons.\n\n{numbered}\n\n"
+            "Each reason needs its own override -- waiving one does not "
+            f"waive the others. All of them: {flags}."
+        )
 
     def check_nmr_setup(self, calc_type: str | None) -> None:
         """The setup-time counterpart of ``nmr_validity``'s parse-time
@@ -424,12 +521,25 @@ class DefectContext:
         ``hyperfine`` *requires* one. Guarding all three would be as
         wrong as guarding none.
         """
-        if calc_type not in (None, "shielding"):
-            return
-        state, reason = self.magnetism
+        violation = self._magnetic_violation(calc_type)
+        if violation is not None:
+            raise ValueError(violation.message)
+        self._warn_if_magnetism_unknown(calc_type)
 
-        if state == "magnetic":
-            raise ValueError(
+    def _magnetic_violation(self, calc_type: str | None):
+        """The magnetic determination, as a violation rather than a raise
+        -- so it can be collected alongside the others and waived by its
+        own flag and no other."""
+        if calc_type not in (None, "shielding"):
+            return None
+        state, reason = self.magnetism
+        if state != "magnetic":
+            return None
+        return TechniqueViolation(
+            kind="magnetic",
+            override="allow_magnetic",
+            cli_flag="--allow-magnetic",
+            message=(
                 f"{self.label}: {reason}, so LCHIMAG is the wrong quantity "
                 "here. It computes the ORBITAL shielding only; on a magnetic "
                 "system the shift is dominated by the Fermi contact "
@@ -439,8 +549,16 @@ class DefectContext:
                 "(+ 'efg' for quadrupolar nuclei), or pass "
                 "allow_magnetic=True if you specifically want the orbital "
                 "part. See docs/nmr_validity.md."
-            )
+            ),
+        )
 
+    def _warn_if_magnetism_unknown(self, calc_type: str | None) -> None:
+        """Not a violation: it says what could not be determined. Emitted
+        whether or not anything else refuses, since an unknown magnetic
+        state is worth knowing about either way."""
+        if calc_type not in (None, "shielding"):
+            return
+        state, reason = self.magnetism
         if state == "unknown":
             elements = sorted(
                 {

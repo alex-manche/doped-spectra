@@ -155,10 +155,23 @@ _ALIGNMENT_NEAR_ZERO_EV = 1e-4
 # The real diagnostic, and the one that needs no constant to be believed:
 # how much the independent estimates of C disagree among themselves. Warn
 # when that spread becomes comparable to C -- a C whose own estimates
-# scatter is suspect at any magnitude. The fraction is calibrated on the
-# same real fixture, where spread/|C| = 0.21, so 0.5 leaves a factor of
-# ~2.4 of headroom. The absolute floor keeps a tiny-but-consistent C (two
-# nearly identical cells) from tripping the ratio on noise.
+# scatter is suspect at any magnitude.
+#
+# The check runs on the *standard error*, and that choice is what makes
+# one threshold defensible across branches. The standard deviations are
+# NOT comparable between them: FNV disperses over ~15 planar averages,
+# each already smoothed over thousands of grid points, while eFNV
+# disperses over individual site potentials, which keep the atomic-scale
+# fluctuation the planar average has absorbed. That is why 5.6 meV and
+# 17.1 meV on the two real fixtures say nothing about which cell is
+# better -- different populations, not different quality. The standard
+# error is an uncertainty *on C* in both cases, so it is the one number
+# that means the same thing on either branch.
+#
+# 0.5 is a judgement call, not a calibration: the two real entries sit at
+# 5.4% (FNV) and 20.2% (eFNV) on this statistic. The absolute floor keeps
+# a tiny-but-consistent C (two nearly identical cells) from tripping the
+# ratio on noise.
 _ALIGNMENT_SPREAD_FRACTION = 0.5
 _ALIGNMENT_SPREAD_FLOOR_EV = 1e-3
 
@@ -234,6 +247,11 @@ class Alignment:
     # alone is the answer.
     spread_sem_eV: float | None = None   # standard error of the mean
     spread_sd_eV: float | None = None    # scatter of the individual estimates
+    # What population spread_sd_eV disperses over. Recorded because the
+    # standard deviations are NOT comparable between schemes -- planar
+    # averages against individual site potentials -- and giving them one
+    # name and one unit makes that easier to miss, not harder.
+    spread_basis: str | None = None
     # FNV only: the peak-to-peak of the three per-axis estimates. A
     # sharper "do independent directions agree" signal than spread_eV
     # (1.4e-6 eV against 5.6e-3 on the real fixture) but with no eFNV
@@ -256,6 +274,7 @@ class Alignment:
             "alignment_n_sites": self.n_sites,
             "alignment_spread_sem_eV": self.spread_sem_eV,
             "alignment_spread_sd_eV": self.spread_sd_eV,
+            "alignment_spread_basis": self.spread_basis,
             "alignment_axis_range_eV": self.axis_range_eV,
         }
 
@@ -551,7 +570,7 @@ def _warn_if_implausible(
     if spread > _ALIGNMENT_SPREAD_FLOOR_EV and spread > _ALIGNMENT_SPREAD_FRACTION * magnitude:
         warnings.warn(
             f"Potential alignment from {source} is {delta_v:+.4g} eV but "
-            f"its own independent estimates scatter by {spread:.3g} eV "
+            f"the standard error on its own estimates is {spread:.3g} eV "
             f"({spread / magnitude:.0%} of the value). C is a constant "
             "offset by construction, so estimates of it taken from "
             "different directions or different far-field sites should "
@@ -684,6 +703,10 @@ def potential_alignment_from_outcars(
         n_sites=total_sites,
         spread_sem_eV=spread_sem,
         spread_sd_eV=spread_sd,
+        spread_basis=(
+            f"{total_sites} individual site potentials per cell, beyond "
+            f"{radius:.3g} Angstrom of the defect"
+        ),
     )
 
 
@@ -694,8 +717,9 @@ def potential_alignment_from_outcars(
 
 def _spreads_from_correction_metadata(
     metadata: dict, key: str, payload: Any, charge: int | None
-) -> tuple[float | None, float | None]:
-    """``(sem, sd)`` for ``C``, both in potential space (eV).
+) -> tuple[float | None, float | None, str | None]:
+    """``(sem, sd, basis)`` for ``C``; the two numbers in potential space
+    (eV), ``basis`` naming the population ``sd`` disperses over.
 
     ``doped`` records one error estimate per scheme, but **not the same
     statistic** -- which is easy to miss, and was missed here until a
@@ -715,35 +739,56 @@ def _spreads_from_correction_metadata(
     independent: the residual varies systematically with distance from
     the defect, because the model potential does not follow the real one
     exactly. So ``n`` correlated sites are worth fewer than ``n``
-    measurements, the standard error is optimistic, the standard
-    deviation is pessimistic, and the honest uncertainty sits between them
-    -- on this repo's own charged pair, between 3.0 and 17.1 meV on a
-    ``C`` of 14.8 meV.
+    measurements -- what is wanted is an effective ``n``, neither 33 nor
+    1. The standard error is therefore optimistic, the standard deviation
+    pessimistic, and the honest uncertainty sits between them: on this
+    repo's own charged pair, between 3.0 and 17.1 meV on a ``C`` of
+    14.8 meV.
+
+    **The two standard deviations are not comparable across schemes**,
+    which is why ``basis`` exists. FNV disperses over planar averages,
+    each already smoothed over a whole grid plane; eFNV disperses over
+    individual site potentials, which keep the atomic-scale fluctuation
+    the planar average has absorbed. 5.6 meV against 17.1 meV on the two
+    real fixtures is that difference, not a difference in quality. The
+    standard *errors* are comparable -- each is an uncertainty on ``C`` --
+    and are what the warning runs on.
 
     Dividing by ``|q|`` puts both back in the same space as
     ``delta_v_eV``, which is the only space they are comparable in.
     """
     error = metadata.get(f"{key}_error")
     if error is None or not charge:
-        return None, None
+        return None, None, None
     try:
         recorded = abs(float(error)) / abs(int(charge))
     except (TypeError, ValueError):
-        return None, None
+        return None, None, None
 
     if _KNOWN_CORRECTION_KEYS[key] == "kumagai_efnv":
         # doped's number is the standard error; recover the scatter from
         # the sites it was computed over.
         correction = payload.get("pydefect_ExtendedFnvCorrection") if isinstance(payload, dict) else None
         far = _efnv_far_field_diff_pot(correction)
-        sd = float(np.std(far, ddof=1)) if far is not None and len(far) > 1 else None
-        return recorded, sd
+        if far is None or len(far) < 2:
+            return recorded, None, None
+        return (
+            recorded,
+            float(np.std(far, ddof=1)),
+            f"{len(far)} individual site potentials beyond the defect region radius",
+        )
 
     # FNV: doped's number is the standard deviation; nobs is recorded
     # per axis, so the standard error follows.
     nobs = _fnv_window_size(payload)
     sem = recorded / np.sqrt(nobs) if nobs and nobs > 1 else None
-    return (float(sem) if sem is not None else None), recorded
+    basis = (
+        f"{nobs} planar averages per axis, each already smoothed over the "
+        "whole grid plane"
+        if nobs
+        else None
+    )
+    return (float(sem) if sem is not None else None), recorded, basis
 
 
 def _efnv_far_field_diff_pot(correction: Any) -> list[float] | None:
@@ -916,7 +961,9 @@ def potential_alignment_from_entry(entry: Any, label: str | None = None) -> Alig
     delta_v = found[key]
     charge = getattr(entry, "charge_state", None)
     source = f"{label} corrections_metadata[{key!r}]"
-    sem, sd = _spreads_from_correction_metadata(metadata, key, metadata[key], charge)
+    sem, sd, basis = _spreads_from_correction_metadata(
+        metadata, key, metadata[key], charge
+    )
     axis_range = (
         _axis_range_from_fnv(metadata[key])
         if _KNOWN_CORRECTION_KEYS[key] == "freysoldt_fnv"
@@ -930,5 +977,6 @@ def potential_alignment_from_entry(entry: Any, label: str | None = None) -> Alig
         charge=int(charge) if charge is not None else None,
         spread_sem_eV=sem,
         spread_sd_eV=sd,
+        spread_basis=basis,
         axis_range_eV=axis_range,
     )

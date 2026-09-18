@@ -336,7 +336,7 @@ def test_alignment_from_outcars_on_the_real_neutral_pair(cdte_bulk, cdte_vcd):
     """Real v_Cd(0) against real bulk CdTe. Both neutral, so V_model = 0
     and the far-field average *is* C -- this is the route's exact domain,
     not an approximation to it."""
-    with pytest.warns(UserWarning, match="scatter by"):
+    with pytest.warns(UserWarning, match="standard error on its own estimates"):
         alignment = charge.potential_alignment_from_outcars(
             _VCD0_OUTCAR, _BULK_OUTCAR, cdte_vcd, cdte_bulk, (0.0, 0.0, 0.0)
         )
@@ -356,7 +356,7 @@ def test_alignment_from_outcars_on_the_real_neutral_pair(cdte_bulk, cdte_vcd):
 def test_alignment_metadata_is_json_safe_and_carries_its_units(cdte_bulk, cdte_vcd):
     import json
 
-    with pytest.warns(UserWarning, match="scatter by"):
+    with pytest.warns(UserWarning, match="standard error on its own estimates"):
         alignment = charge.potential_alignment_from_outcars(
             _VCD0_OUTCAR, _BULK_OUTCAR, cdte_vcd, cdte_bulk, (0.0, 0.0, 0.0)
         )
@@ -791,7 +791,7 @@ def test_a_spread_comparable_to_the_alignment_warns():
         },
         "freysoldt_error": 0.24,
     })
-    with pytest.warns(UserWarning, match=r"scatter by .* \(300% of the value\)"):
+    with pytest.warns(UserWarning, match=r"standard error on its own estimates is .* \(300% of the value\)"):
         alignment = charge.potential_alignment_from_entry(entry)
     assert alignment.spread_sd_eV == pytest.approx(0.12)
     assert alignment.spread_sem_eV == pytest.approx(0.06)
@@ -814,7 +814,7 @@ def test_a_tiny_spread_on_a_tiny_alignment_does_not_warn():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         charge.potential_alignment_from_entry(entry)
-    assert not [w for w in caught if "scatter by" in str(w.message)]
+    assert not [w for w in caught if "standard error on its own" in str(w.message)]
 
 
 def test_spread_is_absent_rather_than_invented_when_doped_recorded_none():

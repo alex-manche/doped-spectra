@@ -337,17 +337,32 @@ def test_allow_mixed_theory_is_an_override_not_a_wall(entry, tmp_path):
     )
 
 
-def test_charge_is_refused_before_theory_when_both_apply(entry):
-    """check_technique tests charge first, so a charged *and* hybrid entry
-    is refused for its charge -- and _override_for reproduces that order
-    rather than inferring it, so --allow-charged is the flag that answers
-    it."""
+def test_every_violated_guard_needs_its_own_flag(entry):
+    """A flag that names one reason must never disable a guard that names
+    another. Raising on the first violation made the order of the checks
+    an invisible dependency: --allow-charged waved through a hybrid
+    refusal the user had never been shown."""
     entry.charge_state = -2
     context = _hybrid(entry)
-    with pytest.raises(ValueError, match="charge state -2"):
+
+    kinds = [v.kind for v in context.technique_violations("ir")]
+    assert kinds == ["charged", "mixed_theory"]
+
+    with pytest.raises(ValueError) as exc:
         context.check_technique("ir")
-    assert from_doped._override_for(context, "ir", None, True, False, False)
-    assert not from_doped._override_for(context, "ir", None, False, False, True)
+    message = str(exc.value)
+    # Both are reported together, not one at a time.
+    assert "2 independent reasons" in message
+    assert "charge state -2" in message
+    assert "no hybrid route" in message
+    assert "--allow-charged --allow-mixed-theory" in message
+    # ...and --allow-charged alone is no longer enough, because it names
+    # one reason and there are two.
+    with pytest.raises(ValueError, match="no hybrid route"):
+        context.check_technique("ir", allow_charged=True)
+    with pytest.raises(ValueError, match="charge state -2"):
+        context.check_technique("ir", allow_mixed_theory=True)
+    context.check_technique("ir", allow_charged=True, allow_mixed_theory=True)
 
 
 def test_the_ir_refusal_gives_the_whole_recipe(entry):

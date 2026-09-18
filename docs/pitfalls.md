@@ -282,6 +282,18 @@ is not noisy, it is wrong.
 |---|---|---|
 | `alignment_spread_sem_eV` | standard error of the mean | 3.0 meV (20% of `C`) |
 | `alignment_spread_sd_eV` | scatter of the individual estimates | 17.1 meV (116% of `C`) |
+| `alignment_spread_basis` | what that scatter is *over* | "33 individual site potentials…" |
+
+**The two standard deviations are not comparable between schemes**, which
+is why the basis is recorded next to them. FNV disperses over planar
+averages, each already smoothed over a whole grid plane; eFNV disperses
+over individual site potentials, which keep the atomic-scale fluctuation
+the planar average has absorbed. The archived FNV entry reads 5.6 meV and
+this pair 17.1 meV, and that is a difference of *population*, not of cell
+quality. Giving both numbers the same name and the same unit makes that
+easy to miss, so the basis says it outright. The standard **errors** are
+comparable — each is an uncertainty on `C` — which is why the warning
+runs on those.
 
 The standard error assumes the far-field sites are independent samples.
 They are not: the residual varies systematically with distance from the
@@ -321,7 +333,14 @@ all land in the same place:
 |---|---|
 | far-field site scatter, neutral v_Cd/bulk pair | 53% of its own `C` |
 | eFNV standard error, charged pair | 20% of `C` (3.0 meV on 14.8) |
+| eFNV site standard deviation, same pair | 116% of `C` (17.1 meV) — no plateau at the atomic scale |
 | eFNV against FNV, same charged pair | 7.2 meV apart |
+
+A standard deviation exceeding `C` says the far-field residual has no
+plateau at the atomic scale in a cell this size. The honest bar is
+between the two, because the sites are correlated — what is wanted is an
+effective *N*, neither 33 nor 1 — and that is where the number below
+comes from.
 
 So in a 64-atom supercell the potential alignment is known to **roughly
 ten meV**, and no amount of SCF convergence improves that — the limit is
