@@ -433,13 +433,10 @@ def test_subgap_absorption_no_energies_below_gap_raises():
 def test_xas_and_optical_share_the_same_dielectric_parser(monkeypatch):
     """xas.py's SCH intensities and optical.py's DielectricFunction must
     both go through dielectric.read_frequency_dependent_dielectric_
-    function -- not each have their own Outcar.read_freq_dielectric()
-    call. Verified by monkeypatching the *shared* function once and
-    checking both modules' own references to it (each imported it into
-    its own namespace with `from .dielectric import ...`) were replaced
-    by the same patch and get called through it.
+    function. XAS now delegates this I/O to the VASP backend.
     """
     import doped_spectra.dielectric as dielectric_module
+    from doped_spectra.backends import vasp
 
     calls = []
     real = dielectric_module.read_frequency_dependent_dielectric_function
@@ -448,10 +445,8 @@ def test_xas_and_optical_share_the_same_dielectric_parser(monkeypatch):
         calls.append(path)
         return real(path)
 
-    # xas.py and optical.py each did `from .dielectric import
-    # read_frequency_dependent_dielectric_function`, so the name to patch
-    # is the one bound in *their* namespaces, not dielectric_module's.
-    monkeypatch.setattr(xas_module, "read_frequency_dependent_dielectric_function", _wrapped)
+    # Patch the references where the shared parser is actually called.
+    monkeypatch.setattr(vasp, "read_frequency_dependent_dielectric_function", _wrapped)
     monkeypatch.setattr(optical_module, "read_frequency_dependent_dielectric_function", _wrapped)
 
     energies = np.linspace(0.1, 2.0, 10)

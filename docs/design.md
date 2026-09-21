@@ -6,18 +6,82 @@ this general architecture supports.
 
 ## Module contract
 
-Each technique lives in its own module and follows the same contract:
+XAS separates engine I/O from shared analysis:
 
-```
-inputs.py     ->  INCAR sets per technique (doped-style overridable defaults)
-<technique>.py ->  workflow helpers + parse to a common `Spectrum` object
-plotting.py   ->  pristine-vs-doped stacked/overlaid comparisons
+```text
+backends/vasp.py   ┐
+backends/feff.py   ├─ input writers + output readers → arrays and physical metadata
+backends/gpaw.py   ┘
+xas.py            → site selection, manifests, caching, weighting → Spectrum
+core.py           → shared Spectrum operations and serialization
+plotting.py       → shared figures and comparisons
 ```
 
-Every technique also follows the same three-stage shape end to end (both
-as a direct Python call and as the `spec` CLI, see `docs/tutorial.md`):
-`setup` (write VASP inputs) -> `parse` (VASP output -> `core.Spectrum`
-JSON) -> `plot` (Spectrum JSON -> a figure).
+The public `generate_xas_calculation` and `parse_xas_calculation` signatures
+are unchanged. VASP helper imports from `xas` and the old `_feff`/`_gpaw`
+modules remain available as compatibility imports. Schema 1 manifests
+without a backend field still select VASP.
+
+### Capabilities
+
+`doped_spectra.backends` is the source of implemented backend capabilities:
+
+```python
+from doped_spectra.backends import available_backends, get_capabilities
+
+available_backends("xas")      # ("vasp", "feff", "gpaw")
+available_backends("exafs")    # ("feff",)
+available_backends("optical")  # ("vasp",)
+get_capabilities("gpaw").require("xas", edge="K")
+```
+
+The immutable records describe supported techniques, XAS edge restrictions,
+external runtime requirements and physical limitations. `supports`/`require`
+refer to setup and parsing implemented in this package, not whether an engine
+is installed or whether every structure is valid. Adapter validation still
+checks the actual physical settings. The CLI backend choices and `spec info`
+use the same registry.
+
+| Backend | Implemented techniques | XAS constraints |
+| --- | --- | --- |
+| VASP | IR, Raman, NMR, XAS/XANES, XPS, optical, photoemission, PL | Alignment needed across calculations; existing technique validity checks apply |
+| FEFF | XAS/XANES, EXAFS | Finite clusters; EXAFS returns chi(k) in inverse angstroms |
+| GPAW | XAS/XANES | K edge; neutral, nonmagnetic, closed shell; finite differences; PBE/LDA; half/full 1s hole |
+
+Other technique workflows retain their existing VASP implementations. This
+refactor establishes the backend boundary for XAS; it does not add GPAW
+optical, phonon, NMR, XPS or PL support.
+
+### Adding an XAS backend
+
+The adapter contract is defined in `backends/_base.py`:
+
+1. `prepare_xas(structure, edge, options, calculated_sites)` validates inputs
+   and returns `XASSetup`: a per-site writer, engine provenance, optional
+   result fields, and fields shared with a far-site representative.
+2. `xas_parser(root, manifest, outcar_name)` returns `XASParser`: a per-site
+   reader producing `XASCurve` arrays, quantity/units, alignment metadata,
+   grid/extrapolation policies, and a total-provenance aggregator.
+3. Register the capability record and add the adapter module. Keep engine
+   parameter handling at the API/CLI boundary. Add numerical and physical
+   validation tests for the adapter, then exercise the common workflow.
+
+Backends never construct `Spectrum` or import plotting. The shared workflow
+reads each calculation directory once, copies its curve for each represented
+site, and computes the multiplicity-weighted average. VASP and FEFF keep the
+first site's grid and their existing interpolation behavior; GPAW uses the
+union of site grids and zero extension to preserve DKS-shifted energy ranges.
+An adapter supplies the alignment convention: VASP requires alignment, FEFF
+XANES uses its absolute energy scale, FEFF EXAFS needs no energy alignment,
+and GPAW requires supplied per-site DKS energies for an aligned average.
+
+`REQUIRE_PAIRED_REGION` preserves the existing input contract: VASP and FEFF
+require defect coordinates and a truncation radius together, while GPAW also
+allows coordinates alone as provenance. A radius always requires coordinates.
+
+The setup → external calculation → parse → plot sequence and the shared
+`Spectrum` JSON format remain the same for all engines. The generated compute
+scripts use GPAW; setup and parsing do not require it.
 
 ## Figures
 

@@ -93,13 +93,14 @@ relaxed bulk + defect supercells (doped, ShakeNBreak, or your own relaxation)
                     ├─▶ spec <technique> plot   one figure, house style
                     └─▶ spec report             all techniques ─▶ summary.md
 
-doped_spectra/                    one flat package, grouped below by role
+doped_spectra/                    grouped below by role
 ├── core.py            Spectrum: positions / intensities / kind / units / metadata
 ├── cli.py             the single `spec` executable over everything here
 ├── per technique — all the same shape: generate_*_calculation, parse_*_calculation
 │   ├── ir.py raman.py            Phonopy phonons + Born charges; d(eps)/dQ
 │   ├── nmr.py xps.py             LCHIMAG / LEFG; core-level shifts (ICORELEVEL)
-│   ├── xas.py + _feff.py + _gpaw.py  XAS — VASP | FEFF | GPAW K-edge
+│   ├── xas.py                    shared XAS workflow and analysis
+│   ├── backends/                 VASP | FEFF | GPAW I/O + capability registry
 │   ├── exafs.py                  chi(k) ─▶ |chi(R)|, IFEFFIT-convention transform
 │   ├── optical.py                LOPTICS dielectric function, sub-gap absorption
 │   ├── photoemission.py          LORBIT=11 PDOS × Galore cross-sections

@@ -2203,6 +2203,8 @@ def _add_xas_region_parser(
     ``spec xas`` keeps every flag and every default it had, so existing
     scripts and every documented command line still behave identically.
     """
+    from .backends import available_backends
+
     is_generic = region is None
     feff_only = region == "EXAFS"
     default_backend = "vasp" if is_generic else "feff"
@@ -2233,7 +2235,7 @@ def _add_xas_region_parser(
     _add_common_setup_args(setup, include_vasp_flags=not feff_only)
     if feff_only:
         setup.add_argument(
-            "--backend", choices=("feff",), default="feff",
+            "--backend", choices=available_backends("exafs"), default="feff",
             help="FEFF only -- spelled out rather than implied because the "
                  "restriction is physical, not an omission: the VASP supercell "
                  "core-hole route's energy grid comes from how many empty bands "
@@ -2245,7 +2247,7 @@ def _add_xas_region_parser(
         )
     else:
         setup.add_argument(
-            "--backend", choices=("vasp", "feff", "gpaw"), default=default_backend,
+            "--backend", choices=available_backends("xas" if is_generic else "xanes"), default=default_backend,
             help=f"(default: {default_backend}) 'vasp': periodic supercell with an "
                  "explicit core hole, ICORELEVEL=2 -- periodic images of the hole to "
                  "converge away, and currently problematic here (docs/xas-diagnosis.md). "
@@ -2887,6 +2889,7 @@ def _feff_status() -> str:
 
 def _cmd_info(args: argparse.Namespace) -> int:
     from . import __version__
+    from .backends import available_backends, get_capabilities
     from .ir import _require_phonopy
     from .photoemission import _require_galore
 
@@ -2895,6 +2898,13 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print(_dependency_status("phonopy", "phonopy", _require_phonopy))
     print(_dependency_status("galore", "galore", _require_galore))
     print(_feff_status())
+    print()
+    print("Implemented backend capabilities (setup and parse):")
+    for name in available_backends():
+        capability = get_capabilities(name)
+        print(f"  {name}: {', '.join(capability.techniques)}")
+        for limitation in capability.limitations:
+            print(f"    {limitation}")
     print()
     print("Techniques needing phonopy ('phonons' extra): ir, raman")
     print("Techniques needing galore ('photoemission' extra): photoemission")

@@ -2,7 +2,7 @@
 
 Status: **the FEFF/XAS recommendation below is now implemented**
 (`xas.generate_xas_calculation`/`parse_xas_calculation`'s
-``backend="feff"``, the mechanics in `_feff.py`, `spec xanes`/`spec exafs`
+``backend="feff"``, the mechanics in `backends/feff.py`, `spec xanes`/`spec exafs`
 and `spec xas setup --backend feff`,
 `examples/feff_bluebear_submit.sh`, `tests/test_xas_feff.py`).
 **GPAW K-edge XAS is also implemented** via `backend="gpaw"` and
@@ -439,65 +439,22 @@ everything else in this document.
   already identified, not a new finding here, and out of scope for this
   survey's "XAS-first" brief.
 
-## 3. Proposed architecture: backends without breaking the existing API
+## 3. Implemented architecture
 
-The principle from the brief -- **add an external code only where VASP
-fails or is notably weak, and let a technique support more than one
-backend without duplicating the manifest/parse/plot machinery** -- maps
-onto what's already a consistent shape across every technique module:
+XAS input writing and output parsing now live in `backends/vasp.py`,
+`backends/feff.py` and `backends/gpaw.py`. `xas.py` owns the shared site
+selection, manifest, caching and multiplicity weighting. All engines return
+the same `Spectrum` type to plotting and comparison functions.
 
-```
-inputs.py         -> INCAR tag dicts (VASP-specific, stays exactly as is)
-<technique>.py    -> generate_*_calculation / parse_*_calculation, manifest, Spectrum
-plotting.py       -> pristine-vs-doped comparison plots (backend-agnostic already)
-```
+The capability registry supplies the CLI's backend choices and the support
+summary in `spec info`. It records current package support explicitly;
+GPAW currently supports K-edge XAS/XANES only. Other techniques retain their
+existing VASP workflows. See [the adapter contract and capability table](design.md#module-contract)
+for extension instructions and compatibility guarantees.
 
-The `generate_*_calculation`/`parse_*_calculation` pair is where a
-backend choice would actually live -- everything downstream (`core.
-Spectrum`, `windows.interesting_windows`, `report.analyse_defect`,
-`plotting.*`) already only ever sees a `Spectrum` + a `manifest.yaml`
--shaped provenance record, never VASP-specific state. Concretely, for
-`xas.py` specifically:
-
-- **Keep `xas.py`'s public API surface identical** (`generate_xas_
-  calculation`, `parse_xas_calculation`, `align_spectra`, ...) --
-  existing callers (`report.py`'s `_ADAPTERS`, `spec xas setup/parse`
-  in the CLI, every test) do not need to know a second backend exists
-  unless they ask for one.
-- **A `backend: str = "vasp"` parameter**, threaded through `generate_
-  xas_calculation`/`parse_xas_calculation` (not a separate `xas_feff.py`
-  module with its own entry points -- that would immediately duplicate
-  the distance-truncation/inequivalent-site-enumeration logic that has
-  nothing to do with which code produces the spectrum). Internally,
-  `generate_xas_calculation` would dispatch to a small
-  `_generate_vasp(...)`/`_generate_feff(...)` pair (mirroring the
-  existing `method="xch"|"fch"` branch already inside the VASP path);
-  same for parsing.
-- **`xas_manifest.yaml` gains a `backend` field** (schema version bump,
-  same pattern `_manifest.py`'s `read_manifest(..., schema_version)`
-  already enforces for every other technique's manifest evolution) so a
-  directory unambiguously records which code it came from and
-  `parse_xas_calculation` doesn't need to guess from file names present.
-- **`align_spectra`'s contract doesn't change at all**: it already just
-  takes `{label: Spectrum}` + externally-supplied shifts and stamps
-  `metadata["aligned"]` -- a FEFF-backed and a VASP-backed `Spectrum` are
-  equally valid inputs to it, *provided* whatever computes the shifts
-  (currently `core_level_shift_from_outcar`, VASP-OUTCAR-specific) gets a
-  FEFF-appropriate equivalent too -- worth flagging as a real follow-on
-  question (FEFF's `xmu.dat` doesn't carry an equivalent to VASP's mean
-  -electrostatic-potential, so this alignment step needs its own
-  backend-specific answer, not just a `Spectrum` in either case).
-- **The CLI**: `spec xas setup --backend feff|vasp` (default `vasp`,
-  fully backwards compatible), same `--dry-run`/`--incar KEY=VALUE`
-  ergonomics reused where they still make sense (`--incar` clearly
-  wouldn't apply to a FEFF backend -- a `--feff-tag KEY=VALUE` analogue
-  would be the natural equivalent, following the same "escape hatch for
-  anything not exposed as its own flag" pattern already established).
-
-This same shape (`backend` parameter, shared manifest/`Spectrum`
-contract, technique module keeps its public API) would generalise
-directly to `nmr.py` gaining a `backend="qe-gipaw"` option later, without
-needing a different pattern invented per technique.
+The public XAS API and schema 1 manifests remain compatible, including legacy
+manifests without a backend field, which continue to select VASP. Energy
+references remain backend-specific metadata consumed by shared analysis.
 
 ## 4. Recommendation
 
