@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "doped-spectra"
 version = "0.0.1"
-description = "Simulated spectroscopy (IR, Raman, NMR, XAS) of doped/defective solids from VASP, built on top of doped"
+description = "Simulated spectroscopy of doped/defective solids from VASP, with FEFF and GPAW XAS backends, built on doped"
 readme = "README.md"
 requires-python = ">=3.10"
 # NOTE (licence): Phonopy-Spectroscopy (Skelton group) is MIT, same as

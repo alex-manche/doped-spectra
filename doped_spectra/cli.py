@@ -1686,6 +1686,51 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "xas")
 
+    gpaw_args = {
+        "gpaw_settings": None,
+        "gpaw_core_hole": getattr(args, "gpaw_core_hole", 0.5),
+        "gpaw_fwhm": getattr(args, "gpaw_fwhm", 0.5),
+        "gpaw_dks_energies": None,
+    }
+    for flag in ("gpaw_settings", "gpaw_dks_energies"):
+        filename = getattr(args, flag, None)
+        if filename is not None:
+            if args.backend != "gpaw":
+                raise CLIError(f"--{flag.replace('_', '-')} requires --backend gpaw")
+            with open(filename) as stream:
+                value = json.load(stream)
+            if not isinstance(value, dict):
+                raise CLIError(f"--{flag.replace('_', '-')} must contain a JSON object")
+            gpaw_args[flag] = {int(k): v for k, v in value.items()} if flag == "gpaw_dks_energies" else value
+    if args.backend != "gpaw" and (gpaw_args["gpaw_core_hole"] != 0.5 or gpaw_args["gpaw_fwhm"] != 0.5):
+        raise CLIError("--gpaw-core-hole and --gpaw-fwhm require --backend gpaw")
+
+    if args.backend == "gpaw":
+        if args.kpoints != "gamma":
+            raise CLIError("For GPAW, set kpts in --gpaw-settings instead of --kpoints")
+        context = getattr(args, "_defect_context", None)
+        if context is not None:
+            if context.charge_state != 0 or context.magnetism[0] == "magnetic":
+                raise CLIError("GPAW XAS currently supports neutral, non-magnetic defect entries only")
+            if context.inherited_incar:
+                _vprint(args, "(GPAW uses --gpaw-settings; source INCAR settings are not translated)")
+
+        def _setup_gpaw(output_dir: Path) -> dict:
+            return xas.generate_xas_calculation(
+                structure, args.potcar, args.absorber_species, output_dir,
+                backend="gpaw", edge=args.edge,
+                defect_frac_coords=args.defect_frac_coords, max_radius=args.max_radius,
+                cl_z=args.cl_z, method=args.method, nbands=args.nbands,
+                incar_settings=_incar_overrides_with_shortcuts(args) or None,
+                cluster_radius=args.cluster_radius, corehole=args.corehole,
+                exchange=args.exchange, scf_radius=args.scf_radius,
+                feff_spectrum=args.feff_spectrum,
+                feff_tags=_parse_incar_overrides(args.feff_tag) or None,
+                **gpaw_args,
+            )
+
+        return _run_setup(args, _setup_gpaw)
+
     if args.backend == "feff":
         # Every VASP-only flag is rejected rather than ignored, matching
         # generate_xas_calculation's own contract (a silently unused
@@ -1809,7 +1854,9 @@ def _cmd_xas_parse(args: argparse.Namespace) -> int:
     # Backend-dependent, and not cosmetically so: a FEFF spectrum really
     # is already on an absolute energy scale, so telling the user to go
     # align it would be wrong (see xas.py's "Two backends" section).
-    if spectrum.metadata.get("aligned"):
+    if spectrum.metadata.get("backend") == "gpaw":
+        _vprint(args, spectrum.metadata["alignment_note"])
+    elif spectrum.metadata.get("aligned"):
         _vprint(
             args,
             f"({spectrum.metadata.get('backend', 'vasp')} backend: energies are already "
@@ -2065,9 +2112,9 @@ accuracy levels of one calculation:
                also yields the per-path decomposition EXAFS fitting needs.
                The observable is chi(k), and its Fourier transform
                chi(R), where distances and coordination numbers live.
-  spec xas     The generic entry point over both regions and both
-               backends, kept for compatibility: it picks the region with
-               --feff-spectrum XANES|EXAFS.
+  spec xas     The generic entry point over both regions. VASP, FEFF and
+               GPAW are available for XAS; FEFF also provides EXAFS through
+               --feff-spectrum XANES|EXAFS. GPAW currently supports K edges.
 
 Neither region is an approximation of the other, and no single spectrum
 is the sum of the two -- FMS and RPATH are different physics, not a speed
@@ -2170,11 +2217,11 @@ def _add_xas_region_parser(
     stages = xas_parser.add_subparsers(dest="stage", required=True)
 
     if is_generic:
-        setup_help = "Write the split-absorber ICORELEVEL=2 VASP inputs, or (--backend feff) a FEFF cluster input"
+        setup_help = "Write XAS inputs for VASP, FEFF clusters or GPAW K-edge calculations"
     elif feff_only:
         setup_help = "Write the FEFF EXAFS (RPATH) cluster inputs, one directory per inequivalent absorber"
     else:
-        setup_help = "Write the FEFF XANES (FMS) cluster inputs, or (--backend vasp) the ICORELEVEL=2 VASP inputs"
+        setup_help = "Write XANES inputs: FEFF clusters (default), VASP core holes or GPAW K edges"
 
     setup = stages.add_parser(
         "setup",
@@ -2198,13 +2245,15 @@ def _add_xas_region_parser(
         )
     else:
         setup.add_argument(
-            "--backend", choices=("vasp", "feff"), default=default_backend,
+            "--backend", choices=("vasp", "feff", "gpaw"), default=default_backend,
             help=f"(default: {default_backend}) 'vasp': periodic supercell with an "
                  "explicit core hole, ICORELEVEL=2 -- periodic images of the hole to "
                  "converge away, and currently problematic here (docs/xas-diagnosis.md). "
                  "'feff': a finite real-space cluster in multiple scattering -- no "
                  "POTCAR/NBANDS/k-mesh, no periodic core-hole image, better XANES, and "
-                 "the only route to EXAFS (see docs/backends.md)",
+                 "the only route to EXAFS (see docs/backends.md). "
+                 "'gpaw': K-edge transition-potential XAS in finite-difference mode "
+                 "(see docs/gpaw.md)",
         )
     setup.add_argument(
         "--absorber-species", required=True,
@@ -2223,6 +2272,13 @@ def _add_xas_region_parser(
         # shared handler still reads them off the namespace.
         setup.set_defaults(cl_z=1.0, method="xch", nbands=None)
     else:
+        setup.add_argument("--gpaw-settings", metavar="JSON", help="GPAW only: calculator settings JSON file (h, nbands, kpts, xc, ...)")
+        setup.add_argument("--gpaw-core-hole", type=float, choices=(0.5, 1.0), default=0.5,
+                           help="GPAW only: 1s core-hole occupation removed (default: 0.5)")
+        setup.add_argument("--gpaw-fwhm", type=float, default=0.5,
+                           help="GPAW only: Gaussian FWHM in eV (default: 0.5)")
+        setup.add_argument("--gpaw-dks-energies", metavar="JSON",
+                           help="GPAW only: JSON object mapping calculated site indices to DKS transition energies in eV")
         setup.add_argument("--cl-z", type=float, default=1.0, help="VASP backend only: core-hole charge")
         setup.add_argument("--method", choices=("xch", "fch"), default="xch", help="VASP backend only")
         setup.add_argument("--nbands", type=int, default=None, help="VASP backend only. Default: a generous estimate from the neutral electron count (see vasp_electrons.resolve_nbands)")
@@ -2846,6 +2902,8 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print("  ... but the XAS family's FEFF backend needs the external FEFF binary above")
     print("      to *run* (setup and parse do not); its VASP backend needs no extra code,")
     print("      and is currently problematic -- see docs/xas-diagnosis.md.")
+    print("  GPAW K-edge XAS: setup/parse need no GPAW; running the generated scripts")
+    print("      requires GPAW, ASE and PAW datasets on the compute host (docs/gpaw.md).")
     print()
     print('Install everything with:  pip install -e ".[all]"')
     return 0

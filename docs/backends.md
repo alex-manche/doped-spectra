@@ -5,7 +5,10 @@ Status: **the FEFF/XAS recommendation below is now implemented**
 ``backend="feff"``, the mechanics in `_feff.py`, `spec xanes`/`spec exafs`
 and `spec xas setup --backend feff`,
 `examples/feff_bluebear_submit.sh`, `tests/test_xas_feff.py`).
-Everything else here remains research only, unimplemented. The EXAFS
+**GPAW K-edge XAS is also implemented** via `backend="gpaw"` and
+`spec xanes setup --backend gpaw`: see [the GPAW workflow and its
+current limits](gpaw.md). The remaining proposals here are research only.
+The EXAFS
 side of that backend has its own page: [`exafs.md`](exafs.md).
 
 End to end, comparing a defect against a bulk reference:

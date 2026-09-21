@@ -1,15 +1,15 @@
-"""XAS via VASP's supercell core-hole (SCH) method (``ICORELEVEL=2``) or
-FEFF's real-space multiple scattering, on the same setup/parse contract as
+"""XAS via VASP's supercell core-hole (SCH) method (``ICORELEVEL=2``),
+FEFF's real-space multiple scattering or GPAW's transition potential, on the same setup/parse contract as
 ``ir.py``/``nmr.py``.
 
 Target systems: CdTe bulk and v_Cd, Te and Cd K-edges. **Written and tested
 against VASP 6.6.0** -- see "What's confirmed vs not" below before trusting
 this against 6.6.1 or later.
 
-Two backends
+Three backends
 ------------
-``generate_xas_calculation``/``parse_xas_calculation`` both take
-``backend="vasp"`` (default, unchanged behaviour) or ``backend="feff"``.
+``generate_xas_calculation`` takes ``backend="vasp"`` (default),
+``backend="feff"`` or ``backend="gpaw"``; parsing reads the manifest.
 Everything *technique*-level is shared: which sites are inequivalent
 (``inequivalent_absorber_sites``), distance truncation, one directory per
 site, the manifest, multiplicity weighting, and the returned ``Spectrum``
@@ -35,13 +35,19 @@ Which to use, stated as the physics rather than a preference:
   in the picture -- the convergence parameter becomes the cluster radius.
   The trade-off is the method itself: muffin-tin potentials and a
   multiple-scattering expansion rather than a full plane-wave SCF.
+- **GPAW**: periodic K-edge transition-potential XAS, using its legacy
+  finite-difference calculator and explicit empty bands. The initial
+  scope is neutral, non-magnetic, closed-shell host systems. Writes Python
+  scripts and reads their NumPy exports without importing GPAW locally.
+  PAW datasets, convergence and DKS references are described in
+  ``docs/gpaw.md``. Relative site thresholds are not chemical shifts.
 
 Because these are genuinely different approximations to the same
 observable, agreement between them is real evidence and disagreement is a
 real warning -- which is the point of having both rather than picking one
 (see ``docs/backends.md``).
 
-**Energy alignment differs between the two, and this matters.** VASP's
+**Energy alignment depends on the backend.** VASP's
 SCH output is referenced to each calculation's own core level, so two
 spectra are *not* comparable until explicitly aligned (see "Energy
 alignment" below -- ``align_spectra``, and ``require_aligned``'s warning).
@@ -54,6 +60,8 @@ The caveat that stamp does not claim to fix: FEFF's absolute edge position
 has its own few-eV systematic error against *experiment*; it is
 FEFF-vs-FEFF (bulk vs defect, same edge, same settings) that needs no
 shift. See ``_feff.py``'s module docstring.
+GPAW needs a DKS reference for each calculated site; without one, its
+first transition is assigned zero and chemical shifts are absent.
 
 For a defective supercell, the measured spectrum is a weighted sum over the
 inequivalent absorbing sites -- near-defect sites carry the chemical
@@ -212,6 +220,7 @@ from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from ._feff import chi_source, normalise_corehole, read_chi_spectrum, read_xmu_spectrum, write_feff_input
 from ._files import poscar_sha256
+from ._gpaw import prepare_gpaw_settings, read_gpaw_spectrum, write_gpaw_input
 from ._manifest import read_manifest
 from .core import Spectrum
 from .dielectric import isotropic_average, read_frequency_dependent_dielectric_function
@@ -585,7 +594,12 @@ def _reject_cross_backend_args(backend: str, offending: dict) -> None:
     whether it was given."""
     given = sorted(name for name, was_given in offending.items() if was_given)
     if given:
-        other = "feff" if backend == "vasp" else "vasp"
+        if all(name.startswith("gpaw_") for name in given):
+            other = "gpaw"
+        elif backend == "gpaw":
+            other = "vasp/feff"
+        else:
+            other = "feff" if backend == "vasp" else "vasp"
         raise ValueError(
             f"backend={backend!r} does not use {', '.join(given)} "
             f"(those are backend={other!r} parameters) -- drop them rather "
@@ -617,6 +631,10 @@ def generate_xas_calculation(
     feff_spectrum: str = "XANES",
     feff_tags: dict | None = None,
     write_manifest: bool = True,
+    gpaw_settings: dict | None = None,
+    gpaw_core_hole: float = 0.5,
+    gpaw_fwhm: float = 0.5,
+    gpaw_dks_energies: dict[int, float] | None = None,
 ) -> dict:
     """Write one calculation per inequivalent ``absorber_species`` site (or
     per truncation bucket, see the module docstring), plus
@@ -675,8 +693,7 @@ def generate_xas_calculation(
     symprec
         Forwarded to ``inequivalent_absorber_sites``.
     backend
-        ``"vasp"`` (default, and the only behaviour that existed before
-        this parameter) or ``"feff"``. Recorded in the manifest, so
+        ``"vasp"`` (default), ``"feff"`` or ``"gpaw"``. Recorded in the manifest, so
         ``parse_xas_calculation`` needs no ``backend`` argument of its own
         -- it reads back whatever wrote the directory.
     cluster_radius, corehole, exchange, scf_radius, feff_spectrum, feff_tags
@@ -712,6 +729,17 @@ def generate_xas_calculation(
         (default or explicitly given) resolves to a single Gamma point --
         converge it (denser ``kpoints``) the same way NBANDS needs
         converging, don't just silence the warning.
+    gpaw_settings, gpaw_core_hole, gpaw_fwhm, gpaw_dks_energies
+        ``backend="gpaw"`` only (``potcar_path=None``). JSON-compatible
+        calculator settings (e.g. ``{"h": 0.18, "nbands": -80,
+        "kpts": [2, 2, 2]}``), removed 1s occupation (0.5 or 1.0), Gaussian
+        FWHM in eV, and an optional mapping of every *calculated* site index
+        to its DKS transition energy in eV. Far sites share their
+        representative's reference. Defaults: PBE, fd, h=0.2 Angstrom,
+        40 extra bands, Gamma, half core hole, FWHM=0.5 eV. Only neutral,
+        non-magnetic closed-shell hosts and the K edge are supported.
+        Each site gets ``gpaw_input.json``, ``generate_setup.py`` and
+        ``run_gpaw.py``. See ``docs/gpaw.md`` for execution and convergence.
 
     Returns
     -------
@@ -721,8 +749,16 @@ def generate_xas_calculation(
     and -- ``backend="vasp"`` only -- ``nbands`` (the value actually
     used).
     """
-    if backend not in ("vasp", "feff"):
-        raise ValueError(f"backend must be 'vasp' or 'feff', got {backend!r}")
+    if backend not in ("vasp", "feff", "gpaw"):
+        raise ValueError(f"backend must be 'vasp', 'feff' or 'gpaw', got {backend!r}")
+
+    if backend != "gpaw":
+        _reject_cross_backend_args(backend, {
+            "gpaw_settings": gpaw_settings is not None,
+            "gpaw_core_hole": gpaw_core_hole != 0.5,
+            "gpaw_fwhm": gpaw_fwhm != 0.5,
+            "gpaw_dks_energies": gpaw_dks_energies is not None,
+        })
 
     if backend == "vasp":
         if potcar_path is None:
@@ -741,7 +777,7 @@ def generate_xas_calculation(
                 "feff_tags": feff_tags is not None,
             },
         )
-    else:
+    elif backend == "feff":
         if potcar_path is not None:
             raise ValueError(
                 "backend='feff' does not take a potcar_path: FEFF builds its "
@@ -762,6 +798,19 @@ def generate_xas_calculation(
         # _feff.write_feff_input's own default) so the value actually used
         # is what lands in the manifest's provenance.
         cluster_radius = 10.0 if cluster_radius is None else float(cluster_radius)
+    else:
+        _reject_cross_backend_args(backend, {
+            "potcar_path": potcar_path is not None,
+            "cl_z": cl_z != 1.0, "method": method != "xch",
+            "nbands": nbands is not None, "incar_settings": incar_settings is not None,
+            "kpoints": kpoints is not None, "cluster_radius": cluster_radius is not None,
+            "corehole": corehole != "FSR", "exchange": exchange is not None,
+            "scf_radius": scf_radius is not None, "feff_spectrum": feff_spectrum != "XANES",
+            "feff_tags": feff_tags is not None,
+        })
+        gpaw_settings = prepare_gpaw_settings(
+            structure, edge, gpaw_settings, gpaw_core_hole, gpaw_fwhm,
+        )
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -772,7 +821,9 @@ def generate_xas_calculation(
     if defect_frac_coords is not None and max_radius is not None:
         near = set(sites_within(structure, defect_frac_coords, max_radius))
         far_indices = {idx for idx, _ in sites if idx not in near}
-    elif (defect_frac_coords is None) != (max_radius is None):
+    elif (defect_frac_coords is None) != (max_radius is None) and not (
+        backend == "gpaw" and max_radius is None
+    ):
         raise ValueError("defect_frac_coords and max_radius must be given together")
 
     representative_idx: int | None = None
@@ -780,6 +831,20 @@ def generate_xas_calculation(
         # Highest multiplicity among the far sites "best represents typical
         # bulk statistics" (module docstring); ties broken by site index.
         representative_idx = max(far_indices, key=lambda i: (dict(sites)[i], -i))
+
+    dks_energies = {}
+    if backend == "gpaw" and gpaw_dks_energies is not None:
+        calculated = {int(i) for i, _ in sites if i not in (far_indices or set())}
+        if representative_idx is not None:
+            calculated.add(int(representative_idx))
+        if set(gpaw_dks_energies) != calculated:
+            raise ValueError(
+                "gpaw_dks_energies must map every calculated site index (including the "
+                f"far-site representative) to its DKS transition energy; expected {sorted(calculated)}"
+            )
+        dks_energies = {i: float(e) for i, e in gpaw_dks_energies.items()}
+        if any(not np.isfinite(e) or e <= 0 for e in dks_energies.values()):
+            raise ValueError("GPAW DKS transition energies must be finite and positive (eV)")
 
     def _distance(idx: int) -> float | None:
         if defect_frac_coords is None:
@@ -827,6 +892,13 @@ def generate_xas_calculation(
         d_name = f"site-{idx:0{width}d}"
         d = output_dir / d_name
         d.mkdir(exist_ok=True)
+        if backend == "gpaw":
+            site_info[idx] = write_gpaw_input(
+                structure, idx, d, settings=gpaw_settings,
+                core_hole=gpaw_core_hole, fwhm=gpaw_fwhm,
+                dks_energy=dks_energies.get(idx),
+            )
+            return d_name
         if backend == "feff":
             # No POSCAR/POTCAR splitting: pymatgen isolates the absorber
             # itself when it cuts the cluster, so `idx` goes in as a plain
@@ -873,6 +945,8 @@ def generate_xas_calculation(
             # a vacancy has one fewer neighbour), and that count is what's
             # worth watching when sweeping the radius.
             entry["n_cluster_atoms"] = int(site_info[idx]["n_cluster_atoms"])
+        if backend == "gpaw":
+            entry.update(site_info[idx if is_representative else representative_idx])
         return entry
 
     # Written *before* the loop, not when the loop happens to reach it:
@@ -934,6 +1008,9 @@ def generate_xas_calculation(
                 "vasp_binary": vasp_binary,
             }
         )
+    elif backend == "gpaw":
+        provenance.update({"gpaw_settings": gpaw_settings, "gpaw_core_hole": gpaw_core_hole,
+                           "gpaw_fwhm_eV": gpaw_fwhm})
     else:
         # Only what FEFF actually used -- VASP-only keys are omitted
         # rather than written as nulls, so a FEFF manifest can't be
@@ -1048,12 +1125,15 @@ def parse_xas_calculation(
 
     ``metadata["aligned"]`` on every returned ``Spectrum`` depends on the
     backend, and this is a real physical difference rather than
-    bookkeeping (see the module docstring's "Two backends"):
+    bookkeeping (see the module docstring's "Three backends"):
     ``False`` for VASP (``ICORELEVEL=2`` energies are referenced to each
     calculation's own core level -- use ``align_spectra`` before comparing
     anything), ``True`` with ``alignment_method="feff_absolute"`` for
     FEFF (``xmu.dat`` is already on an absolute, internally-calibrated
     scale, so two FEFF runs of the same edge share one).
+    GPAW reads ``xas.npz`` without importing GPAW, and is aligned only
+    when every calculated site has a DKS reference supplied at setup.
+    Its total uses the union of the site energy grids with zero extension.
     """
     root = Path(root)
     manifest_path = root / "xas_manifest.yaml"
@@ -1066,11 +1146,11 @@ def parse_xas_calculation(
     # generate_xas_calculation's own note on why this stayed additive
     # rather than a schema_version bump.
     backend = manifest["provenance"].get("backend", "vasp")
-    if backend not in ("vasp", "feff"):
+    if backend not in ("vasp", "feff", "gpaw"):
         raise ValueError(
             f"{manifest_path} records backend={backend!r}, which this version "
             "of doped-spectra doesn't know how to parse (expected 'vasp' or "
-            "'feff')"
+            "'feff' or 'gpaw')"
         )
 
     # A manifest written by a version that had the "far site ordered
@@ -1101,6 +1181,8 @@ def parse_xas_calculation(
     units = "A^-1" if is_exafs else "eV"
 
     dir_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    gpaw_versions: dict[str, str] = {}
+    gpaw_entries = {e["dir"]: e for e in manifest["entries"]} if backend == "gpaw" else {}
 
     def _spectrum_for_dir(dir_name: str) -> tuple[np.ndarray, np.ndarray]:
         if dir_name not in dir_cache:
@@ -1108,6 +1190,12 @@ def parse_xas_calculation(
                 dir_cache[dir_name] = read_chi_spectrum(root / dir_name)
             elif backend == "feff":
                 dir_cache[dir_name] = read_xmu_spectrum(root / dir_name)
+            elif backend == "gpaw":
+                energy, intensity, version = read_gpaw_spectrum(
+                    root / dir_name, gpaw_entries[dir_name]["gpaw_input_sha256"],
+                )
+                dir_cache[dir_name] = energy, intensity
+                gpaw_versions[dir_name] = version
             else:
                 outcar_path = root / dir_name / outcar_name
                 if not outcar_path.exists():
@@ -1160,6 +1248,21 @@ def parse_xas_calculation(
                 "may still want a rigid shift"
             ),
         }
+    elif backend == "gpaw":
+        aligned = all(e.get("dks_energy_eV") is not None for e in manifest["entries"])
+        alignment_md = {
+            "aligned": aligned,
+            "alignment_method": "gpaw_dks" if aligned else "gpaw_relative_threshold",
+            "alignment_note": (
+                "Site-specific DKS energies supplied to GPAW before averaging"
+                if aligned else "Each site's first transition is at 0 eV; supply site-specific "
+                "gpaw_dks_energies before comparing chemical shifts or averaging aligned spectra"
+            ),
+        }
+        if not aligned and len(gpaw_entries) > 1:
+            warnings.warn("GPAW site spectra have independent relative thresholds; the total "
+                          "does not include chemical shifts. Supply gpaw_dks_energies for an "
+                          "aligned site average.", stacklevel=2)
     else:
         alignment_md = {"aligned": False}
         # Best-effort: record the cell's net charge so require_aligned can
@@ -1194,6 +1297,11 @@ def parse_xas_calculation(
             # a comparison across directories that used different files
             # should be visible in the metadata rather than silent.
             md["chi_source"] = chi_source(root / entry["dir"])
+        if backend == "gpaw":
+            md.update({"gpaw_version": gpaw_versions[entry["dir"]],
+                       "dks_energy_eV": entry.get("dks_energy_eV"),
+                       "gpaw_core_hole": manifest["provenance"]["gpaw_core_hole"],
+                       "gpaw_fwhm_eV": manifest["provenance"]["gpaw_fwhm_eV"]})
         site_spectra[entry["site_index"]] = Spectrum(
             positions=energies, intensities=intensity, kind=kind, units=units,
             # XANES: a dense CH_SIGMA-broadened curve. EXAFS: chi(k) on
@@ -1208,11 +1316,18 @@ def parse_xas_calculation(
     # interpolation is cheap insurance against a per-site override).
     indices = sorted(site_spectra)
     grid = site_spectra[indices[0]].positions
+    if backend == "gpaw":
+        # Per-site DKS references shift the grids. Preserve every site's
+        # full energy range, with no artificial constant extrapolated tails.
+        grid = np.unique(np.concatenate([s.positions for s in site_spectra.values()]))
     total_intensity = np.zeros_like(grid)
     total_multiplicity = 0
     for idx in indices:
         s = site_spectra[idx]
-        total_intensity += s.metadata["multiplicity"] * np.interp(grid, s.positions, s.intensities)
+        interp_kwargs = {"left": 0.0, "right": 0.0} if backend == "gpaw" else {}
+        total_intensity += s.metadata["multiplicity"] * np.interp(
+            grid, s.positions, s.intensities, **interp_kwargs,
+        )
         total_multiplicity += s.metadata["multiplicity"]
 
     total = Spectrum(
@@ -1245,6 +1360,14 @@ def parse_xas_calculation(
             **(metadata or {}),
         },
     )
+
+    if backend == "gpaw":
+        total.metadata.update({
+            "gpaw_versions": sorted(set(gpaw_versions.values())),
+            "gpaw_core_hole": manifest["provenance"]["gpaw_core_hole"],
+            "gpaw_fwhm_eV": manifest["provenance"]["gpaw_fwhm_eV"],
+            "dks_energies_eV": {str(e["site_index"]): e.get("dks_energy_eV") for e in manifest["entries"]},
+        })
 
     return {"sites": site_spectra, "total": total}
 
@@ -1423,6 +1546,14 @@ def require_aligned(
         )
 
     if unaligned:
+        if any(spectra[label].metadata.get("backend") == "gpaw" for label in unaligned):
+            warnings.warn(
+                f"{caller}: comparing spectra without a recorded energy alignment for {unaligned}. "
+                "GPAW relative thresholds omit site-dependent chemical shifts; supply "
+                "gpaw_dks_energies when generating the calculations before averaging sites.",
+                stacklevel=3,
+            )
+            return
         warnings.warn(
             f"{caller}: comparing spectra without a recorded energy "
             f"alignment for {unaligned} -- ICORELEVEL=2 spectra from "

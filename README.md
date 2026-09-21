@@ -4,7 +4,7 @@
 
 Simulated spectroscopy (IR, Raman, NMR, XAS, XPS, UV-Vis/EELS, valence-band
 photoemission, photoluminescence) of doped/defective solids from VASP
-(≥ 6.6.1), designed to interoperate with
+(≥ 6.6.1), with FEFF and GPAW backends for XAS, designed to interoperate with
 [doped](https://github.com/SMTG-Bham/doped): take the relaxed bulk and
 defect supercells that `doped` produces, generate the spectroscopy inputs,
 parse the outputs, and compare pristine vs. doped spectra. Each technique
@@ -50,6 +50,12 @@ pip install -e ".[all]"
 spec info   # what's installed, what's usable -- run this first
 ```
 
+GPAW K-edge XAS: `spec xanes setup --backend gpaw --structure relaxed.cif
+--absorber-species O --output-dir oxygen-xas`. Run the generated scripts
+on a GPAW host, then use the usual `parse` and `plot` commands. GPAW is a
+separate compute-host installation; see [the GPAW guide](docs/gpaw.md)
+for supported systems, PAW datasets, convergence and energy alignment.
+
 ## Quickstart
 
 From a relaxed structure to a spectrum, no Python required:
@@ -81,8 +87,8 @@ the inputs and reads the outputs), then where that lives in the code:
 
 ```
 relaxed bulk + defect supercells (doped, ShakeNBreak, or your own relaxation)
-  └─▶ spec <technique> setup  ─▶  VASP inputs, or feff.inp — plus a manifest
-        └─▶ [ you run VASP / FEFF on your own cluster — never this package ]
+  └─▶ spec <technique> setup  ─▶  VASP / FEFF inputs or GPAW scripts + manifest
+        └─▶ [ you run VASP / FEFF / GPAW on your own cluster ]
               └─▶ spec <technique> parse  ─▶  core.Spectrum (JSON)
                     ├─▶ spec <technique> plot   one figure, house style
                     └─▶ spec report             all techniques ─▶ summary.md
@@ -93,7 +99,7 @@ doped_spectra/                    one flat package, grouped below by role
 ├── per technique — all the same shape: generate_*_calculation, parse_*_calculation
 │   ├── ir.py raman.py            Phonopy phonons + Born charges; d(eps)/dQ
 │   ├── nmr.py xps.py             LCHIMAG / LEFG; core-level shifts (ICORELEVEL)
-│   ├── xas.py + _feff.py         XANES/EXAFS — VASP core hole | FEFF cluster
+│   ├── xas.py + _feff.py + _gpaw.py  XAS — VASP | FEFF | GPAW K-edge
 │   ├── exafs.py                  chi(k) ─▶ |chi(R)|, IFEFFIT-convention transform
 │   ├── optical.py                LOPTICS dielectric function, sub-gap absorption
 │   ├── photoemission.py          LORBIT=11 PDOS × Galore cross-sections
@@ -112,7 +118,7 @@ doped_spectra/                    one flat package, grouped below by role
 | IR | Phonopy phonons + LEPSILON Born charges | Pinned against real VASP 6.6.0 (Z\*=+2.335, eps_inf=8.72, one 139.3 cm⁻¹ T2 mode) |
 | Raman | Finite-diff d(eps)/dQ, vendored Phonopy-Spectroscopy maths | Wired end-to-end incl. mode-character targeting; not yet pinned against real output |
 | NMR | LCHIMAG shielding, LEFG quadrupolar | Shielding pinned against real VASP 6.6.0; EFG (LEFG) still unverified |
-| XAS / EXAFS | Supercell core-hole (ICORELEVEL=2), **or FEFF** real-space clusters (`--backend feff`), XANES or EXAFS | Both backends wired to one `Spectrum`/manifest contract; `spec xanes`/`spec exafs` give each region its own defaults; EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture's own spectrum is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
+| XAS / EXAFS | VASP core hole, **FEFF** clusters or **GPAW** K-edge transition potential | Shared `Spectrum`/manifest contract; [GPAW scope and validation](docs/gpaw.md); FEFF EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
 | XPS | Core-level shifts (ICORELEVEL=1/2) | Initial-state pinned against a real OUTCAR; final-state untested |
 | UV-Vis / EELS | Frequency-dependent dielectric function (LOPTICS) | Written and tested against VASP 6.6.0 |
 | Photoemission (UPS/XPS/HAXPES) | Projected DOS (LORBIT=11) via Galore | Wired for all three regimes; run against a real Na₄Fe₃(PO₄)₂(P₂O₇) `LORBIT=11` calculation (the gallery figure above, which is what surfaced the unoccupied-side and semi-core POTCAR pitfalls), though no PDOS fixture is small enough to ship in-repo |
