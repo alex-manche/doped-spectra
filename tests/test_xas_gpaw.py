@@ -204,13 +204,16 @@ def test_generated_runner_calls_gpaw_and_exports_without_doped_spectra(carbon, t
             return 40
 
         def get_number_of_electrons(self):
-            return 7.5  # includes core-hole charge; not XAS's occupied-band cutoff
+            # nvalence (8) minus the half core hole, which GPAW carries in
+            # density.charge: not XAS's occupied-band cutoff.
+            return 7.5
 
         def get_k_point_weights(self):
             return [0.25, 0.75]
 
         def get_occupation_numbers(self, kpt):
-            return np.r_[np.full(4, 2.), np.zeros(36)] * self.get_k_point_weights()[kpt]
+            # 7.5 electrons, so the highest occupied band holds the deficit.
+            return np.r_[np.full(3, 2.), 1.5, np.zeros(36)] * self.get_k_point_weights()[kpt]
 
     class XAS:
         nocc = 4
@@ -236,6 +239,70 @@ def test_generated_runner_calls_gpaw_and_exports_without_doped_spectra(carbon, t
     with np.load(tmp_path / "site-002" / "xas.npz", allow_pickle=False) as data:
         assert str(data["gpaw_version"]) == "api-double"
         np.testing.assert_array_equal(data["energy_eV"], [281., 282., 283., 284.])
+
+
+@pytest.mark.parametrize("core_hole,electrons,occupied,match", [
+    (.5, 7.5, [2., 2., 2., 1.5], None),          # the default half core hole
+    (1., 7., [2., 2., 2., 1.], None),            # full core hole, same cell
+    (.5, 7.5, [2., 2., 1.75, 1.75], None),       # degenerate VBM sharing the deficit
+    (.5, 8., [2., 2., 2., 2.], "valence electrons"),          # core hole not applied
+    (.5, 7.5, [2., 2., 2., 1.25, .25], "above XAS's band cutoff"),  # metallic
+])
+def test_runner_guard_follows_the_transition_potential_electron_count(
+    carbon, tmp_path, monkeypatch, core_hole, electrons, occupied, match,
+):
+    """A core hole removes charge from the absorber's core and puts none back
+    (GPAW: ``density.charge = charge + setups.core_charge``), so the cell holds
+    ``nvalence - core_hole`` valence electrons and the highest occupied band is
+    fractionally filled. Requiring 2.0 in every band below XAS's
+    ``nvalence // 2`` cutoff would reject every core-hole calculation there is.
+    What the cutoff does require is that nothing above it is occupied.
+    """
+    pytest.importorskip("ase")
+    setup(carbon, tmp_path, gpaw_core_hole=core_hole)
+    nbands = 40
+    occupations = np.zeros(nbands)
+    occupations[:len(occupied)] = occupied
+
+    class Calculator:
+        def __init__(self, **kwargs):
+            self.wfs = SimpleNamespace(setups=SimpleNamespace(nvalence=8))
+
+        def get_potential_energy(self, atoms, **kwargs):
+            return -10.
+
+        def write(self, filename, mode):
+            pass
+
+        def get_number_of_bands(self):
+            return nbands
+
+        def get_number_of_electrons(self):
+            return electrons
+
+        def get_k_point_weights(self):
+            return [0.25, 0.75]
+
+        def get_occupation_numbers(self, kpt):
+            return occupations * self.get_k_point_weights()[kpt]
+
+    gpaw = ModuleType("gpaw")
+    gpaw.__version__, gpaw.setup_paths, gpaw.GPAW = "api-double", [], Calculator
+    monkeypatch.setitem(sys.modules, "gpaw", gpaw)
+    monkeypatch.setitem(sys.modules, "gpaw.mpi",
+                        SimpleNamespace(world=SimpleNamespace(rank=0, barrier=lambda: None)))
+    monkeypatch.setitem(sys.modules, "gpaw.xas", SimpleNamespace(XAS=type("XAS", (), {
+        "__init__": lambda self, calc, mode, center: None,
+        "get_spectra": lambda self, fwhm, dks: (np.arange(4.), np.ones((3, 4)))})))
+    monkeypatch.chdir(tmp_path)
+    script = str(tmp_path / "site-001" / "run_gpaw.py")
+    if match is None:
+        runpy.run_path(script, run_name="__main__")
+        assert (tmp_path / "site-001" / "xas.npz").exists()
+    else:
+        with pytest.raises(ValueError, match=match):
+            runpy.run_path(script, run_name="__main__")
+        assert not (tmp_path / "site-001" / "xas.npz").exists()
 
 
 def test_cli_round_trip_and_dry_run(carbon, tmp_path):

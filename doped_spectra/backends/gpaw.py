@@ -66,15 +66,34 @@ def xas_parser(root: Path, manifest: dict, outcar_name: str) -> XASParser:
         "alignment_method": "gpaw_dks" if aligned else "gpaw_relative_threshold",
         "alignment_note": (
             "Site-specific DKS energies supplied to GPAW before averaging"
-            if aligned else "Each site's first transition is at 0 eV; supply site-specific "
-            "gpaw_dks_energies before comparing chemical shifts or averaging aligned spectra"
+            if aligned else "Each site's first transition is at 0 eV, and GPAW weights "
+            "every transition by that relative energy, so the near-edge intensities are "
+            "suppressed and the first transition is exactly zero: this is not a usable "
+            "line shape. Supply site-specific gpaw_dks_energies for physical intensities, "
+            "chemical shifts and aligned site averages"
         ),
     }
-    if not aligned and len({e["dir"] for e in entries}) > 1:
+    if not aligned:
+        # gpaw.xas weights each transition by its *shifted* energy
+        # (f ~ eps_n + dks - min(eps_n)), so dks=0 does not merely move the
+        # axis: it rescales the spectrum by the relative energy, which is
+        # near zero at the edge. This applies to a single site too, so it is
+        # warned about independently of the multi-site chemical shifts below.
+        multi_site = len({e["dir"] for e in entries}) > 1
+        note = (
+            "GPAW spectra taken at dks=0 carry a relative energy zero, and GPAW weights "
+            "each transition by that relative energy, so near-edge intensities are "
+            "suppressed and the first transition is exactly zero"
+        )
+        if multi_site:
+            note += (
+                "; the sites also have independent relative thresholds, so the total "
+                "does not include chemical shifts"
+            )
         warnings.warn(
-            "GPAW site spectra have independent relative thresholds; the total "
-            "does not include chemical shifts. Supply gpaw_dks_energies for an "
-            "aligned site average.", stacklevel=3,
+            f"{note}. Supply gpaw_dks_energies for a physical line shape"
+            + (" and an aligned site average." if multi_site else "."),
+            stacklevel=3,
         )
     physical_metadata = {key: provenance[key] for key in ("gpaw_core_hole", "gpaw_fwhm_eV")}
 
@@ -196,20 +215,38 @@ calc = GPAW(**settings, txt="gpaw.txt")
 atoms.calc = calc
 atoms.get_potential_energy()
 calc.write("xas.gpw", mode="all")
-# Match XAS's legacy band cutoff. get_number_of_electrons() subtracts the
-# core-hole charge through density.charge and is not this valence count.
+# Match XAS's legacy band cutoff: gpaw.xas.XAS uses setups.nvalence // 2,
+# which is the closed-shell cutoff only when nvalence is even.
+# get_number_of_electrons() subtracts the core-hole charge through
+# density.charge and is not this valence count.
 nocc = calc.wfs.setups.nvalence / 2
 if not float(nocc).is_integer():
     raise ValueError("GPAW XAS currently requires a closed-shell, even-electron system")
 nocc = int(nocc)
 if nocc >= calc.get_number_of_bands():
     raise ValueError("No unoccupied bands for XAS; increase nbands")
+# The transition potential takes core_hole electrons out of the absorber's
+# core and puts none back: GPAW sets density.charge = charge + core_charge,
+# so the valence holds nvalence - core_hole electrons and the highest
+# occupied band carries exactly that deficit. Demanding 2.0 in every band
+# below the cutoff would therefore reject every core-hole calculation, and a
+# degenerate VBM splits the deficit across bands in any case. What the cutoff
+# does require is that nothing above it is occupied.
+core_hole = config["core_hole"]
+expected_electrons = 2 * nocc - core_hole
+electrons = calc.get_number_of_electrons()
+if not np.isclose(electrons, expected_electrons, atol=1e-3):
+    raise ValueError(
+        f"Expected {expected_electrons} valence electrons for a {core_hole} core "
+        f"hole on a neutral cell, found {electrons}: the core-hole setup or the "
+        "charge is not the one these inputs describe")
 for k, weight in enumerate(calc.get_k_point_weights()):
     # GPAW includes the k-point weight in this public getter's default.
     occupations = calc.get_occupation_numbers(kpt=k) / weight
-    if not (np.allclose(occupations[:nocc], 2.0, atol=1e-3) and
-            np.allclose(occupations[nocc:], 0.0, atol=1e-3)):
-        raise ValueError("GPAW XAS currently requires closed-shell occupations at every k-point")
+    if not np.allclose(occupations[nocc:], 0.0, atol=1e-3):
+        raise ValueError(
+            f"k-point {k} has occupied states above XAS's band cutoff: metallic or "
+            "open-shell occupations, for which the legacy XAS cutoff is not valid")
 xas = XAS(calc, mode="xas", center=config["site_index"])
 # dks=0 defines a relative threshold. A supplied site-specific DKS value is
 # passed to GPAW itself (it can affect oscillator strengths as well as energies).

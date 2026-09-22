@@ -11,8 +11,10 @@ calculator with PBE or LDA. Half and full core holes are available. This
 is separate from the [GPAW optical absorption/EELS workflow](gpaw-optical.md).
 GPAW IR, Raman, NMR and EXAFS remain unsupported. For XAS, L edges,
 metallic occupations, magnetic/charged hosts, PW/LCAO and Haydock recursion
-are not implemented. Unsupported calculator choices
-are rejected; the generated runner also checks the converged occupations.
+are not implemented. Unsupported calculator choices are rejected; the
+generated runner also checks that the converged electron count matches the
+requested core hole and that no state above GPAW's XAS band cutoff is
+occupied.
 
 ## Setup, run, parse, plot
 
@@ -21,7 +23,7 @@ dependencies. On the compute host, separately install GPAW, ASE and the
 standard PAW datasets, following the [GPAW installation instructions
 ](https://gpaw.readthedocs.io/install.html). GPAW is not installed by
 `doped-spectra[all]`: it needs a suitable compiled scientific environment.
-Tested with **GPAW 26.7.0**. The scripts use
+Written against the **GPAW 26.7.0** API. The scripts use
 `GPAW(..., legacy_gpaw=True)` and `gpaw.xas.XAS`, following
 the [current GPAW XAS tutorial
 ](https://gpaw.readthedocs.io/tutorialsexercises/opticalresponse/xas/xas.html).
@@ -94,9 +96,19 @@ serialised; the settings must be JSON-compatible.
 
 Without DKS references, GPAW is called with `dks=0`: each site's first
 transition defines its own zero. Spectra and their total carry
-`aligned=False`; a multi-site total warns that chemical shifts have not
-been included. Neither a comparison with bulk nor a shift applied to
-that total can recover the missing *site-dependent* chemical shifts.
+`aligned=False`; parsing warns. Neither a comparison with bulk nor a shift
+applied to that total can recover the missing *site-dependent* chemical
+shifts.
+
+**A `dks=0` spectrum is not a usable line shape.** GPAW weights every
+transition by its shifted energy (`f ~ eps_n + dks - min(eps_n)` in
+`gpaw/xas.py`), so `dks=0` does not merely move the axis: near-edge
+intensities are scaled by a relative energy of a few eV instead of the true
+absolute threshold of hundreds of eV, and the first transition comes out
+exactly zero. The distortion cannot be undone afterwards, because undoing
+it needs the absolute energy that is missing in the first place. Treat the
+unaligned output as an interface check, and supply DKS energies for any
+spectrum that will be interpreted.
 
 To align before averaging, calculate the DKS transition energy separately
 for **each calculated absorber**: the full-core-excited minus ground-state
@@ -151,10 +163,18 @@ defect metadata. GPAW's GPL source is not vendored by doped-spectra.
 `tests/test_xas_gpaw.py` exercises input generation, the generated runner
 through API doubles, malformed/stale exports, per-site DKS alignment,
 weighted averaging, distance truncation and CLI setup/parse/plot.
+The runner's occupation guard is covered against the electron counts a
+transition-potential calculation actually produces (`nvalence - core_hole`,
+with the deficit on the highest occupied band), including a degenerate VBM
+that splits it and a metallic case that must still be refused.
+
 Most tests use synthetic spectra. The opt-in execution test also generates
 the oxygen 1s PAW dataset and runs a real isolated H2O calculation through
-the generated scripts with GPAW 26.7.0. Its coarse grid and six extra
-bands make it an execution check, not a converged spectral benchmark:
+the generated scripts. Its coarse grid and six extra bands make it an
+execution check, not a converged spectral benchmark. **It has not been run
+since the occupation guard was corrected** -- that guard rejected every
+core-hole calculation, so no end-to-end GPAW XAS run can have succeeded
+before the fix. Run it before relying on this route:
 
 ```bash
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 DOPED_SPECTRA_RUN_GPAW_TEST=1 \

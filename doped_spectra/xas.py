@@ -793,8 +793,10 @@ def require_aligned(
         if any(spectra[label].metadata.get("backend") == "gpaw" for label in unaligned):
             warnings.warn(
                 f"{caller}: comparing spectra without a recorded energy alignment for {unaligned}. "
-                "GPAW relative thresholds omit site-dependent chemical shifts; supply "
-                "gpaw_dks_energies when generating the calculations before averaging sites.",
+                "GPAW relative thresholds omit site-dependent chemical shifts, and GPAW "
+                "weights its oscillator strengths by that relative energy, so these line "
+                "shapes are not physical either; supply gpaw_dks_energies when generating "
+                "the calculations, before comparing or averaging sites.",
                 stacklevel=3,
             )
             return
