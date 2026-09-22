@@ -106,3 +106,45 @@ class XASBackend(Protocol):
                     calculated_sites: set[int]) -> XASSetup: ...
 
     def xas_parser(self, root: Path, manifest: dict, outcar_name: str) -> XASParser: ...
+
+
+@dataclass(frozen=True)
+class OpticalOptions:
+    """Settings accepted at the public optical setup boundary."""
+
+    kpoints: object = None
+    nbands: int | None = None
+    potcar_path: str | Path | None = None
+    nedos: int = 3000
+    cshift: float = 0.1
+    incar_settings: dict | None = None
+    gpaw_settings: dict | None = None
+    gpaw_response_settings: dict | None = None
+
+
+@dataclass
+class OpticalSetup:
+    write_inputs: Callable[[Path], None]
+    provenance: dict
+    result_metadata: dict = field(default_factory=dict)
+
+
+@dataclass
+class OpticalData:
+    """Raw dielectric response; averaging and derived spectra remain shared.
+
+    ``eps`` has shape (nE, 3, 3). Uncomputed off-diagonal components may
+    be NaN; available components must then be declared in metadata.
+    """
+
+    energies_eV: np.ndarray
+    eps: np.ndarray
+    structure: Structure | None = None
+    metadata: dict = field(default_factory=dict)
+
+
+class OpticalBackend(Protocol):
+    def prepare_optical(self, structure: Structure, options: OpticalOptions) -> OpticalSetup: ...
+
+    def read_optical(self, root: Path, manifest: dict | None, outcar_name: str,
+                     local_field_effects: bool | None) -> OpticalData: ...

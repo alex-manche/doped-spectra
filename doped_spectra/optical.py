@@ -1,12 +1,15 @@
 """Optical properties (UV-Vis absorption, normal-incidence reflectivity,
 EELS energy-loss function) from the frequency-dependent dielectric
-function (``LOPTICS``), on the same setup/parse contract as
+function (VASP ``LOPTICS`` or GPAW RPA response), on the same setup/parse contract as
 ``ir.py``/``nmr.py``/``xas.py``/``xps.py``.
 
 Target system: CdTe bulk + v_Cd -- sub-gap absorption from the defect's
 in-gap states is the scientific payoff (part 4 below), directly relevant
 to CdTe's role as a photovoltaic absorber. **Written and tested against
-VASP 6.6.0** -- see part 0.
+VASP 6.6.0** -- see part 0. GPAW supports neutral, nonmagnetic, 3D periodic
+plane-wave PBE/LDA calculations at q=0; see ``docs/gpaw-optical.md``.
+The derivations below are shared; the VASP-specific discussion describes
+the default backend.
 
 0. What's confirmed vs not (VASP wiki, checked 2026 against 6.6.0)
 --------------------------------------------------------------------
@@ -186,19 +189,16 @@ from pathlib import Path
 
 import numpy as np
 from pymatgen.core import Structure
-from pymatgen.io.vasp.inputs import Kpoints, Poscar
+from pymatgen.io.vasp.inputs import Kpoints
 
-from ._files import copy_potcar_if_needed, poscar_sha256
+from ._files import poscar_sha256
 from ._manifest import read_manifest
+from .backends import get_optical_backend
+from .backends._base import OpticalOptions
 from .core import Spectrum
-from .dielectric import (
-    DielectricTensorData,
-    isotropic_average,
-    read_frequency_dependent_dielectric_function,
-)
-from .inputs import optical_incar
-from .vasp_binary import is_single_gamma_kpoint, vasp_binary_for
-from .vasp_electrons import resolve_nbands
+from .dielectric import isotropic_average
+# Compatibility import; all actual VASP I/O is delegated to the backend.
+from .backends.vasp import read_frequency_dependent_dielectric_function
 
 __all__ = [
     "DielectricFunction",
@@ -234,13 +234,13 @@ _HC_EV_CM = 1.239841984e-4
 
 @dataclass
 class DielectricFunction:
-    """A parsed LOPTICS (or ICORELEVEL=2 SCH) calculation: the complex
+    """An engine-independent dielectric response: the complex
     dielectric tensor on an energy grid, plus its isotropic powder
     average -- the common starting point for every derived quantity below.
     """
 
     energies_eV: np.ndarray
-    eps: np.ndarray  # complex, shape (nE, 3, 3)
+    eps: np.ndarray  # complex, shape (nE, 3, 3); uncomputed off-diagonals may be NaN
     eps1_iso: np.ndarray  # isotropic real part, shape (nE,)
     eps2_iso: np.ndarray  # isotropic imaginary part, shape (nE,)
     structure: Structure | None = None
@@ -268,14 +268,18 @@ def _eps1_eps2(diel: DielectricFunction, component: str) -> tuple[np.ndarray, np
 def generate_optical_calculation(
     structure: Structure,
     output_dir: str | Path,
-    kpoints: Kpoints,
+    kpoints: Kpoints | None = None,
     nbands: int | None = None,
     potcar_path: str | Path | None = None,
     nedos: int = 3000,
     cshift: float = 0.1,
     incar_settings: dict | None = None,
+    *,
+    backend: str = "vasp",
+    gpaw_settings: dict | None = None,
+    gpaw_response_settings: dict | None = None,
 ) -> dict:
-    """Write a single ``LOPTICS`` VASP calculation for ``structure``, plus
+    """Write VASP LOPTICS inputs or a GPAW RPA dielectric-response script, plus
     ``optical_manifest.yaml``.
 
     Parameters
@@ -283,7 +287,7 @@ def generate_optical_calculation(
     structure
         The relaxed (bulk or defect) supercell.
     kpoints
-        **Required, no Gamma-only default** -- see the module docstring's
+        **Required for VASP, no Gamma-only default** -- see the module docstring's
         part 2 for why this technique specifically needs a real k-mesh.
     nbands
         Number of bands. If omitted, computed from ``potcar_path`` (then
@@ -305,54 +309,38 @@ def generate_optical_calculation(
     incar_settings
         Forwarded to ``inputs.optical_incar``.
 
+    backend
+        "vasp" (default) or "gpaw". GPAW uses explicit ``kpts`` in
+        ``gpaw_settings`` instead of a VASP Kpoints object.
+    gpaw_settings
+        JSON-compatible plane-wave calculator settings. Neutral, nonmagnetic,
+        ordered 3D periodic hosts with PBE/LDA are supported.
+    gpaw_response_settings
+        RPA response settings (frequencies in eV, ecut, eta, etc.). This route
+        computes q=0 Cartesian diagonal responses, with and without local-field
+        effects. See docs/gpaw-optical.md for settings and convergence.
+
     Returns
     -------
     dict with keys ``output_dir``, ``manifest_path``, ``incar``, ``nbands``
-    (the value actually used, whether given or computed).
+    (the value actually used, whether given or computed) for VASP. Both
+    backends return ``output_dir``, ``manifest_path`` and ``backend``.
     """
+    engine = get_optical_backend(backend)
+    prepared = engine.prepare_optical(structure, OpticalOptions(
+        kpoints=kpoints, nbands=nbands, potcar_path=potcar_path, nedos=nedos,
+        cshift=cshift, incar_settings=incar_settings, gpaw_settings=gpaw_settings,
+        gpaw_response_settings=gpaw_response_settings,
+    ))
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    nbands, recommended_nbands = resolve_nbands(
-        structure, potcar_path, nbands, technique="a LOPTICS calculation"
-    )
-
-    # `kpoints` being required (see the module docstring's part 2) stops a
-    # Gamma-only mesh being *inherited*, but not chosen -- and a deliberate
-    # choice still deserves the same caution photoemission.
-    # generate_pdos_calculation gives for the identical problem, which this
-    # was previously the only one of the two not to give at all.
-    if is_single_gamma_kpoint(kpoints):
-        warnings.warn(
-            "generate_optical_calculation: kpoints is a single Gamma point "
-            f"({kpoints.kpts[0]}) -- optical absorption converges far more "
-            "slowly with k-point density than a total energy does (see this "
-            "module's docstring part 2, and the same class of problem in "
-            "photoemission.py's PDOS), so a Gamma-only LOPTICS dielectric "
-            "function is very unlikely to be meaningful. Converge against a "
-            "denser k-mesh before trusting this spectrum, the same way "
-            "NBANDS needs converging.",
-            stacklevel=2,
-        )
-
-    incar = optical_incar(nbands=nbands, nedos=nedos, cshift=cshift, user_incar_settings=incar_settings)
-
-    Poscar(structure).write_file(output_dir / "POSCAR")
-    incar.write_file(output_dir / "INCAR")
-    kpoints.write_file(output_dir / "KPOINTS")
-    if potcar_path is not None:
-        copy_potcar_if_needed(potcar_path, output_dir / "POTCAR")
-
+    prepared.write_inputs(output_dir)
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "provenance": {
             "generated_by": "doped_spectra.optical.generate_optical_calculation",
-            "poscar_sha256": poscar_sha256(structure),
-            "nbands": nbands,
-            "nbands_recommended": recommended_nbands,
-            "nedos": nedos,
-            "cshift": cshift,
-            "vasp_binary": vasp_binary_for(kpoints, incar),
+            "backend": backend, "poscar_sha256": poscar_sha256(structure),
+            **prepared.provenance,
         },
     }
     manifest_path = output_dir / "optical_manifest.yaml"
@@ -360,13 +348,8 @@ def generate_optical_calculation(
 
     with open(manifest_path, "w") as f:
         yaml.safe_dump(manifest, f, sort_keys=False)
-
-    return {
-        "output_dir": output_dir,
-        "manifest_path": manifest_path,
-        "incar": incar,
-        "nbands": nbands,
-    }
+    return {"output_dir": output_dir, "manifest_path": manifest_path, "backend": backend,
+            **prepared.result_metadata}
 
 
 # ---------------------------------------------------------------------------
@@ -379,6 +362,8 @@ def parse_optical_calculation(
     structure: Structure | None = None,
     outcar_name: str = "OUTCAR",
     metadata: dict | None = None,
+    *,
+    local_field_effects: bool | None = None,
 ) -> DielectricFunction:
     """Parse a completed ``generate_optical_calculation`` directory into a
     ``DielectricFunction``.
@@ -390,16 +375,23 @@ def parse_optical_calculation(
     calculation``). The actual OUTCAR parsing is ``dielectric.
     read_frequency_dependent_dielectric_function`` -- shared with
     ``xas.py``, not reimplemented here (see the module docstring's part 1).
+
+    GPAW directories are selected by the manifest's backend field and read
+    from ``dielectric.npz`` without requiring GPAW. ``local_field_effects=None``
+    selects each backend's default (GPAW: with LFE; VASP: without LFE).
+    ``False`` selects the exported GPAW response without LFE. ``True`` is
+    rejected for the VASP independent-particle OUTCAR data. Uncomputed GPAW
+    off-diagonal components are NaN; diagonal and isotropic analysis is shared.
     """
     root = Path(root)
     manifest_path = root / "optical_manifest.yaml"
     manifest = read_manifest(manifest_path, _MANIFEST_SCHEMA_VERSION, required=False)
-
+    backend = manifest["provenance"].get("backend", "vasp") if manifest else "vasp"
+    if local_field_effects is not None and type(local_field_effects) is not bool:
+        raise ValueError("local_field_effects must be a boolean or None")
+    data = get_optical_backend(backend).read_optical(root, manifest, outcar_name, local_field_effects)
     if structure is None:
-        poscar_path = root / "POSCAR"
-        if poscar_path.exists():
-            structure = Structure.from_file(poscar_path)
-
+        structure = data.structure
     if structure is not None and manifest is not None:
         expected_hash = manifest["provenance"].get("poscar_sha256")
         if expected_hash is not None:
@@ -414,26 +406,15 @@ def parse_optical_calculation(
                     "text-hash check, not a guarantee).",
                     stacklevel=2,
                 )
-
-    outcar_path = root / outcar_name
-    if not outcar_path.exists():
-        raise FileNotFoundError(outcar_path)
-
-    data: DielectricTensorData = read_frequency_dependent_dielectric_function(outcar_path)
     eps_iso = isotropic_average(data.eps)
-
-    md = {
-        "technique": "optical",
-        "optical_manifest_path": str(manifest_path) if manifest is not None else None,
-        **(metadata or {}),
-    }
     return DielectricFunction(
-        energies_eV=data.energies_eV,
-        eps=data.eps,
-        eps1_iso=eps_iso.real,
-        eps2_iso=eps_iso.imag,
-        structure=structure,
-        metadata=md,
+        energies_eV=data.energies_eV, eps=data.eps,
+        eps1_iso=eps_iso.real, eps2_iso=eps_iso.imag, structure=structure,
+        metadata={
+            "technique": "optical", "backend": backend,
+            "optical_manifest_path": str(manifest_path) if manifest is not None else None,
+            **data.metadata, **(metadata or {}),
+        },
     )
 
 
@@ -465,6 +446,7 @@ def absorption_coefficient(
     k = np.sqrt(np.clip((eps_mag - eps1) / 2.0, 0.0, None))
     alpha = 4.0 * np.pi * k * diel.energies_eV / _HC_EV_CM
     md = {
+        **diel.metadata,
         "technique": "optical",
         "quantity": "absorption_coefficient",
         "component": component,
@@ -490,6 +472,7 @@ def energy_loss_function(
     denom = eps1**2 + eps2**2
     loss = np.divide(eps2, denom, out=np.zeros_like(denom), where=denom > 0)
     md = {
+        **diel.metadata,
         "technique": "optical",
         "quantity": "energy_loss_function",
         "component": component,
@@ -518,6 +501,7 @@ def reflectivity(
     k = np.sqrt(np.clip((eps_mag - eps1) / 2.0, 0.0, None))
     r = ((n - 1.0) ** 2 + k**2) / ((n + 1.0) ** 2 + k**2)
     md = {
+        **diel.metadata,
         "technique": "optical",
         "quantity": "reflectivity",
         "component": component,

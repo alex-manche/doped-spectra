@@ -4,7 +4,7 @@
 
 Simulated spectroscopy (IR, Raman, NMR, XAS, XPS, UV-Vis/EELS, valence-band
 photoemission, photoluminescence) of doped/defective solids from VASP
-(≥ 6.6.1), with FEFF and GPAW backends for XAS, designed to interoperate with
+(≥ 6.6.1), with FEFF/GPAW XAS and GPAW optical/EELS backends, designed to interoperate with
 [doped](https://github.com/SMTG-Bham/doped): take the relaxed bulk and
 defect supercells that `doped` produces, generate the spectroscopy inputs,
 parse the outputs, and compare pristine vs. doped spectra. Each technique
@@ -55,6 +55,10 @@ GPAW K-edge XAS: `spec xanes setup --backend gpaw --structure relaxed.cif
 on a GPAW host, then use the usual `parse` and `plot` commands. GPAW is a
 separate compute-host installation; see [the GPAW guide](docs/gpaw.md)
 for supported systems, PAW datasets, convergence and energy alignment.
+
+GPAW optical absorption and EELS are also available through `spec optical setup
+--backend gpaw`; see [the optical/EELS guide](docs/gpaw-optical.md) for
+calculator settings, local-field choices and the supported q=0 scope.
 
 ## Quickstart
 
@@ -121,7 +125,7 @@ doped_spectra/                    grouped below by role
 | NMR | LCHIMAG shielding, LEFG quadrupolar | Shielding pinned against real VASP 6.6.0; EFG (LEFG) still unverified |
 | XAS / EXAFS | VASP core hole, **FEFF** clusters or **GPAW** K-edge transition potential | Shared `Spectrum`/manifest contract; [GPAW scope and validation](docs/gpaw.md); FEFF EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
 | XPS | Core-level shifts (ICORELEVEL=1/2) | Initial-state pinned against a real OUTCAR; final-state untested |
-| UV-Vis / EELS | Frequency-dependent dielectric function (LOPTICS) | Written and tested against VASP 6.6.0 |
+| UV-Vis / EELS | VASP LOPTICS or GPAW RPA dielectric response | Shared optical analysis; [GPAW workflow, scope and validation](docs/gpaw-optical.md) |
 | Photoemission (UPS/XPS/HAXPES) | Projected DOS (LORBIT=11) via Galore | Wired for all three regimes; run against a real Na₄Fe₃(PO₄)₂(P₂O₇) `LORBIT=11` calculation (the gallery figure above, which is what surfaced the unoccupied-side and semi-core POTCAR pitfalls), though no PDOS fixture is small enough to ship in-repo |
 | Automated bulk-vs-defect analysis | Post-processing layer over every technique above | Validated on synthetic + real-matching (v$_{Cd}^0$) scenarios |
 | Photoluminescence | 1D configuration-coordinate model | Wired; 1D/single-mode/harmonic limits stated explicitly |

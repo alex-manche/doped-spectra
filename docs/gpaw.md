@@ -8,9 +8,10 @@ the same multiplicities and distance truncation as VASP and FEFF.
 The initial supported scope is **K edges, non-magnetic closed-shell hosts,
 and neutral defect charge states**, using the legacy finite-difference
 calculator with PBE or LDA. Half and full core holes are available. This
-does not add GPAW implementations of IR, Raman, NMR, optical spectra or
-EXAFS. L edges, metallic occupations, magnetic/charged hosts, PW/LCAO and
-Haydock recursion are not implemented. Unsupported calculator choices
+is separate from the [GPAW optical absorption/EELS workflow](gpaw-optical.md).
+GPAW IR, Raman, NMR and EXAFS remain unsupported. For XAS, L edges,
+metallic occupations, magnetic/charged hosts, PW/LCAO and Haydock recursion
+are not implemented. Unsupported calculator choices
 are rejected; the generated runner also checks the converged occupations.
 
 ## Setup, run, parse, plot

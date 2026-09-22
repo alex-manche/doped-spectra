@@ -370,13 +370,15 @@ def test_setup_requires_explicit_kpoints(technique, cdte_contcar, tmp_path):
     Gamma-only KPOINTS and produced a junk dielectric function, with the
     user never having chosen it.
     """
+    args = [technique, "setup", "--structure", str(cdte_contcar),
+            "--output-dir", str(tmp_path / "out"), "--nbands", "100", "--dry-run"]
+    if technique == "optical":
+        # Conditional on backend: GPAW supplies its mesh via calculator JSON.
+        assert cli.main(args) == 2
+        assert not (tmp_path / "out").exists()
+        return
     with pytest.raises(SystemExit) as excinfo:
-        cli.main(
-            [
-                technique, "setup", "--structure", str(cdte_contcar),
-                "--output-dir", str(tmp_path / "out"), "--nbands", "100", "--dry-run",
-            ]
-        )
+        cli.main(args)
     assert excinfo.value.code != 0
 
 
@@ -589,11 +591,11 @@ def test_argparse_usage_error_exits_via_system_exit():
 
     Was ``ir setup`` without ``--structure``; that is no longer an
     argparse error (``--from-json`` can supply it instead), so this uses
-    ``optical setup`` without ``--kpoints``, which genuinely has no
+    ``photoemission setup`` without ``--kpoints``, which genuinely has no
     default -- see _add_common_setup_args' kpoints_required.
     """
     with pytest.raises(SystemExit) as excinfo:
-        cli.build_parser().parse_args(["optical", "setup", "--structure", "CONTCAR"])
+        cli.build_parser().parse_args(["photoemission", "setup", "--structure", "CONTCAR"])
     assert excinfo.value.code == 2
 
 

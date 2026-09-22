@@ -18,6 +18,7 @@ from pymatgen.core import Structure
 
 from . import get_capabilities
 from ._base import XASCurve, XASOptions, XASParser, XASSetup
+from ._gpaw_optical import prepare_optical, read_optical
 
 REQUIRE_PAIRED_REGION = False
 

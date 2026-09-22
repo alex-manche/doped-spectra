@@ -6,13 +6,14 @@ this general architecture supports.
 
 ## Module contract
 
-XAS separates engine I/O from shared analysis:
+XAS and optical response separate engine I/O from shared analysis:
 
 ```text
 backends/vasp.py   ┐
 backends/feff.py   ├─ input writers + output readers → arrays and physical metadata
 backends/gpaw.py   ┘
 xas.py            → site selection, manifests, caching, weighting → Spectrum
+optical.py        → shared dielectric analysis → absorption / EELS / reflectivity
 core.py           → shared Spectrum operations and serialization
 plotting.py       → shared figures and comparisons
 ```
@@ -31,7 +32,8 @@ from doped_spectra.backends import available_backends, get_capabilities
 
 available_backends("xas")      # ("vasp", "feff", "gpaw")
 available_backends("exafs")    # ("feff",)
-available_backends("optical")  # ("vasp",)
+available_backends("optical")  # ("vasp", "gpaw")
+available_backends("eels")     # ("vasp", "gpaw")
 get_capabilities("gpaw").require("xas", edge="K")
 ```
 
@@ -46,11 +48,10 @@ use the same registry.
 | --- | --- | --- |
 | VASP | IR, Raman, NMR, XAS/XANES, XPS, optical, photoemission, PL | Alignment needed across calculations; existing technique validity checks apply |
 | FEFF | XAS/XANES, EXAFS | Finite clusters; EXAFS returns chi(k) in inverse angstroms |
-| GPAW | XAS/XANES | K edge; neutral, nonmagnetic, closed shell; finite differences; PBE/LDA; half/full 1s hole |
+| GPAW | XAS/XANES, optical/EELS | XAS: K edge, closed shell, finite differences; optical/EELS: 3D periodic PW RPA at q=0. Both: neutral, nonmagnetic, PBE/LDA |
 
-Other technique workflows retain their existing VASP implementations. This
-refactor establishes the backend boundary for XAS; it does not add GPAW
-optical, phonon, NMR, XPS or PL support.
+Other technique workflows retain their existing VASP implementations; GPAW
+phonon, NMR, XPS and PL support remains future work.
 
 ### Adding an XAS backend
 
@@ -82,6 +83,18 @@ allows coordinates alone as provenance. A radius always requires coordinates.
 The setup → external calculation → parse → plot sequence and the shared
 `Spectrum` JSON format remain the same for all engines. The generated compute
 scripts use GPAW; setup and parsing do not require it.
+
+### Optical adapters
+
+`prepare_optical(structure, options)` returns `OpticalSetup` with the writer
+and provenance. `read_optical(root, manifest, outcar_name, local_field_effects)`
+returns `OpticalData` arrays, structure and physical metadata. `optical.py`
+creates the shared `DielectricFunction` and derives the same `Spectrum`
+quantities for either engine. VASP optical I/O resides in `backends/vasp.py`;
+GPAW delegates to `backends/_gpaw_optical.py`. The GPAW output contains both
+local-field choices; only diagonal Cartesian components are computed.
+See [the GPAW optical guide](gpaw-optical.md) for the model and data contract.
+Legacy optical manifests and bare OUTCAR directories still select VASP.
 
 ## Figures
 

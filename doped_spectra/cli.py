@@ -729,6 +729,8 @@ def _dispatch(args: argparse.Namespace) -> int:
     if not sweep:
         return args.func(args)
     if getattr(args, "stage", None) == "setup":
+        if getattr(args, "backend", None) == "gpaw" and args.command == "optical":
+            raise CLIError("GPAW optical response does not support the VASP --u-sweep workflow")
         return _run_u_sweep_setup(args)
     return _run_u_sweep_parse(args)
 
@@ -764,6 +766,7 @@ def _add_common_setup_args(
     *,
     structure_help: str = "Relaxed structure (POSCAR/CONTCAR/CIF/...)",
     kpoints_required: bool = False,
+    kpoints_default: str | None = "gamma",
     include_vasp_flags: bool = True,
 ) -> None:
     """Shared ``setup`` flags.
@@ -855,7 +858,11 @@ def _add_common_setup_args(
                  "deliberately here (see optical.py/photoemission.py's module docstrings)",
         )
     else:
-        parser.add_argument("--kpoints", default="gamma", help="'gamma' (default) or three integers, e.g. '4 4 4'")
+        parser.add_argument(
+            "--kpoints", default=kpoints_default,
+            help=("'gamma' (default) or three integers, e.g. '4 4 4'" if kpoints_default else
+                  "VASP requires an explicit mesh: 'gamma' or e.g. '4 4 4'; GPAW uses kpts in its JSON settings"),
+        )
     parser.add_argument("--encut", type=float, default=None, help="Shortcut for --incar ENCUT=...")
     parser.add_argument("--ispin", type=int, choices=(1, 2), default=None, help="Shortcut for --incar ISPIN=...")
     parser.add_argument(
@@ -2466,14 +2473,40 @@ def _add_exafs_parser(techniques: argparse._SubParsersAction) -> None:
 def _cmd_optical_setup(args: argparse.Namespace) -> int:
     from . import optical
 
+    if args.backend == "vasp" and args.kpoints is None:
+        raise CLIError("--backend vasp requires explicit --kpoints (for example '4 4 4')")
+    gpaw_options = {}
+    for flag in ("gpaw_settings", "gpaw_response_settings"):
+        filename = getattr(args, flag, None)
+        if filename is not None:
+            if args.backend != "gpaw":
+                raise CLIError(f"--{flag.replace('_', '-')} requires --backend gpaw")
+            with open(filename) as stream:
+                value = json.load(stream)
+            if not isinstance(value, dict):
+                raise CLIError(f"--{flag.replace('_', '-')} must contain a JSON object")
+            gpaw_options[flag] = value
     structure = _setup_structure(args, "optical")
-    kpoints = _parse_kpoints(args.kpoints)
-    incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
+    if args.backend == "gpaw":
+        if args.kpoints is not None:
+            raise CLIError("For GPAW, set kpts in --gpaw-settings instead of --kpoints")
+        context = getattr(args, "_defect_context", None)
+        if context is not None:
+            if context.charge_state != 0 or context.magnetism[0] == "magnetic":
+                raise CLIError("GPAW optical response currently supports neutral, non-magnetic entries only")
+            if context.inherited_incar:
+                _vprint(args, "(GPAW uses --gpaw-settings; source INCAR settings are not translated)")
+        kpoints = None
+        incar_settings = _incar_overrides_with_shortcuts(args)
+    else:
+        kpoints = _parse_kpoints(args.kpoints)
+        incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
     def _setup(output_dir: Path) -> dict:
         return optical.generate_optical_calculation(
             structure, output_dir, kpoints, nbands=args.nbands, potcar_path=args.potcar,
             nedos=args.nedos, cshift=args.cshift, incar_settings=incar_settings or None,
+            backend=args.backend, **gpaw_options,
         )
 
     return _run_setup(args, _setup)
@@ -2482,7 +2515,9 @@ def _cmd_optical_setup(args: argparse.Namespace) -> int:
 def _cmd_optical_parse(args: argparse.Namespace) -> int:
     from . import optical
 
-    diel = optical.parse_optical_calculation(args.dir)
+    diel = optical.parse_optical_calculation(
+        args.dir, local_field_effects=getattr(args, "local_field_effects", None),
+    )
     quantity = {
         "absorption": optical.absorption_coefficient,
         "eels": optical.energy_loss_function,
@@ -2495,11 +2530,18 @@ def _cmd_optical_parse(args: argparse.Namespace) -> int:
 
 
 def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
-    optical_parser = techniques.add_parser("optical", help="UV-Vis absorption / reflectivity / EELS (LOPTICS)")
+    from .backends import available_backends
+
+    optical_parser = techniques.add_parser("optical", help="UV-Vis absorption / reflectivity / EELS (VASP or GPAW)")
     stages = optical_parser.add_subparsers(dest="stage", required=True)
 
-    setup = stages.add_parser("setup", help="Write the LOPTICS VASP inputs")
-    _add_common_setup_args(setup, kpoints_required=True)
+    setup = stages.add_parser("setup", help="Write VASP LOPTICS inputs or GPAW RPA response scripts")
+    _add_common_setup_args(setup, kpoints_default=None)
+    setup.add_argument("--backend", choices=available_backends("optical"), default="vasp")
+    setup.add_argument("--gpaw-settings", metavar="JSON",
+                       help="GPAW calculator settings JSON; explicit kpts mesh required")
+    setup.add_argument("--gpaw-response-settings", metavar="JSON",
+                       help="GPAW RPA response JSON (frequencies, eta, ecut, ...); q=0 only")
     setup.add_argument("--nbands", type=int, default=None, help="Default: a generous estimate (see vasp_electrons.resolve_nbands) -- needs --potcar")
     setup.add_argument("--nedos", type=int, default=3000)
     setup.add_argument("--cshift", type=float, default=0.1)
@@ -2508,6 +2550,9 @@ def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
     parse.add_argument("--dir", required=True, help="generate_optical_calculation output directory")
     parse.add_argument("--quantity", choices=("absorption", "eels", "reflectivity"), default="absorption")
+    parse.add_argument("--local-field-effects", action=argparse.BooleanOptionalAction, default=None,
+                       help="Select GPAW export with/without local-field effects (default: with); "
+                            "VASP LOPTICS supports only without")
     parse.add_argument("--component", default="isotropic", help="'isotropic' (default), 'xx', 'yy', or 'zz'")
     parse.add_argument("--output", default=None)
     parse.add_argument(
@@ -2912,8 +2957,9 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print("  ... but the XAS family's FEFF backend needs the external FEFF binary above")
     print("      to *run* (setup and parse do not); its VASP backend needs no extra code,")
     print("      and is currently problematic -- see docs/xas-diagnosis.md.")
-    print("  GPAW K-edge XAS: setup/parse need no GPAW; running the generated scripts")
-    print("      requires GPAW, ASE and PAW datasets on the compute host (docs/gpaw.md).")
+    print("  GPAW XAS and optical/EELS: setup/parse need no GPAW; running the generated")
+    print("      scripts requires GPAW, ASE and PAW datasets on the compute host")
+    print("      (docs/gpaw.md and docs/gpaw-optical.md).")
     print()
     print('Install everything with:  pip install -e ".[all]"')
     return 0

@@ -19,13 +19,16 @@ from doped_spectra.xas import generate_xas_calculation, parse_xas_calculation
 def test_capabilities_describe_implemented_support():
     assert backends.available_backends("xas") == ("vasp", "feff", "gpaw")
     assert backends.available_backends("exafs") == ("feff",)
-    for technique in ("ir", "raman", "nmr", "xps", "optical", "photoemission", "pl"):
+    for technique in ("optical", "eels"):
+        assert backends.available_backends(technique) == ("vasp", "gpaw")
+    for technique in ("ir", "raman", "nmr", "xps", "photoemission", "pl"):
         assert backends.available_backends(technique) == ("vasp",)
     gpaw = backends.get_capabilities("gpaw")
     assert gpaw.supports("XANES")
     gpaw.require("xas", edge="K")
-    with pytest.raises(ValueError, match="does not support 'optical'"):
-        gpaw.require("optical")
+    gpaw.require("optical")
+    with pytest.raises(ValueError, match="does not support 'nmr'"):
+        gpaw.require("nmr")
     with pytest.raises(ValueError, match="edge='K' only"):
         gpaw.require("xas", edge="L3")
     with pytest.raises(FrozenInstanceError):
@@ -39,7 +42,8 @@ def test_info_reports_capabilities_and_limits(capsys):
     output = capsys.readouterr().out
     assert "gpaw: xas, xanes" in output
     assert "feff: xas, xanes, exafs" in output
-    assert "Neutral, nonmagnetic, closed-shell" in output
+    assert "Neutral, nonmagnetic structures" in output
+    assert "Optical/EELS: 3D periodic" in output
 
 
 def test_backend_adapters_do_not_require_gpaw_runtime():
@@ -48,8 +52,9 @@ def test_backend_adapters_do_not_require_gpaw_runtime():
     result = subprocess.run([
         sys.executable, "-c",
         "import sys; sys.modules['gpaw'] = None; "
-        "from doped_spectra.backends import available_backends, get_xas_backend; "
+        "from doped_spectra.backends import available_backends, get_xas_backend, get_optical_backend; "
         "[get_xas_backend(name) for name in available_backends('xas')]; "
+        "[get_optical_backend(name) for name in available_backends('optical')]; "
         "assert sys.modules['gpaw'] is None",
     ], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr

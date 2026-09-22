@@ -7,7 +7,10 @@ and `spec xas setup --backend feff`,
 `examples/feff_bluebear_submit.sh`, `tests/test_xas_feff.py`).
 **GPAW K-edge XAS is also implemented** via `backend="gpaw"` and
 `spec xanes setup --backend gpaw`: see [the GPAW workflow and its
-current limits](gpaw.md). The remaining proposals here are research only.
+current limits](gpaw.md). **GPAW optical absorption and q=0 EELS are also
+implemented** through `spec optical setup --backend gpaw`: see
+[the dielectric-response workflow](gpaw-optical.md). The remaining proposals
+here are research only.
 The EXAFS
 side of that backend has its own page: [`exafs.md`](exafs.md).
 
@@ -448,7 +451,9 @@ the same `Spectrum` type to plotting and comparison functions.
 
 The capability registry supplies the CLI's backend choices and the support
 summary in `spec info`. It records current package support explicitly;
-GPAW currently supports K-edge XAS/XANES only. Other techniques retain their
+GPAW supports K-edge XAS/XANES and plane-wave RPA optical absorption/EELS
+at q=0. Optical input/output is also separated from shared dielectric
+analysis; see [the optical adapter contract](design.md#optical-adapters). Other techniques retain their
 existing VASP workflows. See [the adapter contract and capability table](design.md#module-contract)
 for extension instructions and compatibility guarantees.
 

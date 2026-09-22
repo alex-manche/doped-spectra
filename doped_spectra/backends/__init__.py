@@ -1,6 +1,6 @@
 """Capabilities implemented by doped-spectra, independent of installed engines.
 
-XAS adapters are loaded on demand. Other techniques still use their existing
+XAS and optical adapters are loaded on demand. Other techniques use their existing
 VASP workflows; listing them here does not imply they have GPAW equivalents.
 """
 
@@ -11,9 +11,10 @@ from importlib import import_module
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from ._base import XASBackend
+    from ._base import OpticalBackend, XASBackend
 
-__all__ = ["BackendCapabilities", "available_backends", "get_capabilities", "get_xas_backend"]
+__all__ = ["BackendCapabilities", "available_backends", "get_capabilities", "get_xas_backend",
+           "get_optical_backend"]
 
 
 @dataclass(frozen=True)
@@ -43,7 +44,7 @@ class BackendCapabilities:
 
 _CAPABILITIES = {
     "vasp": BackendCapabilities(
-        "vasp", ("ir", "raman", "nmr", "xas", "xanes", "xps", "optical", "photoemission", "pl"),
+        "vasp", ("ir", "raman", "nmr", "xas", "xanes", "xps", "optical", "eels", "photoemission", "pl"),
         ("VASP",),
         ("XAS energies require alignment between calculations.",
          "Technique-specific physical validity checks still apply (including NMR)."),
@@ -53,10 +54,11 @@ _CAPABILITIES = {
         ("Finite clusters; no periodic electronic-structure workflows.",),
     ),
     "gpaw": BackendCapabilities(
-        "gpaw", ("xas", "xanes"), ("GPAW", "ASE", "PAW datasets"),
-        ("Neutral, nonmagnetic, closed-shell structures only.",
-         "Finite-difference mode, PBE/LDA, half or full 1s core hole.",
-         "Site-specific DKS energies are required for aligned site averages."),
+        "gpaw", ("xas", "xanes", "optical", "eels"), ("GPAW", "ASE", "PAW datasets"),
+        ("Neutral, nonmagnetic structures only.",
+         "XAS: closed shell, K edge, finite differences, PBE/LDA, half/full 1s hole.",
+         "XAS: site-specific DKS energies are required for aligned site averages.",
+         "Optical/EELS: 3D periodic, plane waves, PBE/LDA, RPA at q=0; Cartesian diagonal response."),
         xas_edges=("K",),
     ),
 }
@@ -81,3 +83,9 @@ def get_xas_backend(backend: str) -> XASBackend:
     """Load an XAS adapter, without requiring the external engine runtime."""
     get_capabilities(backend).require("xas")
     return cast("XASBackend", import_module(f"{__name__}.{backend}"))
+
+
+def get_optical_backend(backend: str) -> OpticalBackend:
+    """Load a dielectric-response adapter; EELS uses the same optical workflow."""
+    get_capabilities(backend).require("optical")
+    return cast("OpticalBackend", import_module(f"{__name__}.{backend}"))

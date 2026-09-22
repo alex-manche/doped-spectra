@@ -263,6 +263,19 @@ def test_parse_optical_calculation_without_manifest(tmp_path):
     assert len(diel.energies_eV) == 10
 
 
+def test_legacy_optical_manifest_and_local_field_guard(tmp_path):
+    (tmp_path / "optical_manifest.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "provenance": {}})
+    )
+    energies = np.linspace(.1, 2., 10)
+    (tmp_path / "OUTCAR").write_text(_fake_dielectric_outcar(energies, _lorentz_eps(energies)))
+    diel = parse_optical_calculation(tmp_path)
+    assert diel.metadata["backend"] == "vasp"
+    assert diel.metadata["local_field_effects"] is False
+    with pytest.raises(ValueError, match="no local-field effects"):
+        parse_optical_calculation(tmp_path, local_field_effects=True)
+
+
 # ---------------------------------------------------------------------------
 # Formula validation against INDEPENDENT analytical routes (item 7)
 # ---------------------------------------------------------------------------
@@ -447,7 +460,6 @@ def test_xas_and_optical_share_the_same_dielectric_parser(monkeypatch):
 
     # Patch the references where the shared parser is actually called.
     monkeypatch.setattr(vasp, "read_frequency_dependent_dielectric_function", _wrapped)
-    monkeypatch.setattr(optical_module, "read_frequency_dependent_dielectric_function", _wrapped)
 
     energies = np.linspace(0.1, 2.0, 10)
     eps = _lorentz_eps(energies)
@@ -461,7 +473,7 @@ def test_xas_and_optical_share_the_same_dielectric_parser(monkeypatch):
         outcar_path.write_text(outcar_text)
 
         xas_module._isotropic_imaginary_spectrum(outcar_path)
-        optical_module.read_frequency_dependent_dielectric_function(outcar_path)
+        optical_module.parse_optical_calculation(tmp)
 
     assert len(calls) == 2  # one from each module, through the same wrapped function
 

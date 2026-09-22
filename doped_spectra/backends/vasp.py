@@ -6,13 +6,14 @@ from typing import Sequence
 
 import numpy as np
 from pymatgen.core import Structure
-from pymatgen.io.vasp.inputs import Kpoints
+from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
 from ..dielectric import isotropic_average, read_frequency_dependent_dielectric_function
-from ..inputs import xas_sch_incar
+from .._files import copy_potcar_if_needed
+from ..inputs import optical_incar, xas_sch_incar
 from ..vasp_binary import is_single_gamma_kpoint, vasp_binary_for
 from ..vasp_electrons import neutral_nelect, resolve_nbands, split_potcar_blocks
-from ._base import XASCurve, XASOptions, XASParser, XASSetup
+from ._base import OpticalData, OpticalOptions, OpticalSetup, XASCurve, XASOptions, XASParser, XASSetup
 
 REQUIRE_PAIRED_REGION = True
 
@@ -436,3 +437,62 @@ def core_level_shift_from_outcar(
             f"{len(last_step)} atoms in {outcar_path}"
         )
     return float(last_step[reference_site_index])
+
+
+def prepare_optical(structure: Structure, options: OpticalOptions) -> OpticalSetup:
+    if options.gpaw_settings is not None or options.gpaw_response_settings is not None:
+        raise ValueError("backend='vasp' does not use gpaw_settings or gpaw_response_settings")
+    if options.kpoints is None:
+        raise TypeError("backend='vasp' requires kpoints; choose a converged k-point mesh explicitly")
+    kpoints, nbands, potcar_path = options.kpoints, options.nbands, options.potcar_path
+    nedos, cshift, incar_settings = options.nedos, options.cshift, options.incar_settings
+    nbands, recommended_nbands = resolve_nbands(
+        structure, potcar_path, nbands, technique="a LOPTICS calculation"
+    )
+
+    # `kpoints` being required (see the module docstring's part 2) stops a
+    # Gamma-only mesh being *inherited*, but not chosen -- and a deliberate
+    # choice still deserves the same caution photoemission.
+    # generate_pdos_calculation gives for the identical problem, which this
+    # was previously the only one of the two not to give at all.
+    if is_single_gamma_kpoint(kpoints):
+        warnings.warn(
+            "generate_optical_calculation: kpoints is a single Gamma point "
+            f"({kpoints.kpts[0]}) -- optical absorption converges far more "
+            "slowly with k-point density than a total energy does (see this "
+            "module's docstring part 2, and the same class of problem in "
+            "photoemission.py's PDOS), so a Gamma-only LOPTICS dielectric "
+            "function is very unlikely to be meaningful. Converge against a "
+            "denser k-mesh before trusting this spectrum, the same way "
+            "NBANDS needs converging.",
+            stacklevel=2,
+        )
+
+    incar = optical_incar(nbands=nbands, nedos=nedos, cshift=cshift, user_incar_settings=incar_settings)
+
+    def write_inputs(output_dir: Path) -> None:
+        Poscar(structure).write_file(output_dir / "POSCAR")
+        incar.write_file(output_dir / "INCAR")
+        kpoints.write_file(output_dir / "KPOINTS")
+        if potcar_path is not None:
+            copy_potcar_if_needed(potcar_path, output_dir / "POTCAR")
+
+    return OpticalSetup(
+        write_inputs=write_inputs,
+        provenance={"nbands": nbands, "nbands_recommended": recommended_nbands,
+                    "nedos": nedos, "cshift": cshift, "vasp_binary": vasp_binary_for(kpoints, incar)},
+        result_metadata={"incar": incar, "nbands": nbands},
+    )
+
+
+def read_optical(root: Path, manifest: dict | None, outcar_name: str,
+                 local_field_effects: bool | None) -> OpticalData:
+    if local_field_effects:
+        raise ValueError("VASP LOPTICS parsing provides no local-field effects; use local_field_effects=False")
+    structure = Structure.from_file(root / "POSCAR") if (root / "POSCAR").exists() else None
+    path = root / outcar_name
+    if not path.exists():
+        raise FileNotFoundError(path)
+    data = read_frequency_dependent_dielectric_function(path)
+    return OpticalData(data.energies_eV, data.eps, structure,
+                       {"local_field_effects": False, "response_approximation": "independent_particle"})
