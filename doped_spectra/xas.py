@@ -218,6 +218,11 @@ from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from ._files import poscar_sha256
 from ._manifest import read_manifest
+from ._density_check import (
+    ELECTRON_COUNT_TOL_E,
+    MAGNETISATION_TOL_MU_B,
+    refuse_unconverged_densities,
+)
 from .backends import available_backends, get_xas_backend
 from .backends._base import XASCurve, XASOptions
 # Compatibility imports: VASP I/O lives entirely in the backend.
@@ -526,6 +531,8 @@ def parse_xas_calculation(
     root: str | Path,
     outcar_name: str = "OUTCAR",
     metadata: dict | None = None,
+    electron_count_tol_e: float = ELECTRON_COUNT_TOL_E,
+    magnetisation_tol_mu_b: float = MAGNETISATION_TOL_MU_B,
 ) -> dict:
     """Parse a completed ``generate_xas_calculation`` directory into a
     per-site ``Spectrum`` dict plus the multiplicity-weighted total.
@@ -540,6 +547,15 @@ def parse_xas_calculation(
     ----------
     root
         Directory containing ``xas_manifest.yaml``.
+    electron_count_tol_e, magnetisation_tol_mu_b
+        ``backend="vasp"`` only: how far a site's final density may drift
+        from the NELECT its own OUTCAR header records, and how far the
+        sites may disagree with each other about that count and about the
+        magnetisation they converged to, before the directory is
+        **refused** (see ``_density_check``, whose module docstring covers
+        both checks and the defaults' own note explains why the two
+        numbers differ). FEFF and GPAW directories have no OUTCAR to check
+        and are unaffected.
     outcar_name
         ``backend="vasp"`` only: filename to look for inside each
         ``site-*`` directory. Ignored for FEFF directories, which are read
@@ -596,6 +612,29 @@ def parse_xas_calculation(
         )
     if not manifest["entries"]:
         raise ValueError(f"{manifest_path} contains no absorber sites")
+
+    # Before any spectrum is read. VASP only: FEFF and GPAW directories
+    # carry no OUTCAR, and neither engine solves a periodic SCF whose
+    # electron count could drift in the first place.
+    if backend == "vasp":
+        refuse_unconverged_densities(
+            root, manifest_path, manifest["entries"], outcar_name,
+            electron_count_tol_e, magnetisation_tol_mu_b,
+            consequence=("their site spectra are not on a common footing and "
+                         "neither the weighted total nor any comparison "
+                         "between them would mean anything"),
+            rationale=(
+                "A site-resolved spectrum is an excitation of one particular "
+                "cell, and the multiplicity-weighted total averages sites on "
+                "the assumption that they are the same cell with the absorber "
+                "moved. A site that converged to a different electronic state "
+                "contributes a different system's spectrum to that average, "
+                "and its edge sits where it does for that reason rather than "
+                "a chemical one -- which is exactly the shift this technique "
+                "exists to measure."
+            ),
+            caller="parse_xas_calculation", command="spec xas parse",
+        )
 
     parser = engine.xas_parser(root, manifest, outcar_name)
     is_defect_calculation = (
@@ -737,6 +776,37 @@ def align_spectra(
     return aligned
 
 
+def _unaligned_description(
+    spectra: dict[str, Spectrum],
+    labels: list[str],
+    charges: dict[str, object] | None = None,
+) -> str:
+    """``'defect', 'site 2' (reads site 7's calculation)``.
+
+    Two things the bare list of labels did not say.
+
+    Which of them are not separate calculations at all: a truncated-out
+    far site borrows its representative's output (see
+    ``generate_xas_calculation``), so several labels here can be one
+    directory, and sending the reader off to align each of them
+    separately sends them after a calculation that was never written.
+
+    Said per label rather than by merging the sharers into one entry:
+    two spectra parsed from different directories can carry the same site
+    index, and merging those would be a different wrong answer.
+    """
+    parts = []
+    for label in labels:
+        piece = repr(label)
+        if charges is not None:
+            piece += f" (net charge {charges[label]})"
+        shares = spectra[label].metadata.get("shares_dir_with")
+        if shares is not None:
+            piece += f" (reads site {shares}'s calculation)"
+        parts.append(piece)
+    return ", ".join(parts)
+
+
 def require_aligned(
     spectra: dict[str, Spectrum], caller: str, charged: bool | None = None
 ) -> None:
@@ -776,8 +846,9 @@ def require_aligned(
         }
         raise ValueError(
             f"{caller}: refusing to compare spectra from a charged "
-            f"supercell without a recorded potential alignment: {charges} "
-            "(label -> net charge). The energy zero of a charged cell is "
+            "supercell without a recorded potential alignment -- "
+            f"{_unaligned_description(spectra, charged_labels, charges)}"
+            ". The energy zero of a charged cell is "
             "displaced from the bulk one by of order a volt, while the "
             "chemical shifts being compared here are of order 0.1 eV, so "
             "this overlay would not be noisy, it would be wrong. Align "
@@ -790,9 +861,17 @@ def require_aligned(
         )
 
     if unaligned:
+        described = _unaligned_description(spectra, unaligned)
+        # Only worth saying when some of them are fine: "3 of the 3 being
+        # compared" tells the reader nothing they cannot already see.
+        counted = (
+            "" if len(unaligned) == len(spectra)
+            else f" ({len(unaligned)} of the {len(spectra)} being compared)"
+        )
         if any(spectra[label].metadata.get("backend") == "gpaw" for label in unaligned):
             warnings.warn(
-                f"{caller}: comparing spectra without a recorded energy alignment for {unaligned}. "
+                f"{caller}: comparing spectra without a recorded energy alignment -- "
+                f"{described}{counted}. "
                 "GPAW relative thresholds omit site-dependent chemical shifts, and GPAW "
                 "weights its oscillator strengths by that relative energy, so these line "
                 "shapes are not physical either; supply gpaw_dks_energies when generating "
@@ -802,7 +881,7 @@ def require_aligned(
             return
         warnings.warn(
             f"{caller}: comparing spectra without a recorded energy "
-            f"alignment for {unaligned} -- ICORELEVEL=2 spectra from "
+            f"alignment -- {described}{counted}. ICORELEVEL=2 spectra from "
             "different supercells/sites are not on a common energy scale "
             "by default (see xas.py's module docstring); run xas."
             "align_spectra first, or this comparison is not meaningful.",

@@ -189,6 +189,11 @@ from .core import Spectrum
 from .geometry import distance_table, sites_within
 from .inputs import xps_initial_state_incar
 from .charge import Alignment
+from ._density_check import (
+    ELECTRON_COUNT_TOL_E,
+    MAGNETISATION_TOL_MU_B,
+    refuse_unconverged_densities,
+)
 from .vasp_binary import vasp_binary_for
 from .xas import (
     core_level_shift_from_outcar,
@@ -226,7 +231,6 @@ _SPDF_TO_EDGE = {
     "4p": "N23",
     "4d": "N45",
 }
-
 
 # ---------------------------------------------------------------------------
 # Result containers
@@ -516,6 +520,8 @@ def parse_xps_calculation(
     structure: Structure | None = None,
     outcar_name: str = "OUTCAR",
     metadata: dict | None = None,
+    electron_count_tol_e: float = ELECTRON_COUNT_TOL_E,
+    magnetisation_tol_mu_b: float = MAGNETISATION_TOL_MU_B,
 ) -> XPSResult:
     """Parse a completed ``generate_xps_calculation`` directory into an
     ``XPSResult``.
@@ -538,6 +544,28 @@ def parse_xps_calculation(
         ``entry["dir"]`` for ``final_state``).
     metadata
         Merged into the returned ``XPSResult.metadata``.
+    electron_count_tol_e, magnetisation_tol_mu_b
+        How far a calculation's final density may drift from the NELECT
+        its own OUTCAR header records, and -- across a multi-site
+        ``final_state`` set -- how far its members may disagree with each
+        other about that count and about the magnetisation they converged
+        to, before the directory is **refused** (see
+        ``_density_check.refuse_unconverged_densities``, and the defaults' own note for
+        why the two numbers differ). The NELECT check has its reference in
+        the file and needs no second calculation, so it applies to a
+        one-site set and to ``method="initial_state"`` as well; only the
+        cross-site half needs a set.
+
+    **A directory is refused, not warned about, when its calculations did
+    not converge to the electronic state they were set up for.** A final
+    density that does not integrate to the NELECT the run was handed is a
+    diverged SCF. Across a set -- the same cell with the core hole moved
+    -- a difference in electron count or in total magnetisation means the
+    sites landed on different solutions, so the "shift" between two of
+    them is that difference, not chemistry. None of it is visible in the
+    total energies, and none of it stops VASP writing a complete,
+    finished-looking OUTCAR, so it is checked here rather than left to the
+    reader.
 
     Core-level eigenvalues are read via ``pymatgen.io.vasp.outputs.Outcar.
     read_core_state_eigen``, through ``_outcar.load_outcar_for_reading``
@@ -577,6 +605,25 @@ def parse_xps_calculation(
 
     method = manifest["provenance"]["method"]
     sites: list[XPSSiteResult] = []
+
+    # Before any eigenvalue is read, in either mode: a density that is not
+    # the one the run was set up for makes everything derived from it
+    # meaningless, whether or not there is a second calculation to compare
+    # it with.
+    refuse_unconverged_densities(
+        root, manifest_path, manifest["entries"], outcar_name,
+        electron_count_tol_e, magnetisation_tol_mu_b,
+        consequence=("their core levels are not on a common footing and no "
+                     "shift between them would mean anything"),
+        rationale=(
+            "A core-level shift is a difference of two eigenvalues, and every "
+            "systematic error it relies on cancelling -- the arbitrary energy "
+            "zero of a periodic cell, the frozen-core reconstruction, the "
+            "functional -- only cancels between two calculations describing "
+            "the same electronic state of the same cell."
+        ),
+        caller="parse_xps_calculation", command="spec xps parse",
+    )
 
     if method == "initial_state":
         outcar_path = root / outcar_name

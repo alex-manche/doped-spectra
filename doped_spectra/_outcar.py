@@ -74,17 +74,40 @@ next added requirement, one field at a time, after the fact -- it does
 nothing for a real, truncated production OUTCAR (a job killed mid-run),
 which hits the exact same ``IndexError`` at exactly the same place, for
 real users, not just in CI.
+
+Also here: ``read_final_density``
+---------------------------------
+A line scan of what a finished OUTCAR says about its last charge
+density: the header's ``NELECT`` (what the run was asked for), the
+``number of electron ... magnetization ...`` summary VASP writes
+alongside every density (what it actually converged to), and the
+magnetisation components printed there. It lives in this module rather
+than in whichever analysis module happens to want it, because it is
+about reading an OUTCAR and nothing else -- ``xps.py`` checks core-hole
+calculations with it today, and ``xas.py``'s own multi-site sets are the
+obvious next caller. It is a plain line scan rather than another
+``read_pattern`` call for the same reason ``nmr_validity.py``'s block
+readers are: a scan cannot backtrack, and cannot be surprised by what
+else is in the file.
+
+Reading ``NELECT`` alongside the converged count is what makes the check
+work on **one** calculation. Comparing several calculations with each
+other only catches a set that disagrees *internally*; a set where every
+member drifted the same way looks perfectly consistent, and is just as
+wrong. The reference is in the file, so use it.
 """
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pymatgen.io.vasp.outputs import Outcar
 
-__all__ = ["load_outcar_for_reading"]
+__all__ = ["load_outcar_for_reading", "read_final_density", "FinalDensity"]
 
 
 def load_outcar_for_reading(outcar_path: str | Path) -> "Outcar":
@@ -103,3 +126,119 @@ def load_outcar_for_reading(outcar_path: str | Path) -> "Outcar":
     outcar.filename = str(outcar_path)
     outcar.data = {}
     return outcar
+
+
+# " number of electron     576.0000000 magnetization "      (ISPIN=1: the
+# magnetisation field is written, but left empty -- confirmed against
+# tests/data/CdTe_bulk_ICORELEVEL1_OUTCAR)
+# " number of electron    1668.0000000 magnetization       2.0000000"
+# " number of electron    1668.0000000 magnetization   0.0000 0.0000 2.0000"
+#   (three components: LNONCOLLINEAR/LSORBIT, the runs vasp_binary.py routes
+#   to vasp_ncl. Capturing only the first would silently call a moment along
+#   x the total moment, and would call +2z and -2z the same magnetic state.)
+#
+# "electron" is deliberately not followed by an optional "s". The header's
+# "NELECT =  576.0000  total number of electrons" is a *different*
+# quantity -- what the run was asked for, not what its final density
+# actually integrates to -- and requiring whitespace straight after
+# "electron" excludes it without needing to know where the header ends.
+# That header is read separately, by _NELECT_RE, because the difference
+# between the two is the whole point.
+_FLOAT = r"[-+]?\d+(?:\.\d*)?(?:[eEdD][-+]?\d+)?"
+_FLOAT_RE = re.compile(_FLOAT)
+_NELECT_RE = re.compile(rf"NELECT\s*=\s*({_FLOAT})\s+total number of electrons")
+# The magnetisation tail is captured whole and split into floats afterwards,
+# rather than matched as one optional number: how many components there are
+# is part of the answer, not noise to be discarded.
+_ELECTRON_SUMMARY_RE = re.compile(
+    rf"number of electron\s+({_FLOAT})(?:\s+magnetization(.*))?"
+)
+
+
+def _float(raw: str) -> float:
+    # Fortran can write D exponents; float() cannot read them.
+    return float(raw.replace("D", "E").replace("d", "e"))
+
+
+@dataclass(frozen=True)
+class FinalDensity:
+    """What a finished OUTCAR says its **last** charge density is.
+
+    The last one, because VASP writes a summary per density and only the
+    final density is the calculation's answer -- the same rule
+    ``nmr_validity._read_local_moments`` follows for the per-site moment
+    table. ``nelect`` is taken from the last header too, so a restarted
+    run (VASP appends to OUTCAR) is judged against its own header rather
+    than against the first run's.
+
+    ``nelect``
+        The header's ``NELECT = ... total number of electrons``: the count
+        the run was *given*, already including whatever ICORELEVEL/CLZ
+        added to it -- so it is the right reference even for
+        ``method="xch"``, where the INCAR deliberately leaves NELECT unset
+        and lets VASP add CLZ itself (see ``inputs.py``). ``None`` only if
+        the header was pruned.
+    ``electrons``
+        What that final density actually integrates to on the FFT grid.
+        ``None`` when no summary line exists anywhere in the file: a real
+        run always writes one, so that means a truncated or pruned OUTCAR,
+        not a property of the calculation.
+    ``magnetisation``
+        The components printed after ``magnetization``: one for ISPIN=2,
+        three for a non-collinear/spin-orbit run, ``None`` for ISPIN=1,
+        which writes the field and leaves it empty. ``None`` is *absence
+        of spin polarisation*, not a zero moment, and must not be compared
+        against one (see ``nmr_validity.py``'s "one-way detector" note).
+        The number of components is part of the answer: one collinear
+        moment and one non-collinear vector are not two readings of the
+        same quantity.
+    """
+
+    nelect: float | None
+    electrons: float | None
+    magnetisation: tuple[float, ...] | None
+
+    @property
+    def electron_count_error(self) -> float | None:
+        """``electrons - nelect``: how far the converged density drifted
+        from the count the run was handed, or ``None`` when either is
+        missing.
+
+        This is the quantity NELECT was meant to fix, read back off the
+        density actually converged to. A diverged SCF reports a wildly
+        different number here while still writing a complete,
+        normal-looking OUTCAR, down to the "General timing" footer.
+        """
+        if self.nelect is None or self.electrons is None:
+            return None
+        return self.electrons - self.nelect
+
+
+def read_final_density(outcar_path: str | Path) -> FinalDensity:
+    """Scan ``outcar_path`` once for its last density summary and the
+    ``NELECT`` header that density should be judged against."""
+    outcar_path = Path(outcar_path)
+    if not outcar_path.exists():
+        raise FileNotFoundError(outcar_path)
+
+    from monty.io import zopen
+
+    nelect: float | None = None
+    electrons: float | None = None
+    magnetisation: tuple[float, ...] | None = None
+    with zopen(outcar_path, "rt", errors="replace") as handle:
+        for line in handle:
+            header = _NELECT_RE.search(line)
+            if header is not None:
+                nelect = _float(header.group(1))
+                continue
+            match = _ELECTRON_SUMMARY_RE.search(line)
+            if match is None:
+                continue
+            electrons = _float(match.group(1))
+            # Reset, not kept: if the final density's own summary line has
+            # no magnetisation field, an earlier one's value is not this
+            # calculation's answer.
+            components = tuple(_float(raw) for raw in _FLOAT_RE.findall(match.group(2) or ""))
+            magnetisation = components or None
+    return FinalDensity(nelect, electrons, magnetisation)

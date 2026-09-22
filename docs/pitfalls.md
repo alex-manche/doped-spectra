@@ -141,6 +141,65 @@ mention d/f-block elements present, but explicitly as *not* a
 determination — low-spin Fe(II) is diamagnetic, and only the calculation
 can say. Set `ISPIN`/`MAGMOM` deliberately there.
 
+## "The job finished" is not evidence that the job converged
+
+A diverged SCF writes a complete OUTCAR. Every block is there, down to the
+`General timing and accounting informations for this job:` footer, and the
+total energies look unremarkable. Nine core-hole calculations of one cell
+— the same cell, the core hole moved from site to site — came back with
+three densities integrating to **2498.4, 1900.6 and 1948.0 electrons
+against a nominal `NELECT` of 1668**, and total magnetisations of 0.000,
++2.000, −1.726 and −1.904 μB scattered across the rest. One of the three
+diverged runs carried the full timing footer.
+
+Nothing downstream notices. A core-level shift is a difference of two
+eigenvalues, and every systematic error it relies on cancelling — the
+arbitrary energy zero of a periodic cell, the frozen-core reconstruction,
+the functional — only cancels between two calculations describing the
+*same electronic state of the same cell*. A shift taken between two
+different electronic solutions is not a noisy number; it is a meaningless
+one. The same is true of a multiplicity-weighted XAS total, which averages
+site spectra on the assumption that they are one system seen from
+different absorbers.
+
+`parse_xps_calculation` and `parse_xas_calculation` (VASP directories
+only) therefore **refuse** rather than warn, before reading a single
+eigenvalue, on two counts:
+
+- **Per calculation.** Does the final density integrate to the `NELECT`
+  that run was handed? The reference is in the file's own header, so this
+  needs no second calculation to compare with — it covers a single
+  `initial_state` directory and a one-site set, and it is the only one of
+  the two checks that can see a set where *every* member drifted the same
+  way. That set agrees with itself perfectly and is just as wrong.
+- **Across a set.** Do the sites agree with each other about that count,
+  and about the magnetisation they converged to? An empty `magnetization`
+  field is `ISPIN=1`, i.e. *not spin polarised* — not a zero moment — and
+  is never compared against one. Three components is a non-collinear run,
+  compared as a vector so that a moment which merely rotates is caught too.
+
+The tolerances differ because the quantities do. The electron count is
+constrained, and its only honest variation is FFT-grid integration noise:
+across every real OUTCAR in `tests/data` that is 2.2e-6 electrons out of
+576, 8e-7 out of 564, 1.1e-5 out of 1296, and exactly zero on the
+one- and two-electron cells. The default of 1e-2 is three orders of
+magnitude looser than the worst of those. The magnetisation is a *result*,
+the core hole sits somewhere different in each calculation, and a few
+hundredths of a μB of genuine site-to-site variation is evidence of
+nothing — so 5e-2 μB, still far below the ≥ 1.7 μB gaps that separated the
+real solutions above.
+
+The refusal prints one row per calculation, marks the rows that sit away
+from the median when there are enough rows for a median to mean anything,
+and names every site sharing a truncated-out representative's directory
+rather than whichever one the manifest happened to list first.
+
+If a spread really is physical, say so deliberately:
+`electron_count_tol_e` / `magnetisation_tol_mu_b` on either parse
+function, or `--electron-count-tol` / `--magnetisation-tol` on
+`spec xps parse` and `spec xas parse`. FEFF and GPAW directories have no
+OUTCAR and are unaffected.
+
 ## DFPT Born charges on a charged supercell
 
 `LEPSILON` with a charged defect supercell relies on a compensating
