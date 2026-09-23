@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import warnings
 from pathlib import Path
+from typing import Sequence
 
 import yaml
 
@@ -93,18 +94,48 @@ def _fake_potcar(zvals: dict[str, float]) -> str:
     return "".join(_fake_potcar_block(el, z) for el, z in zvals.items())
 
 
-def _fake_core_state_outcar(natoms: int, eigenvalues: list[dict[str, float]]) -> str:
-    """``eigenvalues``: one dict per atom, ``{AO_label: eigenvalue}``."""
+def _fake_core_state_outcar(
+    natoms: int,
+    eigenvalues: list[dict[str, float]],
+    electrons: float | None = None,
+    magnetisation: float | Sequence[float] | None = None,
+    nelect: float | None = None,
+) -> str:
+    """``eigenvalues``: one dict per atom, ``{AO_label: eigenvalue}``.
+
+    ``electrons`` writes VASP's own ``number of electron ... magnetization
+    ...`` density summary -- what the calculation actually converged to.
+    Left out by default, which is what an OUTCAR truncated before any
+    charge density was written looks like. ``magnetisation=None`` with an
+    ``electrons`` value writes the field empty, exactly as ISPIN=1 does; a
+    sequence writes several components, as a non-collinear run does.
+
+    ``nelect`` writes the header's ``NELECT = ... total number of
+    electrons`` -- what the run was *asked* for, and the reference
+    parse_xps_calculation checks each density against on its own. Also
+    left out by default: without it there is nothing to check against, so
+    every test written before this existed keeps its old behaviour.
+    """
     header = (
         _MINIMAL_OUTCAR_HEADER
+        + (f"   NELECT = {nelect:12.4f}    total number of electrons\n"
+           if nelect is not None else "")
         + f"\n   number of dos      NEDOS =    301   number of ions     NIONS ="
         f"      {natoms}\n"
     )
-    lines = [" the core state eigenenergies are"]
+    lines = []
+    if electrons is not None:
+        components = ([] if magnetisation is None
+                      else [magnetisation] if isinstance(magnetisation, (int, float))
+                      else list(magnetisation))
+        mag = "".join(f"{component:14.7f}" for component in components)
+        lines.append(f" number of electron {electrons:15.7f} magnetization{mag}")
+    lines.append(" the core state eigenenergies are")
     for i, levels in enumerate(eigenvalues, start=1):
         parts = " ".join(f"{ao}   {val:.4f}" for ao, val in levels.items())
         lines.append(f"      {i}- {parts}")
     lines.append(" E-fermi :   0.1302     XC(G=0):  -7.9677    alpha+bet : -5.0607")
+    lines.append(" General timing and accounting informations for this job:")
     return header + "\n".join(lines) + "\n"
 
 
@@ -898,3 +929,460 @@ def test_final_state_writes_exactly_one_manifest(
     manifest = yaml.safe_load((out / "xps_manifest.yaml").read_text())
     assert manifest["provenance"]["vasp_binary"]
     assert info["manifest_path"].name == "xps_manifest.yaml"
+
+
+# ---------------------------------------------------------------------------
+# Multi-site final_state sets: refuse calculations that converged to
+# different electronic states. Modelled directly on the real nine-site
+# core-hole set that prompted the check -- same cell, same nominal NELECT
+# (1668), three OUTCARs whose final density integrates to 2498.4 / 1900.6 /
+# 1948.0 electrons, and total magnetisations of 0.000 / +2.000 / -1.726 /
+# -1.904 muB among the rest. One of the diverged three carried a complete
+# "General timing" footer, so "the job finished" caught none of it.
+# ---------------------------------------------------------------------------
+
+_NOMINAL_NELECT = 1668.0
+
+
+def _write_final_state_set(
+    root: Path,
+    densities: list[tuple[float | None, float | Sequence[float] | None]],
+    level: str = "3d",
+    nelect: float | None = None,
+) -> Path:
+    """A hand-written ``final_state`` directory, one site per entry in
+    ``densities`` (``(electrons, magnetisation)``, either ``None`` to omit
+    the line/field). Written by hand rather than through
+    generate_xps_calculation because bulk CdTe yields a one-site set, and
+    the whole point here is a set of several."""
+    root.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for index, (electrons, magnetisation) in enumerate(densities):
+        dir_name = f"site-{index:03d}"
+        (root / dir_name).mkdir(exist_ok=True)
+        # 2 atoms: one regular, one absorber (always last -- see
+        # xas.write_absorber_poscar).
+        eigenvalues = [{level: -140.1}, {level: -145.1 - index}]
+        (root / dir_name / "OUTCAR").write_text(
+            _fake_core_state_outcar(2, eigenvalues, electrons, magnetisation, nelect)
+        )
+        entries.append(
+            {
+                "site_index": index,
+                "species": "Te",
+                "multiplicity": 1,
+                "distance_to_defect": float(index) + 1.0,
+                "dir": dir_name,
+                "level": level,
+            }
+        )
+
+    return _write_final_state_manifest(root, entries, level)
+
+
+def _write_final_state_manifest(root: Path, entries: list[dict], level: str = "3d") -> Path:
+    manifest = {
+        "schema_version": xps_module._MANIFEST_SCHEMA_VERSION,
+        "provenance": {
+            "generated_by": "doped_spectra.xps.generate_xps_calculation",
+            "method": "final_state",
+            "absorber_species": "Te",
+            "level": level,
+            "edge": "M45",
+            "cl_z": 1.0,
+            "core_hole_method": "xch",
+            "poscar_sha256": None,
+            "max_radius": None,
+            "defect_frac_coords": None,
+            "vasp_binary": "vasp_std",
+        },
+        "entries": entries,
+    }
+    manifest_path = root / "xps_manifest.yaml"
+    with open(manifest_path, "w") as f:
+        yaml.safe_dump(manifest, f, sort_keys=False)
+    return manifest_path
+
+
+def test_final_state_set_that_agrees_parses(tmp_path):
+    """The control: same electron count, same magnetisation, nothing
+    refused and nothing warned about."""
+    root = tmp_path / "xps"
+    _write_final_state_set(
+        root, [(_NOMINAL_NELECT, 0.0), (_NOMINAL_NELECT + 2e-6, 0.0), (_NOMINAL_NELECT, 0.0)]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = parse_xps_calculation(root)
+    assert len(result.sites) == 3
+
+
+def test_final_state_refuses_diverged_electron_counts(tmp_path):
+    """The reported case: nominal NELECT 1668 everywhere, three densities
+    diverged to 2498.4 / 1900.6 / 1948.0 electrons."""
+    root = tmp_path / "xps"
+    densities = [(_NOMINAL_NELECT, 0.0)] * 6
+    densities += [(2498.4, 0.0), (1900.6, 0.0), (1948.0, 0.0)]
+    _write_final_state_set(root, densities)
+
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    message = str(excinfo.value)
+
+    # Per-site values, the way potential_alignment_from_outcars' messages
+    # do it -- the diverged counts and the good one must all be readable
+    # off the message, not just the fact that something disagreed.
+    assert "2498.4000" in message
+    assert "1900.6000" in message
+    assert "1948.0000" in message
+    assert "1668.0000" in message
+    for index in range(9):
+        assert f"site {index}:" in message
+        assert f"site-{index:03d}/OUTCAR" in message
+    # And it must say a finished-looking OUTCAR is not evidence.
+    assert "General timing" in message
+
+
+def test_final_state_refuses_different_magnetic_solutions(tmp_path):
+    """Same electron count everywhere, but four different total moments:
+    different electronic states of the same system, so the core levels are
+    not comparable even though nothing diverged."""
+    root = tmp_path / "xps"
+    _write_final_state_set(
+        root,
+        [
+            (_NOMINAL_NELECT, 0.0),
+            (_NOMINAL_NELECT, 2.0),
+            (_NOMINAL_NELECT, -1.726),
+            (_NOMINAL_NELECT, -1.904),
+        ],
+    )
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    message = str(excinfo.value)
+    assert "total magnetisation spans" in message
+    assert "+2.0000" in message
+    assert "-1.9040" in message
+
+
+def test_final_state_refusal_collects_both_reasons(tmp_path):
+    """Both checks violated -> both named, one bullet each (the guard
+    convention: collect every violated reason, don't stop at the first)."""
+    root = tmp_path / "xps"
+    _write_final_state_set(root, [(_NOMINAL_NELECT, 0.0), (2498.4, 2.0)])
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    message = str(excinfo.value)
+    assert "final electron count spans" in message
+    assert "total magnetisation spans" in message
+
+
+def test_final_state_refuses_mixed_ispin(tmp_path):
+    """One run polarised, one not: not the same calculation of the same
+    system, and an empty magnetisation field is not a zero moment."""
+    root = tmp_path / "xps"
+    _write_final_state_set(root, [(_NOMINAL_NELECT, None), (_NOMINAL_NELECT, 1.0)])
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    assert "ISPIN=2" in str(excinfo.value)
+
+
+def test_final_state_refuses_when_only_some_outcars_report_a_count(tmp_path):
+    root = tmp_path / "xps"
+    _write_final_state_set(root, [(_NOMINAL_NELECT, 0.0), (None, None)])
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    assert "others report none at all" in str(excinfo.value)
+
+
+def test_final_state_all_ispin1_is_not_a_disagreement(tmp_path):
+    """ISPIN=1 everywhere: every magnetisation field empty. That is the
+    ordinary non-magnetic set, not evidence of anything."""
+    root = tmp_path / "xps"
+    _write_final_state_set(
+        root, [(_NOMINAL_NELECT, None), (_NOMINAL_NELECT, None), (_NOMINAL_NELECT, None)]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = parse_xps_calculation(root)
+    assert len(result.sites) == 3
+
+
+def test_final_state_warns_when_no_outcar_reports_a_count(tmp_path):
+    """Every OUTCAR truncated before any charge density: the check cannot
+    run. Said out loud, but not refused -- there is no evidence either
+    way, and this is also what a hand-built fixture looks like."""
+    root = tmp_path / "xps"
+    _write_final_state_set(root, [(None, None), (None, None)])
+    with pytest.warns(UserWarning, match="could not be checked"):
+        result = parse_xps_calculation(root)
+    assert len(result.sites) == 2
+
+
+def test_final_state_single_site_set_is_exempt_from_the_cross_site_checks(tmp_path):
+    """One calculation is not a set: there is no second solution for it to
+    disagree with. With no NELECT header there is nothing to check it
+    against on its own either, so nothing is refused -- see
+    ``test_single_calculation_is_refused_when_its_own_density_drifted``
+    for the same one-site directory once its header is there."""
+    root = tmp_path / "xps"
+    _write_final_state_set(root, [(2498.4, 2.0)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = parse_xps_calculation(root)
+    assert len(result.sites) == 1
+
+
+def test_final_state_tolerances_are_a_deliberate_escape_hatch(tmp_path):
+    """Refusing by default is the point, but a caller who has established
+    the spread is physical can say so."""
+    root = tmp_path / "xps"
+    _write_final_state_set(root, [(_NOMINAL_NELECT, 0.0), (_NOMINAL_NELECT, 0.5)])
+    with pytest.raises(ValueError):
+        parse_xps_calculation(root)
+    result = parse_xps_calculation(root, magnetisation_tol_mu_b=1.0)
+    assert len(result.sites) == 2
+
+
+def test_initial_state_has_no_cross_site_checks(cdte, tmp_path):
+    """One OUTCAR, nothing to cross-check -- and with no NELECT header,
+    nothing to check it against on its own either, so an initial_state
+    directory parses exactly as before. The NELECT check does reach it:
+    see ``test_initial_state_refuses_a_density_that_drifted``."""
+    root = tmp_path / "xps"
+    generate_xps_calculation(cdte, root, method="initial_state")
+    eigenvalues = [{"3d": -387.5} for _ in range(len(cdte))]
+    (root / "OUTCAR").write_text(
+        _fake_core_state_outcar(len(cdte), eigenvalues, electrons=2498.4, magnetisation=2.0)
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = parse_xps_calculation(root, levels=["3d"])
+    assert len(result.sites) == 2
+
+
+# ---------------------------------------------------------------------------
+# The absolute check: each density against the NELECT its own OUTCAR header
+# records. Cross-site comparison cannot see a set that drifted *uniformly* --
+# it agrees with itself perfectly -- and cannot see a single calculation at
+# all. The reference is in the file, so it is used.
+# ---------------------------------------------------------------------------
+
+
+def test_read_final_density_pins_a_real_outcar():
+    """The tolerances' justification, pinned against the real fixture it
+    cites rather than against the synthetic builder."""
+    from doped_spectra._outcar import read_final_density
+
+    density = read_final_density(Path("tests/data/CdTe_bulk_ICORELEVEL1_OUTCAR"))
+    assert density.nelect == 576.0
+    # The *last* summary line, not the first: this file has 8 at 576.0000000
+    # before the density converges and 26 at 576.0000022 after.
+    assert density.electrons == 576.0000022
+    # ISPIN=1 writes the field and leaves it empty -- not a zero moment.
+    assert density.magnetisation is None
+    assert density.electron_count_error == pytest.approx(2.2e-6, abs=1e-9)
+    assert abs(density.electron_count_error) < xps_module.ELECTRON_COUNT_TOL_E / 1000
+
+
+def test_final_state_refuses_a_set_that_drifted_uniformly(tmp_path):
+    """Every site diverged the same way: the spread across the set is
+    exactly zero, so cross-site comparison sees nothing wrong. Each one
+    still disagrees with the NELECT it was handed."""
+    root = tmp_path / "xps"
+    _write_final_state_set(
+        root, [(2498.4, 0.0)] * 3, nelect=_NOMINAL_NELECT
+    )
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    message = str(excinfo.value)
+    assert "does not integrate to the electron count" in message
+    # The set-internal check must not be the one that fired.
+    assert "final electron count spans" not in message
+    for index in range(3):
+        assert f"site {index} (2498.4000 against a header NELECT of 1668.0000" in message
+
+
+def test_single_calculation_is_refused_when_its_own_density_drifted(tmp_path):
+    """No second calculation needed: NELECT is in the file."""
+    root = tmp_path / "xps"
+    _write_final_state_set(root, [(2498.4, 2.0)], nelect=_NOMINAL_NELECT)
+    with pytest.raises(ValueError, match="does not integrate to the electron count"):
+        parse_xps_calculation(root)
+
+
+def test_final_state_accepts_integration_noise_against_nelect(tmp_path):
+    """The control: the drift a converged density really shows (2.2e-6 on
+    this repo's own fixtures) is three orders of magnitude inside the
+    tolerance."""
+    root = tmp_path / "xps"
+    _write_final_state_set(
+        root,
+        [(_NOMINAL_NELECT + 2.2e-6, 0.0), (_NOMINAL_NELECT + 8e-7, 0.0)],
+        nelect=_NOMINAL_NELECT,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = parse_xps_calculation(root)
+    assert len(result.sites) == 2
+
+
+def test_initial_state_refuses_a_density_that_drifted(cdte, tmp_path):
+    """An initial_state directory is one calculation, but that does not
+    make a diverged density harmless: every binding energy in it is read
+    off the wrong charge density."""
+    root = tmp_path / "xps"
+    generate_xps_calculation(cdte, root, method="initial_state")
+    eigenvalues = [{"3d": -387.5} for _ in range(len(cdte))]
+    (root / "OUTCAR").write_text(
+        _fake_core_state_outcar(len(cdte), eigenvalues, electrons=2498.4,
+                                magnetisation=2.0, nelect=_NOMINAL_NELECT)
+    )
+    with pytest.raises(ValueError, match="does not integrate to the electron count"):
+        parse_xps_calculation(root, levels=["3d"])
+
+    # ... and the same directory with a converged density parses.
+    (root / "OUTCAR").write_text(
+        _fake_core_state_outcar(len(cdte), eigenvalues, electrons=_NOMINAL_NELECT + 2.2e-6,
+                                magnetisation=2.0, nelect=_NOMINAL_NELECT)
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(parse_xps_calculation(root, levels=["3d"]).sites) == 2
+
+
+# ---------------------------------------------------------------------------
+# Non-collinear magnetisation: VASP prints three components, and reading
+# only the first would call a moment along x the total moment -- and would
+# call +2z and -2z the same magnetic state.
+# ---------------------------------------------------------------------------
+
+
+def test_noncollinear_magnetisation_is_read_as_a_vector(tmp_path):
+    """Same magnitude, opposite direction: |m| alone cannot tell these
+    apart, and the first component alone says they are identical."""
+    root = tmp_path / "xps"
+    _write_final_state_set(
+        root, [(_NOMINAL_NELECT, (0.0, 0.0, 2.0)), (_NOMINAL_NELECT, (0.0, 0.0, -2.0))]
+    )
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    message = str(excinfo.value)
+    assert "total magnetisation spans 4" in message
+    # The vector is shown as a vector, not silently reduced to one number.
+    assert "(+0.0000, +0.0000, +2.0000)" in message
+    assert "(+0.0000, +0.0000, -2.0000)" in message
+
+
+def test_noncollinear_set_that_agrees_parses(tmp_path):
+    root = tmp_path / "xps"
+    _write_final_state_set(
+        root, [(_NOMINAL_NELECT, (0.0, 0.0, 2.0)), (_NOMINAL_NELECT, (0.0, 0.0, 2.0))]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(parse_xps_calculation(root).sites) == 2
+
+
+def test_refuses_a_mixture_of_collinear_and_noncollinear(tmp_path):
+    """One number and three numbers are not two readings of one quantity."""
+    root = tmp_path / "xps"
+    _write_final_state_set(
+        root, [(_NOMINAL_NELECT, 2.0), (_NOMINAL_NELECT, (0.0, 0.0, 2.0))]
+    )
+    with pytest.raises(ValueError, match="LNONCOLLINEAR"):
+        parse_xps_calculation(root)
+
+
+# ---------------------------------------------------------------------------
+# The escape hatch has to exist on the CLI too, or refusing by default
+# simply strands anyone who is not calling the Python API.
+# ---------------------------------------------------------------------------
+
+
+def test_cli_parse_exposes_the_tolerances(tmp_path, capsys):
+    from doped_spectra.cli import main
+
+    root = tmp_path / "xps"
+    _write_final_state_set(root, [(2498.4, 0.0)] * 2, nelect=_NOMINAL_NELECT)
+    common = ["xps", "parse", "--dir", str(root), "--defect-frac-coords", "0", "0", "0"]
+
+    assert main(common) != 0
+    assert "does not integrate to the electron count" in capsys.readouterr().err
+
+    # Raised deliberately: the density check no longer fires. This hand-built
+    # directory has no structure, so the parse then stops for an unrelated
+    # reason -- which reason it is is the whole assertion.
+    main([*common, "--electron-count-tol", "1000"])
+    stderr = capsys.readouterr().err
+    assert "does not integrate to the electron count" not in stderr
+    assert "defect_frac_coords and result.structure are required" in stderr
+
+
+# ---------------------------------------------------------------------------
+# Making the refusal actionable: which rows are the odd ones out, and which
+# sites a shared calculation actually covers.
+# ---------------------------------------------------------------------------
+
+
+def test_refusal_marks_and_names_the_rows_that_differ(tmp_path):
+    """Nine rows and a spread is not actionable on its own -- "re-run the
+    sites that disagree" has to point somewhere. Six sites at the nominal
+    count, three diverged, and no NELECT header, so only the set-internal
+    check fires and the odd ones out are found against the median."""
+    root = tmp_path / "xps"
+    densities = [(_NOMINAL_NELECT, 0.0)] * 6
+    densities += [(2498.4, 0.0), (1900.6, 0.0), (1948.0, 0.0)]
+    _write_final_state_set(root, densities)
+
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    message = str(excinfo.value)
+
+    assert "The odd one(s) out, against the rest of the set: site 6, site 7, site 8" in message
+    marked = [line for line in message.splitlines() if "differs from the rest" in line]
+    assert len(marked) == 3
+    assert all(f"site {index}:" in line for index, line in zip((6, 7, 8), marked))
+    # The six that agree are not accused of anything.
+    for index in range(6):
+        assert not any(f"site {index}:" in line for line in marked)
+
+
+def test_two_row_refusal_marks_neither_row(tmp_path):
+    """An outlier needs a majority to be an outlier from. With two rows
+    there is none, and marking both would only repeat the table."""
+    root = tmp_path / "xps"
+    _write_final_state_set(root, [(_NOMINAL_NELECT, 0.0), (2498.4, 0.0)])
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    message = str(excinfo.value)
+    assert "final electron count spans" in message
+    assert "differs from the rest" not in message
+    assert "The odd one(s) out" not in message
+
+
+def test_refusal_names_every_site_sharing_one_calculation(tmp_path):
+    """Truncated-out sites read their representative's OUTCAR. Naming only
+    whichever of them the manifest listed first points the reader at a site
+    that was never calculated -- so name them all, representative first."""
+    root = tmp_path / "xps"
+    (root / "site-007").mkdir(parents=True)
+    (root / "site-007" / "OUTCAR").write_text(
+        _fake_core_state_outcar(2, [{"3d": -140.1}, {"3d": -145.1}],
+                                electrons=2498.4, nelect=_NOMINAL_NELECT)
+    )
+    _write_final_state_manifest(root, [
+        # The site that was *not* calculated is listed first.
+        {"site_index": 2, "species": "Te", "multiplicity": 1, "level": "3d",
+         "distance_to_defect": 9.0, "dir": "site-007",
+         "is_representative": False, "shares_dir_with": 7},
+        {"site_index": 7, "species": "Te", "multiplicity": 1, "level": "3d",
+         "distance_to_defect": 8.0, "dir": "site-007",
+         "is_representative": True, "shares_dir_with": None},
+    ])
+
+    with pytest.raises(ValueError) as excinfo:
+        parse_xps_calculation(root)
+    message = str(excinfo.value)
+    assert "sites 7, 2" in message      # representative first
+    assert "site 2:" not in message     # never labelled by the borrower alone

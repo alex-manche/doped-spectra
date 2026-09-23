@@ -1528,7 +1528,17 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
         raise CLIError("xps parse needs either --defect-frac-coords (internal referencing) or --reference (a bulk directory)")
 
     structure = _read_structure(args.structure) if args.structure else None
-    result = xps.parse_xps_calculation(args.dir, levels=args.levels, structure=structure)
+    # Left out unless given, so the library's defaults stay the single
+    # source of truth for values whose justification lives next to them.
+    tolerances = {
+        name: value
+        for name, value in (("electron_count_tol_e", args.electron_count_tol),
+                            ("magnetisation_tol_mu_b", args.magnetisation_tol))
+        if value is not None
+    }
+    result = xps.parse_xps_calculation(
+        args.dir, levels=args.levels, structure=structure, **tolerances,
+    )
 
     alignment = _resolve_alignment(args, structure)
     # Cross-supercell referencing on a charged cell with no alignment is
@@ -1549,7 +1559,7 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
         # POSCAR. Forwarding it here defeated the POSCAR-hash integrity check
         # (guaranteed mismatch warning on every external-reference run) and
         # would supply species labels from the wrong cell.
-        reference = xps.parse_xps_calculation(args.reference, structure=None)
+        reference = xps.parse_xps_calculation(args.reference, structure=None, **tolerances)
     else:
         reference = result
 
@@ -1669,6 +1679,19 @@ def _add_xps_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--reference-radius", type=float, default=6.0)
     parse.add_argument("--output", default=None)
     parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON, for 'plot --mode distance'")
+    parse.add_argument(
+        "--electron-count-tol", type=float, default=None, metavar="ELECTRONS",
+        help="How far a final density may drift from its own OUTCAR's NELECT, and "
+             "how far a multi-site set's members may disagree, before the parse is "
+             "refused (default: 1e-2 electrons). Raise it only once you have "
+             "established the spread is physical -- see docs and the refusal message",
+    )
+    parse.add_argument(
+        "--magnetisation-tol", type=float, default=None, metavar="MU_B",
+        help="How far the sites of one final_state set may disagree about the total "
+             "magnetisation they converged to before the parse is refused "
+             "(default: 5e-2 muB)",
+    )
     _add_alignment_args(parse, with_outcars=True)
     parse.add_argument(
         "--u-sweep", action="store_true",
@@ -1842,7 +1865,18 @@ def _apply_alignment(spectrum, alignment):
 def _cmd_xas_parse(args: argparse.Namespace) -> int:
     from . import xas
 
-    result = xas.parse_xas_calculation(args.dir)
+    # Left out unless given, so the library's defaults stay the single
+    # source of truth. Absent entirely on the FEFF-only exafs subcommand,
+    # which reaches no VASP directory to check.
+    tolerances = {
+        name: value
+        for name, value in (
+            ("electron_count_tol_e", getattr(args, "electron_count_tol", None)),
+            ("magnetisation_tol_mu_b", getattr(args, "magnetisation_tol", None)),
+        )
+        if value is not None
+    }
+    result = xas.parse_xas_calculation(args.dir, **tolerances)
     alignment = _resolve_alignment(args, None)
     if alignment is not None:
         result = {
@@ -2380,6 +2414,23 @@ def _add_xas_region_parser(
         help="Report which backend wrote the directory, and whether its energies "
              "still need an alignment step",
     )
+    if not feff_only:
+        # A FEFF or GPAW directory has no OUTCAR to check, so these only
+        # ever bite on --backend vasp -- but the exafs subcommand cannot
+        # reach that backend at all, and is not offered flags it would
+        # always ignore (same rule as its VASP-only setup flags).
+        parse.add_argument(
+            "--electron-count-tol", type=float, default=None, metavar="ELECTRONS",
+            help="VASP directories only: how far a site's final density may drift from "
+                 "its own OUTCAR's NELECT, and how far the sites may disagree, before "
+                 "the parse is refused (default: 1e-2 electrons)",
+        )
+        parse.add_argument(
+            "--magnetisation-tol", type=float, default=None, metavar="MU_B",
+            help="VASP directories only: how far the sites may disagree about the total "
+                 "magnetisation they converged to before the parse is refused "
+                 "(default: 5e-2 muB)",
+        )
     _add_alignment_args(parse, with_outcars=False)
     parse.add_argument(
         "--u-sweep", action="store_true",

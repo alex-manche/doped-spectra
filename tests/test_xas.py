@@ -89,9 +89,22 @@ def _fake_potcar(zvals: dict[str, float]) -> str:
     return "".join(_fake_potcar_block(el, z) for el, z in zvals.items())
 
 
-def _fake_dielectric_outcar(energies: np.ndarray, imag_xyz) -> str:
+def _fake_dielectric_outcar(
+    energies: np.ndarray,
+    imag_xyz,
+    electrons: float | None = None,
+    nelect: float | None = None,
+    magnetisation=None,
+) -> str:
     """``imag_xyz``: (nE, 3) array-like of (xx, yy, zz) imaginary
-    components (xy/yz/zx fixed at 0 for simplicity)."""
+    components (xy/yz/zx fixed at 0 for simplicity).
+
+    ``nelect`` writes the header's ``NELECT = ... total number of
+    electrons`` and ``electrons`` VASP's ``number of electron ...
+    magnetization ...`` density summary -- the pair parse_xas_calculation
+    checks a VASP directory with. Both left out by default, which is what
+    an OUTCAR pruned down to its dielectric block looks like, and what
+    every test written before this check existed writes."""
     lines = [
         " frequency dependent      IMAGINARY DIELECTRIC FUNCTION (independent particle, no local field effects)",
         "------------------------------------------------------",
@@ -105,7 +118,17 @@ def _fake_dielectric_outcar(energies: np.ndarray, imag_xyz) -> str:
     for e in energies:
         lines.append(f"  {e:.4f}   1.0000   1.0000   1.0000   0.0000   0.0000   0.0000")
     lines.append("------------------------------------------------------")
-    return _MINIMAL_OUTCAR_HEADER + "\n".join(lines) + "\n"
+    if electrons is not None:
+        components = ([] if magnetisation is None
+                      else [magnetisation] if isinstance(magnetisation, (int, float))
+                      else list(magnetisation))
+        mag = "".join(f"{component:14.7f}" for component in components)
+        lines.append(f" number of electron {electrons:15.7f} magnetization{mag}")
+    header = _MINIMAL_OUTCAR_HEADER + (
+        f"   NELECT = {nelect:12.4f}    total number of electrons\n"
+        if nelect is not None else ""
+    )
+    return header + "\n".join(lines) + "\n"
 
 
 def _fmt_pot_line(entries: list[tuple[int, float]]) -> str:
@@ -742,3 +765,165 @@ def test_parse_real_outcar_smoke(tmp_path):
 )
 def test_pin_against_real_outcar_spectrum_values():
     raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# The same footing the XPS parse insists on. A site-resolved spectrum set is
+# one cell with the absorber moved; a site that converged to a different
+# electronic state puts a different system's spectrum into the weighted
+# total, and moves its own edge for a reason that is not chemistry.
+# ---------------------------------------------------------------------------
+
+_XAS_NELECT = 1668.0
+
+
+def _multi_site_xas(tmp_path, fake_potcar_path, densities, nelect=None):
+    """A parsed-ready VASP XAS directory, one (electrons, magnetisation)
+    pair per calculated directory."""
+    defective = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    defective.make_supercell([2, 2, 2])
+    defective.remove_sites([0])
+    info = generate_xas_calculation(defective, fake_potcar_path, "Te", tmp_path / "xas")
+
+    energies = np.linspace(31800.0, 31820.0, 10)
+    directories = sorted({entry["dir"] for entry in info["entries"]})
+    assert len(directories) >= len(densities), "fixture needs at least that many sites"
+    # Directories the caller did not describe repeat the first one, so the
+    # only differences in the set are the deliberate ones.
+    described = list(densities) + [densities[0]] * (len(directories) - len(densities))
+    for dir_name, (electrons, magnetisation) in zip(directories, described):
+        imag = np.stack([np.full_like(energies, 1.0)] * 3, axis=1)
+        (tmp_path / "xas" / dir_name / "OUTCAR").write_text(
+            _fake_dielectric_outcar(energies, imag, electrons, nelect, magnetisation)
+        )
+    return tmp_path / "xas", len(directories)
+
+
+def test_parse_refuses_a_site_whose_density_drifted(fake_potcar_path, tmp_path):
+    root, n = _multi_site_xas(
+        tmp_path, fake_potcar_path,
+        [(_XAS_NELECT, None), (2498.4, None)], nelect=_XAS_NELECT,
+    )
+    with pytest.raises(ValueError) as excinfo:
+        parse_xas_calculation(root)
+    message = str(excinfo.value)
+    assert "does not integrate to the electron count" in message
+    # The message must talk about spectra, not core-level shifts.
+    assert "weighted total" in message
+    assert "parse_xas_calculation" in message and "spec xas parse" in message
+
+
+def test_parse_refuses_sites_in_different_magnetic_states(fake_potcar_path, tmp_path):
+    root, _ = _multi_site_xas(
+        tmp_path, fake_potcar_path, [(_XAS_NELECT, 0.0), (_XAS_NELECT, 2.0)],
+    )
+    with pytest.raises(ValueError, match="total magnetisation spans"):
+        parse_xas_calculation(root)
+
+
+def test_parse_accepts_sites_that_converged(fake_potcar_path, tmp_path):
+    """Integration noise against each site's own NELECT, and the same
+    magnetic solution everywhere."""
+    root, _ = _multi_site_xas(
+        tmp_path, fake_potcar_path,
+        [(_XAS_NELECT + 2.2e-6, 0.0), (_XAS_NELECT + 8e-7, 0.0)], nelect=_XAS_NELECT,
+    )
+    result = parse_xas_calculation(root)
+    assert result["total"].metadata["backend"] == "vasp"
+
+
+def test_parse_tolerances_are_an_escape_hatch(fake_potcar_path, tmp_path):
+    root, _ = _multi_site_xas(
+        tmp_path, fake_potcar_path, [(_XAS_NELECT, 0.0), (_XAS_NELECT, 2.0)],
+    )
+    with pytest.raises(ValueError):
+        parse_xas_calculation(root)
+    assert parse_xas_calculation(root, magnetisation_tol_mu_b=10.0)["total"] is not None
+
+
+def test_parse_says_so_when_no_outcar_carries_a_density(fake_potcar_path, tmp_path):
+    """Every OUTCAR pruned to its dielectric block -- which is what this
+    file's own fixtures are. Not refused; said out loud."""
+    root, _ = _multi_site_xas(tmp_path, fake_potcar_path, [(None, None), (None, None)])
+    with pytest.warns(UserWarning, match="could not be checked"):
+        parse_xas_calculation(root)
+
+
+def test_cli_xas_parse_exposes_the_tolerances(fake_potcar_path, tmp_path, capsys):
+    from doped_spectra.cli import main
+
+    root, _ = _multi_site_xas(
+        tmp_path, fake_potcar_path, [(_XAS_NELECT, 0.0), (_XAS_NELECT, 2.0)],
+    )
+    assert main(["xas", "parse", "--dir", str(root)]) != 0
+    assert "total magnetisation spans" in capsys.readouterr().err
+
+    assert main(["xas", "parse", "--dir", str(root), "--magnetisation-tol", "10"]) == 0
+    assert "total magnetisation spans" not in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# require_aligned's message: which of the compared spectra are the problem,
+# and which of those are not separate calculations at all.
+# ---------------------------------------------------------------------------
+
+
+def _spectrum(**metadata):
+    return Spectrum(
+        positions=np.array([1.0, 2.0]), intensities=np.array([1.0, 1.0]),
+        kind="xas", units="eV", is_stick=False,
+        metadata={"cell_charge": 0, **metadata},
+    )
+
+
+def test_require_aligned_counts_the_ones_that_are_fine():
+    """A bare list of labels does not say whether the other spectra in the
+    overlay were checked and passed, or were never looked at."""
+    spectra = {
+        "bulk": _spectrum(aligned=True),
+        "site 4": _spectrum(aligned=True),
+        "site 7": _spectrum(aligned=False),
+    }
+    with pytest.warns(UserWarning, match="without a recorded energy alignment") as record:
+        require_aligned(spectra, "test")
+    message = str(record[0].message)
+    assert "'site 7'" in message
+    assert "(1 of the 3 being compared)" in message
+
+
+def test_require_aligned_says_nothing_about_counts_when_none_are_aligned():
+    """"3 of the 3" tells the reader nothing they cannot already see."""
+    spectra = {name: _spectrum(aligned=False) for name in ("a", "b", "c")}
+    with pytest.warns(UserWarning, match="without a recorded energy alignment") as record:
+        require_aligned(spectra, "test")
+    assert "being compared" not in str(record[0].message)
+
+
+def test_require_aligned_flags_labels_that_share_one_calculation():
+    """A truncated-out far site reads its representative's OUTCAR. Telling
+    the reader to align it separately sends them after a directory that
+    was never written."""
+    spectra = {
+        "site 7": _spectrum(aligned=False, site_index=7, shares_dir_with=None),
+        "site 2": _spectrum(aligned=False, site_index=2, shares_dir_with=7),
+    }
+    with pytest.warns(UserWarning, match="without a recorded energy alignment") as record:
+        require_aligned(spectra, "test")
+    message = str(record[0].message)
+    assert "'site 2' (reads site 7's calculation)" in message
+    # The representative itself is not annotated -- it *is* the calculation.
+    assert "'site 7' (reads" not in message
+
+
+def test_require_aligned_charged_refusal_names_charges_and_sharers():
+    spectra = {
+        "site 7": _spectrum(aligned=False, cell_charge=-2, shares_dir_with=None),
+        "site 2": _spectrum(aligned=False, cell_charge=-2, shares_dir_with=7),
+    }
+    with pytest.raises(ValueError) as excinfo:
+        require_aligned(spectra, "test")
+    message = str(excinfo.value)
+    assert "'site 7' (net charge -2)" in message
+    assert "'site 2' (net charge -2) (reads site 7's calculation)" in message
