@@ -86,8 +86,16 @@ needs the external FEFF binary, which is **not** a pip dependency
 
 ## How it fits together
 
-The flow (you supply the structures and the compute; this package writes
-the inputs and reads the outputs), then where that lives in the code:
+![doped-spectra workflow: set up calculations, run and parse, bulk vs defect, report and compare](assets/workflow.svg)
+
+The figure picks up where [`doped`](https://github.com/SMTG-Bham/doped)'s own
+workflow figure stops -- relaxed bulk and defect supercells -- and carries on
+to a spectrum that can be put next to an experiment. Regenerate it with
+`python scripts/workflow_figure.py`; only the SVG is versioned, and
+`--png` renders one locally (inkscape, 192 dpi) for slides or a paper.
+
+The same flow in text (you supply the structures and the compute; this package
+writes the inputs and reads the outputs), then where that lives in the code:
 
 ```
 relaxed bulk + defect supercells (doped, ShakeNBreak, or your own relaxation)
