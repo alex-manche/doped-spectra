@@ -202,9 +202,12 @@ _HEADER_SCAN_LIMIT = 100_000
 #
 # NELECT must start a field (not be the tail of "dNELECT"), and its line
 # must carry VASP's own trailing description -- two independent guards,
-# either of which alone rejects the POSCAR title.
-_NELECT_RE = re.compile(r"(?:^|\s)NELECT\s*=\s*([-+]?\d+(?:\.\d*)?(?:[eEdD][-+]?\d+)?)")
-_NELECT_CONTEXT = "total number of electrons"
+# either of which alone rejects the POSCAR title. Both now live in the
+# one place that describes this line, so the two readers of it cannot
+# drift apart: this one scans the header only and wants the first match,
+# _outcar.read_final_density scans the whole file and wants the last, but
+# they agree on what they are looking for.
+from ._outcar import NELECT_HEADER_RE as _NELECT_RE
 # The per-species POTCAR blocks also carry ZVAL ("POMASS = 112.411; ZVAL
 # = 12.000  mass and valenz"); only the summary line is wanted. Requiring
 # the whole line to be "ZVAL = <numbers>" excludes those by construction
@@ -327,10 +330,8 @@ def _scan_outcar_header(outcar_path: Path) -> tuple[float | None, list[int] | No
             if i >= _HEADER_SCAN_LIMIT or _FIRST_IONIC_STEP in raw:
                 break
             line = raw.rstrip("\n")
-            if nelect is None and _NELECT_CONTEXT in line:
-                match = _NELECT_RE.search(line)
-                if match:
-                    nelect = float(match.group(1))
+            if nelect is None and (match := _NELECT_RE.search(line)):
+                nelect = float(match.group(1))
             elif ions is None and (match := _IONS_PER_TYPE_RE.fullmatch(line)):
                 ions = [int(x) for x in match.group(1).split()] or None
             elif zval is None and (match := _ZVAL_SUMMARY_RE.fullmatch(line)):
