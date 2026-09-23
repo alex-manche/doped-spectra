@@ -497,6 +497,11 @@ def classify_calculation(
         evidence["max_local_moment_mu_b"] = max_moment
 
     total_mag = scalars.get("total_magnetisation")
+    # Recorded, not just consulted: the contact-shift conversion needs
+    # <S_z> = total magnetisation / 2, and re-reading the OUTCAR for a
+    # number this function has already read would be the second reader of
+    # one line (see _outcar.read_final_density for the first).
+    evidence["total_magnetisation_mu_b"] = total_mag
 
     # -- the magnetism axis -------------------------------------------
     #

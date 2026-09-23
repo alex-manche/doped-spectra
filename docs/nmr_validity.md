@@ -63,7 +63,10 @@ Rows are observables, columns are system classes. `backend="vasp"`
 | `HYPERFINE` | refuse | **allow** | refuse | refuse |
 
 Once `HYPERFINE` is allowed and parsed, `paramagnetic.contact_shift`
-turns A_iso into a shift. Its one previously-open question — how VASP
+turns A_iso into a shift, and `spec nmr parse --paramagnetic` turns a
+directory into a spectrum -- see [`paramagnetic.md`](paramagnetic.md),
+which also covers the per-bond-pathway decomposition for disordered
+materials. Its one previously-open question — how VASP
 normalises what it prints — is now settled by experiment rather than
 assumed: **VASP divides by the whole cell's ⟨S_z⟩**, so the per-ion
 coupling is `A_VASP × ⟨S_z⟩ / S`. Two hydrogen calculations

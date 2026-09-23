@@ -1341,17 +1341,99 @@ def _cmd_nmr_setup(args: argparse.Namespace) -> int:
     incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
     quad_efg = args.quad_efg
 
+    # Both are refused up front rather than left to generate_nmr_calculation,
+    # so a missing flag reads as a missing flag instead of as a library
+    # error two frames down.
+    if args.calc_type == "hyperfine":
+        missing = [name for name, value in (("--ngyromag", args.ngyromag),
+                                            ("--magnetic-order", args.magnetic_order))
+                   if value is None]
+        if missing:
+            raise CLIError(
+                "--calc-type hyperfine needs " + " and ".join(missing)
+                + ". Neither has a default: VASP's own NGYROMAG default scales every "
+                "coupling by a placeholder, and the magnetic order decides whether the "
+                "result can be rescaled into the paramagnetic regime at all "
+                "(docs/paramagnetic.md)."
+            )
+    elif args.ngyromag is not None or args.magnetic_order is not None:
+        raise CLIError("--ngyromag and --magnetic-order apply to --calc-type hyperfine only")
+
     def _setup(output_dir: Path) -> dict:
         return nmr.generate_nmr_calculation(
             structure, output_dir, calc_type=args.calc_type, quad_efg=quad_efg,
             incar_settings=incar_settings or None, kpoints=kpoints, potcar_path=args.potcar,
+            ngyromag=args.ngyromag, magnetic_order=args.magnetic_order,
         )
 
     return _run_setup(args, _setup)
 
 
+def _cmd_nmr_parse_paramagnetic(args: argparse.Namespace) -> int:
+    """``--paramagnetic``: hyperfine couplings -> contact shifts -> a
+    Spectrum. Split out rather than threaded through the referencing path
+    because it shares none of it -- there is no sigma_ref to subtract."""
+    from . import nmr
+
+    required = {
+        "--spin": args.spin,
+        "--g-electron": args.g_electron,
+        "--temperature": args.temperature,
+        "--n-magnetic-centres": args.n_magnetic_centres,
+        "--core-polarisation/--no-core-polarisation": args.core_polarisation,
+        "--orbital-shift": args.orbital_shift,
+        "--orbital-shift-source": args.orbital_shift_source,
+    }
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        raise CLIError(
+            "--paramagnetic needs " + ", ".join(sorted(missing)) + ". None of "
+            "them has a default: every one changes the answer and none can be "
+            "read off the calculation (see paramagnetic.py). If the orbital "
+            "term was not computed -- which is the usual case, LCHIMAG cannot "
+            "do a magnetic system -- say so with --orbital-shift 0 "
+            "--orbital-shift-source omitted."
+        )
+    for flag, value in (("--reference", args.reference),
+                        ("--defect-frac-coords", args.defect_frac_coords)):
+        if value is not None:
+            raise CLIError(
+                f"{flag} does not apply with --paramagnetic: a contact shift "
+                "is already an absolute displacement from the diamagnetic "
+                "position, so there is no reference shielding to subtract."
+            )
+
+    structure = _read_structure(args.structure) if args.structure else None
+    result = nmr.parse_nmr_calculation(args.dir, structure=structure)
+    spectrum = nmr.paramagnetic_stick_spectrum(
+        result,
+        spin=args.spin,
+        g_electron=args.g_electron,
+        temperature_k=args.temperature,
+        n_magnetic_centres=args.n_magnetic_centres,
+        include_core_polarisation=args.core_polarisation,
+        orbital_shift_ppm=args.orbital_shift,
+        orbital_shift_source=args.orbital_shift_source,
+        law=args.curie_law,
+        s_z_cell=args.s_z_cell,
+        theta_k=args.theta,
+        chi_molar_m3_per_mol=args.chi_molar,
+        mu_eff_bohr=args.mu_eff,
+    )
+    output = args.output or str(Path(args.dir) / "nmr_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output}")
+    if not spectrum.metadata["paramagnetic"]["complete"]:
+        _vprint(args, "(orbital term omitted -- this is the contact shift only, "
+                      "recorded as complete=false in the spectrum metadata)")
+    return 0
+
+
 def _cmd_nmr_parse(args: argparse.Namespace) -> int:
     from . import nmr
+
+    if getattr(args, "paramagnetic", False):
+        return _cmd_nmr_parse_paramagnetic(args)
 
     # Checked before doing any actual (possibly slow, possibly fallible
     # for unrelated reasons) parsing -- a bad flag combination should
@@ -1434,13 +1516,27 @@ def _cmd_nmr_plot(args: argparse.Namespace) -> int:
 
 
 def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
-    nmr_parser = techniques.add_parser("nmr", help="NMR chemical shieldings (LCHIMAG) / EFG (LEFG)")
+    nmr_parser = techniques.add_parser("nmr", help="NMR chemical shieldings (LCHIMAG), EFG (LEFG) or hyperfine couplings (LHYPERFINE)")
     stages = nmr_parser.add_subparsers(dest="stage", required=True)
 
-    setup = stages.add_parser("setup", help="Write the LCHIMAG or LEFG VASP inputs")
+    setup = stages.add_parser("setup", help="Write the LCHIMAG, LEFG or LHYPERFINE VASP inputs")
     _add_common_setup_args(setup)
-    setup.add_argument("--calc-type", choices=("shielding", "efg"), default="shielding")
+    setup.add_argument("--calc-type", choices=("shielding", "efg", "hyperfine"), default="shielding")
     setup.add_argument("--quad-efg", type=float, nargs="+", default=None, metavar="Q", help="Nuclear quadrupole moments (mb), --calc-type efg only")
+    setup.add_argument(
+        "--ngyromag", type=float, nargs="+", default=None, metavar="MHZ_PER_T",
+        help="--calc-type hyperfine only: gyromagnetic ratios in MHz/T, one per species in "
+             "POTCAR order (nmr.ngyromag_for builds them, and refuses to invent one it has "
+             "no source for). Required: VASP's own default silently scales every reported "
+             "coupling by a placeholder and prints a normal-looking table of meaningless MHz",
+    )
+    setup.add_argument(
+        "--magnetic-order", choices=("FM", "AFM", "other"), default=None,
+        help="--calc-type hyperfine only: the magnetic arrangement this cell was set up in. "
+             "Required, and recorded in the manifest, because only an FM cell can be rescaled "
+             "into the paramagnetic regime (see docs/paramagnetic.md) and nothing downstream "
+             "can work out which one it was",
+    )
     setup.set_defaults(func=_cmd_nmr_setup)
 
     parse = stages.add_parser(
@@ -1453,6 +1549,28 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--reference-radius", type=float, default=6.0, help="Internal-referencing radius (Angstrom); ignored when --reference is given")
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/nmr_spectrum.json)")
     parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON (needs --structure and --defect-frac-coords), for 'plot --mode distance'")
+    # Paramagnetic mode. Everything here is required together and nothing
+    # is defaulted, because paramagnetic.contact_shift defaults none of it
+    # either -- see that module's "Nothing has a default".
+    pnmr = parse.add_argument_group(
+        "paramagnetic (--paramagnetic)",
+        "Turn a calc_type='hyperfine' directory into contact shifts. Not "
+        "referenced against anything: a contact shift is already an absolute "
+        "displacement, so --reference/--defect-frac-coords do not apply.",
+    )
+    pnmr.add_argument("--paramagnetic", action="store_true", help="Build the spectrum from Fermi-contact shifts instead of orbital shieldings")
+    pnmr.add_argument("--spin", type=float, default=None, metavar="S", help="S of the magnetic centre, e.g. 2.5 for high-spin Fe(III) -- not of the observed nucleus")
+    pnmr.add_argument("--g-electron", type=float, default=None, metavar="G", help="Electron g-factor (not defaulted to 2: for a real ion it is not exactly 2, and the spin-only assumption should be stated by whoever makes it)")
+    pnmr.add_argument("--temperature", type=float, default=None, metavar="K", help="Temperature the shift is wanted at")
+    pnmr.add_argument("--n-magnetic-centres", type=int, default=None, metavar="N", help="Aligned magnetic centres in the cell; cross-checked against <S_z>/S and refused on mismatch")
+    pnmr.add_argument("--core-polarisation", action=argparse.BooleanOptionalAction, default=None, help="Add VASP's A_1c core term to A_tot. Required either way: VASP excludes it from A_tot, and its own tutorial calls it a significant portion of the Fermi contact term")
+    pnmr.add_argument("--orbital-shift", type=float, default=None, metavar="PPM", help="The orbital (chemical-shielding) part, in ppm. LCHIMAG cannot compute it for a magnetic system, so 0 with --orbital-shift-source omitted is the usual honest answer")
+    pnmr.add_argument("--orbital-shift-source", default=None, metavar="TEXT", help="Where --orbital-shift came from, e.g. 'omitted', 'LCHIMAG on an analogous diamagnetic compound', or a reference. Required even when it is 0")
+    pnmr.add_argument("--curie-law", choices=("curie", "curie_weiss", "susceptibility", "mu_eff"), default="curie", help="Which Curie form (default: curie)")
+    pnmr.add_argument("--theta", type=float, default=None, metavar="K", help="Weiss constant, for --curie-law curie_weiss")
+    pnmr.add_argument("--chi-molar", type=float, default=None, metavar="M3_PER_MOL", help="Measured molar susceptibility (SI), for --curie-law susceptibility -- the form to prefer when a measurement exists")
+    pnmr.add_argument("--mu-eff", type=float, default=None, metavar="MU_B", help="Effective moment, for --curie-law mu_eff")
+    pnmr.add_argument("--s-z-cell", type=float, default=None, metavar="SZ", help="Override <S_z>; by default half the converged total magnetisation this calculation's own OUTCAR reports")
     parse.add_argument(
         "--u-sweep", action="store_true",
         help="--dir is a --u-sweep root: parse every U point and also write "
