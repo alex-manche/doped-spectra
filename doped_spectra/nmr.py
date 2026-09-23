@@ -2347,6 +2347,16 @@ def _resolve_s_z_cell(result: NMRResult, s_z_cell: float | None) -> float:
     evidence = ((result.metadata or {}).get("nmr_validity") or {}).get("evidence") or {}
     total = evidence.get("total_magnetisation_mu_b")
     if total is None:
+        components = evidence.get("total_magnetisation_components_mu_b")
+        if components:
+            raise ValueError(
+                "this calculation converged to a non-collinear magnetisation "
+                f"{tuple(components)} muB, which offers no single <S_z> to "
+                "undo VASP's normalisation with: the contact-shift "
+                "conversion assumes a collinear quantisation axis and there "
+                "is none here. Pass s_z_cell= explicitly only if you have "
+                "established what it should be for this system."
+            )
         raise ValueError(
             "s_z_cell was not given and this result carries no converged "
             "total magnetisation to derive it from. VASP leaves that field "

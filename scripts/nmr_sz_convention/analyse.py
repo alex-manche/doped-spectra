@@ -130,8 +130,19 @@ def read_case(directory: str | Path) -> Case:
         )
 
     classification = classify_calculation(directory / "OUTCAR")
-    total_magnetisation = classification.evidence.get("total_magnetisation")
+    total_magnetisation = classification.evidence.get("total_magnetisation_mu_b")
     if total_magnetisation is None:
+        # The collinear scalar is None for a non-collinear run too, and
+        # that is a different failure with a different answer: <S_z> = M/2
+        # assumes a quantisation axis, and three components mean there is
+        # not one.
+        components = classification.evidence.get("total_magnetisation_components_mu_b")
+        if components:
+            raise ValueError(
+                f"{directory}/OUTCAR converged to a non-collinear "
+                f"magnetisation {tuple(components)} muB: <S_z> = M/2 assumes "
+                "a collinear quantisation axis, and there is none here."
+            )
         raise ValueError(
             f"{directory}/OUTCAR reports no total magnetisation, so <S_z> "
             "cannot be established -- was this ISPIN=2?"

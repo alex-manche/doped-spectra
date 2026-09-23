@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import pytest
@@ -50,7 +51,7 @@ def _outcar_text(
     *,
     ispin: int | None = 2,
     moments: list[float] | None = None,
-    total_magnetisation: float | None = None,
+    total_magnetisation: float | Sequence[float] | None = None,
     occupations: list[float] | None = (2.0, 0.0),
     magmom: str | None = None,
     csa_isos: list[float] | None = None,
@@ -96,7 +97,15 @@ def _outcar_text(
     lines.append("   NUPDOWN=      -1.0000    fix difference up-down")
     lines.append("")
 
-    mag_field = f"     {total_magnetisation:.7f}" if total_magnetisation is not None else ""
+    # A sequence writes the three components a non-collinear run prints;
+    # a float writes the single collinear one; None leaves the field empty,
+    # exactly as ISPIN=1 does.
+    if total_magnetisation is None:
+        mag_field = ""
+    elif isinstance(total_magnetisation, (int, float)):
+        mag_field = f"     {total_magnetisation:.7f}"
+    else:
+        mag_field = "".join(f"  {value:.7f}" for value in total_magnetisation)
     lines.append(f" number of electron    120.0000000 magnetization {mag_field}")
     lines.append("")
 
@@ -723,3 +732,48 @@ def test_classification_is_json_safe_for_the_metadata_it_ends_up_in(tmp_path):
     assert round_tripped["system_class"] == "magnetic_insulator"
     assert round_tripped["magnetic"] is True
     assert not isinstance(metadata["max_local_moment_mu_b"], np.generic)
+
+
+# ---------------------------------------------------------------------------
+# The density summary has one reader in this package. The second one this
+# module used to carry captured a single \S+ -- the x component alone of a
+# non-collinear moment -- so a cell magnetised along z read as unmagnetised.
+# ---------------------------------------------------------------------------
+
+
+def test_a_noncollinear_moment_along_z_is_not_missed(tmp_path):
+    """x = y = 0, all of it on z: the shape the old single-component
+    regex read as zero."""
+    outcar = _write_outcar(
+        tmp_path, ispin=2, moments=None, noncollinear=True,
+        total_magnetisation=(0.0, 0.0, 2.4),
+    )
+    classification = classify_calculation(outcar)
+    assert classification.magnetic is True
+    assert any("total cell magnetisation" in note for note in classification.notes)
+
+
+def test_every_magnetisation_component_is_recorded(tmp_path):
+    outcar = _write_outcar(
+        tmp_path, ispin=2, moments=None, noncollinear=True,
+        total_magnetisation=(0.0, 0.0, 2.4),
+    )
+    evidence = classify_calculation(outcar).as_metadata()["evidence"]
+    assert evidence["total_magnetisation_components_mu_b"] == [0.0, 0.0, 2.4]
+    # No single <S_z> along any axis, so none is offered.
+    assert evidence["total_magnetisation_mu_b"] is None
+
+
+def test_a_collinear_moment_is_still_a_plain_number(tmp_path):
+    outcar = _write_outcar(tmp_path, ispin=2, moments=None, total_magnetisation=2.4)
+    evidence = classify_calculation(outcar).as_metadata()["evidence"]
+    assert evidence["total_magnetisation_mu_b"] == pytest.approx(2.4)
+    assert evidence["total_magnetisation_components_mu_b"] == [2.4]
+
+
+def test_ispin1_still_reports_no_magnetisation_at_all(tmp_path):
+    """Empty field: absence of spin polarisation, not a zero moment."""
+    outcar = _write_outcar(tmp_path, ispin=1, moments=None, total_magnetisation=None)
+    evidence = classify_calculation(outcar).as_metadata()["evidence"]
+    assert evidence["total_magnetisation_mu_b"] is None
+    assert evidence["total_magnetisation_components_mu_b"] is None

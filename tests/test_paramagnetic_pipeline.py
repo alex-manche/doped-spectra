@@ -323,3 +323,22 @@ def test_cli_setup_refuses_a_half_specified_hyperfine_run(tmp_path, capsys, flag
     assert main(["nmr", "setup", "--structure", str(structure),
                  "--output-dir", str(tmp_path / "out"), *flags]) != 0
     assert expected in capsys.readouterr().err
+
+
+def test_a_noncollinear_cell_has_no_single_sz_to_offer(tmp_path):
+    """VASP prints three magnetisation components for a non-collinear
+    run. There is no quantisation axis to undo its normalisation along,
+    so the conversion says so instead of flattening the vector."""
+    result = _parsed(tmp_path, 1)
+    evidence = result.metadata["nmr_validity"]["evidence"]
+    evidence["total_magnetisation_mu_b"] = None
+    evidence["total_magnetisation_components_mu_b"] = [0.0, 0.0, 1.0]
+
+    with pytest.raises(ValueError, match="non-collinear magnetisation"):
+        paramagnetic_shifts(result, n_magnetic_centres=1, **_H_CONVERSION)
+
+    # Stated deliberately, it still goes through.
+    shifts = paramagnetic_shifts(
+        result, n_magnetic_centres=1, s_z_cell=0.5, **_H_CONVERSION
+    )
+    assert np.isfinite(shifts).all()

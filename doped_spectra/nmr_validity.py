@@ -71,7 +71,10 @@ Non-zero proves the system is magnetic. Zero proves *nothing*: a
 collinear antiferromagnet cancels exactly, and VASP prints an empty
 magnetisation field for ``ISPIN=1`` runs (confirmed against
 ``tests/data/CdTe_bulk_LCHIMAG_OUTCAR``: the line reads "number of
-electron 576.0000000 magnetization" with nothing after it). Only
+electron 576.0000000 magnetization" with nothing after it). That line
+is read by ``_outcar.read_final_density``, which keeps every component
+VASP printed -- three of them for a non-collinear run, whose *magnitude*
+is what the detector below uses. Only
 **per-site moments** are ever accepted as evidence of *absence* of
 magnetism, and ``ISPIN=1`` (with neither ``LNONCOLLINEAR`` nor
 ``LSORBIT``) is accepted as evidence that the calculation was
@@ -465,7 +468,7 @@ def classify_calculation(
     -------
     SystemClassification
     """
-    from ._outcar import load_outcar_for_reading
+    from ._outcar import load_outcar_for_reading, read_final_density
 
     outcar_path = Path(outcar_path)
     outcar = load_outcar_for_reading(outcar_path)
@@ -496,12 +499,26 @@ def classify_calculation(
         evidence["n_sites_with_moments"] = len(moments)
         evidence["max_local_moment_mu_b"] = max_moment
 
-    total_mag = scalars.get("total_magnetisation")
-    # Recorded, not just consulted: the contact-shift conversion needs
-    # <S_z> = total magnetisation / 2, and re-reading the OUTCAR for a
-    # number this function has already read would be the second reader of
-    # one line (see _outcar.read_final_density for the first).
-    evidence["total_magnetisation_mu_b"] = total_mag
+    # The density summary, through the package's one reader of that line.
+    # It keeps every magnetisation component VASP printed: one is a
+    # collinear moment, three are a non-collinear vector, and the two are
+    # not interchangeable below.
+    components = read_final_density(outcar_path).magnetisation
+    evidence["total_magnetisation_components_mu_b"] = (
+        [float(value) for value in components] if components is not None else None
+    )
+    # <S_z> only means something along a quantisation axis, so only a
+    # collinear run offers a number the contact-shift conversion can use
+    # (nmr._resolve_s_z_cell). A non-collinear vector is recorded above
+    # and deliberately not flattened into one here.
+    evidence["total_magnetisation_mu_b"] = (
+        float(components[0]) if components is not None and len(components) == 1 else None
+    )
+    # The detector wants a magnitude, and |m| is the right one either way.
+    total_mag = (
+        float(np.linalg.norm(np.asarray(components, dtype=float)))
+        if components is not None else None
+    )
 
     # -- the magnetism axis -------------------------------------------
     #
@@ -595,9 +612,12 @@ def _read_scalars(outcar) -> dict:
         "noncollinear": r"LNONCOLLINEAR\s*=\s*([TF])",
         "spin_orbit": r"LSORBIT\s*=\s*([TF])",
         "nupdown": r"NUPDOWN\s*=\s*(\S+)",
-        # Empty for ISPIN=1 (nothing after "magnetization"), so a
-        # no-match here is *not* "zero" -- see the one-way detector note.
-        "total_magnetisation": r"number of electron\s+\S+\s+magnetization\s+(\S+)",
+        # The "number of electron ... magnetization ..." density summary
+        # is deliberately NOT here: it is read by _outcar.read_final_
+        # density, the one reader of that line in this package. A second
+        # regex for it drifted from the first -- this one captured a
+        # single \S+, which is the x component alone of a non-collinear
+        # moment, so a cell magnetised along z read as unmagnetised.
         "magmom_in_incar": r"^\s+MAGMOM\s*=\s*(.+)$",
         "ldau": r"LDAU\s*=\s*([TF])",
     }
@@ -608,12 +628,7 @@ def _read_scalars(outcar) -> dict:
         matches = data.get(key) or []
         return matches[0][0].strip() if matches else None
 
-    def _last(key: str) -> str | None:
-        matches = data.get(key) or []
-        return matches[-1][0].strip() if matches else None
-
     ispin = _first("ispin")
-    total_mag = _last("total_magnetisation")
     return {
         # The first match: later "vasp.4.4" hits come from the citation
         # block in every OUTCAR's own header text, not the running binary.
@@ -622,7 +637,6 @@ def _read_scalars(outcar) -> dict:
         "noncollinear": _flag(_first("noncollinear")),
         "spin_orbit": _flag(_first("spin_orbit")),
         "nupdown": float(_first("nupdown")) if _first("nupdown") is not None else None,
-        "total_magnetisation": float(total_mag) if total_mag is not None else None,
         "magmom_in_incar": _first("magmom_in_incar") is not None,
         "ldau": _flag(_first("ldau")),
     }
