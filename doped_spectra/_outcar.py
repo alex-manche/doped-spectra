@@ -107,7 +107,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pymatgen.io.vasp.outputs import Outcar
 
-__all__ = ["load_outcar_for_reading", "read_final_density", "FinalDensity"]
+__all__ = ["load_outcar_for_reading", "read_final_density", "FinalDensity",
+           "NELECT_HEADER_RE"]
 
 
 def load_outcar_for_reading(outcar_path: str | Path) -> "Outcar":
@@ -142,11 +143,24 @@ def load_outcar_for_reading(outcar_path: str | Path) -> "Outcar":
 # quantity -- what the run was asked for, not what its final density
 # actually integrates to -- and requiring whitespace straight after
 # "electron" excludes it without needing to know where the header ends.
-# That header is read separately, by _NELECT_RE, because the difference
+# That header is read separately, by NELECT_HEADER_RE, because the difference
 # between the two is the whole point.
 _FLOAT = r"[-+]?\d+(?:\.\d*)?(?:[eEdD][-+]?\d+)?"
 _FLOAT_RE = re.compile(_FLOAT)
-_NELECT_RE = re.compile(rf"NELECT\s*=\s*({_FLOAT})\s+total number of electrons")
+# The one definition of what VASP's NELECT header line looks like, shared
+# with charge.py rather than written twice. Two independent guards, and
+# either one alone rejects the trap:
+#
+# - NELECT must *start* a field. doped/ShakeNBreak name a charged
+#   defect's POSCAR "..._KV=-dNELECT=-2", and that title sits in the
+#   OUTCAR header before the real NELECT line, so a bare "NELECT" match
+#   reads the charge state as the electron count (charge.py is where that
+#   bug was found; tests/data/CdTe_vCd-2_dNELECT_head_OUTCAR carries it).
+# - the line must carry VASP's own trailing description, which no POSCAR
+#   title does.
+NELECT_HEADER_RE = re.compile(
+    rf"(?:^|\s)NELECT\s*=\s*({_FLOAT})\s+total number of electrons"
+)
 # The magnetisation tail is captured whole and split into floats afterwards,
 # rather than matched as one optional number: how many components there are
 # is part of the answer, not noise to be discarded.
@@ -228,7 +242,7 @@ def read_final_density(outcar_path: str | Path) -> FinalDensity:
     magnetisation: tuple[float, ...] | None = None
     with zopen(outcar_path, "rt", errors="replace") as handle:
         for line in handle:
-            header = _NELECT_RE.search(line)
+            header = NELECT_HEADER_RE.search(line)
             if header is not None:
                 nelect = _float(header.group(1))
                 continue

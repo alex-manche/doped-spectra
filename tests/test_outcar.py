@@ -141,3 +141,45 @@ def test_read_lepsilon(tmp_path):
     outcar.read_lepsilon()
     assert outcar.dielectric_tensor == [[9.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 9.0]]
     assert len(outcar.born) == 1
+
+
+# ---------------------------------------------------------------------------
+# read_final_density, and the one NELECT pattern it shares with charge.py.
+# Two readers of one line drifted once already (nmr_validity carried a
+# third, which captured only the x component of a non-collinear moment);
+# these pin what the shared definition has to reject.
+# ---------------------------------------------------------------------------
+
+from pathlib import Path  # noqa: E402
+
+from doped_spectra._outcar import NELECT_HEADER_RE, read_final_density  # noqa: E402
+
+_DATA = Path(__file__).parent / "data"
+
+
+def test_the_nelect_pattern_carries_both_guards():
+    """Either guard alone rejects the title doped/ShakeNBreak writes, so
+    neither is ever the only thing between a charge state and an electron
+    count. Keeping both is the point, not redundancy to trim."""
+    good = "   NELECT =     566.0000    total number of electrons"
+    assert NELECT_HEADER_RE.search(good).group(1) == "566.0000"
+
+    # The real trap, caught by the trailing-description guard: the POSCAR
+    # title carries no such description.
+    assert NELECT_HEADER_RE.search(" POSCAR: vac_1_Cd[0. 0. 0.]_KV=-dNELECT=-2") is None
+    # The case the field-start guard is there for: same title shape, but
+    # followed by the words that would otherwise let it through.
+    assert NELECT_HEADER_RE.search("  dNELECT = -2   total number of electrons") is None
+
+
+@pytest.mark.skipif(
+    not (_DATA / "CdTe_vCd-2_dNELECT_head_OUTCAR").exists(),
+    reason="needs the real charged-defect OUTCAR head",
+)
+def test_read_final_density_is_not_fooled_by_the_poscar_title():
+    """v_Cd(-2) in CdTe: "dNELECT=-2" appears twice in the header, both
+    times before the real NELECT at 566."""
+    density = read_final_density(_DATA / "CdTe_vCd-2_dNELECT_head_OUTCAR")
+    assert density.nelect == 566.0
+    # A head-only extract: no charge density was ever written to it.
+    assert density.electrons is None
