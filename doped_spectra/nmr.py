@@ -2320,3 +2320,213 @@ def nmr_stick_spectrum(
         is_stick=True,  # one unit-intensity stick per site, not a curve
         metadata=md,
     )
+
+
+# ---------------------------------------------------------------------------
+# Paramagnetic: hyperfine couplings -> contact shifts -> a spectrum
+#
+# paramagnetic.py owns the physics (the <S_z> normalisation, the Curie
+# laws); this is the pipeline half -- an NMRResult in, per-site ppm and a
+# Spectrum out, on the same contract as nmr_shifts/nmr_stick_spectrum so
+# that a paramagnetic spectrum file is readable by everything that already
+# reads a diamagnetic one.
+#
+# Nothing here invents a default that paramagnetic.contact_shift refuses
+# to invent. The one thing it *does* resolve for the caller is <S_z>,
+# because that is not a modelling choice: it is what the calculation
+# converged to, it is in the OUTCAR, and asking a user to retype it is
+# asking them to get it wrong.
+# ---------------------------------------------------------------------------
+
+
+def _resolve_s_z_cell(result: NMRResult, s_z_cell: float | None) -> float:
+    """``<S_z>`` of the cell: given, or half the converged total
+    magnetisation that ``nmr_validity`` already read off the OUTCAR."""
+    if s_z_cell is not None:
+        return float(s_z_cell)
+    evidence = ((result.metadata or {}).get("nmr_validity") or {}).get("evidence") or {}
+    total = evidence.get("total_magnetisation_mu_b")
+    if total is None:
+        raise ValueError(
+            "s_z_cell was not given and this result carries no converged "
+            "total magnetisation to derive it from. VASP leaves that field "
+            "empty for ISPIN=1 -- a non-spin-polarised calculation has no "
+            "<S_z> to undo VASP's normalisation with, and no contact shift "
+            "either. If this really is a spin-polarised result parsed by an "
+            "older version of this package, pass s_z_cell= explicitly (half "
+            "the cell's total magnetisation in Bohr magnetons)."
+        )
+    return float(total) / 2.0
+
+
+def _paramagnetic_site_shifts(
+    result: NMRResult,
+    *,
+    spin: float,
+    g_electron: float,
+    temperature_k: float,
+    n_magnetic_centres: int,
+    include_core_polarisation: bool,
+    orbital_shift_ppm: float,
+    orbital_shift_source: str,
+    law: str = "curie",
+    s_z_cell: float | None = None,
+    theta_k: float | None = None,
+    chi_molar_m3_per_mol: float | None = None,
+    mu_eff_bohr: float | None = None,
+) -> tuple[np.ndarray, list[dict | None], dict]:
+    """``(shifts_ppm, per-site records, the inputs used)``."""
+    from .paramagnetic import contact_shift, total_shift
+
+    if result.calc_type != "hyperfine":
+        raise ValueError(
+            f"paramagnetic shifts need a calc_type='hyperfine' result, got "
+            f"{result.calc_type!r}. The contact term is what a paramagnetic "
+            "shift is made of, and LCHIMAG does not compute it (it is not a "
+            "small part of the answer there -- it is the whole of it; see "
+            "docs/nmr_validity.md). Run generate_nmr_calculation with "
+            "calc_type='hyperfine'."
+        )
+    magnetic_order = (result.metadata or {}).get("magnetic_order")
+    if magnetic_order is None:
+        raise ValueError(
+            "this result records no magnetic_order, so there is nothing to "
+            "check the <S_z> rescaling against. Only a ferromagnetically "
+            "ordered cell can be rescaled into the paramagnetic regime "
+            "(paramagnetic.contact_shift), and a manifest written before "
+            "that field existed cannot say whether this one was. Re-run "
+            "generate_nmr_calculation with magnetic_order=, or build the "
+            "conversion by hand."
+        )
+    resolved_s_z = _resolve_s_z_cell(result, s_z_cell)
+
+    shifts = np.full(len(result.sites), np.nan)
+    records: list[dict | None] = [None] * len(result.sites)
+    for position, site in enumerate(result.sites):
+        gamma = site.gyromagnetic_ratio_mhz_per_t
+        # No coupling parsed for this site, or a nucleus with no magnetic
+        # moment to shift: NaN, the same "unavailable" nmr_shifts uses for
+        # a site with no sigma_iso. Not an error -- a cell routinely
+        # contains species that are not being observed.
+        if site.a_tot_mhz is None or gamma is None or gamma == 0:
+            continue
+        contact = contact_shift(
+            a_tot_mhz=site.a_tot_mhz,
+            include_core_polarisation=include_core_polarisation,
+            a_1c_mhz=site.a_1c_mhz,
+            gyromagnetic_ratio_mhz_per_t=gamma,
+            spin=spin,
+            g_electron=g_electron,
+            temperature_k=temperature_k,
+            s_z_cell=resolved_s_z,
+            n_magnetic_centres=n_magnetic_centres,
+            magnetic_order=magnetic_order,
+            law=law,
+            theta_k=theta_k,
+            chi_molar_m3_per_mol=chi_molar_m3_per_mol,
+            mu_eff_bohr=mu_eff_bohr,
+        )
+        total = total_shift(
+            contact,
+            orbital_shift_ppm=orbital_shift_ppm,
+            orbital_shift_source=orbital_shift_source,
+        )
+        shifts[position] = total["shift_ppm"]
+        records[position] = {
+            "index": site.index, "species": site.species,
+            "a_vasp_mhz": contact.a_vasp_mhz, "a_ion_mhz": contact.a_ion_mhz,
+            "hyperfine_field_t": contact.hyperfine_field_t,
+            "contact_ppm": total["contact_ppm"], "orbital_ppm": total["orbital_ppm"],
+            "shift_ppm": total["shift_ppm"],
+        }
+
+    inputs = {
+        "law": law, "spin": spin, "g_electron": g_electron,
+        "temperature_k": temperature_k, "s_z_cell": resolved_s_z,
+        "s_z_cell_source": "given" if s_z_cell is not None else "converged total magnetisation / 2",
+        "n_magnetic_centres": n_magnetic_centres,
+        "magnetic_order": magnetic_order,
+        "include_core_polarisation": include_core_polarisation,
+        "theta_k": theta_k, "chi_molar_m3_per_mol": chi_molar_m3_per_mol,
+        "mu_eff_bohr": mu_eff_bohr,
+        "orbital_shift_ppm": orbital_shift_ppm,
+        "orbital_shift_source": orbital_shift_source,
+        "complete": orbital_shift_source != "omitted",
+    }
+    return shifts, records, inputs
+
+
+def paramagnetic_shifts(result: NMRResult, **kwargs) -> np.ndarray:
+    """Per-site **total** paramagnetic shift (ppm), ``(natoms,)`` in
+    ``result.sites`` order, NaN where the site has no hyperfine coupling
+    or no magnetic moment to shift.
+
+    The paramagnetic counterpart of ``nmr_shifts`` -- and unlike it,
+    **not referenced against anything**. A contact shift is already an
+    absolute displacement from the diamagnetic position; there is no
+    sigma_ref to subtract, which is why this takes no ``reference``.
+
+    Keyword-only, and almost nothing has a default, because
+    ``paramagnetic.contact_shift`` has none either and a plausible
+    default here would produce a number that looks like a result:
+
+    ``spin``, ``g_electron``, ``temperature_k``, ``n_magnetic_centres``,
+    ``include_core_polarisation``, ``orbital_shift_ppm`` and
+    ``orbital_shift_source`` are **required**; ``law`` (default
+    ``"curie"``), ``theta_k``, ``chi_molar_m3_per_mol``, ``mu_eff_bohr``
+    select and feed the Curie form; ``s_z_cell`` overrides the value
+    taken from the calculation's own converged magnetisation.
+
+    See ``paramagnetic.py``'s module docstring for what each of them
+    means and why none of them can be guessed from the calculation.
+    """
+    return _paramagnetic_site_shifts(result, **kwargs)[0]
+
+
+def paramagnetic_stick_spectrum(
+    result: NMRResult,
+    *,
+    site_indices: Sequence[int] | None = None,
+    metadata: dict | None = None,
+    **kwargs,
+) -> Spectrum:
+    """First-order stick spectrum of the paramagnetic shifts, one
+    unit-intensity stick per selected site.
+
+    Same shape and the same caveat as ``nmr_stick_spectrum``: real
+    intensities would need multiplicities and relaxation weighting this
+    package does not model. Every input to the conversion is written into
+    the Spectrum's metadata, including ``orbital_shift_source`` and
+    ``complete`` -- so a curve that omits the orbital term can never
+    later be read as a total shift that included one.
+    """
+    shifts, records, inputs = _paramagnetic_site_shifts(result, **kwargs)
+    indices = list(site_indices) if site_indices is not None else list(range(len(result.sites)))
+    positions = shifts[indices]
+    finite = np.isfinite(positions)
+    positions = positions[finite]
+    if positions.size == 0:
+        raise ValueError(
+            "No finite paramagnetic shifts among the selected sites -- none "
+            "of them has both a parsed hyperfine coupling and a non-zero "
+            "gyromagnetic ratio. Check NGYROMAG covered the species you are "
+            "observing (nmr.ngyromag_for)."
+        )
+    md = {
+        "technique": "NMR",
+        "calc_type": result.calc_type,
+        "shift_kind": "paramagnetic_contact",
+        "validity": result.validity,
+        "system_class": (result.metadata or {}).get("nmr_validity", {}).get("system_class"),
+        "paramagnetic": inputs,
+        "paramagnetic_sites": [record for record in records if record is not None],
+        **(metadata or {}),
+    }
+    return Spectrum(
+        positions=positions,
+        intensities=np.ones_like(positions),
+        kind="nmr",
+        units="ppm",
+        is_stick=True,
+        metadata=md,
+    )

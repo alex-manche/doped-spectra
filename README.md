@@ -123,6 +123,7 @@ doped_spectra/                    grouped below by role
 | IR | Phonopy phonons + LEPSILON Born charges | Pinned against real VASP 6.6.0 (Z\*=+2.335, eps_inf=8.72, one 139.3 cm⁻¹ T2 mode) |
 | Raman | Finite-diff d(eps)/dQ, vendored Phonopy-Spectroscopy maths | Wired end-to-end incl. mode-character targeting; not yet pinned against real output |
 | NMR | LCHIMAG shielding, LEFG quadrupolar | Shielding pinned against real VASP 6.6.0; EFG (LEFG) still unverified |
+| Paramagnetic NMR | VASP **LHYPERFINE** contact couplings | Curie-law contact shifts and transferable per-bond-pathway constants; [scope, guards and the <S_z> convention](docs/paramagnetic.md) |
 | XAS / EXAFS | VASP core hole, **FEFF** clusters or **GPAW** K-edge transition potential | Shared `Spectrum`/manifest contract; [GPAW scope and validation](docs/gpaw.md); FEFF EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
 | XPS | Core-level shifts (ICORELEVEL=1/2) | Initial-state pinned against a real OUTCAR; final-state untested |
 | UV-Vis / EELS | VASP LOPTICS or GPAW RPA dielectric response | Shared optical analysis; [GPAW workflow, scope and validation](docs/gpaw-optical.md) |

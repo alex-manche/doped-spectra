@@ -1,0 +1,325 @@
+"""The paramagnetic pipeline: a parsed LHYPERFINE directory -> contact
+shifts -> a Spectrum, and the CLI mode that drives it.
+
+``tests/test_paramagnetic.py`` pins the physics (the <S_z> normalisation,
+the four Curie forms). This file pins the *wiring*: that a hyperfine
+directory actually reaches a spectrum file, that nothing along the way
+invents a value ``paramagnetic.contact_shift`` refuses to invent, and
+that the omission of the orbital term survives into the written metadata
+where a later reader can see it.
+
+The end-to-end check uses the two **real** hydrogen OUTCARs from the
+<S_z> experiment (``tests/data/H_{one,two}_atom_LHYPERFINE_OUTCAR``).
+They are the same physical atom in two cells that VASP normalises
+differently, so a pipeline that gets the normalisation right must return
+the same shift for both -- and one that drops or inverts the <S_z> factor
+returns two numbers a factor of four apart.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+from pymatgen.core import Lattice, Structure
+from pymatgen.io.vasp.inputs import Poscar
+
+import doped_spectra.nmr as nmr_module
+from doped_spectra.cli import main
+from doped_spectra.nmr import (
+    paramagnetic_shifts,
+    paramagnetic_stick_spectrum,
+    parse_nmr_calculation,
+)
+
+_DATA = Path(__file__).parent / "data"
+_REAL_H = _DATA / "H_one_atom_LHYPERFINE_OUTCAR"
+
+pytestmark = pytest.mark.skipif(
+    not _REAL_H.exists(),
+    reason="needs the two real hydrogen OUTCARs from the <S_z> experiment",
+)
+
+# Spin-only hydrogen: one unpaired electron, g at the free-electron value
+# because for H that is what it is. Both stated rather than defaulted, as
+# the conversion requires.
+_H_CONVERSION = dict(
+    spin=0.5,
+    g_electron=2.0023193,
+    temperature_k=300.0,
+    include_core_polarisation=True,
+    orbital_shift_ppm=0.0,
+    orbital_shift_source="omitted",
+)
+
+
+def _hydrogen_cell(n_atoms: int) -> Structure:
+    coords = [[0, 0, 0]] if n_atoms == 1 else [[0, 0, 0], [0.5, 0.5, 0.5]]
+    return Structure(Lattice.cubic(10.0), ["H"] * n_atoms, coords)
+
+
+def _hydrogen_directory(tmp_path: Path, n_atoms: int, *, magnetic_order="FM") -> Path:
+    """A real H LHYPERFINE OUTCAR, its cell, and the manifest field the
+    conversion refuses to proceed without."""
+    name = "H_one_atom_LHYPERFINE_OUTCAR" if n_atoms == 1 else "H_two_atom_LHYPERFINE_OUTCAR"
+    directory = tmp_path / f"h{n_atoms}"
+    directory.mkdir(parents=True, exist_ok=True)
+    shutil.copy(_DATA / name, directory / "OUTCAR")
+    Poscar(_hydrogen_cell(n_atoms)).write_file(directory / "POSCAR")
+    manifest = {
+        "schema_version": nmr_module._MANIFEST_SCHEMA_VERSION,
+        "provenance": {
+            "generated_by": "doped_spectra.nmr.generate_nmr_calculation",
+            "calc_type": "hyperfine",
+            "poscar_sha256": None,
+            "quad_efg": None,
+            "ngyromag": [42.577478461],
+            "magnetic_order": magnetic_order,
+            "vasp_binary": "vasp_std",
+            "vasp_binary_reason": "test",
+        },
+    }
+    with open(directory / "nmr_manifest.yaml", "w") as handle:
+        yaml.safe_dump(manifest, handle, sort_keys=False)
+    return directory
+
+
+def _parsed(tmp_path: Path, n_atoms: int, **kwargs):
+    directory = _hydrogen_directory(tmp_path, n_atoms, **kwargs)
+    return parse_nmr_calculation(directory, structure=_hydrogen_cell(n_atoms))
+
+
+# ---------------------------------------------------------------------------
+# The end-to-end check the <S_z> experiment exists for
+# ---------------------------------------------------------------------------
+
+
+def test_the_two_hydrogen_cells_give_the_same_shift(tmp_path):
+    """Same atom, two cells, two different VASP normalisations. A_VASP
+    differs by a factor of two (1456.186 vs 728.116 MHz) and <S_z> by a
+    factor of two the other way, so the shift must come out the same.
+
+    Dropping the <S_z> factor gives two numbers a factor of two apart;
+    dividing by 2<S_z> instead of multiplying by <S_z>/S gives a factor
+    of four. Both are the failure this test exists to catch, and neither
+    is visible in the one-atom cell alone.
+    """
+    one = paramagnetic_shifts(
+        _parsed(tmp_path, 1), n_magnetic_centres=1, **_H_CONVERSION,
+    )
+    two = paramagnetic_shifts(
+        _parsed(tmp_path, 2), n_magnetic_centres=2, **_H_CONVERSION,
+    )
+    assert one.shape == (1,) and two.shape == (2,)
+    # 3.2e-5 apart in A_ion, per paramagnetic.py's own measurement.
+    np.testing.assert_allclose(two, np.full(2, one[0]), rtol=1e-4)
+    assert np.isfinite(one).all()
+
+
+def test_the_shift_scales_as_one_over_temperature(tmp_path):
+    result = _parsed(tmp_path, 1)
+    warm = paramagnetic_shifts(
+        result, n_magnetic_centres=1, **{**_H_CONVERSION, "temperature_k": 300.0}
+    )
+    hot = paramagnetic_shifts(
+        result, n_magnetic_centres=1, **{**_H_CONVERSION, "temperature_k": 600.0}
+    )
+    np.testing.assert_allclose(warm / hot, 2.0, rtol=1e-12)
+
+
+def test_s_z_cell_is_taken_from_the_calculation_not_the_caller(tmp_path):
+    """<S_z> is not a modelling choice -- it is what the SCF converged to,
+    and it is in the OUTCAR. Asking the user to retype it is asking them
+    to get it wrong."""
+    spectrum = paramagnetic_stick_spectrum(
+        _parsed(tmp_path, 2), n_magnetic_centres=2, **_H_CONVERSION,
+    )
+    inputs = spectrum.metadata["paramagnetic"]
+    assert inputs["s_z_cell"] == pytest.approx(1.0)  # total magnetisation 2.0 / 2
+    assert inputs["s_z_cell_source"] == "converged total magnetisation / 2"
+
+    # And an explicit value still wins, recorded as such.
+    override = paramagnetic_stick_spectrum(
+        _parsed(tmp_path, 2), n_magnetic_centres=4, s_z_cell=2.0, **_H_CONVERSION,
+    )
+    assert override.metadata["paramagnetic"]["s_z_cell_source"] == "given"
+
+
+# ---------------------------------------------------------------------------
+# What it refuses
+# ---------------------------------------------------------------------------
+
+
+def test_refuses_a_result_that_is_not_hyperfine(tmp_path):
+    result = _parsed(tmp_path, 1)
+    result.calc_type = "shielding"
+    with pytest.raises(ValueError, match="calc_type='hyperfine'"):
+        paramagnetic_shifts(result, n_magnetic_centres=1, **_H_CONVERSION)
+
+
+def test_refuses_a_result_with_no_recorded_magnetic_order(tmp_path):
+    """A manifest written before magnetic_order existed cannot say whether
+    the cell was ferromagnetically ordered, and only an FM cell can be
+    rescaled. Refused rather than assumed."""
+    result = _parsed(tmp_path, 1, magnetic_order=None)
+    with pytest.raises(ValueError, match="no magnetic_order"):
+        paramagnetic_shifts(result, n_magnetic_centres=1, **_H_CONVERSION)
+
+
+def test_refuses_an_antiferromagnetic_cell(tmp_path):
+    result = _parsed(tmp_path, 2, magnetic_order="AFM")
+    with pytest.raises(ValueError, match="only \\['FM'\\]"):
+        paramagnetic_shifts(result, n_magnetic_centres=2, **_H_CONVERSION)
+
+
+def test_a_wrong_centre_count_is_refused_not_rescaled(tmp_path):
+    """<S_z>/S must equal the number of aligned centres for an FM cell."""
+    with pytest.raises(ValueError, match="n_magnetic_centres"):
+        paramagnetic_shifts(_parsed(tmp_path, 2), n_magnetic_centres=3, **_H_CONVERSION)
+
+
+def test_sites_with_no_coupling_are_nan_not_zero(tmp_path):
+    result = _parsed(tmp_path, 2)
+    result.sites[1].a_tot_mhz = None
+    shifts = paramagnetic_shifts(result, n_magnetic_centres=2, **_H_CONVERSION)
+    assert np.isfinite(shifts[0]) and np.isnan(shifts[1])
+
+
+def test_an_nmr_silent_nucleus_is_nan_not_an_error(tmp_path):
+    result = _parsed(tmp_path, 2)
+    result.sites[1].gyromagnetic_ratio_mhz_per_t = 0.0
+    shifts = paramagnetic_shifts(result, n_magnetic_centres=2, **_H_CONVERSION)
+    assert np.isfinite(shifts[0]) and np.isnan(shifts[1])
+
+
+# ---------------------------------------------------------------------------
+# The spectrum, and what it has to carry
+# ---------------------------------------------------------------------------
+
+
+def test_the_omitted_orbital_term_survives_into_the_spectrum(tmp_path):
+    """0.0 with no explanation is indistinguishable from a forgotten
+    term, so the source is recorded and `complete` says what it means."""
+    spectrum = paramagnetic_stick_spectrum(
+        _parsed(tmp_path, 1), n_magnetic_centres=1, **_H_CONVERSION,
+    )
+    assert spectrum.kind == "nmr" and spectrum.units == "ppm" and spectrum.is_stick
+    assert spectrum.metadata["shift_kind"] == "paramagnetic_contact"
+    assert spectrum.metadata["paramagnetic"]["orbital_shift_source"] == "omitted"
+    assert spectrum.metadata["paramagnetic"]["complete"] is False
+
+    stated = paramagnetic_stick_spectrum(
+        _parsed(tmp_path, 1), n_magnetic_centres=1,
+        **{**_H_CONVERSION, "orbital_shift_ppm": 31.0,
+           "orbital_shift_source": "LCHIMAG on the diamagnetic analogue"},
+    )
+    assert stated.metadata["paramagnetic"]["complete"] is True
+    assert stated.positions[0] - spectrum.positions[0] == pytest.approx(31.0)
+
+
+def test_the_spectrum_records_every_site_it_was_built_from(tmp_path):
+    spectrum = paramagnetic_stick_spectrum(
+        _parsed(tmp_path, 2), n_magnetic_centres=2, **_H_CONVERSION,
+    )
+    sites = spectrum.metadata["paramagnetic_sites"]
+    assert len(sites) == 2
+    assert sites[0]["species"] == "H"
+    # A_ion = A_VASP * <S_z>/S = 728.116 * 1.0/0.5
+    assert sites[0]["a_ion_mhz"] == pytest.approx(1456.232)
+
+
+def test_a_selection_with_no_finite_shift_is_refused(tmp_path):
+    result = _parsed(tmp_path, 1)
+    result.sites[0].a_tot_mhz = None
+    with pytest.raises(ValueError, match="No finite paramagnetic shifts"):
+        paramagnetic_stick_spectrum(result, n_magnetic_centres=1, **_H_CONVERSION)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _cli_base(directory: Path) -> list[str]:
+    return ["nmr", "parse", "--dir", str(directory), "--paramagnetic"]
+
+
+def _cli_conversion() -> list[str]:
+    return [
+        "--spin", "0.5", "--g-electron", "2.0023193", "--temperature", "300",
+        "--n-magnetic-centres", "1", "--core-polarisation",
+        "--orbital-shift", "0", "--orbital-shift-source", "omitted",
+    ]
+
+
+def test_cli_writes_a_paramagnetic_spectrum(tmp_path):
+    directory = _hydrogen_directory(tmp_path, 1)
+    output = tmp_path / "pnmr.json"
+    assert main([*_cli_base(directory), *_cli_conversion(), "--output", str(output)]) == 0
+    data = json.loads(output.read_text())
+    assert data["metadata"]["shift_kind"] == "paramagnetic_contact"
+    assert data["metadata"]["paramagnetic"]["complete"] is False
+    assert len(data["positions"]) == 1
+
+
+def test_cli_lists_every_missing_required_flag_at_once(tmp_path, capsys):
+    directory = _hydrogen_directory(tmp_path, 1)
+    assert main([*_cli_base(directory), "--spin", "0.5"]) != 0
+    stderr = capsys.readouterr().err
+    for flag in ("--g-electron", "--temperature", "--n-magnetic-centres",
+                 "--orbital-shift", "--orbital-shift-source"):
+        assert flag in stderr
+
+
+def test_cli_refuses_referencing_flags_with_paramagnetic(tmp_path, capsys):
+    directory = _hydrogen_directory(tmp_path, 1)
+    assert main([*_cli_base(directory), *_cli_conversion(),
+                 "--reference", str(directory)]) != 0
+    assert "does not apply with --paramagnetic" in capsys.readouterr().err
+
+
+def test_cli_still_refuses_core_polarisation_left_unsaid(tmp_path, capsys):
+    """VASP excludes A_1c from A_tot, so including it or not is a real
+    choice about which literature convention is being matched."""
+    directory = _hydrogen_directory(tmp_path, 1)
+    flags = [f for f in _cli_conversion() if f != "--core-polarisation"]
+    assert main([*_cli_base(directory), *flags]) != 0
+    assert "--core-polarisation" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# The setup half: reachable from the CLI, or the parse half has no input
+# ---------------------------------------------------------------------------
+
+
+def test_cli_setup_writes_a_hyperfine_calculation(tmp_path):
+    structure = tmp_path / "H.json"
+    _hydrogen_cell(1).to(filename=str(structure))
+    out = tmp_path / "setup"
+    assert main([
+        "nmr", "setup", "--structure", str(structure), "--calc-type", "hyperfine",
+        "--ngyromag", "42.577478461", "--magnetic-order", "FM",
+        "--incar", "ISPIN=2", "--output-dir", str(out),
+    ]) == 0
+    incar = (out / "INCAR").read_text()
+    assert "LHYPERFINE = True" in incar and "NGYROMAG = 42.577478461" in incar
+    manifest = yaml.safe_load((out / "nmr_manifest.yaml").read_text())
+    assert manifest["provenance"]["calc_type"] == "hyperfine"
+    assert manifest["provenance"]["magnetic_order"] == "FM"
+
+
+@pytest.mark.parametrize("flags,expected", [
+    (["--calc-type", "hyperfine", "--magnetic-order", "FM"], "--ngyromag"),
+    (["--calc-type", "hyperfine", "--ngyromag", "42.6"], "--magnetic-order"),
+    (["--calc-type", "efg", "--ngyromag", "42.6"], "hyperfine only"),
+])
+def test_cli_setup_refuses_a_half_specified_hyperfine_run(tmp_path, capsys, flags, expected):
+    structure = tmp_path / "H.json"
+    _hydrogen_cell(1).to(filename=str(structure))
+    assert main(["nmr", "setup", "--structure", str(structure),
+                 "--output-dir", str(tmp_path / "out"), *flags]) != 0
+    assert expected in capsys.readouterr().err
