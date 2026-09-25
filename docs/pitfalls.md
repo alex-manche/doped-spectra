@@ -70,6 +70,19 @@ Hiding without saying so would be worse than the noise. `--show-all-warnings`
 brings them all back and works wherever it is typed, before or after the
 subcommand.
 
+Also hidden: a dependency's deprecation notice that was **not raised in
+a deprecation category**. setuptools announces `pkg_resources is
+deprecated as an API` as a `UserWarning`, deliberately, so that it
+survives the interpreter's own default filter on the deprecation family
+— which meant the one kind of migration notice most likely to reach you
+was the one kind a category-only rule did not catch (it arrived via
+galore on every `spec info`). That one is matched on its text, because
+the category is precisely what is wrong with it, and only for
+`UserWarning`: a `RuntimeWarning` that happens to mention a deprecated
+code path is still a runtime problem and is still shown. A dependency's
+`UserWarning` that is *not* a deprecation notice — a real complaint
+about your data — is shown too.
+
 Kept, always: anything this package raises itself, and any deprecation
 attributed to **this** package — that one means *we* are calling
 something deprecated, which is ours to fix.

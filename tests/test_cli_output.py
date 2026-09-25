@@ -87,6 +87,78 @@ def test_dependency_deprecations_are_hidden_and_counted(category):
     assert shown == ""
 
 
+def test_a_dependency_deprecation_in_the_wrong_category_is_hidden():
+    """The real one this missed for a while.
+
+    setuptools raises its pkg_resources notice as a ``UserWarning``, not
+    a ``DeprecationWarning`` -- deliberately, so it survives the
+    interpreter's default filter on the deprecation family. A
+    category-only rule therefore let through the single kind of
+    dependency migration notice most likely to reach a user: this
+    arrived on every ``spec info`` and every photoemission command, via
+    galore.
+    """
+    router, shown = _route(
+        (
+            "pkg_resources is deprecated as an API. See "
+            "https://setuptools.pypa.io/en/latest/pkg_resources.html",
+            UserWarning,
+            "/site-packages/galore/cross_sections.py",
+        )
+    )
+    assert router.hidden == 1
+    assert shown == ""
+    assert router.delegated == []
+
+
+def test_show_all_warnings_restores_the_miscategorised_one_too():
+    router, _ = _route(
+        ("pkg_resources is deprecated as an API", UserWarning, THEIRS),
+        show_all=True,
+    )
+    assert router.hidden == 0
+    assert [m for m, _c, _f in router.delegated] == [
+        "pkg_resources is deprecated as an API"
+    ]
+
+
+def test_an_actionable_dependency_userwarning_is_still_shown():
+    """The line this fix must not cross.
+
+    Hiding every third-party ``UserWarning`` would take a real
+    complaint about the user's own data down with the migration notices.
+    Only the ones that say they are deprecations go.
+    """
+    router, shown = _route(
+        ("Composition uses an ambiguous oxidation state", UserWarning, THEIRS)
+    )
+    assert router.hidden == 0
+    assert shown == ""  # not ours to mark
+    assert [m for m, _c, _f in router.delegated] == [
+        "Composition uses an ambiguous oxidation state"
+    ]
+
+
+def test_a_non_userwarning_mentioning_deprecation_is_not_hidden():
+    """Narrowed to UserWarning on purpose: a RuntimeWarning that happens
+    to mention a deprecated code path is still a runtime problem."""
+    router, _ = _route(
+        ("overflow in a deprecated code path", RuntimeWarning, THEIRS)
+    )
+    assert router.hidden == 0
+    assert [c for _m, c, _f in router.delegated] == ["RuntimeWarning"]
+
+
+def test_our_own_warning_is_kept_even_when_it_says_deprecated():
+    """Origin is checked before the text is: a guard of ours that uses
+    the word must never be swallowed as somebody else's timetable."""
+    router, shown = _route(
+        ("this INCAR tag is deprecated in VASP 6.6, use the other one", UserWarning, OURS)
+    )
+    assert router.hidden == 0
+    assert shown.startswith(f"{_cli_output.PREFIX}: warning")
+
+
 def test_hiding_is_always_announced():
     """Hiding output without saying so would be worse than the noise:
     the user could not tell something had been withheld, or get it

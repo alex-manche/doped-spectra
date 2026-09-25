@@ -40,13 +40,25 @@ What is reliable is the pair (category, originating file):
 * the same category attributed to a file **inside** this package means
   *we* are calling something deprecated. That is ours to fix and stays
   visible.
+* a **third-party** warning that reads as a deprecation notice but was
+  not raised in a deprecation category is hidden and counted too.
+  setuptools raises ``pkg_resources is deprecated as an API`` as a
+  ``UserWarning``, deliberately, so that it survives the interpreter's
+  default filter on the deprecation family -- with the effect that the
+  one kind of dependency migration notice most likely to reach a user
+  was the one kind a category-only rule did not catch. Matched on the
+  text, because the category is precisely what is wrong with it, and
+  narrowed to ``UserWarning`` so that a ``RuntimeWarning`` mentioning a
+  deprecated code path is still a runtime problem and still shown.
 * everything else -- in particular the ``UserWarning``s this package
-  raises deliberately -- is shown, and is marked when it is ours.
+  raises deliberately, and an actionable one from a dependency -- is
+  shown, and is marked when it is ours.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 import warnings
@@ -66,9 +78,33 @@ PREFIX = "doped-spectra"
 _PACKAGE_ROOT = str(Path(__file__).resolve().parent)
 
 # Deprecation-family categories: someone else's timetable, not the
-# user's problem. NOT UserWarning -- that is what this package raises
-# when it has something to say.
+# user's problem. UserWarning is deliberately not in here -- that is the
+# category this package raises when it has something to say, so it can
+# never be excluded wholesale; the text check below is what reaches the
+# few third-party notices that misuse it.
 _DEPRECATION_CATEGORIES = (DeprecationWarning, FutureWarning, PendingDeprecationWarning)
+
+# For the ones that announce a deprecation without using a deprecation
+# category. Text, not category, because the category is the bug.
+_READS_AS_DEPRECATION = re.compile(r"deprecat", re.IGNORECASE)
+
+
+def _someone_elses_migration_notice(message, category) -> bool:
+    """Is this a dependency's migration timetable, whatever category it
+    chose to announce it in?
+
+    Callers check the origin themselves; this answers only the "is it a
+    deprecation notice" half.
+    """
+    if issubclass(category, _DEPRECATION_CATEGORIES):
+        return True
+    # Narrowed to UserWarning on purpose: a RuntimeWarning from numpy
+    # that happens to mention a deprecated code path is still a runtime
+    # problem, and goes back untouched like any other category.
+    return issubclass(category, UserWarning) and bool(
+        _READS_AS_DEPRECATION.search(str(message))
+    )
+
 
 _RED = "\033[31m"
 _YELLOW = "\033[33m"
@@ -180,8 +216,8 @@ class WarningRouter:
 
         if (
             not self.show_all
-            and issubclass(category, _DEPRECATION_CATEGORIES)
             and not ours
+            and _someone_elses_migration_notice(message, category)
         ):
             self.hidden += 1
             return
