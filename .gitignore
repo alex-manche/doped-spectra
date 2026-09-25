@@ -22,6 +22,10 @@ OUTCAR
 # Real VASP outputs kept as test fixtures
 !tests/data/**
 
+# Rendered from assets/workflow.svg by scripts/workflow_figure.py --png.
+# The SVG is the versioned source; the raster is local-only.
+assets/workflow.png
+
 # Graphify
 graphify-out/
 .ipynb_checkpoints/
