@@ -3,10 +3,13 @@
 Moved here from the README so the README itself stays a one-page overview.
 
 This package is MIT throughout, to stay compatible with a possible upstream
-contribution to doped. Phonopy-Spectroscopy (Skelton group) is also MIT, so
-its Raman finite-difference maths (displacement generation, activity-tensor
-derivative, scalar averaging) is **vendored**, not installed as a separate
-dependency: see [`../doped_spectra/_vendored/spectroscopy/`
+contribution to doped; the licence text itself is [`../LICENSE`](../LICENSE),
+held by Alex Manche and the Scanlon Materials Theory Group, and it ships in
+built distributions as `dist-info/licenses/LICENSE`. Phonopy-Spectroscopy
+(Skelton group) is also MIT, so its Raman finite-difference maths
+(displacement generation, activity-tensor derivative, scalar averaging) is
+**vendored**, not installed as a separate dependency: see
+[`../doped_spectra/_vendored/spectroscopy/`
 ](../doped_spectra/_vendored/spectroscopy/), with the original licence
 text in [`../doped_spectra/_vendored/LICENSE`
 ](../doped_spectra/_vendored/LICENSE) and full provenance (origin repo,
