@@ -1,5 +1,7 @@
 [build-system]
-requires = ["setuptools>=64", "setuptools-scm>=8"]
+# setuptools>=77 (not 64): `license` as an SPDX string is PEP 639, and
+# older setuptools reads it as the deprecated table form.
+requires = ["setuptools>=77", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -21,7 +23,7 @@ requires-python = ">=3.10"
 # imported, optionally, via the "photoemission" extra below), so this
 # stays a normal MIT/GPL optional-runtime-dependency arrangement rather
 # than a licence conflict -- see photoemission.py's module docstring.
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Alex Manche" }]
 dependencies = [
     # Floors below are chosen for Python 3.10 compatibility (this
