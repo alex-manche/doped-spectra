@@ -3,7 +3,12 @@ band photoemission (UPS/XPS/HAXPES via Galore) of doped solids (VASP
 6.6+), built to interoperate with doped
 (https://github.com/SMTG-Bham/doped)."""
 
-__version__ = "0.0.1"
+from importlib.metadata import PackageNotFoundError, version as _version
+
+try:
+    __version__ = _version("doped-spectra")
+except PackageNotFoundError:  # a source tree that was never installed
+    __version__ = "0.0.0+unknown"
 
 from .core import Spectrum
 from .plotting import plot_comparison
