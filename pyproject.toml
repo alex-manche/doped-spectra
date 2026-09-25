@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "doped-spectra"
-version = "0.0.1"
+dynamic = ["version"]
 description = "Simulated spectroscopy of doped/defective solids from VASP, FEFF and GPAW, including GPAW XAS and optical/EELS, built on doped"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -185,6 +185,13 @@ all = ["doped-spectra[phonons,photoemission,magres,tests,notebooks]"]
 # CLI's own subcommand tree (doped_spectra/cli.py), not eight
 # separate installed binaries to keep in sync.
 spec = "doped_spectra.cli:main"
+
+[tool.setuptools_scm]
+# The version is the git tag, so a release is `git tag vX.Y.Z` and nothing
+# else -- pyproject.toml and __init__.py had drifted to 0.0.1 while the
+# tags ran to v0.12.0. fallback_version covers a build from an sdist or an
+# export with no .git to read.
+fallback_version = "0.0.0+unknown"
 
 [tool.setuptools.packages.find]
 include = ["doped_spectra*"]
