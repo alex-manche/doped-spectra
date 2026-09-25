@@ -4,6 +4,7 @@ __pycache__/
 build/
 dist/
 .pytest_cache/
+.ruff_cache/
 .coverage
 .venv/
 venv/
@@ -22,7 +23,10 @@ OUTCAR
 # Real VASP outputs kept as test fixtures
 !tests/data/**
 
+# Personal slide-deck material: regenerable by presentation/make_figures.py,
+# kept on disk but out of the repo.
+presentation/
+
 # Graphify
 graphify-out/
-.ipynb_checkpoints/
 .agents/
