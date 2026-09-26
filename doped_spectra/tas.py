@@ -215,7 +215,7 @@ from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
 from .inputs import tas_incar
-from .optical import _HC_EV_CM
+from .optical import _HC_EV_CM, _signed_alpha
 from .vasp_binary import is_single_gamma_kpoint, vasp_binary_for
 from .vasp_electrons import resolve_nbands
 
@@ -944,8 +944,8 @@ def transient_absorption(
     eps_dark = 1.0 + _kramers_kronig(eps2_dark, step, cshift)[0]
     d_eps = _kramers_kronig(d_eps2, step, cshift) if groups else np.zeros((0, nedos), complex)
     eps_light = eps_dark + d_eps.sum(axis=0)
-    alpha_dark = _alpha(eps_dark, grid)
-    alpha_light = _alpha(eps_light, grid)
+    alpha_dark = _signed_alpha(eps_dark, grid)
+    alpha_light = _signed_alpha(eps_light, grid)
     delta = alpha_light - alpha_dark
     # Exact, not first order (module docstring, part 3): one shared denominator.
     shares = (4.0 * np.pi * grid / _HC_EV_CM) * (d_eps / (np.sqrt(eps_light) + np.sqrt(eps_dark))).imag
@@ -1197,16 +1197,6 @@ def _kramers_kronig(eps2: np.ndarray, step: float, cshift: float) -> np.ndarray:
         )
         out[:, start:start + 256] = eps2 @ kernel.T
     return out
-
-
-def _alpha(eps: np.ndarray, energies: np.ndarray) -> np.ndarray:
-    """alpha = 4 pi k E / hc (cm^-1), with k = Im sqrt(eps).
-
-    ``optical.absorption_coefficient``'s formula, but signed. That
-    function clips k at zero, which is right for a ground state and wrong
-    for a population-inverted one, where eps2 < 0 means gain.
-    """
-    return 4.0 * np.pi * np.sqrt(eps).imag * energies / _HC_EV_CM
 
 
 def _band_label(relative: int) -> str:

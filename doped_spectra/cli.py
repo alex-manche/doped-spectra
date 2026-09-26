@@ -16,6 +16,10 @@ than reinvented eight times.
 
 ``<technique>`` is one of ``ir``/``raman``/``nmr``/``xps``/``xas``/
 ``xanes``/``exafs``/``optical``/``photoemission``/``tas``/``pl``.
+``optical`` has a fourth stage, ``das``. It turns a defect calculation
+and its bulk into the defect's absorption cross-section per defect, or
+its differential absorption at a real concentration (``optical.py``'s
+module docstring, part 4b).
 
 ``xas``/``xanes``/``exafs`` are three front doors onto one technique, not
 three implementations of it. ``xanes`` and ``exafs`` are the two spectral
@@ -2698,6 +2702,57 @@ def _cmd_optical_parse(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_optical_das(args: argparse.Namespace) -> int:
+    from . import optical
+
+    lfe = getattr(args, "local_field_effects", None)
+    defect = optical.parse_optical_calculation(args.defect, local_field_effects=lfe)
+    bulk = optical.parse_optical_calculation(args.bulk, local_field_effects=lfe)
+    result = optical.absorption_cross_section(
+        defect, bulk, defects_per_cell=args.defects_per_cell, component=args.component,
+        volume_A3=args.volume, metadata={"defect_dir": str(args.defect), "bulk_dir": str(args.bulk)},
+    )
+    md = result.metadata
+    _vprint(args, f"(supercell defect concentration {md['supercell_defect_concentration_cm-3']:.3g} cm^-3; "
+                  f"chord vs dilute-limit slope {md['supercell_nonlinearity']:.1%} of the peak, "
+                  f"at {md['supercell_nonlinearity_at_eV']:.2f} eV)")
+    if args.concentration is not None:
+        result = optical.defect_absorption(result, args.concentration)
+    name = "optical_defect_absorption.json" if args.concentration is not None else "optical_cross_section.json"
+    output = args.output or str(Path(args.defect) / name)
+    _write_spectrum_json(result, output)
+    print(f"Wrote {output}")
+    return 0
+
+
+def _cmd_optical_plot(args: argparse.Namespace) -> int:
+    """``_cmd_plot_generic`` for every optical quantity except the three
+    differences (optical.py's module docstring, part 4b). Those go to
+    ``plot_differential_absorption``, which keeps their absolute size and
+    sign; ``plot_comparison`` would normalise and stack them."""
+    from .plotting import _DIFFERENTIAL_ABSORPTION_YLABELS
+
+    spectrum = _read_spectrum_json(args.input)
+    if spectrum.metadata.get("quantity") not in _DIFFERENTIAL_ABSORPTION_YLABELS:
+        return _cmd_plot_generic(args)
+    if args.bulk:
+        raise CLIError(
+            f"{args.input} is already a difference against a bulk calculation "
+            f"({spectrum.metadata['quantity']}); --bulk has nothing to add to it"
+        )
+    if args.fwhm is not None:
+        raise CLIError(f"{args.input} is a continuous curve; --fwhm does not apply to it")
+    from . import plotting
+
+    label = args.label or _default_plot_label(spectrum, fallback=Path(args.input).stem)
+    plotting.plot_differential_absorption(
+        {label: spectrum}, xlim=tuple(args.xlim) if args.xlim is not None else None,
+        filename=args.output,
+    )
+    print(f"Wrote {args.output}")
+    return 0
+
+
 def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
     from .backends import available_backends
 
@@ -2731,9 +2786,33 @@ def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
     )
     parse.set_defaults(func=_cmd_optical_parse)
 
+    das = stages.add_parser(
+        "das",
+        help="A defect's absorption cross-section per defect (cm^2), or its differential "
+             "absorption at --concentration (cm^-1), from defect and bulk calculations",
+    )
+    das.add_argument("--defect", required=True, help="Defect-supercell calculation directory (one charge state)")
+    das.add_argument("--bulk", required=True, help="Bulk-supercell calculation directory: the cell the defect was made from")
+    das.add_argument(
+        "--concentration", type=float, default=None, metavar="CM-3",
+        help="Write the defect's absorption at this concentration, N*sigma in cm^-1, "
+             "instead of the cross-section sigma in cm^2",
+    )
+    das.add_argument("--defects-per-cell", type=int, default=1, help="Defects in the supercell (default: 1)")
+    das.add_argument("--component", default="isotropic", help="'isotropic' (default), 'xx', 'yy', or 'zz'")
+    das.add_argument("--volume", type=float, default=None, metavar="A3",
+                     help="Supercell volume; default: from the defect calculation's POSCAR")
+    das.add_argument("--local-field-effects", action=argparse.BooleanOptionalAction, default=None,
+                     help="GPAW exports only, as for 'parse'")
+    das.add_argument("--output", default=None,
+                     help="Default: <defect>/optical_cross_section.json (or optical_defect_absorption.json)")
+    das.add_argument("--verbose", action="store_true",
+                     help="Show the supercell's own defect concentration and how linear it is")
+    das.set_defaults(func=_cmd_optical_das)
+
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
     _add_common_plot_args(plot)
-    plot.set_defaults(func=_cmd_plot_generic)
+    plot.set_defaults(func=_cmd_optical_plot)
 
 
 # ---------------------------------------------------------------------------

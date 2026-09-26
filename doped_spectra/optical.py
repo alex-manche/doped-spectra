@@ -129,6 +129,53 @@ and quantifying it is the point of computing optical properties for a
 *defect* supercell at all, as opposed to just checking the bulk spectrum
 against a textbook absorption edge.
 
+4b. Per-defect cross-sections: what does not depend on the supercell
+---------------------------------------------------------------------
+``subgap_absorption``'s excess belongs to the supercell. It is taken at
+the supercell's own defect concentration: ~4.6e20 cm^-3 for one defect
+in 64 CdTe atoms, orders of magnitude above any real sample. So it
+changes whenever the cell does.
+
+The quantity that does not change with the cell is the absorption cross
+section per defect, ``absorption_cross_section(defect_diel, bulk_diel)``:
+sigma(E), in cm^2. It is the slope of the absorption coefficient with
+defect concentration N, in the dilute limit::
+
+    sigma(E) = d alpha / d N at N -> 0
+             = V (4 pi E / hc) Im[(eps_defect - eps_bulk) / (2 sqrt(eps_bulk))]
+
+Here V is the supercell volume per defect. The only assumption is the
+one every supercell calculation already makes: the dielectric function
+is linear in the defect concentration, because the defects do not
+interact.
+
+In particular, sigma is *not* V (alpha_defect - alpha_bulk). That is the
+slope of a chord from zero up to the supercell's own concentration, not
+the slope at zero, and sqrt(eps) is not linear. The two agree when the
+supercell is dilute enough to be in the linear regime. How far they
+differ is recorded in ``metadata["supercell_nonlinearity"]``, and
+warned about above 20%, as a sign the supercell is not converged.
+
+Two more functions build on it:
+
+- ``defect_absorption(cross_section, concentration)`` is the defect's
+  contribution to alpha at a real concentration, N sigma(E), in cm^-1.
+  It is the differential absorption spectrum (DAS) a measurement would
+  see between a defective sample and a pristine one.
+- ``differential_absorption(spectrum, reference)`` is the other DAS,
+  PyTASER's: alpha(system) - alpha(reference) for any two calculations,
+  two polymorphs say, with no concentration in it.
+
+For a defect in charge state q, sigma is sigma_q. It needs one
+ground-state LOPTICS calculation per charge state, with the same bulk
+supercell for all of them. Those are the ingredients of the defect-TAS
+superposition in docs/roadmap.md, sum_q Delta N_q sigma_q. No energy
+alignment between the calculations is needed (part 3), and no WAVEDER.
+
+The defect and bulk supercells must share their size, k-mesh and NBANDS
+rule. Above a few eV the two NBANDS truncations differ slightly, so do
+not read sigma far above the gap.
+
 5. Limits -- read before trusting an energy axis or an absolute alpha
 -----------------------------------------------------------------------
 - **Independent-particle approximation.** ``LOPTICS`` computes the RPA,
@@ -208,6 +255,9 @@ __all__ = [
     "energy_loss_function",
     "reflectivity",
     "subgap_absorption",
+    "absorption_cross_section",
+    "defect_absorption",
+    "differential_absorption",
 ]
 
 _MANIFEST_SCHEMA_VERSION = 1
@@ -529,6 +579,10 @@ def subgap_absorption(
     ``defect_spectrum`` relative to ``bulk_spectrum`` -- the module's
     scientific deliverable, see the module docstring's part 4.
 
+    The excess is the supercell's, at its own defect concentration, so it
+    changes with the cell. ``absorption_cross_section`` gives the same
+    physics per defect, independent of the cell (part 4b).
+
     Parameters
     ----------
     defect_spectrum, bulk_spectrum
@@ -587,3 +641,248 @@ def subgap_absorption(
         "integrated_excess_absorption_cm-1_eV": integrated,
         "gap_energy_eV": float(gap_energy),
     }
+
+
+# ---------------------------------------------------------------------------
+# Per-defect cross-sections and differential absorption -- see part 4b
+# ---------------------------------------------------------------------------
+
+# Above this, the chord and the dilute-limit slope differ enough that the
+# cross-section depends on the supercell it came from (part 4b).
+_NONLINEARITY_WARNING = 0.2
+
+
+def _signed_alpha(eps: np.ndarray, energies: np.ndarray) -> np.ndarray:
+    """alpha = 4 pi k E / hc (cm^-1) with k = Im sqrt(eps).
+
+    ``absorption_coefficient``'s formula, but signed. That function clips k
+    at zero, which is right for a ground state and wrong for a
+    population-inverted one, where eps2 < 0 means gain. The two are
+    identical wherever eps2 >= 0. ``tas.py`` uses this one, so the package
+    has a single alpha.
+    """
+    return 4.0 * np.pi * np.sqrt(eps).imag * energies / _HC_EV_CM
+
+
+def _complex_eps(diel: DielectricFunction, component: str, energies: np.ndarray | None = None) -> np.ndarray:
+    """``component`` of ``diel`` as eps1 + i eps2, on its own grid or on
+    ``energies``.
+
+    A cubic spline, not linear interpolation. The cross-section is a small
+    difference between two large dielectric functions, and VASP gives each
+    calculation its own energy grid, set from its largest transition
+    energy. Near a sharp host peak, linear interpolation onto a grid a few
+    hundredths of an eV off makes an error as large as the defect's whole
+    signal: 55% of the cross-section's peak, measured on a host peak 0.3
+    eV wide with a bulk grid of 0.02 eV (tests/test_optical_das.py). A
+    spline's error falls as (step / width)^4 rather than (step / width)^2,
+    and in the same case is 0.3%.
+    """
+    eps1, eps2 = _eps1_eps2(diel, component)
+    eps = eps1 + 1j * eps2
+    if energies is None or (energies.shape == diel.energies_eV.shape and np.array_equal(energies, diel.energies_eV)):
+        return eps
+    from scipy.interpolate import CubicSpline
+
+    return CubicSpline(diel.energies_eV, eps)(energies)
+
+
+def _warn_if_not_the_same_supercell(defect: DielectricFunction, bulk: DielectricFunction) -> None:
+    """Best effort: a cross-section needs the bulk supercell the defect was
+    made from (same size, so band folding cancels). Nothing to compare
+    when either structure is unknown."""
+    if defect.structure is None or bulk.structure is None:
+        return
+    v_defect, v_bulk = defect.structure.volume, bulk.structure.volume
+    if abs(v_defect / v_bulk - 1.0) > 0.05:
+        warnings.warn(
+            f"absorption_cross_section: the defect supercell ({v_defect:.1f} A^3) and "
+            f"the bulk one ({v_bulk:.1f} A^3) differ in volume by more than 5%, so they "
+            "are not the same supercell. The cross-section needs the bulk supercell the "
+            "defect was made from, at the same k-mesh and NBANDS rule, so that band "
+            "folding cancels in the difference.",
+            stacklevel=3,
+        )
+    n_defect, n_bulk = len(defect.structure), len(bulk.structure)
+    if abs(n_defect - n_bulk) > 2:
+        warnings.warn(
+            f"absorption_cross_section: the defect supercell has {n_defect} atoms and the "
+            f"bulk one {n_bulk}. A point defect changes the count by one or two, so this "
+            "looks like two different cells.",
+            stacklevel=3,
+        )
+
+
+def absorption_cross_section(
+    defect: DielectricFunction,
+    bulk: DielectricFunction,
+    *,
+    defects_per_cell: int = 1,
+    component: str = "isotropic",
+    volume_A3: float | None = None,
+    metadata: dict | None = None,
+) -> Spectrum:
+    """Absorption cross-section per defect, sigma(E) in cm^2, in the dilute
+    limit: d alpha / d N as the defect concentration N goes to 0 (module
+    docstring, part 4b).
+
+    Parameters
+    ----------
+    defect, bulk
+        ``parse_optical_calculation`` results for the defect supercell (one
+        charge state) and the bulk supercell it was made from. They should
+        use the same k-mesh and NBANDS rule. Energies are taken from
+        ``defect``'s grid, over the range both cover, with ``bulk``
+        interpolated onto it.
+    defects_per_cell
+        Defects in the supercell (default 1). The volume per defect is the
+        cell volume divided by this.
+    component
+        ``"isotropic"`` (default), or ``"xx"``/``"yy"``/``"zz"``, as for
+        ``absorption_coefficient``.
+    volume_A3
+        The supercell volume. Default: ``defect.structure``'s, which
+        ``parse_optical_calculation`` reads from the calculation's POSCAR.
+
+    Returns
+    -------
+    ``Spectrum(kind="optical")`` of sigma in cm^2, signed. Positive means
+    the defect adds absorption; negative means it removes the host's, as a
+    vacancy does above the gap. ``metadata`` records the supercell volume
+    and its own defect concentration, and ``supercell_nonlinearity``: how
+    far the chord V (alpha_defect - alpha_bulk) is from sigma, as a
+    fraction of sigma's largest magnitude. A warning fires above 20%.
+    """
+    if int(defects_per_cell) != defects_per_cell or defects_per_cell < 1:
+        raise ValueError(f"defects_per_cell must be a positive integer, got {defects_per_cell}")
+    if volume_A3 is None:
+        if defect.structure is None:
+            raise ValueError(
+                "absorption_cross_section needs the defect supercell's volume: parse the "
+                "calculation with its POSCAR present (parse_optical_calculation reads it), "
+                "or pass volume_A3"
+            )
+        volume_A3 = float(defect.structure.volume)
+    if volume_A3 <= 0:
+        raise ValueError(f"volume_A3 must be positive, got {volume_A3}")
+    _warn_if_not_the_same_supercell(defect, bulk)
+
+    lo = max(defect.energies_eV.min(), bulk.energies_eV.min())
+    hi = min(defect.energies_eV.max(), bulk.energies_eV.max())
+    keep = (defect.energies_eV >= lo) & (defect.energies_eV <= hi)
+    if keep.sum() < 2:
+        raise ValueError(
+            f"The defect ({defect.energies_eV.min():g}-{defect.energies_eV.max():g} eV) and "
+            f"bulk ({bulk.energies_eV.min():g}-{bulk.energies_eV.max():g} eV) energy grids "
+            "barely overlap"
+        )
+    energies = defect.energies_eV[keep]
+    eps_defect = _complex_eps(defect, component)[keep]
+    eps_bulk = _complex_eps(bulk, component, energies)
+
+    volume_per_defect_cm3 = volume_A3 * 1e-24 / defects_per_cell
+    sigma = volume_per_defect_cm3 * (4.0 * np.pi * energies / _HC_EV_CM) * (
+        (eps_defect - eps_bulk) / (2.0 * np.sqrt(eps_bulk))
+    ).imag
+    chord = volume_per_defect_cm3 * (_signed_alpha(eps_defect, energies) - _signed_alpha(eps_bulk, energies))
+    scale = float(np.max(np.abs(sigma))) or 1.0
+    worst = int(np.argmax(np.abs(chord - sigma)))
+    nonlinearity = float(np.abs(chord - sigma)[worst] / scale)
+    if nonlinearity > _NONLINEARITY_WARNING:
+        warnings.warn(
+            f"absorption_cross_section: at {energies[worst]:.2f} eV the supercell's own "
+            f"difference V (alpha_defect - alpha_bulk) is {nonlinearity:.0%} of the "
+            "cross-section's peak away from its dilute-limit slope. The supercell is not "
+            "in the linear regime there, so the cross-section still depends on the cell "
+            "size: converge it against a larger supercell (module docstring, part 4b).",
+            stacklevel=2,
+        )
+
+    md = {
+        **defect.metadata,
+        "technique": "optical",
+        "quantity": "absorption_cross_section",
+        "component": component,
+        "intensity_units": "cm^2",
+        "sign_convention": "positive: the defect adds absorption; negative: it removes the host's",
+        "defects_per_cell": int(defects_per_cell),
+        "supercell_volume_A3": float(volume_A3),
+        "supercell_defect_concentration_cm-3": 1.0 / volume_per_defect_cm3,
+        "supercell_nonlinearity": nonlinearity,
+        "supercell_nonlinearity_at_eV": float(energies[worst]),
+        "bulk_optical_manifest_path": bulk.metadata.get("optical_manifest_path"),
+        **(metadata or {}),
+    }
+    return Spectrum(positions=energies, intensities=sigma, kind="optical", units="eV",
+                    is_stick=False, metadata=md)
+
+
+def defect_absorption(cross_section: Spectrum, concentration: float, *, metadata: dict | None = None) -> Spectrum:
+    """The defect's contribution to the absorption coefficient at a real
+    ``concentration`` (cm^-3): N sigma(E), in cm^-1. This is the
+    differential absorption spectrum of a defective sample against a
+    pristine one (module docstring, part 4b).
+
+    Linear in N: that is the dilute limit ``cross_section`` describes. It
+    warns above the supercell's own defect concentration, which is an
+    extrapolation past anything the calculation contains. There the
+    defects would be closer together than in the supercell, which cannot
+    represent their interaction.
+    """
+    md = cross_section.metadata or {}
+    if md.get("quantity") != "absorption_cross_section":
+        raise ValueError(
+            "defect_absorption needs absorption_cross_section's Spectrum, got quantity="
+            f"{md.get('quantity')!r}"
+        )
+    if concentration <= 0:
+        raise ValueError(f"concentration must be positive (cm^-3), got {concentration}")
+    supercell = md.get("supercell_defect_concentration_cm-3")
+    if supercell and concentration > supercell:
+        warnings.warn(
+            f"defect_absorption: {concentration:.3g} cm^-3 is above the supercell's own "
+            f"defect concentration ({supercell:.3g} cm^-3). The cross-section is the "
+            "dilute limit, so this extrapolates past what the calculation contains.",
+            stacklevel=2,
+        )
+    return Spectrum(
+        positions=cross_section.positions.copy(),
+        intensities=concentration * cross_section.intensities,
+        kind="optical", units="eV", is_stick=False,
+        metadata={**md, "quantity": "defect_absorption", "intensity_units": "cm^-1",
+                  "defect_concentration_cm-3": float(concentration), **(metadata or {})},
+    )
+
+
+def differential_absorption(spectrum: Spectrum, reference: Spectrum, *, metadata: dict | None = None) -> Spectrum:
+    """PyTASER's DAS: alpha(spectrum) - alpha(reference), in cm^-1, on
+    ``spectrum``'s grid over the range both cover. It works for any two
+    calculations, two polymorphs say.
+
+    Both must be ``absorption_coefficient`` spectra. For a defect against
+    its bulk supercell, prefer ``absorption_cross_section``: this
+    difference is taken at the supercell's own defect concentration, so it
+    changes with the cell (module docstring, part 4b).
+    """
+    for name, s in (("spectrum", spectrum), ("reference", reference)):
+        quantity = (s.metadata or {}).get("quantity")
+        if quantity != "absorption_coefficient":
+            raise ValueError(
+                f"differential_absorption needs two absorption_coefficient spectra; {name} "
+                f"has quantity={quantity!r}"
+            )
+    lo = max(spectrum.positions.min(), reference.positions.min())
+    hi = min(spectrum.positions.max(), reference.positions.max())
+    keep = (spectrum.positions >= lo) & (spectrum.positions <= hi)
+    energies = spectrum.positions[keep]
+    difference = spectrum.intensities[keep] - np.interp(energies, reference.positions, reference.intensities)
+    md = {
+        **spectrum.metadata,
+        "quantity": "differential_absorption",
+        "intensity_units": "cm^-1",
+        "sign_convention": "alpha(spectrum) - alpha(reference)",
+        "reference_optical_manifest_path": (reference.metadata or {}).get("optical_manifest_path"),
+        **(metadata or {}),
+    }
+    return Spectrum(positions=energies, intensities=difference, kind="optical", units="eV",
+                    is_stick=False, metadata=md)

@@ -109,6 +109,7 @@ __all__ = [
     "plot_xas_comparison",
     "plot_xas_vs_distance",
     "plot_subgap_absorption",
+    "plot_differential_absorption",
     "plot_mode_character",
     "plot_photoemission_comparison",
     "plot_photoemission_regimes",
@@ -1014,6 +1015,83 @@ def plot_subgap_absorption(
     ax.set_xlabel("Energy (eV)")
     ax.set_ylabel(r"$\alpha$ (cm$^{-1}$)")
     _legend(ax)
+    return ax
+
+
+# The three optical.py difference quantities (its module docstring, part
+# 4b), with the y label each one's units call for.
+_DIFFERENTIAL_ABSORPTION_YLABELS = {
+    "absorption_cross_section": r"$\sigma$ (cm$^{2}$)",
+    "defect_absorption": r"$\Delta\alpha$ (cm$^{-1}$)",
+    "differential_absorption": r"$\Delta\alpha$ (cm$^{-1}$)",
+}
+
+
+@styled_plot(family="spectrum")
+def plot_differential_absorption(
+    spectra: dict[str, Spectrum],
+    gap_energy: float | None = None,
+    xlim: tuple[float, float] | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """Per-defect absorption cross-sections, or differential absorption
+    spectra, overlaid without normalising: ``{label: Spectrum}``, for
+    example one charge state per entry.
+
+    Their size and sign are the result. That is why this is not
+    ``plot_comparison``, which normalises and stacks: a cross-section in
+    cm^2 compared across charge states is only meaningful at its absolute
+    size, and a negative lobe (the defect removing host absorption) has to
+    stay negative. The spectra must share a quantity family: all
+    cross-sections (cm^2), or all differential absorption (cm^-1).
+
+    Parameters
+    ----------
+    spectra
+        ``optical.absorption_cross_section``, ``optical.defect_absorption``
+        or ``optical.differential_absorption`` results, by label.
+    gap_energy
+        The bulk gap (eV), marked with a dashed line, as in
+        ``plot_subgap_absorption``.
+    xlim, colormap, ax, style_file, filename
+        As ``plot_comparison``.
+    """
+    if not spectra:
+        raise ValueError("No spectra given")
+    ylabels = set()
+    for label, spectrum in spectra.items():
+        quantity = (spectrum.metadata or {}).get("quantity")
+        if quantity not in _DIFFERENTIAL_ABSORPTION_YLABELS:
+            raise ValueError(
+                f"{label!r} has quantity={quantity!r}; plot_differential_absorption takes "
+                f"{sorted(_DIFFERENTIAL_ABSORPTION_YLABELS)}"
+            )
+        ylabels.add(_DIFFERENTIAL_ABSORPTION_YLABELS[quantity])
+    if len(ylabels) > 1:
+        raise ValueError(
+            "These spectra mix cross-sections (cm^2) with differential absorption (cm^-1); "
+            "plot one family per axes, or scale the cross-sections with "
+            "optical.defect_absorption first"
+        )
+    if ax is None:
+        _, ax = plt.subplots()
+
+    _, colors = bulk_defect_colors(len(spectra), colormap)
+    ax.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
+    if gap_energy is not None:
+        ax.axvline(gap_energy, color=MUTED_COLOR, lw=1.0, ls="--", zorder=1)
+    for (label, spectrum), color in zip(spectra.items(), colors):
+        ax.plot(spectrum.positions, spectrum.intensities, color=color, lw=1.5, zorder=3,
+                label=_label(label))
+
+    ax.set_xlabel(_XLABELS["optical"])
+    ax.set_ylabel(ylabels.pop())
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    _legend(ax, n_entries=len(spectra))
     return ax
 
 
