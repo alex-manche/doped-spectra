@@ -2924,21 +2924,28 @@ def _cmd_tas_parse(args: argparse.Namespace) -> int:
         check_against_vasp=not args.no_vasp_check,
     )
     spectrum = tas.transient_absorption(
-        transitions, args.temperature, args.carrier_density, sigma=args.sigma,
-        cshift=args.cshift, band_gap=args.band_gap, energy_range=(args.emin, args.emax),
-        quasi_fermi_levels=args.quasi_fermi_levels, band_window_eV=args.band_window,
+        transitions, args.temperature, args.carrier_density, hole_density=args.hole_density,
+        sigma=args.sigma, cshift=args.cshift, band_gap=args.band_gap,
+        energy_range=(args.emin, args.emax), quasi_fermi_levels=args.quasi_fermi_levels,
+        band_window_eV=args.band_window,
     )
     check = transitions.metadata.get("dielectric_self_check") or {}
     if check.get("compared"):
         _vprint(args, f"(WAVEDER self-check: rebuilt eps2 within "
                       f"{check['max_relative_deviation_eps2']:.1e} of VASP's own)")
-    md = spectrum.metadata
-    _vprint(args, f"(mu_e - CBM = {md['electron_quasi_fermi_minus_cbm_eV']:+.3f} eV, "
-                  f"VBM - mu_h = {md['vbm_minus_hole_quasi_fermi_eV']:+.3f} eV)")
+    _vprint(args, _quasi_fermi_summary(spectrum.metadata))
     output = args.output or str(Path(args.dir) / "tas_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output}")
     return 0
+
+
+def _quasi_fermi_summary(md: dict) -> str:
+    def level(value):
+        return "none (no carriers)" if value is None else f"{value:+.3f} eV"
+
+    return (f"(mu_e - CBM = {level(md['electron_quasi_fermi_minus_cbm_eV'])}, "
+            f"VBM - mu_h = {level(md['vbm_minus_hole_quasi_fermi_eV'])})")
 
 
 def _cmd_tas_plot(args: argparse.Namespace) -> int:
@@ -2979,6 +2986,8 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
         help="Photoexcited electrons (= holes) per cm^3, e.g. 1e19. No default: it is set by "
              "the pump fluence and the delay, which only you know",
     )
+    parse.add_argument("--hole-density", type=float, default=None, metavar="CM-3",
+                       help="Holes per cm^3, when they differ from --carrier-density (electrons); default: equal")
     parse.add_argument("--temperature", type=float, default=300.0, help="K (default: 300)")
     parse.add_argument("--band-gap", type=float, default=None, help="Scissor every conduction band to this gap (eV) before anything is computed")
     parse.add_argument("--sigma", type=float, default=0.1, help="Gaussian width of each transition (eV, VASP's SIGMA convention; default: 0.1)")

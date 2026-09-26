@@ -301,14 +301,15 @@ class BandOccupations:
     valence: np.ndarray  # (nbands, nspin): True for valence bands
     vbm_eV: float
     cbm_eV: float  # after any scissor
-    electron_quasi_fermi_eV: float
-    hole_quasi_fermi_eV: float
+    electron_quasi_fermi_eV: float | None  # None: no electrons in the conduction band
+    hole_quasi_fermi_eV: float | None  # None: no holes in the valence band
     temperature_K: float
-    carrier_density_cm3: float
+    carrier_density_cm3: float  # electrons requested
     realised_electron_density_cm3: float
     realised_hole_density_cm3: float
     method: str
     scissor_eV: float = 0.0
+    hole_density_cm3: float | None = None  # holes requested; None means as many as electrons
 
 
 # ---------------------------------------------------------------------------
@@ -656,24 +657,35 @@ def band_occupations(
     temperature: float,
     carrier_density: float,
     *,
+    hole_density: float | None = None,
     quasi_fermi_levels: str = "eigenvalues",
     band_gap: float | None = None,
 ) -> BandOccupations:
     """Pump-off and pump-on occupations at ``temperature`` (K), with
-    ``carrier_density`` (cm^-3) electrons in the conduction band and as
-    many holes in the valence band.
+    ``carrier_density`` (cm^-3) electrons in the conduction band and, unless
+    ``hole_density`` says otherwise, as many holes in the valence band.
+
+    ``hole_density`` is for when the two differ: after defects have taken
+    some of one kind (``defect_transient_absorption``, module docstring part
+    6). Either density may be zero, which leaves that band manifold as it is
+    in the dark: there is no quasi-Fermi level to solve for, and its
+    metadata entry is ``None``.
 
     ``quasi_fermi_levels``: ``"eigenvalues"`` (default) solves both levels
     so that the occupations of the calculation's own k-point states hold
-    exactly ``carrier_density``. ``"dos"`` is PyTASER's route: pymatgen's
+    exactly the requested densities. ``"dos"`` is PyTASER's route: pymatgen's
     ``FermiDos`` on the smeared DOS in vasprun.xml. It warns when the
     resulting occupations hold a density more than 10% away from the one
     requested; see the module docstring, part 2(a).
     """
+    electrons = float(carrier_density)
+    holes = electrons if hole_density is None else float(hole_density)
     if temperature <= 0:
         raise ValueError(f"temperature must be positive (K), got {temperature}")
-    if carrier_density <= 0:
-        raise ValueError(f"carrier_density must be positive (cm^-3), got {carrier_density}")
+    if electrons < 0 or holes < 0:
+        raise ValueError(
+            f"carrier densities must be non-negative (cm^-3), got electrons={electrons}, holes={holes}"
+        )
     if quasi_fermi_levels not in ("eigenvalues", "dos"):
         raise ValueError(f"quasi_fermi_levels must be 'eigenvalues' or 'dos', got {quasi_fermi_levels!r}")
 
@@ -686,11 +698,14 @@ def band_occupations(
     prefactor = transitions.spin_factor / (transitions.volume_A3 * 1e-24)
     kT = _boltzmann_eV_per_K() * temperature
 
+    mu_e = mu_h = None
     if quasi_fermi_levels == "eigenvalues":
-        mu_e = _quasi_fermi_level(eigenvalues[states_c], weights[states_c], carrier_density,
-                                  prefactor, kT, carrier="electron")
-        mu_h = _quasi_fermi_level(eigenvalues[states_v], weights[states_v], carrier_density,
-                                  prefactor, kT, carrier="hole")
+        if electrons > 0:
+            mu_e = _quasi_fermi_level(eigenvalues[states_c], weights[states_c], electrons,
+                                      prefactor, kT, carrier="electron")
+        if holes > 0:
+            mu_h = _quasi_fermi_level(eigenvalues[states_v], weights[states_v], holes,
+                                      prefactor, kT, carrier="hole")
     else:
         if transitions.dos is None:
             raise ValueError("quasi_fermi_levels='dos' needs the DOS parsed from vasprun.xml")
@@ -699,22 +714,26 @@ def band_occupations(
         fermi_dos = FermiDos(transitions.dos)
         # The DOS is not scissored; the electron level moves with the
         # conduction band it sits under.
-        mu_e = float(fermi_dos.get_fermi(-carrier_density, temperature)) + scissor
-        mu_h = float(fermi_dos.get_fermi(carrier_density, temperature))
+        if electrons > 0:
+            mu_e = float(fermi_dos.get_fermi(-electrons, temperature)) + scissor
+        if holes > 0:
+            mu_h = float(fermi_dos.get_fermi(holes, temperature))
 
     dark = np.where(states_v, 1.0, 0.0)
-    light = np.where(states_v, _fermi(eigenvalues, mu_h, kT), _fermi(eigenvalues, mu_e, kT))
+    light_valence = 1.0 if mu_h is None else _fermi(eigenvalues, mu_h, kT)
+    light_conduction = 0.0 if mu_e is None else _fermi(eigenvalues, mu_e, kT)
+    light = np.where(states_v, light_valence, light_conduction)
     n_real = prefactor * float(np.sum(weights[states_c] * light[states_c]))
     p_real = prefactor * float(np.sum(weights[states_v] * (1.0 - light[states_v])))
 
     if quasi_fermi_levels == "dos":
-        for carrier, realised in (("electron", n_real), ("hole", p_real)):
-            if abs(realised / carrier_density - 1.0) > 0.1:
+        for carrier, requested, realised in (("electron", electrons, n_real), ("hole", holes, p_real)):
+            if requested > 0 and abs(realised / requested - 1.0) > 0.1:
                 warnings.warn(
                     f"quasi_fermi_levels='dos': the pump-on occupations of the "
                     f"calculation's k-point states hold a {carrier} density of "
-                    f"{realised:.3g} cm^-3, not the {carrier_density:.3g} requested "
-                    f"({realised / carrier_density:.2g}x). The quasi-Fermi level "
+                    f"{realised:.3g} cm^-3, not the {requested:.3g} requested "
+                    f"({realised / requested:.2g}x). The quasi-Fermi level "
                     "was solved on the smeared DOS, not on the states it is "
                     "applied to (tas.py's module docstring, part 2a); "
                     "quasi_fermi_levels='eigenvalues' holds the requested density "
@@ -728,14 +747,15 @@ def band_occupations(
         valence=valence,
         vbm_eV=vbm,
         cbm_eV=float(eigenvalues[states_c].min()),
-        electron_quasi_fermi_eV=float(mu_e),
-        hole_quasi_fermi_eV=float(mu_h),
+        electron_quasi_fermi_eV=mu_e,
+        hole_quasi_fermi_eV=mu_h,
         temperature_K=float(temperature),
-        carrier_density_cm3=float(carrier_density),
+        carrier_density_cm3=electrons,
         realised_electron_density_cm3=n_real,
         realised_hole_density_cm3=p_real,
         method=quasi_fermi_levels,
         scissor_eV=scissor,
+        hole_density_cm3=holes,
     )
 
 
@@ -864,6 +884,7 @@ def transient_absorption(
     temperature: float,
     carrier_density: float,
     *,
+    hole_density: float | None = None,
     sigma: float = 0.1,
     cshift: float | None = None,
     band_gap: float | None = None,
@@ -880,8 +901,9 @@ def transient_absorption(
     ----------
     transitions
         From ``parse_tas_calculation``.
-    temperature, carrier_density
-        The pump-on state: K, and electrons (= holes) per cm^3. The
+    temperature, carrier_density, hole_density
+        The pump-on state: K, then electrons per cm^3 and, unless
+        ``hole_density`` differs, as many holes (see ``band_occupations``). The
         pump-probe delay enters only through the carrier density.
     sigma
         Gaussian width (eV) of every transition, in VASP's SIGMA
@@ -926,7 +948,7 @@ def transient_absorption(
         raise ValueError(f"band_pair_cutoff must be in [0, 1), got {band_pair_cutoff}")
 
     t = transitions
-    occ = band_occupations(t, temperature, carrier_density,
+    occ = band_occupations(t, temperature, carrier_density, hole_density=hole_density,
                            quasi_fermi_levels=quasi_fermi_levels, band_gap=band_gap)
     eigenvalues, _ = _scissored(t, occ.valence, band_gap)
     in_window = _band_window(eigenvalues, t.efermi_eV, band_window_eV)
@@ -975,13 +997,19 @@ def transient_absorption(
                            "stimulated emission, positive = photoinduced absorption",
         "temperature_K": occ.temperature_K,
         "carrier_density_cm-3": occ.carrier_density_cm3,
+        "hole_density_cm-3": occ.hole_density_cm3,
         "realised_electron_density_cm-3": occ.realised_electron_density_cm3,
         "realised_hole_density_cm-3": occ.realised_hole_density_cm3,
         "quasi_fermi_levels": occ.method,
         "electron_quasi_fermi_eV": occ.electron_quasi_fermi_eV,
         "hole_quasi_fermi_eV": occ.hole_quasi_fermi_eV,
-        "electron_quasi_fermi_minus_cbm_eV": occ.electron_quasi_fermi_eV - occ.cbm_eV,
-        "vbm_minus_hole_quasi_fermi_eV": occ.vbm_eV - occ.hole_quasi_fermi_eV,
+        # None where there are no carriers of that kind to have a level.
+        "electron_quasi_fermi_minus_cbm_eV": (
+            None if occ.electron_quasi_fermi_eV is None else occ.electron_quasi_fermi_eV - occ.cbm_eV
+        ),
+        "vbm_minus_hole_quasi_fermi_eV": (
+            None if occ.hole_quasi_fermi_eV is None else occ.vbm_eV - occ.hole_quasi_fermi_eV
+        ),
         "band_gap_eV": occ.cbm_eV - occ.vbm_eV,
         "scissor_eV": occ.scissor_eV,
         "sigma_eV": float(sigma),
