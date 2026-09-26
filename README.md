@@ -3,7 +3,8 @@
 ![doped-spectra logo](assets/logo.png)
 
 Simulated spectroscopy (IR, Raman, NMR, XAS, XPS, UV-Vis/EELS, valence-band
-photoemission, photoluminescence) of doped/defective solids from VASP
+photoemission, photoluminescence, and transient absorption of the bulk host)
+of doped/defective solids from VASP
 (≥ 6.6.1), with FEFF/GPAW XAS and GPAW optical/EELS backends, designed to interoperate with
 [doped](https://github.com/SMTG-Bham/doped): take the relaxed bulk and
 defect supercells that `doped` produces, generate the spectroscopy inputs,
@@ -72,7 +73,7 @@ spec ir plot --input ir/spectrum.json --output ir.png
 ```
 
 `spec <technique> --help` (`ir`/`raman`/`nmr`/`xps`/`xas`/`xanes`/`exafs`/
-`optical`/`photoemission`/`pl`) lists every stage and flag; `--incar
+`optical`/`photoemission`/`tas`/`pl`) lists every stage and flag; `--incar
 KEY=VALUE` (repeatable) forwards any INCAR tag the CLI doesn't have its own
 flag for; `--dry-run` shows exactly what `setup` would write without writing
 it.
@@ -116,6 +117,7 @@ doped_spectra/                    grouped below by role
 │   ├── exafs.py                  chi(k) ─▶ |chi(R)|, IFEFFIT-convention transform
 │   ├── optical.py                LOPTICS dielectric function, sub-gap absorption
 │   ├── photoemission.py          LORBIT=11 PDOS × Galore cross-sections
+│   ├── tas.py                    WAVEDER transient absorption (PyTASER's method)
 │   └── photoluminescence.py      1D configuration-coordinate model
 └── shared, so the techniques cannot drift apart
     ├── inputs.py _manifest.py    every INCAR written; setup ─▶ parse handoff
@@ -135,6 +137,7 @@ doped_spectra/                    grouped below by role
 | XAS / EXAFS | VASP core hole, **FEFF** clusters or **GPAW** K-edge transition potential | Shared `Spectrum`/manifest contract; [GPAW scope and validation](docs/gpaw.md); FEFF EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
 | XPS | Core-level shifts (ICORELEVEL=1/2) | Initial-state pinned against a real OUTCAR; final-state untested |
 | UV-Vis / EELS | VASP LOPTICS or GPAW RPA dielectric response | Shared optical analysis; [GPAW workflow, scope and validation](docs/gpaw-optical.md) |
+| Transient absorption (TAS) | LOPTICS `WAVEDER` matrix elements, pump-on vs pump-off occupations (PyTASER's method) | **Bulk only**; reproduces PyTASER to 1e-7 where the two agree, and every parse rebuilds VASP's own eps2 from the WAVEDER as a self-check; defect-aware occupations next ([`docs/techniques.md`](docs/techniques.md#tas-pytasers-method-natively-and-where-it-departs)) |
 | Photoemission (UPS/XPS/HAXPES) | Projected DOS (LORBIT=11) via Galore | Wired for all three regimes; run against a real Na₄Fe₃(PO₄)₂(P₂O₇) `LORBIT=11` calculation (the gallery figure above, which is what surfaced the unoccupied-side and semi-core POTCAR pitfalls), though no PDOS fixture is small enough to ship in-repo |
 | Automated bulk-vs-defect analysis | Post-processing layer over every technique above | Validated on synthetic + real-matching (v$_{Cd}^0$) scenarios |
 | Photoluminescence | 1D configuration-coordinate model | Wired; 1D/single-mode/harmonic limits stated explicitly |

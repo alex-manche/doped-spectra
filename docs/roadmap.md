@@ -76,3 +76,57 @@ Moved here from the README so the README itself stays a one-page overview.
 12. **CLI + tutorial + notebooks** (done) — a single `spec` executable
     (`docs/tutorial.md`) and `examples/*.ipynb`. Next: extend `spec report`
     and the notebooks as more real fixtures land from items 1-9.
+13. **Transient absorption (TAS)**: bulk done (`tas.py`, `spec tas`). It uses
+    PyTASER's method, reimplemented and pinned against PyTASER's own CdTe
+    fixtures; see `docs/techniques.md`. The follow-ups below are decided,
+    not open questions, and are done in this order.
+    - **DAS first**: a per-defect absorption cross-section. Add
+      `sigma_q(E) = [alpha_supercell,q(E) - alpha_supercell,bulk(E)] * V_supercell`
+      (cm^2) for a defect in charge state q. It comes from each charge
+      state's own ground-state LOPTICS run and the bulk supercell on the same
+      mesh, through the existing `optical.py` route: no WAVEDER, and no
+      alignment, because LOPTICS energies are differences within one run.
+      It replaces "expose `subgap_absorption`'s excess as a signed Spectrum":
+      a cross-section is that excess divided by the supercell's defect
+      concentration, so it no longer depends on the cell. A differential
+      absorption spectrum at any real defect concentration N_d is then
+      `N_d * sigma_q`.
+    - **Then defect TAS, as a superposition in the dilute limit**:
+      `Delta alpha(E) = Delta alpha_host(E; n_free, p_free) + sum_q Delta N_q sigma_q(E)`.
+      - The host part is this module as it stands: a primitive cell on a
+        dense mesh, at the *free* carrier densities.
+      - The defect part is the change in charge-state populations under the
+        pump, Delta N_q, times each state's cross-section.
+      - Charge balance links the two: carriers captured by defects are
+        subtracted from `n` and `p` before the host part is evaluated.
+      - Delta N_q is an explicit input first ("a fraction f of defects has
+        captured a hole"). A steady state from capture coefficients
+        (Shockley-Read-Hall, with `nonrad`/`CarrierCapture.jl` supplying
+        them) comes later.
+
+      **Rejected: rescaling a supercell TAS to a real defect concentration.**
+      One defect in a 64-atom CdTe cell is ~4-5e20 cm^-3, above typical TAS
+      carrier densities (1e17-1e19). Inside the supercell the quasi-Fermi
+      model has therefore already put every carrier on the defect level,
+      before any rescaling, and rescaling the spectrum afterwards cannot fix
+      the occupations it was computed from. The superposition keeps the
+      carrier statistics in the one place they are right (the bulk, at real
+      densities, on a converged mesh), and makes the defect contribution
+      linear in N_d, which is what "dilute" means. The trapped carrier sits
+      in its own relaxed charge state, so there is also no need to classify
+      supercell states by hand.
+    - **Pin a VASP 6.6.1 WAVEDER when a cluster run is next made.** No VASP
+      runs on the development machine, and the fixtures are VASP 6.3.0. Until
+      then, the per-parse self-check against VASP's own eps2 is the guard: a
+      format change fails the parse instead of rescaling a spectrum. The
+      pinning run is primitive CdTe with the defaults, which also covers the
+      one setting the fixtures do not, LVEL with symmetry on:
+      `spec tas setup --structure POSCAR --kpoints "4 4 4" --nbands 24 --potcar POTCAR --output-dir tas_661`,
+      then `spec tas parse --dir tas_661 --carrier-density 1e19 --verbose`.
+      The self-check it prints must stay below 1e-3. Then add
+      `vasprun.xml.gz` and the `WAVEDER` under `tests/data/`, and retire the
+      TODO in `tas.py`.
+    - Smaller: PyTASER's JDOS-only route, for runs with no WAVEDER;
+      polarisation-resolved components, which need `ISYM=0`; and `spec
+      report` support, once defect TAS exists. windows.py and report.py
+      already treat negative peaks as features.

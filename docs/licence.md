@@ -32,3 +32,17 @@ https://github.com/SMTG-UCL/galore; photoionisation cross-sections from
 Yeh, J.J. and Lindau, I. (1985), *Atomic Data and Nuclear Data Tables*
 32, 1-155, and J. H. Scofield (1973), Lawrence Livermore National
 Laboratory Report No. UCRL-51326.
+
+[PyTASER](https://github.com/WMD-group/PyTASER) (WMD group, **MIT**) is the
+method `tas.py` implements, but it is **neither vendored nor a runtime
+dependency**. `tas.py` is its own implementation on pymatgen's
+`pymatgen.io.vasp.optics` primitives. PyTASER itself is a test-only
+reference in the `tests` extra, the role `nonrad` plays for
+`photoluminescence.py`: `tests/test_tas.py` reproduces its numbers where the
+two agree. Two of its CdTe calculations are copied, under its MIT licence,
+into `tests/data/CdTe_prim_LOPTICS/`. That directory carries PyTASER's
+licence text, and `tests/data/README.md` has the provenance. Citation: S.
+Aggarwal, S. R. Kavanagh, Y. W. Woo, L. G. Verga, A. M. Ganose and A. Walsh,
+"PyTASER: Simulating transient absorption spectroscopy (TAS) for crystals
+from first principles", *J. Open Source Softw.* 9, 5999 (2024),
+doi:10.21105/joss.05999.
