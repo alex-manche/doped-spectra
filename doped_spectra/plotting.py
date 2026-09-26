@@ -116,6 +116,7 @@ __all__ = [
     "plot_pl_spectrum",
     "plot_exafs_k",
     "plot_exafs_r",
+    "plot_tas",
 ]
 
 _XLABELS = {
@@ -138,6 +139,9 @@ _XLABELS = {
     # photoemission functions pick their own label per spectrum rather than
     # relying on a single fixed entry here.
     "exafs": r"$k$ ($\mathrm{\AA}^{-1}$)",
+    # plot_tas switches this to wavelength itself when asked, the same
+    # per-call choice the photoemission functions make.
+    "tas": "Photon energy (eV)",
 }
 # This used to silently drift from core.SpectrumKind (it once had "pl" but
 # was missing "optical", while SpectrumKind had "optical" but was missing
@@ -1728,4 +1732,156 @@ def plot_exafs_r(
     if xlim is not None:
         ax.set_xlim(*xlim)
     _legend(ax, n_entries=len(r_spectra))
+    return ax
+
+
+# ---------------------------------------------------------------------------
+# Transient absorption (tas.transient_absorption)
+# ---------------------------------------------------------------------------
+
+# One colour per channel, so a channel is the same colour in every TAS
+# figure. The total takes the first series colour, as the calculated curve
+# does everywhere else.
+_TAS_CHANNEL_STYLE = {
+    "bleach": ("bleach", PALETTE["vermilion"]),
+    "stimulated_emission": ("stimulated emission", PALETTE["orange"]),
+    "hole_absorption": ("hole absorption", PALETTE["green"]),
+    "electron_absorption": ("electron absorption", PALETTE["purple"]),
+}
+
+# hc in eV nm: optical.py's _HC_EV_CM (eV cm) times 1e7. Written out, not
+# imported: importing optical.py here would pull its pymatgen imports into
+# every `import doped_spectra`. tests/test_tas.py pins the two equal.
+_HC_EV_NM = 1.239841984e3
+
+
+@styled_plot(family="spectrum")
+def plot_tas(
+    spectrum: Spectrum,
+    components: bool | None = None,
+    band_pairs: int = 0,
+    xaxis: str = "energy",
+    xlim: tuple[float, float] | None = None,
+    label: str | None = None,
+    show_gap: bool = True,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    r"""A transient absorption spectrum: :math:`\Delta\alpha` against photon
+    energy or wavelength, with the channels it is made of underneath.
+
+    Parameters
+    ----------
+    spectrum
+        ``tas.transient_absorption``'s ``Spectrum`` (``kind="tas"``).
+    components
+        Draw the four channels (bleach, stimulated emission, hole and
+        electron absorption) as thin lines under the total. They sum to
+        it exactly (``tas.py``'s module docstring, part 3). A channel that
+        never reaches 1% of the total's largest :math:`|\Delta\alpha|` is
+        left out, rather than drawn as a flat line along zero. Default:
+        drawn, unless ``band_pairs`` asks for the other decomposition. Two
+        decompositions of the same curve on one axes is one too many.
+    band_pairs
+        Draw the ``band_pairs`` largest band-to-band contributions
+        (dotted): PyTASER's decomposition. Default 0, none. Their colours
+        never repeat a channel's, even when both are drawn. Pairs with
+        identical curves (degenerate bands) are drawn as one line, their
+        sum, labelled e.g. "VB-2 + VB-1 + VB -> CB".
+    xaxis
+        ``"energy"`` (eV, default) or ``"wavelength"`` (nm, PyTASER's
+        default and what most TAS measurements report). On the wavelength
+        axis, points below twice the Gaussian width are dropped: they map
+        towards infinite wavelength, and the model does not describe them
+        anyway (``tas.py`` part 5).
+    xlim
+        In the units of ``xaxis``.
+    label
+        Legend label for the total (default ":math:`\Delta\alpha`").
+    show_gap
+        Mark the band gap the spectrum was computed with, after any
+        scissor.
+    ax, style_file, filename
+        As every other plot here.
+    """
+    if spectrum.kind != "tas":
+        raise ValueError(f"plot_tas expects a kind='tas' spectrum, got kind={spectrum.kind!r}")
+    if xaxis not in ("energy", "wavelength"):
+        raise ValueError(f"xaxis must be 'energy' or 'wavelength', got {xaxis!r}")
+    if ax is None:
+        _, ax = plt.subplots()
+
+    md = spectrum.metadata or {}
+    energies = np.asarray(spectrum.positions, dtype=float)
+    shown = np.ones(energies.shape, dtype=bool)
+    if xaxis == "wavelength":
+        shown = energies > max(2.0 * float(md.get("sigma_eV", 0.0)), 0.0)
+
+    def _x(e):
+        e = np.asarray(e, dtype=float)
+        return _HC_EV_NM / e if xaxis == "wavelength" else e
+
+    total = np.asarray(spectrum.intensities, dtype=float)
+    scale = float(np.max(np.abs(total[shown]))) if shown.any() else 0.0
+    ax.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
+    if components is None:
+        components = not band_pairs
+
+    used = set()
+    if components:
+        for key, values in (md.get("components_cm-1") or {}).items():
+            values = np.asarray(values, dtype=float)
+            if scale == 0.0 or np.max(np.abs(values[shown])) < 0.01 * scale:
+                continue
+            name, color = _TAS_CHANNEL_STYLE.get(key, (key, MUTED_COLOR))
+            used.add(color)
+            ax.plot(_x(energies[shown]), values[shown], color=color, lw=1.0, zorder=2, label=name)
+
+    if band_pairs:
+        # Series colours after the total's, minus any a channel took, so a
+        # pair is never mistaken for a channel; charcoal and grey after that.
+        free = [c for c in spectra_palette()[1:] if c not in used] + [BULK_COLOR, MUTED_COLOR]
+        # Pairs with the same curve are degenerate partners, e.g. the three
+        # top valence bands at Gamma on a coarse mesh. They are drawn once,
+        # as their sum: for degenerate bands only the sum means anything
+        # (tas.py part 3), and three legend colours over one visible line
+        # reads as two missing curves. "Same" is 1e-5 of the plot's scale:
+        # on the CdTe fixture, degenerate pairs agree to 4e-7 (the WAVEDER
+        # is single precision), and the next pair differs by 0.3.
+        groups: list[tuple[np.ndarray, list[tuple[int, str, str]], np.ndarray]] = []
+        for pair in (md.get("band_pairs") or [])[: int(band_pairs)]:
+            values = np.asarray(pair["delta_alpha_cm-1"], dtype=float)
+            initial, _, final = pair["label"].partition("->")
+            member = (int(pair["bands"][0]), initial, final)
+            for curve, members, summed in groups:
+                if np.max(np.abs(curve - values)) <= 1e-5 * max(scale, 1e-300):
+                    members.append(member)
+                    summed += values
+                    break
+            else:
+                groups.append((values, [member], values.copy()))
+        for n, (_, members, summed) in enumerate(groups):
+            members.sort()  # deepest band first: "VB-2 + VB-1 + VB"
+            finals = {final for _, _, final in members}
+            if len(finals) == 1:
+                name = " + ".join(initial for _, initial, _ in members) + " -> " + finals.pop()
+            else:
+                name = " + ".join(f"{i}->{f}" for _, i, f in members)
+            ax.plot(_x(energies[shown]), summed[shown], color=free[n % len(free)], lw=1.0,
+                    ls=(":", "-.", "--")[(n // len(free)) % 3], zorder=2,
+                    label=name.replace("->", r"$\rightarrow$"))
+
+    ax.plot(_x(energies[shown]), total[shown], color=spectra_palette(1)[0], lw=1.8, zorder=3,
+            label=label or r"$\Delta\alpha$")
+
+    gap = md.get("band_gap_eV")
+    if show_gap and gap:
+        ax.axvline(float(_x(gap)), color=MUTED_COLOR, lw=1.0, ls="--", zorder=1)
+
+    ax.set_xlabel("Wavelength (nm)" if xaxis == "wavelength" else _XLABELS["tas"])
+    ax.set_ylabel(r"$\Delta\alpha$ (cm$^{-1}$)")
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    _legend(ax)
     return ax

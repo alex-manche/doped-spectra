@@ -30,7 +30,7 @@ __all__ = ["Spectrum", "SpectrumKind", "gaussian", "lorentzian"]
 # without also giving it a label, rather than silently falling back to a
 # plain Spectrum.units string.
 SpectrumKind = Literal[
-    "ir", "raman", "nmr", "xas", "xps", "optical", "photoemission", "pl", "exafs"
+    "ir", "raman", "nmr", "xas", "xps", "optical", "photoemission", "pl", "exafs", "tas"
 ]
 
 
@@ -58,7 +58,8 @@ class Spectrum:
         Peak intensities (same length as ``positions``).
     kind
         One of ``SpectrumKind``'s values: ``"ir"``, ``"raman"``, ``"nmr"``,
-        ``"xas"``, ``"xps"``, ``"optical"``, ``"photoemission"``, ``"pl"``.
+        ``"xas"``, ``"xps"``, ``"optical"``, ``"photoemission"``, ``"pl"``,
+        ``"exafs"``, ``"tas"``.
     units
         Unit of ``positions`` (e.g. ``"cm-1"``, ``"ppm"``, ``"eV"``).
     is_stick

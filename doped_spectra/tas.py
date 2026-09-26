@@ -1,0 +1,1243 @@
+"""Transient absorption spectroscopy (TAS) of bulk semiconductors: how the
+optical absorption changes when a pump pulse fills the band edges with
+electrons and holes, computed from the ``WAVEDER`` matrix elements of one
+ground-state VASP ``LOPTICS`` calculation.
+
+The method is PyTASER's: S. Aggarwal, S. R. Kavanagh, Y. W. Woo, L. G.
+Verga, A. M. Ganose and A. Walsh, "PyTASER: Simulating transient
+absorption spectroscopy (TAS) for crystals from first principles", J.
+Open Source Softw. 9, 5999 (2024), doi:10.21105/joss.05999. It is
+reimplemented here on this package's setup -> parse -> plot contract
+rather than wrapped; part 2 says why, and where the two differ. PyTASER
+(MIT) is not vendored. It is a test-only dependency: ``tests/test_tas.py``
+reproduces its numbers wherever the two are meant to agree, and pins
+the differences where they are not.
+
+**Bulk only, for now.** The occupation model below assumes a clean gap
+between a full valence band and an empty conduction band. A defect
+supercell's in-gap states need occupations of their own, and a
+treatment of the supercell's unphysically high defect concentration.
+That is the next step; see ``docs/roadmap.md``.
+
+0. What's confirmed vs not
+--------------------------
+Checked directly against PyTASER's own CdTe fixtures (VASP 6.3.0,
+primitive cell, Γ-centred 4x4x4 mesh), which ship here under
+``tests/data/CdTe_prim_LOPTICS/`` (provenance in ``tests/data/README.md``):
+
+- **The WAVEDER is read correctly, for every calculation, not once.**
+  The ground-state eps2 rebuilt from its matrix elements, with the
+  calculation's own occupations, SIGMA and CSHIFT, reproduces VASP's
+  own LOPTICS eps2 in the same ``vasprun.xml`` to 5e-4 of its maximum.
+  ``parse_tas_calculation`` repeats that comparison on every calculation
+  it reads, and refuses one that disagrees by more than 1%. A WAVEDER
+  format change in a newer VASP would therefore fail loudly rather than
+  rescale every spectrum. That matters because VASP 6.6.1, the version
+  this package targets, has not been checked.
+- **ISYM=0 is not needed** for the isotropic (powder) response computed
+  here. The trace |d_x|^2 + |d_y|^2 + |d_z|^2 is invariant under the
+  point-group rotations that map a k-point onto its star, so
+  irreducible k-points and their weights give the same sum. The
+  symmetry-on fixture (8 irreducible k-points instead of 36) reproduces
+  the ISYM=0 eps2 to 4e-4. Polarisation-resolved components would need
+  ISYM=0, and are not implemented.
+- **LVEL=.TRUE. is not needed for the ground state, and only sometimes
+  for TAS.** Without it, VASP 6.3.0 writes an NBANDS x NELECT block of
+  derivatives instead of NBANDS x NBANDS. The full matrix is Hermitian:
+  cder_ij = conj(cder_ji), exactly, in the LVEL fixture. So the block
+  holds every pair that touches its first NELECT bands. That covers the
+  ground state, and any TAS whose occupations change only inside those
+  bands. Parsing checks this for each calculation, and asks for LVEL
+  when a pump-induced change reaches beyond the block.
+  ``inputs.tas_incar`` still sets LVEL, which removes the limit.
+- Not checked: VASP 6.6.x's WAVEDER (TODO(first real 6.6.1 output));
+  a spin-polarised calculation. LNONCOLLINEAR/LSORBIT are refused: a
+  spinor band holds one electron, not two, and the model assumes the
+  collinear spin factor.
+
+1. The model
+------------
+With band energies e_nk, isotropic matrix elements |d_if(k)|^2 (the
+WAVEDER derivative, summed over directions and divided by 3), normalised
+k-point weights w_k, spin factor s (2 for ISPIN=1, 1 for ISPIN=2) and
+cell volume V::
+
+    eps2(E) = (EDEPS pi / V) sum_k w_k s sum_{i<f} |d_if|^2 [f_i - f_f] delta(E - (e_f - e_i))
+
+This is pymatgen.io.vasp.optics.epsilon_imag's sum, which is itself
+VASP's. The delta is VASP's ``SLOT``: the smeared step function
+differenced across each grid bin. eps1 follows by VASP's own
+Kramers-Kronig transform, with CSHIFT. Then alpha = 4 pi k E / hc, with
+k = Im sqrt(eps). That is ``optical.absorption_coefficient``'s formula,
+kept signed here, because a population-inverted state has eps2 < 0 and
+gain rather than absorption.
+
+- Pump off ("dark"): every valence state is full, every conduction
+  state empty.
+- Pump on ("light"): electrons fill the conduction band up to
+  quasi-Fermi level mu_e, and holes empty the valence band down to
+  mu_h, both at temperature T. Each carrier density equals the given
+  ``carrier_density``: one electron-hole pair per absorbed photon.
+- TAS: Delta alpha(E) = alpha_light(E) - alpha_dark(E). Negative means
+  bleach (fewer valence-to-conduction transitions left) plus stimulated
+  emission. Positive means photoinduced absorption by the new carriers:
+  valence-to-valence transitions into holes, and conduction-to-conduction
+  transitions out of electrons.
+
+2. Where this departs from PyTASER, and why
+-------------------------------------------
+(a) **Quasi-Fermi levels are solved on the k-point eigenvalues**, the
+    same states the transitions use. PyTASER solves them on the smeared
+    DOS in vasprun.xml (pymatgen's FermiDos). On its CdTe fixture
+    (ISMEAR=0, SIGMA=0.05) that places mu_e 0.158 eV *below* the CBM, in
+    the Gaussian tail of the Gamma-point state. The occupations it then
+    applies to the actual eigenvalues hold 1.0e18 electrons and 5.0e17
+    holes per cm^3 for a requested 1e19 at 300 K, and 4.8e14 / 1.4e13 at
+    77 K. Here both densities equal the requested one by construction.
+    ``quasi_fermi_levels="dos"`` reproduces PyTASER's route, and warns
+    when its realised density is off by more than 10%.
+(b) **No 0.01 occupation-difference cut-off.** PyTASER skips every
+    transition with |f_i - f_f| <= 0.01, and the pump-induced
+    valence-to-valence and conduction-to-conduction transitions are
+    exactly the ones whose factor is a state's small carrier share. On
+    the CdTe fixture at 1e19 cm^-3, with PyTASER's own occupations, the
+    cut removes up to 19 cm^-1 of photoinduced absorption. That is 2% of
+    the peak bleach, and it lies under the bleach, so the net spectrum
+    stays negative either way. The cut is per state, not per carrier
+    density, so it removes more on a denser mesh, where each state holds
+    a smaller share of the same carriers. With the cut lowered to 1e-10,
+    PyTASER and this module agree to 1e-7 (``tests/test_tas.py``).
+(c) **Net, not separate, absorption and emission.** PyTASER converts
+    absorption and stimulated emission to alpha separately, each with
+    its own Kramers-Kronig eps1, then subtracts them. Here the pump-on
+    eps comes from the net occupation factor and is converted once,
+    which is exact. On the fixture the difference is 0.2% at 1e19 cm^-3
+    and 1.8% at 1e20.
+(d) **All bands by default.** PyTASER keeps only bands within
+    +/-max(6 eV, energy_max) of E_F, which shifts eps1 through the
+    Kramers-Kronig transform. ``band_window_eV`` reproduces that.
+(e) **One smearing convention.** ``sigma`` is VASP's SIGMA: the delta is
+    exp(-(x/sigma)^2) / (sigma sqrt(pi)), FWHM 1.665 sigma. That is
+    pymatgen's get_delta and PyTASER's oscillator-strength route.
+    PyTASER's JDOS-only route instead uses a Gaussian of standard
+    deviation sigma, sqrt(2) wider for the same number.
+(f) **No process-wide warnings filter.** Importing ``pytaser.generator``
+    runs ``warnings.filterwarnings("ignore", category=RuntimeWarning)``
+    for the whole interpreter. This module never touches the filters.
+(g) Not carried over: the Materials Project route (no WAVEDER, and no
+    defect cells) and the JDOS-only route.
+
+3. Decomposition
+----------------
+Delta eps2 splits exactly into four channels, by which bands a
+transition joins:
+
+- ``bleach``: valence -> conduction, Delta[f_i (1 - f_f)] <= 0.
+- ``stimulated_emission``: valence -> conduction, -Delta[(1 - f_i) f_f]
+  <= 0.
+- ``hole_absorption``: valence -> valence, into photogenerated holes,
+  >= 0.
+- ``electron_absorption``: conduction -> conduction, out of
+  photogenerated electrons, >= 0.
+
+It also splits by band pair (PyTASER's band-to-band decomposition).
+Labels are relative to the VBM band, so "VB->CB" is VBM -> CBM and
+"VB-1->VB" is a hole transition from the next band down. For degenerate
+bands only the sum over the degenerate set is meaningful. How it splits
+among them depends on the basis VASP happened to choose inside the
+degenerate subspace; the three top valence bands at Gamma are the usual
+case. ``plotting.plot_tas`` therefore draws coinciding pairs as one
+summed line. Because
+sqrt(a) - sqrt(b) = (a - b) / (sqrt(a) + sqrt(b)) exactly, each part
+becomes alpha over one shared denominator::
+
+    Delta alpha_x = (4 pi E / hc) Im[Delta eps_x / (sqrt(eps_light) + sqrt(eps_dark))]
+
+The parts therefore sum to Delta alpha *exactly*, at any carrier
+density. A first-order expansion about the pump-off state would not:
+on the CdTe fixture its residual grows linearly with density, reaching
+2% at 1e19 cm^-3 and 18% at 1e20. The signs quoted above hold for
+Delta eps2. In alpha, the eps1 change that each part brings through the
+Kramers-Kronig transform can add a small tail of the opposite sign, for
+example a slightly negative hole absorption below a strong positive
+feature at higher energy.
+
+4. The scissor: ``band_gap=``
+-----------------------------
+Every conduction-band energy is shifted rigidly *before* transitions and
+occupations are computed. That moves the bleach and the stimulated
+emission, and leaves hole and electron absorption where they are, since
+those stay inside one band manifold. This is why it is an argument here,
+not ``Spectrum.shifted`` afterwards, which would move everything. The
+matrix elements are not rescaled (PyTASER's convention too; there is no
+Levine-Allan renormalisation), so absolute alpha above the gap carries
+that approximation.
+
+5. Limits: read before trusting a TAS spectrum
+----------------------------------------------
+- **Independent particles**, as in ``optical.py`` part 5: no excitons,
+  no band-gap renormalisation, no carrier-induced screening.
+- **Vertical, interband transitions only.** There is no phonon-assisted
+  absorption, and no intraband (Drude) free-carrier absorption. Pairs of
+  near-degenerate bands carry matrix elements that grow as 1/Delta E and
+  land near E = 0, so don't read the spectrum below about 2 sigma.
+- **Delta alpha is not Delta eps2.** Through k = Im sqrt(eps), the
+  Kramers-Kronig change in eps1 reshapes the spectrum. Above a strong
+  absorption edge it can move the deepest Delta alpha well away from the
+  bleached transitions. On the CdTe fixture, scissored to 1.5 eV, the
+  bleached transitions are the three Gamma-point ones at exactly 1.50 eV,
+  and Delta eps2 bottoms out there, but Delta alpha does so at 2.0 eV.
+  Read ``band_pairs`` and ``components_cm-1`` with that in mind. CSHIFT's
+  Lorentzian also gives the bleach a tail below the gap; a smaller
+  ``cshift`` sharpens it.
+- **k-mesh convergence is harsher than for ground-state absorption.**
+  The carriers sit within a few kT of the band edges, so a coarse mesh
+  puts them all on one or two k-points (the Gamma point of a 4x4x4 mesh,
+  for the CdTe fixture). Converge the TAS against the mesh, not only the
+  ground state.
+- **One static snapshot.** The pump-probe delay enters only through the
+  carrier density, as in PyTASER. There is no carrier cooling or
+  recombination kinetics.
+- **Isotropic (powder) response only.**
+"""
+
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+from pymatgen.core import Structure
+from pymatgen.io.vasp.inputs import Kpoints, Poscar
+
+from ._files import copy_potcar_if_needed, poscar_sha256
+from ._manifest import read_manifest
+from .core import Spectrum
+from .inputs import tas_incar
+from .optical import _HC_EV_CM
+from .vasp_binary import is_single_gamma_kpoint, vasp_binary_for
+from .vasp_electrons import resolve_nbands
+
+__all__ = [
+    "CHANNELS",
+    "OpticalTransitions",
+    "BandOccupations",
+    "generate_tas_calculation",
+    "parse_tas_calculation",
+    "band_occupations",
+    "transient_absorption",
+]
+
+_MANIFEST_SCHEMA_VERSION = 1
+
+CHANNELS = ("bleach", "stimulated_emission", "hole_absorption", "electron_absorption")
+
+# parse_tas_calculation's self-check: the rebuilt ground-state eps2 against
+# VASP's own, as a fraction of the latter's maximum. The fixtures agree to
+# 5e-4. 1% leaves room for a coarse energy grid, and still stops a misread
+# WAVEDER: a units or layout error is a factor, not a percent.
+_SELF_CHECK_TOLERANCE = 0.01
+
+# A band counts as pumped if its occupation changes by more than this at any
+# k-point. That is far below anything that shows in a spectrum, and far above
+# the ~1e-300 tails left on states tens of kT from a quasi-Fermi level.
+_OCCUPATION_CHANGE_TOLERANCE = 1e-10
+
+# Pairs per chunk when building transitions: bounds the (pairs, kpoints)
+# temporaries, not the result.
+_PAIR_CHUNK = 20000
+
+
+# ---------------------------------------------------------------------------
+# Result containers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class OpticalTransitions:
+    """One LOPTICS calculation's band energies and interband matrix
+    elements: everything the occupation-dependent response needs. It is
+    read once by ``parse_tas_calculation``, so ``transient_absorption``
+    can be re-evaluated at any temperature and carrier density without
+    re-reading the WAVEDER.
+    """
+
+    eigenvalues_eV: np.ndarray  # (nbands, nkpoints, nspin)
+    occupations: np.ndarray  # (nbands, nkpoints, nspin), the calculation's own, 0..1
+    kweights: np.ndarray  # (nkpoints,), normalised to sum to 1
+    # Isotropic |cder|^2 (sum over x, y, z, divided by 3), (nbands, nbands,
+    # nkpoints, nspin). NaN where the WAVEDER holds no derivative (a
+    # calculation without LVEL; see the module docstring, part 0).
+    matrix_elements: np.ndarray
+    efermi_eV: float
+    volume_A3: float
+    energy_step_eV: float  # the LOPTICS energy grid spacing
+    nedos: int
+    cshift_eV: float
+    structure: Structure | None = None
+    dos: object | None = None  # pymatgen CompleteDos, for quasi_fermi_levels="dos"
+    metadata: dict = field(default_factory=dict)
+
+    @property
+    def nspin(self) -> int:
+        return self.eigenvalues_eV.shape[2]
+
+    @property
+    def spin_factor(self) -> int:
+        """Electrons per band: 2 for ISPIN=1, 1 for ISPIN=2 (pymatgen's
+        ``rspin``)."""
+        return 3 - self.nspin
+
+
+@dataclass
+class BandOccupations:
+    """Pump-off and pump-on occupations of every state, (nbands,
+    nkpoints, nspin), plus the quasi-Fermi levels behind them and the
+    carrier densities the pump-on occupations actually hold."""
+
+    dark: np.ndarray
+    light: np.ndarray
+    valence: np.ndarray  # (nbands, nspin): True for valence bands
+    vbm_eV: float
+    cbm_eV: float  # after any scissor
+    electron_quasi_fermi_eV: float
+    hole_quasi_fermi_eV: float
+    temperature_K: float
+    carrier_density_cm3: float
+    realised_electron_density_cm3: float
+    realised_hole_density_cm3: float
+    method: str
+    scissor_eV: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
+
+
+def generate_tas_calculation(
+    structure: Structure,
+    output_dir: str | Path,
+    kpoints: Kpoints,
+    nbands: int | None = None,
+    potcar_path: str | Path | None = None,
+    nedos: int = 3000,
+    cshift: float = 0.1,
+    incar_settings: dict | None = None,
+) -> dict:
+    """Write the VASP inputs for a TAS ground-state calculation (``LOPTICS``
+    + ``LVEL``, see ``inputs.tas_incar``) plus ``tas_manifest.yaml``. This
+    has the same layout and return shape as ``optical.
+    generate_optical_calculation``.
+
+    Parameters
+    ----------
+    structure
+        The relaxed **bulk** cell. A primitive cell is the usual choice:
+        what matters here is a dense k-mesh, not a large cell.
+    kpoints
+        **Required, no Gamma-only default.** The photoexcited carriers sit
+        within a few kT of the band edges, so the mesh has to resolve the
+        band edges, and a TAS spectrum converges more slowly with it than
+        the ground-state absorption does (module docstring, part 5).
+    nbands, potcar_path
+        As ``optical.generate_optical_calculation``. The same generous
+        ``vasp_electrons.resolve_nbands`` default applies: eps1 comes from
+        a Kramers-Kronig transform over every transition, so the empty
+        bands matter here too.
+    nedos, cshift, incar_settings
+        Forwarded to ``inputs.tas_incar``.
+
+    Returns
+    -------
+    dict with keys ``output_dir``, ``manifest_path``, ``incar`` and
+    ``nbands`` (the value actually used).
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    nbands, recommended_nbands = resolve_nbands(
+        structure, potcar_path, nbands, technique="a LOPTICS (TAS) calculation"
+    )
+
+    if is_single_gamma_kpoint(kpoints):
+        warnings.warn(
+            "generate_tas_calculation: kpoints is a single Gamma point "
+            f"({kpoints.kpts[0]}). The photoexcited carriers live within a few "
+            "kT of the band edges, so a TAS spectrum needs a k-mesh that "
+            "resolves them; one k-point cannot. Converge against a denser "
+            "mesh before trusting it (tas.py's module docstring, part 5).",
+            stacklevel=2,
+        )
+
+    incar = tas_incar(nbands=nbands, nedos=nedos, cshift=cshift, user_incar_settings=incar_settings)
+    Poscar(structure).write_file(output_dir / "POSCAR")
+    incar.write_file(output_dir / "INCAR")
+    kpoints.write_file(output_dir / "KPOINTS")
+    if potcar_path is not None:
+        copy_potcar_if_needed(potcar_path, output_dir / "POTCAR")
+
+    manifest = {
+        "schema_version": _MANIFEST_SCHEMA_VERSION,
+        "provenance": {
+            "generated_by": "doped_spectra.tas.generate_tas_calculation",
+            "poscar_sha256": poscar_sha256(structure),
+            "nbands": nbands,
+            "nbands_recommended": recommended_nbands,
+            "nedos": nedos,
+            "cshift": cshift,
+            "vasp_binary": vasp_binary_for(kpoints, incar),
+        },
+    }
+    manifest_path = output_dir / "tas_manifest.yaml"
+    import yaml
+
+    with open(manifest_path, "w") as f:
+        yaml.safe_dump(manifest, f, sort_keys=False)
+    return {"output_dir": output_dir, "manifest_path": manifest_path, "incar": incar, "nbands": nbands}
+
+
+# ---------------------------------------------------------------------------
+# Parse
+# ---------------------------------------------------------------------------
+
+
+def parse_tas_calculation(
+    root: str | Path,
+    structure: Structure | None = None,
+    *,
+    vasprun_name: str | None = None,
+    waveder_name: str = "WAVEDER",
+    check_against_vasp: bool = True,
+    metadata: dict | None = None,
+) -> OpticalTransitions:
+    """Read a completed LOPTICS calculation (``vasprun.xml`` +
+    ``WAVEDER``) into ``OpticalTransitions``.
+
+    Parameters
+    ----------
+    root
+        The calculation directory: ``generate_tas_calculation``'s output,
+        or any LOPTICS run. The manifest is optional, as for
+        ``optical.parse_optical_calculation``.
+    structure
+        Checked against the manifest's POSCAR hash when both are there
+        (best effort, a warning). The cell volume always comes from
+        ``vasprun.xml`` itself.
+    vasprun_name
+        Default: ``vasprun.xml``, else ``vasprun.xml.gz``.
+    check_against_vasp
+        Rebuild the ground-state eps2 from the WAVEDER and compare it
+        with VASP's own LOPTICS eps2 in ``vasprun.xml`` (module
+        docstring, part 0). Raises if they differ by more than 1% of
+        its maximum. The result is kept in
+        ``metadata["dielectric_self_check"]``. Skipped, with a note, for
+        tetrahedron smearing (ISMEAR <= -2), whose eps2 is not a smeared
+        sum this can rebuild.
+
+    Raises
+    ------
+    FileNotFoundError
+        No ``vasprun.xml``/``WAVEDER`` in ``root``.
+    ValueError
+        No LOPTICS dielectric function; a non-collinear calculation; a
+        WAVEDER whose shape does not match the calculation; or a failed
+        self-check.
+    """
+    from pymatgen.electronic_structure.core import Spin
+    from pymatgen.io.vasp.outputs import Vasprun
+
+    root = Path(root)
+    manifest_path = root / "tas_manifest.yaml"
+    manifest = read_manifest(manifest_path, _MANIFEST_SCHEMA_VERSION, required=False)
+    vasprun_path = _find_vasprun(root, vasprun_name)
+    waveder_path = root / waveder_name
+    if not waveder_path.exists():
+        raise FileNotFoundError(
+            f"{waveder_path} not found. LOPTICS=.TRUE. writes it next to "
+            "vasprun.xml; TAS needs its matrix elements, which vasprun.xml "
+            "does not contain."
+        )
+
+    vasprun = Vasprun(str(vasprun_path), parse_potcar_file=False, parse_projected_eigen=False)
+    parameters = vasprun.parameters
+    for tag in ("LNONCOLLINEAR", "LSORBIT"):
+        if parameters.get(tag):
+            raise ValueError(
+                f"{vasprun_path}: {tag} is set. Non-collinear calculations are not "
+                "supported: a spinor band holds one electron, not two, and the "
+                "occupation model here assumes the collinear spin factor."
+            )
+    if not vasprun.dielectric_data:
+        raise ValueError(
+            f"{vasprun_path} has no frequency-dependent dielectric function; "
+            "this does not look like a LOPTICS=.TRUE. calculation."
+        )
+
+    ispin = int(parameters.get("ISPIN", 1))
+    spins = [Spin.up, Spin.down][:ispin]
+    bands = np.stack([vasprun.eigenvalues[spin] for spin in spins], axis=-1)  # (nk, nb, 2, ns)
+    eigenvalues = np.ascontiguousarray(np.moveaxis(bands[:, :, 0, :], 0, 1))  # (nb, nk, ns)
+    occupations = np.ascontiguousarray(np.moveaxis(bands[:, :, 1, :], 0, 1))
+    nbands, nkpoints = eigenvalues.shape[:2]
+    kweights = np.asarray(vasprun.actual_kpoints_weights, dtype=float)
+    kweights = kweights / kweights.sum()
+
+    gamma_only = "gamma" in str(vasprun.generator.get("subversion", "")).lower()
+    cder = _read_waveder(waveder_path, gamma_only)
+    expected = (nbands, nkpoints, ispin)
+    if (cder.shape[0], cder.shape[2], cder.shape[3]) != expected or cder.shape[1] > nbands:
+        raise ValueError(
+            f"{waveder_path} has shape {cder.shape[:4]} (bands, bands, k-points, spins), "
+            f"which does not match {vasprun_path} ({nbands} bands, {nkpoints} k-points, "
+            f"ISPIN={ispin}). Are the two files from the same calculation?"
+        )
+    matrix_elements = _isotropic_matrix_elements(cder, nbands)
+    stored_bands = int(cder.shape[1])
+    del cder
+
+    energies = np.asarray(vasprun.dielectric[0], dtype=float)
+    # pymatgen's DielectricFunctionCalculator takes the step from the grid's
+    # second point; the same here, so the two grids are identical.
+    energy_step = float(energies[1] - energies[0])
+    nedos = len(energies)
+    final_structure = vasprun.final_structure
+
+    if structure is not None and manifest is not None:
+        expected_hash = manifest["provenance"].get("poscar_sha256")
+        if expected_hash is not None and poscar_sha256(structure) != expected_hash:
+            warnings.warn(
+                f"POSCAR hash of the supplied structure does not match the one "
+                f"recorded in {manifest_path} -- make sure this is the same "
+                "structure generate_tas_calculation was given (best-effort "
+                "text-hash check, not a guarantee).",
+                stacklevel=2,
+            )
+
+    transitions = OpticalTransitions(
+        eigenvalues_eV=eigenvalues,
+        occupations=occupations,
+        kweights=kweights,
+        matrix_elements=matrix_elements,
+        efermi_eV=float(vasprun.efermi),
+        volume_A3=float(final_structure.volume),
+        energy_step_eV=energy_step,
+        nedos=nedos,
+        cshift_eV=float(parameters.get("CSHIFT", 0.1)),
+        structure=final_structure,
+        dos=vasprun.complete_dos,
+        metadata={
+            "technique": "tas",
+            "vasp_version": vasprun.vasp_version,
+            "vasprun_path": str(vasprun_path),
+            "waveder_path": str(waveder_path),
+            "tas_manifest_path": str(manifest_path) if manifest is not None else None,
+            "nbands": nbands,
+            "nkpoints": nkpoints,
+            "ispin": ispin,
+            "isym": parameters.get("ISYM"),
+            "waveder_stored_bands": stored_bands,
+            "calculation_ismear": parameters.get("ISMEAR"),
+            "calculation_sigma_eV": parameters.get("SIGMA"),
+            **(metadata or {}),
+        },
+    )
+
+    if check_against_vasp:
+        check = _dielectric_self_check(transitions, vasprun, int(parameters.get("ISMEAR", 1)),
+                                       float(parameters.get("SIGMA", 0.2)))
+        transitions.metadata["dielectric_self_check"] = check
+        if check["compared"] and check["max_relative_deviation_eps2"] > _SELF_CHECK_TOLERANCE:
+            raise ValueError(
+                f"{waveder_path}: the ground-state eps2 rebuilt from these matrix "
+                f"elements differs from VASP's own LOPTICS eps2 in {vasprun_path} "
+                f"by {check['max_relative_deviation_eps2']:.1%} of its maximum "
+                f"(tolerance {_SELF_CHECK_TOLERANCE:.0%}). The WAVEDER is being "
+                "misread (a format this reader does not know), or does not belong "
+                "to this vasprun.xml. Every TAS spectrum built on it would be "
+                "wrong by the same factor. Pass check_against_vasp=False only if "
+                "you know why they differ."
+            )
+    return transitions
+
+
+def _find_vasprun(root: Path, name: str | None) -> Path:
+    candidates = [name] if name else ["vasprun.xml", "vasprun.xml.gz"]
+    for candidate in candidates:
+        path = root / candidate
+        if path.exists():
+            return path
+    raise FileNotFoundError(f"No {' or '.join(candidates)} in {root}")
+
+
+def _read_waveder(path: Path, gamma_only: bool) -> np.ndarray:
+    """The WAVEDER's complex derivatives, (nbands, nstored, nkpoints, nspin, 3).
+
+    Tries the data types in the order pymatgen's own ``DielectricFunction
+    Calculator.from_directory`` does: the wider one first, because
+    reading a narrow file as wide fails in the reshape, not silently.
+    Built from ``cder_real``/``cder_imag`` rather than ``Waveder.cder``,
+    which warns on a non-square (no-LVEL) file. That case is handled
+    below, so the warning would only be noise.
+    """
+    from pymatgen.io.vasp.outputs import Waveder
+
+    dtypes = ("float64", "float32") if gamma_only else ("complex128", "complex64")
+    for dtype in dtypes:
+        try:
+            waveder = Waveder.from_binary(str(path), data_type=dtype)
+        except ValueError as exc:
+            if "reshape" in str(exc):
+                continue
+            raise
+        return waveder.cder_real + 1j * waveder.cder_imag
+    raise ValueError(f"{path} could not be read as any of {dtypes}")
+
+
+def _isotropic_matrix_elements(cder: np.ndarray, nbands: int) -> np.ndarray:
+    """|cder|^2 summed over x, y, z and divided by 3, on the full nbands x
+    nbands block.
+
+    A WAVEDER written without LVEL stores only the first ``nstored``
+    bands on its second axis. The derivative matrix is Hermitian (module
+    docstring, part 0), so the transposed block fills in every pair
+    touching those bands. Pairs outside both blocks stay NaN, so that
+    using one raises instead of silently reading as zero.
+    """
+    block = np.sum(np.abs(cder.astype(np.complex128, copy=False)) ** 2, axis=-1) / 3.0
+    stored = cder.shape[1]
+    if stored == nbands:
+        return block
+    full = np.full((nbands, nbands) + block.shape[2:], np.nan)
+    full[:, :stored] = block
+    full[:stored, :] = np.swapaxes(block, 0, 1)
+    return full
+
+
+def _dielectric_self_check(transitions: OpticalTransitions, vasprun, ismear: int, sigma: float) -> dict:
+    """The ground-state eps2 rebuilt from the WAVEDER, against VASP's own
+    (module docstring, part 0). This uses the calculation's own
+    occupations, ISMEAR, SIGMA and CSHIFT: that is what VASP's LOPTICS
+    used."""
+    if ismear < -1:
+        return {
+            "compared": False,
+            "reason": f"ISMEAR={ismear}: VASP's tetrahedron-method eps2 is not a smeared sum "
+                      "that can be rebuilt from the WAVEDER",
+        }
+    t = transitions
+    x0, weights = _ground_state_transitions(t, t.eigenvalues_eV, t.occupations)
+    grid = np.arange(t.nedos) * t.energy_step_eV
+    eps2 = _smeared_deltas(x0, weights, np.zeros(x0.size, dtype=np.int64), 1, t.nedos,
+                           t.energy_step_eV, sigma, ismear)[0] * _eps2_prefactor(t.volume_A3)
+    eps = _kramers_kronig(eps2, t.energy_step_eV, t.cshift_eV)[0]
+    energies, real, imag = (np.asarray(a, dtype=float) for a in vasprun.dielectric)
+    reference_eps2 = np.interp(grid, energies, imag[:, :3].mean(axis=1))
+    reference_eps1 = np.interp(grid, energies, real[:, :3].mean(axis=1))
+    scale2 = float(np.max(np.abs(reference_eps2))) or 1.0
+    scale1 = float(np.max(np.abs(reference_eps1 - 1.0))) or 1.0
+    return {
+        "compared": True,
+        "max_relative_deviation_eps2": float(np.max(np.abs(eps.imag - reference_eps2)) / scale2),
+        "max_relative_deviation_eps1": float(np.max(np.abs(1.0 + eps.real - reference_eps1)) / scale1),
+        "tolerance": _SELF_CHECK_TOLERANCE,
+        "sigma_eV": sigma,
+        "ismear": ismear,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Occupations
+# ---------------------------------------------------------------------------
+
+
+def band_occupations(
+    transitions: OpticalTransitions,
+    temperature: float,
+    carrier_density: float,
+    *,
+    quasi_fermi_levels: str = "eigenvalues",
+    band_gap: float | None = None,
+) -> BandOccupations:
+    """Pump-off and pump-on occupations at ``temperature`` (K), with
+    ``carrier_density`` (cm^-3) electrons in the conduction band and as
+    many holes in the valence band.
+
+    ``quasi_fermi_levels``: ``"eigenvalues"`` (default) solves both levels
+    so that the occupations of the calculation's own k-point states hold
+    exactly ``carrier_density``. ``"dos"`` is PyTASER's route: pymatgen's
+    ``FermiDos`` on the smeared DOS in vasprun.xml. It warns when the
+    resulting occupations hold a density more than 10% away from the one
+    requested; see the module docstring, part 2(a).
+    """
+    if temperature <= 0:
+        raise ValueError(f"temperature must be positive (K), got {temperature}")
+    if carrier_density <= 0:
+        raise ValueError(f"carrier_density must be positive (cm^-3), got {carrier_density}")
+    if quasi_fermi_levels not in ("eigenvalues", "dos"):
+        raise ValueError(f"quasi_fermi_levels must be 'eigenvalues' or 'dos', got {quasi_fermi_levels!r}")
+
+    valence, vbm, _ = _band_edges(transitions)
+    eigenvalues, scissor = _scissored(transitions, valence, band_gap)
+    conduction = ~valence
+    states_c = conduction[:, None, :] & np.ones(eigenvalues.shape, dtype=bool)
+    states_v = ~states_c
+    weights = np.broadcast_to(transitions.kweights[None, :, None], eigenvalues.shape)
+    prefactor = transitions.spin_factor / (transitions.volume_A3 * 1e-24)
+    kT = _boltzmann_eV_per_K() * temperature
+
+    if quasi_fermi_levels == "eigenvalues":
+        mu_e = _quasi_fermi_level(eigenvalues[states_c], weights[states_c], carrier_density,
+                                  prefactor, kT, carrier="electron")
+        mu_h = _quasi_fermi_level(eigenvalues[states_v], weights[states_v], carrier_density,
+                                  prefactor, kT, carrier="hole")
+    else:
+        if transitions.dos is None:
+            raise ValueError("quasi_fermi_levels='dos' needs the DOS parsed from vasprun.xml")
+        from pymatgen.electronic_structure.dos import FermiDos
+
+        fermi_dos = FermiDos(transitions.dos)
+        # The DOS is not scissored; the electron level moves with the
+        # conduction band it sits under.
+        mu_e = float(fermi_dos.get_fermi(-carrier_density, temperature)) + scissor
+        mu_h = float(fermi_dos.get_fermi(carrier_density, temperature))
+
+    dark = np.where(states_v, 1.0, 0.0)
+    light = np.where(states_v, _fermi(eigenvalues, mu_h, kT), _fermi(eigenvalues, mu_e, kT))
+    n_real = prefactor * float(np.sum(weights[states_c] * light[states_c]))
+    p_real = prefactor * float(np.sum(weights[states_v] * (1.0 - light[states_v])))
+
+    if quasi_fermi_levels == "dos":
+        for carrier, realised in (("electron", n_real), ("hole", p_real)):
+            if abs(realised / carrier_density - 1.0) > 0.1:
+                warnings.warn(
+                    f"quasi_fermi_levels='dos': the pump-on occupations of the "
+                    f"calculation's k-point states hold a {carrier} density of "
+                    f"{realised:.3g} cm^-3, not the {carrier_density:.3g} requested "
+                    f"({realised / carrier_density:.2g}x). The quasi-Fermi level "
+                    "was solved on the smeared DOS, not on the states it is "
+                    "applied to (tas.py's module docstring, part 2a); "
+                    "quasi_fermi_levels='eigenvalues' holds the requested density "
+                    "exactly.",
+                    stacklevel=2,
+                )
+
+    return BandOccupations(
+        dark=dark,
+        light=light,
+        valence=valence,
+        vbm_eV=vbm,
+        cbm_eV=float(eigenvalues[states_c].min()),
+        electron_quasi_fermi_eV=float(mu_e),
+        hole_quasi_fermi_eV=float(mu_h),
+        temperature_K=float(temperature),
+        carrier_density_cm3=float(carrier_density),
+        realised_electron_density_cm3=n_real,
+        realised_hole_density_cm3=p_real,
+        method=quasi_fermi_levels,
+        scissor_eV=scissor,
+    )
+
+
+def _band_edges(transitions: OpticalTransitions) -> tuple[np.ndarray, float, float]:
+    """``(valence, vbm, cbm)``: which bands are valence bands, (nbands,
+    nspin), and the ground state's band edges. Raises unless the
+    calculation's own occupations leave a clean gap."""
+    eigenvalues, occupations = transitions.eigenvalues_eV, transitions.occupations
+    occupied = occupations > 0.5
+    if occupied.all() or not occupied.any():
+        raise ValueError(
+            "Every state in the calculation is occupied, or none is -- there "
+            "is no gap to pump across."
+        )
+    vbm = float(eigenvalues[occupied].max())
+    cbm = float(eigenvalues[~occupied].min())
+    if cbm <= vbm:
+        raise ValueError(
+            f"No band gap: the highest occupied state ({vbm:.4f} eV) is not below "
+            f"the lowest empty one ({cbm:.4f} eV). TAS here needs a gapped ground "
+            "state (a semiconductor or insulator). Metals and partially occupied "
+            "bands, including open-shell defect levels, are not supported."
+        )
+    midgap = 0.5 * (vbm + cbm)
+    valence = np.all(eigenvalues < midgap, axis=1)
+    conduction = np.all(eigenvalues > midgap, axis=1)
+    if not np.all(valence | conduction):
+        band, spin = np.argwhere(~(valence | conduction))[0]
+        raise ValueError(
+            f"Band {band + 1} (spin channel {spin + 1}) crosses mid-gap "
+            f"({midgap:.4f} eV) somewhere in the Brillouin zone, so it is "
+            "neither a valence nor a conduction band."
+        )
+    for spin in range(valence.shape[1]):
+        n_valence = int(valence[:, spin].sum())
+        if not valence[:n_valence, spin].all():
+            raise ValueError(f"The valence bands of spin channel {spin + 1} are not the lowest bands")
+    fractional = float(np.max(np.minimum(occupations, 1.0 - occupations)))
+    if fractional > 0.01:
+        warnings.warn(
+            f"The ground-state calculation has fractional occupations (up to "
+            f"{fractional:.2g}), from smearing across a small gap. The pump-off "
+            "state here is the idealised full-valence/empty-conduction one.",
+            stacklevel=3,
+        )
+    return valence, vbm, cbm
+
+
+def _scissored(
+    transitions: OpticalTransitions, valence: np.ndarray, band_gap: float | None
+) -> tuple[np.ndarray, float]:
+    """Band energies with every conduction band shifted so the gap is
+    ``band_gap`` (module docstring, part 4), and the shift applied."""
+    eigenvalues = transitions.eigenvalues_eV
+    if band_gap is None:
+        return eigenvalues, 0.0
+    if band_gap <= 0:
+        raise ValueError(f"band_gap must be positive (eV), got {band_gap}")
+    conduction = np.broadcast_to(~valence[:, None, :], eigenvalues.shape)
+    gap = float(eigenvalues[conduction].min() - eigenvalues[~conduction].max())
+    scissor = float(band_gap) - gap
+    return np.where(conduction, eigenvalues + scissor, eigenvalues), scissor
+
+
+def _boltzmann_eV_per_K() -> float:
+    from scipy.constants import physical_constants
+
+    # The constant pymatgen's f0 (and so PyTASER) uses.
+    return physical_constants["Boltzmann constant in eV/K"][0]
+
+
+def _fermi(energies: np.ndarray, mu: float, kT: float) -> np.ndarray:
+    """Fermi-Dirac occupation, pymatgen's ``f0`` without its overflow for
+    states far from ``mu``."""
+    from scipy.special import expit
+
+    return expit((mu - energies) / kT)
+
+
+def _quasi_fermi_level(
+    energies: np.ndarray,
+    weights: np.ndarray,
+    density: float,
+    prefactor: float,
+    kT: float,
+    *,
+    carrier: str,
+) -> float:
+    """The level at which ``prefactor * sum(weights * occupancy)`` equals
+    ``density``. The occupancy is f for electrons and 1 - f for holes.
+
+    Solved in log space, where the density is smooth and monotonic
+    across the whole bracket. In linear space it spans hundreds of orders
+    of magnitude, and a root-finder stalls in the flat part.
+    """
+    from scipy.optimize import brentq
+    from scipy.special import logsumexp
+
+    sign = 1.0 if carrier == "electron" else -1.0
+    target = np.log(density / prefactor)
+
+    def excess(mu: float) -> float:
+        x = sign * (mu - energies) / kT
+        return float(logsumexp(-np.logaddexp(0.0, -x), b=weights)) - target
+
+    pad = 200.0 * kT + 1.0
+    lo, hi = float(energies.min()) - pad, float(energies.max()) + pad
+    if not excess(lo) * excess(hi) < 0:
+        capacity = prefactor * float(np.sum(weights))
+        band = "conduction" if carrier == "electron" else "valence"
+        raise ValueError(
+            f"A {carrier} density of {density:.3g} cm^-3 does not fit in the "
+            f"calculation's {band} bands ({capacity:.3g} cm^-3 of states in "
+            "total)."
+        )
+    return float(brentq(excess, lo, hi, xtol=1e-12, maxiter=500))
+
+
+# ---------------------------------------------------------------------------
+# The spectrum
+# ---------------------------------------------------------------------------
+
+
+def transient_absorption(
+    transitions: OpticalTransitions,
+    temperature: float,
+    carrier_density: float,
+    *,
+    sigma: float = 0.1,
+    cshift: float | None = None,
+    band_gap: float | None = None,
+    energy_range: tuple[float, float] = (0.0, 5.0),
+    quasi_fermi_levels: str = "eigenvalues",
+    band_window_eV: float | None = None,
+    band_pair_cutoff: float = 0.01,
+    metadata: dict | None = None,
+) -> Spectrum:
+    """The TAS spectrum Delta alpha(E) = alpha(pump on) - alpha(pump off),
+    in cm^-1 (module docstring, parts 1-3).
+
+    Parameters
+    ----------
+    transitions
+        From ``parse_tas_calculation``.
+    temperature, carrier_density
+        The pump-on state: K, and electrons (= holes) per cm^3. The
+        pump-probe delay enters only through the carrier density.
+    sigma
+        Gaussian width (eV) of every transition, in VASP's SIGMA
+        convention (FWHM = 1.665 sigma). Default 0.1, PyTASER's default.
+        It is independent of the calculation's own SIGMA.
+    cshift
+        Kramers-Kronig complex shift (eV). Default: the calculation's
+        CSHIFT.
+    band_gap
+        Scissor every conduction band so the gap is this (eV), before
+        anything is computed (module docstring, part 4).
+    energy_range
+        Photon energies (eV) kept in the returned Spectrum. The
+        calculation itself always runs on VASP's full LOPTICS grid,
+        because the Kramers-Kronig transform needs all of it.
+    quasi_fermi_levels
+        ``"eigenvalues"`` (default) or ``"dos"`` (PyTASER's route); see
+        ``band_occupations``.
+    band_window_eV
+        Keep only bands within this of E_F (for any k-point), as
+        PyTASER's +/-max(6 eV, energy_max) does. Default: every band.
+    band_pair_cutoff
+        Band pairs whose largest |Delta alpha| in ``energy_range`` falls
+        below this fraction of the total's are summed into
+        ``metadata["other_band_pairs_cm-1"]``, not listed one by one.
+
+    Returns
+    -------
+    ``Spectrum(kind="tas", units="eV", is_stick=False)`` of Delta alpha in
+    cm^-1. Negative means bleach or stimulated emission; positive means
+    photoinduced absorption. ``metadata`` holds ``alpha_dark_cm-1`` and
+    ``alpha_light_cm-1`` on the same energies, ``components_cm-1`` (the
+    four channels), ``band_pairs``, the quasi-Fermi levels, and the
+    carrier densities actually realised.
+    """
+    if sigma <= 0:
+        raise ValueError(f"sigma must be positive (eV), got {sigma}")
+    emin, emax = (float(e) for e in energy_range)
+    if not emin < emax:
+        raise ValueError(f"energy_range must be (min, max) with min < max, got {energy_range}")
+    if not 0.0 <= band_pair_cutoff < 1.0:
+        raise ValueError(f"band_pair_cutoff must be in [0, 1), got {band_pair_cutoff}")
+
+    t = transitions
+    occ = band_occupations(t, temperature, carrier_density,
+                           quasi_fermi_levels=quasi_fermi_levels, band_gap=band_gap)
+    eigenvalues, _ = _scissored(t, occ.valence, band_gap)
+    in_window = _band_window(eigenvalues, t.efermi_eV, band_window_eV)
+    cshift = t.cshift_eV if cshift is None else float(cshift)
+    step, nedos = t.energy_step_eV, t.nedos
+    grid = np.arange(nedos) * step
+    prefactor = _eps2_prefactor(t.volume_A3)
+
+    x0, weights = _ground_state_transitions(t, eigenvalues, occ.dark, in_window)
+    eps2_dark = _smeared_deltas(x0, weights, np.zeros(x0.size, dtype=np.int64), 1,
+                                nedos, step, sigma)[0] * prefactor
+    x0, weights, group_ids, groups = _pump_induced_transitions(t, eigenvalues, occ, in_window)
+    d_eps2 = _smeared_deltas(x0, weights, group_ids, len(groups), nedos, step, sigma) * prefactor
+
+    eps_dark = 1.0 + _kramers_kronig(eps2_dark, step, cshift)[0]
+    d_eps = _kramers_kronig(d_eps2, step, cshift) if groups else np.zeros((0, nedos), complex)
+    eps_light = eps_dark + d_eps.sum(axis=0)
+    alpha_dark = _alpha(eps_dark, grid)
+    alpha_light = _alpha(eps_light, grid)
+    delta = alpha_light - alpha_dark
+    # Exact, not first order (module docstring, part 3): one shared denominator.
+    shares = (4.0 * np.pi * grid / _HC_EV_CM) * (d_eps / (np.sqrt(eps_light) + np.sqrt(eps_dark))).imag
+
+    keep = (grid >= emin) & (grid <= emax)
+    if not keep.any():
+        raise ValueError(
+            f"energy_range {energy_range} holds no point of the LOPTICS grid "
+            f"(0 to {grid[-1]:.2f} eV, step {step:.4g} eV)"
+        )
+    components = {channel: np.zeros(int(keep.sum())) for channel in CHANNELS}
+    pairs: dict[tuple[int, int, int], np.ndarray] = {}
+    for (spin, initial, final, channel), contribution in zip(groups, shares):
+        components[channel] += contribution[keep]
+        key = (spin, initial, final)
+        pairs[key] = pairs.get(key, 0.0) + contribution[keep]
+
+    scale = float(np.max(np.abs(delta[keep]))) or 1.0
+    band_pairs, other = _select_band_pairs(pairs, occ.valence, band_pair_cutoff * scale)
+
+    md = {
+        **t.metadata,
+        "technique": "tas",
+        "quantity": "transient_absorption",
+        "intensity_units": "cm^-1",
+        "sign_convention": "alpha(pump on) - alpha(pump off): negative = bleach or "
+                           "stimulated emission, positive = photoinduced absorption",
+        "temperature_K": occ.temperature_K,
+        "carrier_density_cm-3": occ.carrier_density_cm3,
+        "realised_electron_density_cm-3": occ.realised_electron_density_cm3,
+        "realised_hole_density_cm-3": occ.realised_hole_density_cm3,
+        "quasi_fermi_levels": occ.method,
+        "electron_quasi_fermi_eV": occ.electron_quasi_fermi_eV,
+        "hole_quasi_fermi_eV": occ.hole_quasi_fermi_eV,
+        "electron_quasi_fermi_minus_cbm_eV": occ.electron_quasi_fermi_eV - occ.cbm_eV,
+        "vbm_minus_hole_quasi_fermi_eV": occ.vbm_eV - occ.hole_quasi_fermi_eV,
+        "band_gap_eV": occ.cbm_eV - occ.vbm_eV,
+        "scissor_eV": occ.scissor_eV,
+        "sigma_eV": float(sigma),
+        "cshift_eV": cshift,
+        "band_window_eV": band_window_eV,
+        "alpha_dark_cm-1": alpha_dark[keep],
+        "alpha_light_cm-1": alpha_light[keep],
+        "components_cm-1": components,
+        "band_pairs": band_pairs,
+        "other_band_pairs_cm-1": other,
+        **(metadata or {}),
+    }
+    return Spectrum(positions=grid[keep], intensities=delta[keep], kind="tas", units="eV",
+                    is_stick=False, metadata=md)
+
+
+def _band_window(eigenvalues: np.ndarray, efermi: float, window: float | None) -> np.ndarray:
+    """Bands kept: all, or (as PyTASER) the contiguous range from the lowest
+    band with any state above E_F - window to the highest with any below
+    E_F + window."""
+    nbands = eigenvalues.shape[0]
+    if window is None:
+        return np.ones(nbands, dtype=bool)
+    shifted = eigenvalues - efermi
+    lowest = int(np.min(np.nonzero(shifted > -window)[0]))
+    highest = int(np.max(np.nonzero(shifted < window)[0]))
+    keep = np.zeros(nbands, dtype=bool)
+    keep[lowest:highest + 1] = True
+    return keep
+
+
+def _eps2_prefactor(volume_A3: float) -> float:
+    from pymatgen.io.vasp.optics import edeps
+
+    # VASP's EDEPS * pi / volume: pymatgen's get_epsilon scaling.
+    return edeps * np.pi / volume_A3
+
+
+def _ground_state_transitions(
+    t: OpticalTransitions,
+    eigenvalues: np.ndarray,
+    occupations: np.ndarray,
+    bands: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(energies, weights)`` of every upward transition, weighted by
+    ``occupations`` (f_i - f_f): the idealised pump-off state, or the
+    calculation's own occupations (the self-check)."""
+    nbands = eigenvalues.shape[0]
+    bands = np.ones(nbands, dtype=bool) if bands is None else bands
+    energies, weights = [], []
+    for spin in range(eigenvalues.shape[2]):
+        for i, f in _pair_chunks(nbands):
+            use = bands[i] & bands[f]
+            i, f = i[use], f[use]
+            factor = occupations[i, :, spin] - occupations[f, :, spin]
+            delta_e = eigenvalues[f, :, spin] - eigenvalues[i, :, spin]
+            select = (delta_e > 0) & (factor > 1e-8)
+            if not select.any():
+                continue
+            m2 = t.matrix_elements[i, f, :, spin]
+            _require_stored(m2, select, i, f, t)
+            energies.append(delta_e[select])
+            weights.append((m2 * factor * t.spin_factor * t.kweights[None, :])[select])
+    if not energies:
+        return np.zeros(0), np.zeros(0)
+    return np.concatenate(energies), np.concatenate(weights)
+
+
+def _pump_induced_transitions(
+    t: OpticalTransitions,
+    eigenvalues: np.ndarray,
+    occ: BandOccupations,
+    bands: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[int, int, int, str]]]:
+    """Every transition whose occupation factor the pump changes, split into
+    the channels of the module docstring, part 3. Each (spin, initial,
+    final, channel) is its own group, so the band-pair and channel sums
+    are both exact sums of groups."""
+    changed = np.max(np.abs(occ.light - occ.dark), axis=1) > _OCCUPATION_CHANGE_TOLERANCE
+    energies, weights, group_ids = [], [], []
+    groups: list[tuple[int, int, int, str]] = []
+    for spin in range(eigenvalues.shape[2]):
+        valence = occ.valence[:, spin]
+        for i, f in _pair_chunks(eigenvalues.shape[0]):
+            use = bands[i] & bands[f] & (changed[i, spin] | changed[f, spin])
+            i, f = i[use], f[use]
+            if i.size == 0:
+                continue
+            fi_l, ff_l = occ.light[i, :, spin], occ.light[f, :, spin]
+            fi_d, ff_d = occ.dark[i, :, spin], occ.dark[f, :, spin]
+            delta_e = eigenvalues[f, :, spin] - eigenvalues[i, :, spin]
+            m2 = t.matrix_elements[i, f, :, spin]
+            base = m2 * t.spin_factor * t.kweights[None, :]
+            interband = valence[i] & ~valence[f]
+            net = (fi_l - ff_l) - (fi_d - ff_d)
+            parts = (
+                ("bleach", fi_l * (1.0 - ff_l) - fi_d * (1.0 - ff_d), interband),
+                ("stimulated_emission", -((1.0 - fi_l) * ff_l - (1.0 - fi_d) * ff_d), interband),
+                ("hole_absorption", net, valence[i] & valence[f]),
+                ("electron_absorption", net, ~valence[i] & ~valence[f]),
+            )
+            for channel, factor, pair_mask in parts:
+                select = pair_mask[:, None] & (delta_e > 0) & (factor != 0.0)
+                rows = np.nonzero(select.any(axis=1))[0]
+                if rows.size == 0:
+                    continue
+                _require_stored(m2, select, i, f, t)
+                first = len(groups)
+                groups.extend((spin, int(i[r]), int(f[r]), channel) for r in rows)
+                ids = np.full(i.size, -1, dtype=np.int64)
+                ids[rows] = np.arange(first, first + rows.size)
+                energies.append(delta_e[select])
+                weights.append((base * factor)[select])
+                group_ids.append(np.broadcast_to(ids[:, None], select.shape)[select])
+    if not energies:
+        return np.zeros(0), np.zeros(0), np.zeros(0, dtype=np.int64), groups
+    return np.concatenate(energies), np.concatenate(weights), np.concatenate(group_ids), groups
+
+
+def _pair_chunks(nbands: int):
+    """All (i, f) band pairs with i < f, in chunks."""
+    i_all, f_all = np.triu_indices(nbands, 1)
+    for start in range(0, i_all.size, _PAIR_CHUNK):
+        yield i_all[start:start + _PAIR_CHUNK], f_all[start:start + _PAIR_CHUNK]
+
+
+def _require_stored(m2: np.ndarray, select: np.ndarray, i: np.ndarray, f: np.ndarray,
+                    t: OpticalTransitions) -> None:
+    missing = select & np.isnan(m2)
+    if missing.any():
+        row = int(np.nonzero(missing.any(axis=1))[0][0])
+        stored = t.metadata.get("waveder_stored_bands")
+        raise ValueError(
+            f"The transition between bands {i[row] + 1} and {f[row] + 1} is needed, "
+            f"but the WAVEDER holds derivatives for pairs touching bands 1-{stored} "
+            "only (a calculation without LVEL=.TRUE.). The pump changes "
+            "occupations beyond that block, so rerun with LVEL=.TRUE. "
+            "(inputs.tas_incar sets it)."
+        )
+
+
+def _smeared_deltas(
+    x0: np.ndarray,
+    weights: np.ndarray,
+    group_ids: np.ndarray,
+    n_groups: int,
+    nedos: int,
+    step: float,
+    sigma: float,
+    ismear: int = 0,
+) -> np.ndarray:
+    """``out[g]`` = the sum, over transitions m in group g, of ``weights[m] *
+    pymatgen.io.vasp.optics.get_delta(x0[m], sigma, nedos, step, ismear)``.
+
+    That is VASP's ``SLOT``: the step function evaluated at bin edges and
+    differenced, so every transition inside the grid deposits exactly its
+    weight however narrow ``sigma`` is. The numbers are the same as
+    get_delta's, but get_delta evaluates the step function on the whole
+    grid for every transition. Further than ``reach`` widths from a
+    transition that step is exactly 0 or 1 in float64, so its differences
+    are exactly zero. Only a fixed window of bins around each transition
+    is evaluated, which is what makes 1e6 transitions (a dense bulk mesh)
+    cheap.
+    """
+    from pymatgen.io.vasp.optics import step_func
+
+    out = np.zeros(n_groups * nedos)
+    if x0.size == 0 or n_groups == 0:
+        return out.reshape(n_groups, nedos)
+    reach = 40.0 if ismear == -1 else 6.0  # Fermi smearing has long tails
+    edges = np.arange(nedos) * step + step / 2.0  # where get_delta evaluates the step
+    width = int(np.floor(2.0 * reach * sigma / step)) + 2
+    offsets = np.arange(-1, width)
+    chunk = max(1, 2_000_000 // (width + 1))
+    for start in range(0, x0.size, chunk):
+        xc = x0[start:start + chunk]
+        wc = weights[start:start + chunk]
+        gc = group_ids[start:start + chunk]
+        lowest = np.searchsorted(edges, xc - reach * sigma, side="left")
+        columns = lowest[:, None] + offsets[None, :]
+        u = (edges[np.clip(columns, 0, nedos - 1)] - xc[:, None]) / sigma
+        # Flattened: pymatgen's Methfessel-Paxton step only takes a 1-D array.
+        values = step_func(u.ravel(), ismear).reshape(u.shape)
+        values[columns < 0] = 0.0
+        deltas = (values[:, 1:] - values[:, :-1]) / step
+        bins = columns[:, 1:]
+        valid = (bins >= 1) & (bins < nedos)  # get_delta leaves bin 0 at zero
+        flat = (gc[:, None] * nedos + bins)[valid]
+        out += np.bincount(flat, weights=(deltas * wc[:, None])[valid], minlength=n_groups * nedos)
+    return out.reshape(n_groups, nedos)
+
+
+def _kramers_kronig(eps2: np.ndarray, step: float, cshift: float) -> np.ndarray:
+    """``pymatgen.io.vasp.optics.kramers_kronig`` (VASP's transform, with
+    its CSHIFT and its grid) applied to each row of a real ``eps2``. It is
+    written as one kernel so that a whole stack of rows, one per band
+    pair, costs one matrix product. The output is complex: the real part
+    is eps1 - 1, and the imaginary part is eps2 broadened by CSHIFT.
+
+    The grid is pymatgen's ``linspace(0, step * nedos, nedos)``. That
+    includes the endpoint, unlike the eps2 grid's ``j * step``: pymatgen's
+    (and, by its docstring, VASP's) own convention, reproduced rather than
+    corrected.
+    """
+    eps2 = np.atleast_2d(eps2)
+    nedos = eps2.shape[-1]
+    grid = np.linspace(0.0, step * nedos, nedos)
+    out = np.empty(eps2.shape, dtype=complex)
+    for start in range(0, nedos, 256):
+        rows = grid[start:start + 256, None]
+        kernel = -(step / np.pi) * (
+            1.0 / (rows - grid[None, :] + 1j * cshift) - 1.0 / (rows + grid[None, :] + 1j * cshift)
+        )
+        out[:, start:start + 256] = eps2 @ kernel.T
+    return out
+
+
+def _alpha(eps: np.ndarray, energies: np.ndarray) -> np.ndarray:
+    """alpha = 4 pi k E / hc (cm^-1), with k = Im sqrt(eps).
+
+    ``optical.absorption_coefficient``'s formula, but signed. That
+    function clips k at zero, which is right for a ground state and wrong
+    for a population-inverted one, where eps2 < 0 means gain.
+    """
+    return 4.0 * np.pi * np.sqrt(eps).imag * energies / _HC_EV_CM
+
+
+def _band_label(relative: int) -> str:
+    """Band index relative to the VBM band: 0 is "VB", -1 is "VB-1", 1 is
+    "CB", 2 is "CB+1"."""
+    if relative <= 0:
+        return "VB" if relative == 0 else f"VB{relative}"
+    return "CB" if relative == 1 else f"CB+{relative - 1}"
+
+
+def _select_band_pairs(
+    pairs: dict[tuple[int, int, int], np.ndarray], valence: np.ndarray, threshold: float
+) -> tuple[list[dict], np.ndarray | None]:
+    """Band pairs at or above ``threshold`` (cm^-1, largest |Delta alpha| in the
+    window), largest first. The rest are summed into one array."""
+    listed, other = [], None
+    nspin = valence.shape[1]
+    for (spin, initial, final), values in sorted(pairs.items(), key=lambda kv: -np.max(np.abs(kv[1]))):
+        peak = float(np.max(np.abs(values)))
+        if peak < threshold:
+            other = values if other is None else other + values
+            continue
+        top = int(valence[:, spin].sum()) - 1
+        label = f"{_band_label(initial - top)}->{_band_label(final - top)}"
+        if nspin == 2:
+            label += " (up)" if spin == 0 else " (down)"
+        listed.append({
+            "label": label,
+            "bands": [initial - top, final - top],  # PyTASER's (i - vbm, f - vbm) key
+            "spin": None if nspin == 1 else ("up" if spin == 0 else "down"),
+            "max_abs_delta_alpha_cm-1": peak,
+            "delta_alpha_cm-1": values,
+        })
+    return listed, other

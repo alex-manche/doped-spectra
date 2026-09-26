@@ -136,9 +136,16 @@ photoemission = [
 # kernelspec and running each notebook end to end) -- not something any
 # notebook itself imports, hence here rather than the "notebooks" extra
 # below, which is what a notebook's own cells import.
+# pytaser: MIT (WMD group), the reference tas.py is checked against --
+# tests/test_tas.py reproduces its dark/light absorption and occupations to
+# 1e-7 wherever the two are meant to agree, and pins the differences where
+# they are not (tas.py's module docstring, part 2). The same role nonrad
+# plays for photoluminescence.py: never a runtime dependency, never
+# vendored. >=2.3.1 is the version checked against. Its own mp-api
+# dependency is already in the lock file.
 tests = [
     "pytest>=7.0", "pytest-cov>=4.0", "nonrad>=1.2.0", "pillow>=9.0",
-    "nbformat>=5.0", "nbclient>=0.8", "ipykernel>=6.0",
+    "nbformat>=5.0", "nbclient>=0.8", "ipykernel>=6.0", "pytaser>=2.3.1",
 ]
 # ipywidgets: only used by examples/01_explore_spectrum.ipynb,
 # examples/02_mode_character.ipynb and examples/03_automated_report.ipynb

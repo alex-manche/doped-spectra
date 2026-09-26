@@ -448,7 +448,7 @@ def test_every_plot_subcommand_has_the_figure_flags():
     parser = cli.build_parser()
     techniques = [
         "ir", "raman", "nmr", "xps", "xas", "xanes", "exafs",
-        "optical", "photoemission", "pl",
+        "optical", "photoemission", "tas", "pl",
     ]
     for technique in techniques:
         args = parser.parse_args(

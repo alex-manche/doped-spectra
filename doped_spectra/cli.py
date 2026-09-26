@@ -15,7 +15,7 @@ than reinvented eight times.
     spec info                            # what's installed, what's usable
 
 ``<technique>`` is one of ``ir``/``raman``/``nmr``/``xps``/``xas``/
-``xanes``/``exafs``/``optical``/``photoemission``/``pl``.
+``xanes``/``exafs``/``optical``/``photoemission``/``tas``/``pl``.
 
 ``xas``/``xanes``/``exafs`` are three front doors onto one technique, not
 three implementations of it. ``xanes`` and ``exafs`` are the two spectral
@@ -2810,6 +2810,136 @@ def _add_photoemission_parser(techniques: argparse._SubParsersAction) -> None:
 
 
 # ---------------------------------------------------------------------------
+# tas (transient absorption)
+# ---------------------------------------------------------------------------
+
+
+def _cmd_tas_setup(args: argparse.Namespace) -> int:
+    from . import tas
+
+    if getattr(args, "from_json", None):
+        raise CLIError(
+            "spec tas is bulk-only for now: its occupation model needs a clean gap "
+            "between a full valence band and an empty conduction band, which a "
+            "defect supercell's in-gap states break (tas.py's module docstring). "
+            "Set it up on the bulk cell with --structure."
+        )
+    structure = _setup_structure(args, "tas")
+    kpoints = _parse_kpoints(args.kpoints)
+    incar_settings = _incar_overrides_with_shortcuts(args)
+
+    def _setup(output_dir: Path) -> dict:
+        return tas.generate_tas_calculation(
+            structure, output_dir, kpoints, nbands=args.nbands, potcar_path=args.potcar,
+            nedos=args.nedos, cshift=args.cshift, incar_settings=incar_settings or None,
+        )
+
+    return _run_setup(args, _setup)
+
+
+def _cmd_tas_parse(args: argparse.Namespace) -> int:
+    from . import tas
+
+    transitions = tas.parse_tas_calculation(
+        args.dir, vasprun_name=args.vasprun, waveder_name=args.waveder,
+        check_against_vasp=not args.no_vasp_check,
+    )
+    spectrum = tas.transient_absorption(
+        transitions, args.temperature, args.carrier_density, sigma=args.sigma,
+        cshift=args.cshift, band_gap=args.band_gap, energy_range=(args.emin, args.emax),
+        quasi_fermi_levels=args.quasi_fermi_levels, band_window_eV=args.band_window,
+    )
+    check = transitions.metadata.get("dielectric_self_check") or {}
+    if check.get("compared"):
+        _vprint(args, f"(WAVEDER self-check: rebuilt eps2 within "
+                      f"{check['max_relative_deviation_eps2']:.1e} of VASP's own)")
+    md = spectrum.metadata
+    _vprint(args, f"(mu_e - CBM = {md['electron_quasi_fermi_minus_cbm_eV']:+.3f} eV, "
+                  f"VBM - mu_h = {md['vbm_minus_hole_quasi_fermi_eV']:+.3f} eV)")
+    output = args.output or str(Path(args.dir) / "tas_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output}")
+    return 0
+
+
+def _cmd_tas_plot(args: argparse.Namespace) -> int:
+    from . import plotting
+
+    spectrum = _read_spectrum_json(args.input)
+    plotting.plot_tas(
+        spectrum, components=args.components, band_pairs=args.band_pairs,
+        xaxis=args.xaxis, xlim=tuple(args.xlim) if args.xlim is not None else None,
+        label=args.label, filename=args.output,
+    )
+    print(f"Wrote {args.output}")
+    return 0
+
+
+def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
+    tas_parser = techniques.add_parser(
+        "tas", help="Transient absorption of a bulk semiconductor (LOPTICS WAVEDER; PyTASER's method)",
+    )
+    stages = tas_parser.add_subparsers(dest="stage", required=True)
+
+    setup = stages.add_parser("setup", help="Write the LOPTICS + LVEL VASP inputs")
+    _add_common_setup_args(
+        setup, structure_help="Relaxed bulk structure (a primitive cell is the usual choice)",
+        kpoints_required=True,
+    )
+    setup.add_argument("--nbands", type=int, default=None, help="Default: a generous estimate (see vasp_electrons.resolve_nbands) -- needs --potcar")
+    setup.add_argument("--nedos", type=int, default=3000)
+    setup.add_argument("--cshift", type=float, default=0.1)
+    setup.set_defaults(func=_cmd_tas_setup)
+
+    parse = stages.add_parser("parse", help="A completed calculation plus pump conditions -> a TAS Spectrum JSON")
+    parse.add_argument("--dir", required=True, help="Directory containing vasprun.xml(.gz) and WAVEDER")
+    parse.add_argument("--vasprun", default=None, help="vasprun file name in --dir (default: vasprun.xml, else vasprun.xml.gz)")
+    parse.add_argument("--waveder", default="WAVEDER", help="WAVEDER file name in --dir (default: WAVEDER)")
+    parse.add_argument(
+        "--carrier-density", type=float, required=True, metavar="CM-3",
+        help="Photoexcited electrons (= holes) per cm^3, e.g. 1e19. No default: it is set by "
+             "the pump fluence and the delay, which only you know",
+    )
+    parse.add_argument("--temperature", type=float, default=300.0, help="K (default: 300)")
+    parse.add_argument("--band-gap", type=float, default=None, help="Scissor every conduction band to this gap (eV) before anything is computed")
+    parse.add_argument("--sigma", type=float, default=0.1, help="Gaussian width of each transition (eV, VASP's SIGMA convention; default: 0.1)")
+    parse.add_argument("--cshift", type=float, default=None, help="Kramers-Kronig complex shift (eV); default: the calculation's CSHIFT")
+    parse.add_argument("--emin", type=float, default=0.0, help="Lowest photon energy kept (eV, default: 0)")
+    parse.add_argument("--emax", type=float, default=5.0, help="Highest photon energy kept (eV, default: 5)")
+    parse.add_argument(
+        "--quasi-fermi-levels", choices=("eigenvalues", "dos"), default="eigenvalues",
+        help="'eigenvalues' (default): the k-point states hold exactly --carrier-density. "
+             "'dos': PyTASER's route, solved on the smeared DOS (warns when that is off)",
+    )
+    parse.add_argument("--band-window", type=float, default=None, help="Keep only bands within this of E_F (eV), as PyTASER's +/-6 eV does; default: every band")
+    parse.add_argument("--no-vasp-check", action="store_true", help="Skip rebuilding VASP's own eps2 from the WAVEDER (tas.parse_tas_calculation's self-check)")
+    parse.add_argument("--output", default=None, help="Default: <dir>/tas_spectrum.json")
+    parse.add_argument("--verbose", action="store_true", help="Show the self-check result and the quasi-Fermi levels")
+    parse.add_argument(
+        "--u-sweep", action="store_true",
+        help="--dir is a --u-sweep root: parse every U point and also write "
+             "u_sweep_spectra.json, the {label: Spectrum} overlay",
+    )
+    parse.set_defaults(func=_cmd_tas_parse)
+
+    plot = stages.add_parser("plot", help="Plot a TAS Spectrum JSON: the total and its channels")
+    plot.add_argument("--input", required=True, help="TAS Spectrum JSON (from 'tas parse')")
+    plot.add_argument("--output", required=True, help="Figure file to write (e.g. tas.png)")
+    plot.add_argument("--xaxis", choices=("energy", "wavelength"), default="energy", help="Photon energy in eV (default) or wavelength in nm")
+    plot.add_argument(
+        "--components", action=argparse.BooleanOptionalAction, default=None,
+        help="Draw the four channels (bleach, stimulated emission, hole/electron absorption) "
+             "under the total. Default: yes, unless --band-pairs is given",
+    )
+    plot.add_argument("--band-pairs", type=int, default=0, metavar="N", help="Draw the N largest band-to-band contributions instead (default: 0)")
+    plot.add_argument("--xlim", type=float, nargs=2, metavar=("MIN", "MAX"), default=None, help="Explicit x-axis window, in --xaxis units")
+    plot.add_argument("--label", default=None, help="Legend label for the total")
+    plot.add_argument("--verbose", action="store_true", help="Show the figure style actually applied")
+    _add_figure_style_args(plot)
+    plot.set_defaults(func=_cmd_tas_plot)
+
+
+# ---------------------------------------------------------------------------
 # pl (photoluminescence)
 # ---------------------------------------------------------------------------
 
@@ -3122,7 +3252,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print()
     print("Techniques needing phonopy ('phonons' extra): ir, raman")
     print("Techniques needing galore ('photoemission' extra): photoemission")
-    print("Always available (core dependencies only): nmr, xps, xas/xanes/exafs, optical, pl")
+    print("Always available (core dependencies only): nmr, xps, xas/xanes/exafs, optical, tas, pl")
     print("  ... but the XAS family's FEFF backend needs the external FEFF binary above")
     print("      to *run* (setup and parse do not); its VASP backend needs no extra code,")
     print("      and is currently problematic -- see docs/xas-diagnosis.md.")
@@ -3214,6 +3344,7 @@ _TECHNIQUE_BUILDERS = (
     _add_exafs_parser,
     _add_optical_parser,
     _add_photoemission_parser,
+    _add_tas_parser,
     _add_pl_parser,
 )
 

@@ -21,7 +21,7 @@ def test_capabilities_describe_implemented_support():
     assert backends.available_backends("exafs") == ("feff",)
     for technique in ("optical", "eels"):
         assert backends.available_backends(technique) == ("vasp", "gpaw")
-    for technique in ("ir", "raman", "nmr", "xps", "photoemission", "pl"):
+    for technique in ("ir", "raman", "nmr", "xps", "photoemission", "pl", "tas"):
         assert backends.available_backends(technique) == ("vasp",)
     gpaw = backends.get_capabilities("gpaw")
     assert gpaw.supports("XANES")

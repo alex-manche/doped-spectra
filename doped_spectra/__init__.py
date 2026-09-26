@@ -1,6 +1,7 @@
 """doped-spectra: simulated IR/Raman/NMR/XAS/XPS/UV-Vis-EELS/valence-
-band photoemission (UPS/XPS/HAXPES via Galore) of doped solids (VASP
-6.6+), built to interoperate with doped
+band photoemission (UPS/XPS/HAXPES via Galore) of doped solids, plus
+transient absorption of the bulk host (PyTASER's method), from VASP
+6.6+, built to interoperate with doped
 (https://github.com/SMTG-Bham/doped)."""
 
 from importlib.metadata import PackageNotFoundError, version as _version

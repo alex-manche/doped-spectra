@@ -5,7 +5,7 @@
 By default, a missing optional dependency (Phonopy, the ``phonons``
 extra; Galore, the ``photoemission`` extra; ASE, the ``magres`` extra; ``nonrad``, a test-only
 cross-check dependency -- see ``photoluminescence.py``'s module docstring
-part 0; ``ipywidgets`` -- the ``notebooks`` extra used by
+part 0; ``pytaser``, the same for ``tas.py``; ``ipywidgets`` -- the ``notebooks`` extra used by
 ``examples/*.ipynb`` -- and ``nbformat``/``nbclient``/``ipykernel``,
 test-only dependencies that execute those notebooks, see
 ``tests/test_notebooks.py``) makes just the tests that need it skip
@@ -70,6 +70,12 @@ def pytest_configure(config: pytest.Config) -> None:
         missing.append(
             "nonrad (test-only cross-check dependency for "
             "photoluminescence.py, see its module docstring part 0)"
+        )
+
+    if importlib.util.find_spec("pytaser") is None:
+        missing.append(
+            "pytaser (test-only reference implementation for tas.py, see its "
+            "module docstring part 2)"
         )
 
     if importlib.util.find_spec("ase.io.magres") is None:
