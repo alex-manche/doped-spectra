@@ -137,12 +137,45 @@ Moved here from the README so the README itself stays a one-page overview.
         - It checks itself against the thermal emission densities, n_1 and
           p_1, computed on the host's own states, and warns where emission
           would compete with capture.
+      - **Thermal emission, with a dark Fermi level.** *Done*:
+        `dark_fermi_level` on `tas.band_occupations`,
+        `transient_absorption` and `defect_transient_absorption`;
+        `tas.dark_carrier_densities`, `srh.equilibrium_populations` and
+        `srh.detailed_balance_densities`; and `--dark-fermi-level` on
+        `spec tas parse` and `spec tas defect`.
+        - The dark Fermi level is an input, on the host's energy scale
+          (doped's equilibrium Fermi level, say, placed on it). The dark
+          host then holds background carriers n_0 and p_0 on its own
+          states, and the dark defect is spread over its charge states in
+          equilibrium, with degeneracy factors of 1.
+        - The emission rates come from detailed balance with that dark
+          state: n_1 = n_0 N_q/N_(q-1) and p_1 = p_0 N_(q-1)/N_q. So with
+          the pump off the dark state is the steady state, and nothing
+          recombines, by construction.
+          - In a non-degenerate host that is the textbook n_1, which the
+            tests check on the host's own states.
+          - The first candidate, the Fermi-Dirac density with the Fermi
+            level at the level, is not: 20 meV under the CBM it falls 30%
+            short of the Boltzmann sum.
+          - It also left the dark state off its own steady state near a
+            band edge: a signal with no pump, and no steady state at all
+            for a P=0 p-type case.
+        - Captured carriers are counted along the chain: across each link,
+          the net population that moved down captured that many
+          electrons, and the net that moved up that many holes. The free
+          densities are n_0 + P and p_0 + P less those, so a defect may
+          take background carriers as well as the pump's, and the host
+          term's excess can be negative.
+        - With emission, the populations depend on n and p separately, so
+          the solve is two nested brentq calls in (ln n, ln p) rather than
+          one in ln(n/p).
+        - A degenerate dark host (either density more than 10% below its
+          Boltzmann value) is warned about: one capture coefficient per
+          carrier does not describe it.
       - **Next:**
-        - Thermal emission, properly. It needs the dark Fermi level and
-          its background carriers, for instance from doped's
-          `DefectThermodynamics`. The host's dark state here has no free
-          carriers at all, so capture-only is the self-consistent limit
-          until then.
+        - Reading the dark Fermi level and the transition levels from
+          doped's `DefectThermodynamics`, and placing them on the TAS
+          host's energy scale. Both are inputs for now.
         - Carrier kinetics across delays, rather than one quasi-steady
           snapshot.
         - Real defect LOPTICS data to pin sigma_q against.

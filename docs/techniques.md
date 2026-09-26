@@ -249,6 +249,13 @@ tas defect`), a dilute-limit superposition:
 Charge balance takes the captured carriers out of the bands. The
 populations are either given, or come from the capture coefficients
 through `srh.steady_state_trapping` (`--electron-capture`,
-`--hole-capture`). That is a capture-only Shockley-Read-Hall steady state,
-solved with the charge balance. Given the transition levels, it also
-warns where thermal emission would compete (`docs/roadmap.md`, item 13).
+`--hole-capture`): a Shockley-Read-Hall steady state, solved with the
+charge balance.
+
+- Without a dark Fermi level it is capture-only. Given the transition
+  levels, it warns where thermal emission would compete.
+- With one (`--dark-fermi-level`, and `--transition-level` for each link),
+  the host holds background carriers, and the dark defect is spread over
+  its charge states in equilibrium. Thermal emission is included, at the
+  rates detailed balance with that dark state sets, so with the pump off
+  nothing changes and nothing recombines (`docs/roadmap.md`, item 13).
