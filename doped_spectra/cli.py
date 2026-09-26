@@ -2981,6 +2981,29 @@ def _cmd_tas_defect(args: argparse.Namespace) -> int:
     cross_sections = {q: _read_spectrum_json(path)
                       for q, path in _charge_map(args.cross_section, "--cross-section", str).items()}
     populations = _charge_map(args.light_population, "--light-population", float)
+    electron_capture = _charge_map(args.electron_capture, "--electron-capture", float)
+    hole_capture = _charge_map(args.hole_capture, "--hole-capture", float)
+    levels = _charge_map(args.transition_level, "--transition-level", float)
+    if populations and (electron_capture or hole_capture):
+        raise CLIError(
+            "Give either --light-population (the populations themselves) or "
+            "--electron-capture/--hole-capture (the SRH steady state they come from), not both"
+        )
+    if levels and not (electron_capture or hole_capture):
+        raise CLIError("--transition-level only checks the SRH steady state; it needs --electron-capture/--hole-capture")
+    if electron_capture or hole_capture:
+        from . import srh
+
+        thermal = tas.thermal_emission_densities(host, args.temperature, levels) if levels else None
+        populations = srh.steady_state_trapping(
+            args.defect_concentration, args.dark_charge, args.carrier_density,
+            electron_capture, hole_capture, thermal_densities=thermal,
+        )
+        lifetime = populations.pair_lifetime_s
+        _vprint(args, "(SRH steady state: " + ", ".join(
+            f"q = {srh._charge_label(q)}: {f:.3g}" for q, f in sorted(populations.populations.items()))
+            + f"; recombination {populations.recombination_rate_cm3_s:.3g} cm^-3 s^-1"
+            + (f", pair lifetime {lifetime:.3g} s)" if lifetime else ")"))
     spectrum = tas.defect_transient_absorption(
         host, cross_sections, args.defect_concentration, args.dark_charge, populations,
         args.temperature, args.carrier_density, sigma=args.sigma, cshift=args.cshift,
@@ -3080,6 +3103,21 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
         "--light-population", action="append", nargs=2, metavar=("CHARGE", "FRACTION"),
         help="Fraction of the defects in CHARGE with the pump on; repeatable. The dark state "
              "keeps the rest: --light-population -1 0.3 means 30%% have captured an electron",
+    )
+    defect.add_argument(
+        "--electron-capture", action="append", nargs=2, metavar=("CHARGE", "CM3_S"),
+        help="Instead of --light-population: electron capture coefficient of CHARGE (to "
+             "CHARGE-1), cm^3/s, e.g. from nonrad; repeatable. With --hole-capture, the "
+             "populations are the SRH steady state (srh.py)",
+    )
+    defect.add_argument(
+        "--hole-capture", action="append", nargs=2, metavar=("CHARGE", "CM3_S"),
+        help="Hole capture coefficient of CHARGE (to CHARGE+1), cm^3/s; repeatable",
+    )
+    defect.add_argument(
+        "--transition-level", action="append", nargs=2, metavar=("CHARGE", "EV"),
+        help="The (CHARGE/CHARGE-1) level, eV above the host's VBM on its own energy scale; "
+             "repeatable. Only checks where the capture-only SRH steady state holds",
     )
     defect.add_argument("--carrier-density", type=float, required=True, metavar="CM-3",
                         help="Electron-hole pairs per cm^3 the pump made, before any were captured")

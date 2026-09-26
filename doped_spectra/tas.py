@@ -233,9 +233,12 @@ and the defect term is linear in N_X, which is what "dilute" means.
 
 The assumptions:
 
-- **The populations are an input.** Deriving them, from capture
-  coefficients and a Shockley-Read-Hall steady state, is the next step
-  on the roadmap.
+- **The populations are an input:** either given directly, or taken from
+  ``srh.steady_state_trapping``. The latter is the capture-only
+  Shockley-Read-Hall steady state for given capture coefficients, solved
+  together with the charge balance above. Its own assumptions are in
+  srh.py's module docstring: the deep-level limit, and traps in quasi-steady
+  state with the free carriers.
 - **A captured carrier sits in the relaxed ground state of its new
   charge state,** which is what that state's LOPTICS run describes.
 - **No recombination through the defect within the snapshot.** Each
@@ -277,6 +280,7 @@ __all__ = [
     "band_occupations",
     "transient_absorption",
     "defect_transient_absorption",
+    "thermal_emission_densities",
 ]
 
 _MANIFEST_SCHEMA_VERSION = 1
@@ -1376,7 +1380,10 @@ def defect_transient_absorption(
     light_populations
         ``{charge: fraction}`` of the defects with the pump on. If
         ``dark_charge`` is not named, it gets the remainder, so ``{+1:
-        0.3}`` means 30% of the defects have captured a hole.
+        0.3}`` means 30% of the defects have captured a hole. Or an
+        ``srh.steady_state_trapping`` result for this defect, N_X and pair
+        density: the populations its capture coefficients give. Its record
+        goes into ``metadata["srh"]``.
     temperature, carrier_density
         K, and the electron-hole pairs the pump made (cm^-3) before any
         were captured.
@@ -1407,6 +1414,19 @@ def defect_transient_absorption(
     if carrier_density < 0:
         raise ValueError(f"carrier_density must be non-negative (cm^-3), got {carrier_density}")
     dark_charge = int(dark_charge)
+    srh_record = None
+    if hasattr(light_populations, "summary"):  # an srh.TrappingSteadyState
+        trapping = light_populations
+        solved_for = (trapping.defect_concentration_cm3, trapping.dark_charge, trapping.carrier_density_cm3)
+        if (not np.isclose(solved_for[0], defect_concentration, rtol=1e-9) or solved_for[1] != dark_charge
+                or not np.isclose(solved_for[2], carrier_density, rtol=1e-9)):
+            raise ValueError(
+                f"The steady state was solved for N_X={solved_for[0]:.3g}, dark charge "
+                f"{_charge_label(solved_for[1])}, P={solved_for[2]:.3g}; this call has "
+                f"N_X={defect_concentration:.3g}, {_charge_label(dark_charge)}, P={carrier_density:.3g}"
+            )
+        srh_record = trapping.summary()
+        light_populations = trapping.populations
     cross = {}
     for charge, spectrum in cross_sections.items():
         quantity = (spectrum.metadata or {}).get("quantity")
@@ -1490,6 +1510,7 @@ def defect_transient_absorption(
         "holes_captured_cm-3": float(holes_captured),
         "free_electron_density_cm-3": float(free_electrons),
         "free_hole_density_cm-3": float(free_holes),
+        "srh": srh_record,
         "cross_sections": {
             _charge_label(q): {key: (cross[q].metadata or {}).get(key) for key in
                                ("defect_dir", "optical_manifest_path",
@@ -1500,3 +1521,48 @@ def defect_transient_absorption(
     }
     return Spectrum(positions=energies, intensities=host_spectrum.intensities + defect_total,
                     kind="tas", units="eV", is_stick=False, metadata=md)
+
+
+def thermal_emission_densities(
+    host: OpticalTransitions,
+    temperature: float,
+    transition_levels: dict[int, float],
+) -> dict[int, tuple[float, float]]:
+    """``{q: (n_1, p_1)}`` in cm^-3, for each (q/q-1) transition level: the
+    free electron and hole densities the host would hold with its Fermi
+    level at that level. These are the densities thermal emission competes
+    with in SRH.
+
+    ``transition_levels[q]`` is the (q/q-1) level in eV above the host's
+    VBM. It must lie inside the host's own gap, which is the calculation's
+    (PBE, say), not the experimental one. Levels from a hybrid-functional
+    ``doped`` run belong on that functional's energy scale, and need
+    placing on this host's before they mean anything here.
+
+    Computed on the host's own k-point states, the same states the TAS uses,
+    with no effective-mass approximation. ``srh.steady_state_trapping`` uses
+    the result only to check where its capture-only steady state holds
+    (srh.py's module docstring, part 2).
+    """
+    if temperature <= 0:
+        raise ValueError(f"temperature must be positive (K), got {temperature}")
+    valence, vbm, cbm = _band_edges(host)
+    gap = cbm - vbm
+    eigenvalues = host.eigenvalues_eV
+    states_c = (~valence)[:, None, :] & np.ones(eigenvalues.shape, dtype=bool)
+    weights = np.broadcast_to(host.kweights[None, :, None], eigenvalues.shape)
+    prefactor = host.spin_factor / (host.volume_A3 * 1e-24)
+    kT = _boltzmann_eV_per_K() * temperature
+    densities = {}
+    for charge, level in transition_levels.items():
+        if not 0.0 < level < gap:
+            raise ValueError(
+                f"The ({_charge_label(int(charge))}/{_charge_label(int(charge) - 1)}) level "
+                f"{level:g} eV is not inside the host's gap (0 to {gap:.3f} eV above its VBM). "
+                "It has to be on this calculation's energy scale."
+            )
+        occupation = _fermi(eigenvalues, vbm + level, kT)
+        n1 = prefactor * float(np.sum((weights * occupation)[states_c]))
+        p1 = prefactor * float(np.sum((weights * (1.0 - occupation))[~states_c]))
+        densities[int(charge)] = (n1, p1)
+    return densities
