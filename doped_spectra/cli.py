@@ -2898,10 +2898,12 @@ def _cmd_tas_setup(args: argparse.Namespace) -> int:
 
     if getattr(args, "from_json", None):
         raise CLIError(
-            "spec tas is bulk-only for now: its occupation model needs a clean gap "
-            "between a full valence band and an empty conduction band, which a "
-            "defect supercell's in-gap states break (tas.py's module docstring). "
-            "Set it up on the bulk cell with --structure."
+            "spec tas setup is for the bulk host: its occupation model needs a clean gap "
+            "between a full valence band and an empty conduction band, which a defect "
+            "supercell's in-gap states break. A defect enters 'spec tas defect' through "
+            "its charge states' cross-sections ('spec optical das'), never as a supercell "
+            "run through this model (tas.py's module docstring, part 6). Set this up on "
+            "the bulk cell with --structure."
         )
     structure = _setup_structure(args, "tas")
     kpoints = _parse_kpoints(args.kpoints)
@@ -2946,6 +2948,54 @@ def _quasi_fermi_summary(md: dict) -> str:
 
     return (f"(mu_e - CBM = {level(md['electron_quasi_fermi_minus_cbm_eV'])}, "
             f"VBM - mu_h = {level(md['vbm_minus_hole_quasi_fermi_eV'])})")
+
+
+def _charge_map(pairs: list[list[str]] | None, flag: str, convert) -> dict:
+    """``[["-1", "0.3"], ["+1", "x.json"]]`` -> ``{-1: convert("0.3"), ...}``.
+
+    Charge and value are two words, not ``Q=VALUE``, because argparse would
+    read ``-1=0.3`` as an option; ``-1`` on its own it takes as a number.
+    """
+    mapping: dict = {}
+    for charge, value in pairs or []:
+        try:
+            key = int(charge)
+        except ValueError:
+            raise CLIError(f"{flag} expects a charge state (an integer such as -1, 0, +2), got {charge!r}") from None
+        if key in mapping:
+            raise CLIError(f"{flag} gives charge state {charge} twice")
+        try:
+            mapping[key] = convert(value)
+        except ValueError as exc:
+            raise CLIError(f"{flag} {charge} {value}: {exc}") from None
+    return mapping
+
+
+def _cmd_tas_defect(args: argparse.Namespace) -> int:
+    from . import tas
+
+    host = tas.parse_tas_calculation(
+        args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
+        check_against_vasp=not args.no_vasp_check,
+    )
+    cross_sections = {q: _read_spectrum_json(path)
+                      for q, path in _charge_map(args.cross_section, "--cross-section", str).items()}
+    populations = _charge_map(args.light_population, "--light-population", float)
+    spectrum = tas.defect_transient_absorption(
+        host, cross_sections, args.defect_concentration, args.dark_charge, populations,
+        args.temperature, args.carrier_density, sigma=args.sigma, cshift=args.cshift,
+        energy_range=(args.emin, args.emax), quasi_fermi_levels=args.quasi_fermi_levels,
+        band_window_eV=args.band_window,
+    )
+    md = spectrum.metadata
+    _vprint(args, f"(captured per cm^3: {md['electrons_captured_cm-3']:.3g} electrons, "
+                  f"{md['holes_captured_cm-3']:.3g} holes; free: n = {md['free_electron_density_cm-3']:.3g}, "
+                  f"p = {md['free_hole_density_cm-3']:.3g})")
+    _vprint(args, _quasi_fermi_summary(md))
+    output = args.output or str(Path(args.host) / "tas_defect_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output}")
+    return 0
 
 
 def _cmd_tas_plot(args: argparse.Namespace) -> int:
@@ -3009,6 +3059,41 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
     parse.set_defaults(func=_cmd_tas_parse)
+
+    defect = stages.add_parser(
+        "defect",
+        help="TAS of the host with a defect in it: the host's TAS at the free carrier densities, "
+             "plus the defect's charge states' cross-sections (tas.py, part 6)",
+    )
+    defect.add_argument("--host", required=True, help="The bulk host's TAS calculation (as 'parse --dir')")
+    defect.add_argument("--vasprun", default=None, help="vasprun file name in --host (default: vasprun.xml, else vasprun.xml.gz)")
+    defect.add_argument("--waveder", default="WAVEDER", help="WAVEDER file name in --host (default: WAVEDER)")
+    defect.add_argument(
+        "--cross-section", action="append", nargs=2, metavar=("CHARGE", "JSON"), required=True,
+        help="A charge state's per-defect cross-section, from 'spec optical das'; repeatable, "
+             "e.g. --cross-section 0 q0.json --cross-section -1 qm1.json",
+    )
+    defect.add_argument("--defect-concentration", type=float, required=True, metavar="CM-3",
+                        help="The defect's concentration, all charge states together")
+    defect.add_argument("--dark-charge", type=int, required=True, help="The defect's charge state with the pump off")
+    defect.add_argument(
+        "--light-population", action="append", nargs=2, metavar=("CHARGE", "FRACTION"),
+        help="Fraction of the defects in CHARGE with the pump on; repeatable. The dark state "
+             "keeps the rest: --light-population -1 0.3 means 30%% have captured an electron",
+    )
+    defect.add_argument("--carrier-density", type=float, required=True, metavar="CM-3",
+                        help="Electron-hole pairs per cm^3 the pump made, before any were captured")
+    defect.add_argument("--temperature", type=float, default=300.0, help="K (default: 300)")
+    defect.add_argument("--sigma", type=float, default=0.1, help="Gaussian width for the host term (eV; default: 0.1)")
+    defect.add_argument("--cshift", type=float, default=None, help="Kramers-Kronig complex shift for the host term (eV)")
+    defect.add_argument("--emin", type=float, default=0.0, help="Lowest photon energy kept (eV, default: 0)")
+    defect.add_argument("--emax", type=float, default=5.0, help="Highest photon energy kept (eV, default: 5)")
+    defect.add_argument("--quasi-fermi-levels", choices=("eigenvalues", "dos"), default="eigenvalues")
+    defect.add_argument("--band-window", type=float, default=None, help="As 'parse'")
+    defect.add_argument("--no-vasp-check", action="store_true", help="As 'parse'")
+    defect.add_argument("--output", default=None, help="Default: <host>/tas_defect_spectrum.json")
+    defect.add_argument("--verbose", action="store_true", help="Show the captured and free carrier densities")
+    defect.set_defaults(func=_cmd_tas_defect)
 
     plot = stages.add_parser("plot", help="Plot a TAS Spectrum JSON: the total and its channels")
     plot.add_argument("--input", required=True, help="TAS Spectrum JSON (from 'tas parse')")
