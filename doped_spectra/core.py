@@ -157,8 +157,16 @@ class Spectrum:
         return x, y
 
     def normalised(self) -> "Spectrum":
-        """Return a copy with max intensity scaled to 1."""
-        maxi = self.intensities.max()
+        """Return a copy scaled so its largest-magnitude intensity is +/-1,
+        with signs kept.
+
+        This is the largest *magnitude*, not the maximum. The two agree for
+        every non-negative spectrum. A signed one (a TAS Delta alpha, EXAFS
+        chi(k)) can be mostly negative: a bleach-only TAS has a maximum of
+        0, and dividing by the maximum used to return it unscaled without a
+        word.
+        """
+        maxi = float(np.max(np.abs(self.intensities))) if self.intensities.size else 0.0
         return Spectrum(
             positions=self.positions.copy(),
             intensities=self.intensities / maxi if maxi > 0 else self.intensities,

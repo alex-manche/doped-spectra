@@ -349,11 +349,13 @@ def _top_lines_in_windows(result: TechniqueResult, windows: list[dict], n: int =
     else:
         from scipy.signal import find_peaks
 
-        y = spectrum.intensities
+        # Found on |y|, so a signed spectrum's negative peaks count;
+        # reported with their sign.
+        y = np.abs(spectrum.intensities)
         if y.size == 0 or y.max() <= 0:
             return {}
         peak_idx, _ = find_peaks(y, prominence=0.05 * y.max())
-        positions, intensities = spectrum.positions[peak_idx], y[peak_idx]
+        positions, intensities = spectrum.positions[peak_idx], spectrum.intensities[peak_idx]
         site_info = None  # peak-finding on a continuous curve has no site to assign
 
     by_window: dict[int, list[str]] = {}
@@ -362,7 +364,7 @@ def _top_lines_in_windows(result: TechniqueResult, windows: list[dict], n: int =
         local_indices = np.where(mask)[0]
         if local_indices.size == 0:
             continue
-        ranked = local_indices[np.argsort(intensities[local_indices])[::-1][:n]]
+        ranked = local_indices[np.argsort(np.abs(intensities[local_indices]))[::-1][:n]]
 
         descriptions = []
         for j in ranked:
