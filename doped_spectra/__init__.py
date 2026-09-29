@@ -12,6 +12,7 @@ except PackageNotFoundError:  # a source tree that was never installed
     __version__ = "0.0.0+unknown"
 
 from .core import Spectrum
+from .ensemble import average_spectra, boltzmann_weights, thermal_average_spectra
 from .plotting import plot_comparison
 from .report import analyse_defect
 from .windows import default_broadening_fwhm, interesting_windows

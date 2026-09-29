@@ -30,7 +30,7 @@ __all__ = ["Spectrum", "SpectrumKind", "gaussian", "lorentzian"]
 # without also giving it a label, rather than silently falling back to a
 # plain Spectrum.units string.
 SpectrumKind = Literal[
-    "ir", "raman", "nmr", "xas", "xps", "optical", "photoemission", "pl", "exafs", "tas"
+    "ir", "raman", "nmr", "xas", "xps", "optical", "photoemission", "pl", "exafs", "tas", "xrd"
 ]
 
 
@@ -59,7 +59,7 @@ class Spectrum:
     kind
         One of ``SpectrumKind``'s values: ``"ir"``, ``"raman"``, ``"nmr"``,
         ``"xas"``, ``"xps"``, ``"optical"``, ``"photoemission"``, ``"pl"``,
-        ``"exafs"``, ``"tas"``.
+        ``"exafs"``, ``"tas"``, ``"xrd"`` (2-theta in degrees).
     units
         Unit of ``positions`` (e.g. ``"cm-1"``, ``"ppm"``, ``"eV"``).
     is_stick
@@ -167,6 +167,8 @@ class Spectrum:
         word.
         """
         maxi = float(np.max(np.abs(self.intensities))) if self.intensities.size else 0.0
+        metadata = dict(self.metadata)
+        metadata["normalization"] = "maximum_absolute"
         return Spectrum(
             positions=self.positions.copy(),
             intensities=self.intensities / maxi if maxi > 0 else self.intensities,
@@ -174,7 +176,7 @@ class Spectrum:
             units=self.units,
             is_stick=self.is_stick,
             labels=list(self.labels) if self.labels else None,
-            metadata=dict(self.metadata),
+            metadata=metadata,
         )
 
     def shifted(self, delta: float) -> "Spectrum":
