@@ -3517,7 +3517,6 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print("Techniques needing phonopy ('phonons' extra): ir, raman")
     print("Techniques needing galore ('photoemission' extra): photoemission")
     print("Always available (core dependencies only): nmr, xps, xas/xanes/exafs, optical, tas, pl")
-    print("Structure/ensemble analysis (core dependencies only): ensemble, rdf, xrd")
     print("  ... but the XAS family's FEFF backend needs the external FEFF binary above")
     print("      to *run* (setup and parse do not); its VASP backend needs no extra code,")
     print("      and is currently problematic -- see docs/xas-diagnosis.md.")
@@ -3657,84 +3656,6 @@ def _add_warning_flag_everywhere(parser: argparse.ArgumentParser) -> None:
     _recurse(parser)
 
 
-def _cmd_ensemble(args: argparse.Namespace) -> int:
-    from .ensemble import average_spectra, thermal_average_spectra
-
-    spectra = [_read_spectrum_json(path) for path in args.inputs]
-    grid = np.loadtxt(args.grid) if args.grid else None
-    if args.energies is not None:
-        if args.temperature is None:
-            raise CLIError("--temperature is required with --energies (total eV per configuration).")
-        result = thermal_average_spectra(spectra, args.energies, args.temperature,
-                                        degeneracies=args.degeneracies, grid=grid)
-    else:
-        if args.temperature is not None or args.degeneracies is not None:
-            raise CLIError("--temperature and --degeneracies require --energies.")
-        result = average_spectra(spectra, args.weights, grid=grid)
-    _write_spectrum_json(result, args.output)
-    return 0
-
-
-def _cmd_rdf(args: argparse.Namespace) -> int:
-    from pymatgen.core import Structure
-    from .pair_distribution import radial_distribution
-
-    result = radial_distribution(Structure.from_file(args.structure), r_max=args.r_max,
-                                 bin_size=args.bin_size, species_pair=args.species_pair)
-    data = {"radii": result.radii, "bin_edges": result.bin_edges,
-            "g_r": result.g_r, "coordination": result.coordination,
-            "metadata": result.metadata}
-    Path(args.output).write_text(json.dumps(data, indent=2, default=_json_default))
-    return 0
-
-
-def _cmd_xrd(args: argparse.Namespace) -> int:
-    from pymatgen.core import Structure
-    from .diffraction import xrd_spectrum
-
-    try:
-        wavelength = float(args.wavelength)
-    except ValueError:
-        wavelength = args.wavelength
-    result = xrd_spectrum(Structure.from_file(args.structure), wavelength=wavelength,
-                          two_theta_range=tuple(args.two_theta_range))
-    _write_spectrum_json(result, args.output)
-    return 0
-
-
-def _add_ensemble_structure_parsers(subparsers) -> None:
-    ensemble = subparsers.add_parser("ensemble", help="Average compatible Spectrum JSON files.")
-    ensemble.add_argument("--inputs", nargs="+", required=True, help="Spectrum JSON files in weight/energy order.")
-    population = ensemble.add_mutually_exclusive_group(required=True)
-    population.add_argument("--weights", nargs="+", type=float, help="Nonnegative populations; normalized automatically.")
-    population.add_argument("--energies", nargs="+", type=float, help="TOTAL comparable configuration energies in eV, not eV/atom.")
-    ensemble.add_argument("--temperature", type=float, help="Equilibrium temperature in K (with --energies).")
-    ensemble.add_argument("--degeneracies", nargs="+", type=float)
-    ensemble.add_argument("--grid", help="Text file of common positions; interpolate within shared domain only.")
-    ensemble.add_argument("--output", required=True)
-    ensemble.set_defaults(func=_cmd_ensemble)
-
-    rdf = subparsers.add_parser("rdf", help="Periodic geometric RDF and coordination numbers.")
-    rdf.add_argument("--structure", required=True)
-    rdf.add_argument("--r-max", type=float, default=10.0)
-    rdf.add_argument("--bin-size", type=float, default=0.1)
-    rdf.add_argument("--species-pair", nargs=2, metavar=("CENTER", "NEIGHBOR"))
-    rdf.add_argument("--output", required=True)
-    rdf.set_defaults(func=_cmd_rdf)
-
-    xrd = subparsers.add_parser("xrd", help="Powder Bragg diffraction from a structure.")
-    stages = xrd.add_subparsers(dest="stage", required=True)
-    calculate = stages.add_parser("calculate")
-    calculate.add_argument("--structure", required=True)
-    calculate.add_argument("--wavelength", default="CuKa", help="Radiation name or wavelength in angstroms.")
-    calculate.add_argument("--two-theta-range", nargs=2, type=float, default=(5.0, 90.0))
-    calculate.add_argument("--output", required=True)
-    calculate.set_defaults(func=_cmd_xrd)
-    plot = stages.add_parser("plot")
-    _add_common_plot_args(plot)
-    plot.set_defaults(func=_cmd_plot_generic)
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spec", description="doped-spectra command-line interface -- see 'spec info' first if something isn't working."
@@ -3747,7 +3668,6 @@ def build_parser() -> argparse.ArgumentParser:
     _add_report_parser(subparsers)
     _add_info_parser(subparsers)
     _add_list_parser(subparsers)
-    _add_ensemble_structure_parsers(subparsers)
     _add_warning_flag_everywhere(parser)
     return parser
 

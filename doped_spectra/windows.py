@@ -58,7 +58,6 @@ _FWHM_BOUNDS: dict[str, tuple[float, float]] = {
     "raman": (2.0, 20.0),
     "nmr": (5.0, 2000.0),
     "xps": (0.1, 1.0),
-    "xrd": (0.05, 0.3),  # degrees 2-theta; presentation width only
 }
 
 

@@ -128,13 +128,6 @@ doped_spectra/                    grouped below by role
 
 ## Technique status
 
-Configuration ensembles can now be combined with explicit populations or
-total-energy Boltzmann weights through `spec ensemble`. Periodic RDF and
-coordination diagnostics (`spec rdf`) and opt-in powder XRD (`spec xrd
-calculate` / `plot`) work directly from structures. See the
-[ensemble and structural analysis guide](docs/ensembles.md) for Python
-examples, physical assumptions, and the scope of the scattering support.
-
 | Technique | VASP route | Status |
 |---|---|---|
 | IR | Phonopy phonons + LEPSILON Born charges | Pinned against real VASP 6.6.0 (Z\*=+2.335, eps_inf=8.72, one 139.3 cm⁻¹ T2 mode) |

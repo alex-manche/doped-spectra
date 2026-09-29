@@ -143,7 +143,6 @@ _XLABELS = {
     # plot_tas switches this to wavelength itself when asked, the same
     # per-call choice the photoemission functions make.
     "tas": "Photon energy (eV)",
-    "xrd": r"$2\theta$ (degrees)",
 }
 # This used to silently drift from core.SpectrumKind (it once had "pl" but
 # was missing "optical", while SpectrumKind had "optical" but was missing
