@@ -145,6 +145,7 @@ __all__ = [
     "source_incar",
     "inherited_incar_settings",
     "magnetic_state",
+    "check_spin_constraint",
     "DarkDefectState",
     "dark_defect_state",
     "HOST_GAP_TOLERANCE_EV",
@@ -165,7 +166,7 @@ __all__ = [
 # because until a DefectEntry was available nothing here could know it.
 #
 # That gap is not cosmetic. inputs._BASE sets no ISPIN, no MAGMOM, no
-# LDAU* and no ENCUT, so `spec nmr setup` on a 24-Fe(III) cell wrote an
+# LDAU* and no ENCUT, so `spec nmr setup` on a 24-Fe(II) cell wrote an
 # INCAR with no ISPIN at all -- VASP defaults to ISPIN=1, the run
 # completes without error, and the shieldings it returns are for a
 # non-magnetic electronic structure that does not exist. A silent wrong
@@ -228,11 +229,31 @@ NOT_PROPAGATED: dict[str, tuple[str, ...]] = {
     "NCORE is forced to 1 for the PEAD/LEPSILON routes)": (
         "NCORE", "NPAR", "KPAR", "LPLANE", "LSCALAPACK", "LSCALU",
     ),
-    "electron count, which follows from the charge state and the cell -- "
-    "carrying a number computed for another cell would be wrong": (
-        "NELECT",
-    ),
 }
+
+# NELECT is in neither table on purpose: it is not a setting to carry or
+# to drop, it is the charge state written in the only form VASP reads.
+# Listing it as "not propagated" used to mean that nothing wrote it at all,
+# so every calculation set up from a charged entry ran at the NEUTRAL
+# electron count -- a different defect, with nothing to say so. It is now
+# resolved per calculation by DefectContext.resolve_electron_count: taken
+# from the source INCAR when the cell is the same one, checked against
+# neutral(POTCAR) - q whenever a POTCAR is supplied, computed from the
+# POTCAR when there is no source value, and refused for a charged cell
+# when neither is available.
+
+# The *_incar_settings parameters that describe the entry's own cell at its
+# own charge state, and so get its NELECT (see for_calculation).
+_SAME_CELL_INCAR_PARAMETERS = (
+    "incar_settings", "phonon_incar_settings", "born_incar_settings",
+    "raman_incar_settings",
+)
+
+# How far a NELECT may sit from neutral(POTCAR) - q before it is called a
+# different charge state. VASP electron counts are integers, or exact
+# fractions for a deliberate fractional charge; anything beyond rounding
+# noise is a real disagreement.
+_NELECT_TOL = 1e-6
 
 # Hybrid-functional tags: propagating them would be physically right and
 # practically wrong, so they are neither carried nor ignored -- they warn.
@@ -400,6 +421,116 @@ class DefectContext:
     inherited_incar: dict = field(default_factory=dict)
     incar_provenance: dict = field(default_factory=dict)
     metadata: dict = field(default_factory=dict)
+    # {element: count} of the cell the source calculation ran on (the
+    # entry's own defect_supercell), or None when the entry carries none.
+    # Lets the source NELECT be reused only for the same cell.
+    source_composition: dict | None = None
+
+    def resolve_electron_count(
+        self, *, potcar_path=None, user_settings: dict | None = None
+    ) -> tuple[dict, dict]:
+        """``(settings, provenance)``: the ``NELECT`` this cell must run
+        with, and where that number came from.
+
+        ``NELECT`` is how VASP is told the charge state, so leaving it out
+        of a charged cell's INCAR does not make the calculation "default",
+        it makes it the neutral defect. In order:
+
+        1. An explicit ``NELECT`` from the caller wins (it is how the IR
+           Born-charge donor is run at the neutral count on purpose). It
+           is compared with neutral(POTCAR) - q when a POTCAR is given,
+           and a disagreement warns rather than refuses.
+        2. The source calculation's own ``NELECT``, when the cell is the
+           same one (same composition as the entry's ``defect_supercell``).
+           With a POTCAR it is checked against neutral(POTCAR) - q, and a
+           mismatch **refuses**: it means the source ran at another charge
+           state than its entry claims (e.g. a charged state run with the
+           neutral count), and reproducing it would carry the error into
+           every spectrum built on it.
+        3. neutral(POTCAR) - q, when a POTCAR is given.
+        4. Otherwise a neutral cell keeps VASP's default count, and a
+           charged one is **refused** -- there is no honest default.
+
+        ``settings`` is ``{}`` or ``{"NELECT": value}``, to be merged
+        between the inherited tags and the caller's own overrides.
+        """
+        user = {str(key).upper(): value for key, value in (user_settings or {}).items()}
+        q = int(self.charge_state)
+
+        neutral = None
+        if potcar_path is not None:
+            from .vasp_electrons import neutral_nelect
+
+            neutral = float(neutral_nelect(self.structure, potcar_path))
+        expected = None if neutral is None else neutral - q
+
+        if "NELECT" in user:
+            value = float(user["NELECT"])
+            if expected is not None and abs(value - expected) > _NELECT_TOL:
+                warnings.warn(
+                    f"{self.label}: NELECT={value:g} was given explicitly, while charge "
+                    f"state {q:+d} with this POTCAR implies {expected:g} (neutral "
+                    f"{neutral:g}). Using the explicit value -- right for a deliberate "
+                    "neutral-count donor (e.g. IR Born charges), wrong otherwise.",
+                    stacklevel=3,
+                )
+            return {}, {"value": value, "source": "explicit NELECT from the caller"}
+
+        source_value = self.source_incar.get("NELECT")
+        same_cell = (
+            self.source_composition is not None
+            and _composition_counts(self.structure) == self.source_composition
+        )
+        if source_value is not None and same_cell:
+            value = float(source_value)
+            if expected is not None and abs(value - expected) > _NELECT_TOL:
+                raise ValueError(
+                    f"{self.label}: the source calculation ran with NELECT={value:g}, but "
+                    f"charge state {q:+d} with this POTCAR needs {expected:g} (neutral "
+                    f"{neutral:g} - ({q:+d})). The source was not run at the charge state "
+                    "its entry claims -- e.g. a charged state run with the neutral "
+                    "electron count -- so its structure and energy describe another "
+                    "defect. Re-run the source calculation, or pass --incar NELECT=... "
+                    "if you really mean a different count."
+                )
+            checked = (
+                "checked against neutral(POTCAR) - q"
+                if expected is not None
+                else "NOT checked against a POTCAR (pass --potcar to check it)"
+            )
+            return {"NELECT": value}, {
+                "value": value,
+                "source": f"source calculation's NELECT, same cell; {checked}",
+            }
+
+        if expected is not None:
+            if q == 0:
+                return {}, {
+                    "value": expected,
+                    "source": "neutral cell: VASP's default count, equal to neutral(POTCAR)",
+                }
+            return {"NELECT": expected}, {
+                "value": expected,
+                "source": f"neutral(POTCAR) = {neutral:g} minus charge state {q:+d}",
+            }
+
+        if q != 0:
+            why = (
+                "the source INCAR has no NELECT"
+                if source_value is None
+                else "the structure is not the cell the source calculation ran on"
+            )
+            raise ValueError(
+                f"{self.label} has charge state {q:+d}, and the electron count for this "
+                f"cell cannot be established: {why}, and no POTCAR was given. Without "
+                "NELECT, VASP runs the NEUTRAL cell -- a different defect, with nothing "
+                "to say so. Pass --potcar (the POTCAR you will run with; NELECT is then "
+                "neutral - q) or --incar NELECT=<value>."
+            )
+        return {}, {
+            "value": None,
+            "source": "neutral cell: VASP's default count (no POTCAR and no source NELECT to check it)",
+        }
 
     @property
     def magnetism(self) -> tuple[str, str]:
@@ -601,11 +732,14 @@ class DefectContext:
             return
         state, reason = self.magnetism
         if state == "unknown":
+            # Group 12 (Zn, Cd, Hg) excluded: a closed d10 shell, and naming
+            # Cd on every CdTe entry would teach users to skip the warning.
             elements = sorted(
                 {
                     site.specie.symbol
                     for site in self.structure
                     if getattr(site.specie, "block", None) in ("d", "f")
+                    and getattr(site.specie, "group", None) != 12
                 }
             )
             hint = (
@@ -707,6 +841,94 @@ def magnetic_state(incar: dict) -> tuple[str, str]:
     )
 
 
+def _composition_counts(structure) -> dict | None:
+    """``{element symbol: count}``, or ``None`` without a structure."""
+    if structure is None:
+        return None
+    counts: dict[str, int] = {}
+    for site in structure:
+        symbol = getattr(site.specie, "symbol", str(site.specie))
+        counts[symbol] = counts.get(symbol, 0) + 1
+    return counts
+
+
+def check_spin_constraint(nelect, nupdown, *, label: str = "this calculation") -> None:
+    """Refuse an INCAR whose fixed moment cannot be met with whole electrons.
+
+    With ``NUPDOWN`` fixed, VASP fills ``(NELECT + NUPDOWN)/2`` majority
+    and ``(NELECT - NUPDOWN)/2`` minority electrons. When the two numbers
+    have different parities those are half-integers: the run completes,
+    with a half-occupied band in each channel, describing a state nobody
+    asked for. Nothing is checked when either value is unknown or
+    fractional (a fractional NELECT is a deliberate choice).
+    """
+    if nelect is None or nupdown is None:
+        return
+    try:
+        n = float(nelect)
+        m = float(nupdown)
+    except (TypeError, ValueError):
+        return
+    if abs(n - round(n)) > _NELECT_TOL or abs(m - round(m)) > _NELECT_TOL:
+        return
+    if abs(m) > n:
+        raise ValueError(f"{label}: NUPDOWN={m:g} exceeds NELECT={n:g}.")
+    if (round(n) - round(m)) % 2:
+        raise ValueError(
+            f"{label}: NELECT={n:g} and NUPDOWN={m:g} have different parities, so "
+            f"VASP would put {(n + m) / 2:g} electrons in one spin channel and "
+            f"{(n - m) / 2:g} in the other -- half-occupied bands, a state nobody "
+            "chose. The usual cause is a NUPDOWN carried over from a calculation "
+            "with another electron count (another charge state, or a core hole "
+            "that adds an electron). Set NUPDOWN for this NELECT explicitly with "
+            "--incar NUPDOWN=..."
+        )
+
+
+def _magmom_total(magmom) -> float | None:
+    """Signed sum of a collinear MAGMOM list, ``None`` otherwise."""
+    values = magmom if isinstance(magmom, (list, tuple)) else [magmom]
+    try:
+        return float(sum(float(value) for value in values))
+    except (TypeError, ValueError):
+        return None  # non-collinear (3-vectors) or unparseable: not checked
+
+
+def _warn_if_nupdown_contradicts_magmom(incar: dict, label: str) -> None:
+    """Warn when an inherited NUPDOWN pins a total moment far from the one
+    the inherited MAGMOM describes.
+
+    The case this exists for: ``doped``'s INCARs set ``NUPDOWN`` to 0 or 1
+    from the electron-count parity, which is right for a non-magnetic host
+    and, on a ferromagnet, forces the total moment to ~0 and quenches
+    local moments. That calculation's structure and energy -- and any
+    spectrum set up from it -- describe a collapsed magnetic state. A
+    warning, not a refusal: an imposed low-spin or ferrimagnetic state
+    can be deliberate.
+    """
+    if int(incar.get("ISPIN", 1) or 1) != 2:
+        return
+    nupdown = incar.get("NUPDOWN")
+    total = _magmom_total(incar.get("MAGMOM")) if incar.get("MAGMOM") is not None else None
+    if nupdown is None or total is None:
+        return
+    try:
+        nupdown = float(nupdown)
+    except (TypeError, ValueError):
+        return
+    if abs(total - nupdown) > max(2.0, 0.25 * abs(total)):
+        warnings.warn(
+            f"{label}: the source calculation fixed NUPDOWN={nupdown:g}, while its "
+            f"initial MAGMOM adds up to {total:g} mu_B. A NUPDOWN of 0 or 1 is what "
+            "doped writes from the electron-count parity, for non-magnetic hosts; on "
+            "a magnetic host it forces the total moment down and can quench local "
+            "moments. That NUPDOWN is inherited here, so this calculation would "
+            "describe the same state -- check the source's converged moments, and "
+            "pass --incar NUPDOWN=... if the source state is not the one intended.",
+            stacklevel=3,
+        )
+
+
 def inherited_incar_settings(entry, structure=None) -> tuple[dict, dict]:
     """``(settings, provenance)`` -- the physical INCAR tags to carry over
     from the source calculation, and a record of what happened to the rest.
@@ -764,6 +986,9 @@ def inherited_incar_settings(entry, structure=None) -> tuple[dict, dict]:
 
         settings[tag] = value
         provenance["inherited"][tag] = PROPAGATED_INCAR_TAGS[tag]
+
+    if "NUPDOWN" in settings:
+        _warn_if_nupdown_contradicts_magmom(incar, getattr(entry, "name", None) or "defect")
 
     present_hybrid = [tag for tag in _HYBRID_TAGS if incar.get(tag)]
     if present_hybrid:
@@ -884,7 +1109,18 @@ def defect_context(entry, *, structure=None) -> DefectContext:
             "wyckoff": getattr(entry, "wyckoff", None),
             "degeneracy_factors": dict(getattr(entry, "degeneracy_factors", {}) or {}),
         },
+        source_composition=_composition_counts(_source_cell(entry)),
     )
+
+
+def _source_cell(entry):
+    """The cell the source calculation ran on: the entry's own supercell,
+    whatever ``structure=`` substitutes for the calculation being set up."""
+    cell = getattr(entry, "defect_supercell", None)
+    if cell is None:
+        sc_entry = getattr(entry, "sc_entry", None)
+        cell = getattr(sc_entry, "structure", None)
+    return cell
 
 
 def load_defect_entries(path: str | Path) -> dict[str, Any]:
@@ -978,35 +1214,6 @@ def summarise_entries(entries: dict[str, Any]) -> list[dict]:
     return sorted(rows, key=lambda r: (r["name"].rsplit("_", 1)[0], r["charge_state"]))
 
 
-def _override_for(
-    context,
-    technique: str | None,
-    calc_type: str | None,
-    allow_charged: bool,
-    allow_magnetic: bool,
-    allow_mixed_theory: bool,
-) -> bool:
-    """Which ``allow_*`` flag answers the refusal ``check_technique``
-    just raised.
-
-    Shared by ``for_calculation`` and the CLI so the two cannot drift:
-    three guards now fire from one method, and matching the wrong flag to
-    a refusal would either wave through something the user did not
-    authorise or refuse something they did.
-
-    Order matters. ``check_technique`` tests charge first, so a charged
-    *and* hybrid entry is refused for its charge and must be answerable
-    by ``allow_charged`` -- the same order is reproduced here rather than
-    inferred.
-    """
-    if context.is_charged and technique in CHARGED_CELL_UNSUPPORTED:
-        return allow_charged
-    if context.is_hybrid_source and technique in MIXED_THEORY_UNSUPPORTED:
-        if technique != "nmr" or calc_type in _MIXED_THEORY_NMR_CALC_TYPES:
-            return allow_mixed_theory
-    return allow_magnetic
-
-
 def for_calculation(
     entry,
     generate: Callable,
@@ -1043,13 +1250,15 @@ def for_calculation(
         technique = module.rsplit(".", 1)[-1]
     if technique == "nmr" and calc_type is None:
         calc_type = kwargs.get("calc_type")
-    if not (allow_charged and allow_magnetic):
-        try:
-            context.check_technique(technique, calc_type=calc_type)
-        except ValueError:
-            if not _override_for(context, technique, calc_type, allow_charged,
-                                 allow_magnetic, allow_mixed_theory):
-                raise
+    # Every waiver goes in with the check, so each refusal is answered only
+    # by its own flag. Catching the refusal and then asking which single
+    # flag "answers" it let allow_charged wave through a hybrid refusal on
+    # a charged hybrid entry, and allow_charged + allow_magnetic skipped
+    # the checks altogether.
+    context.check_technique(
+        technique, calc_type=calc_type, allow_charged=allow_charged,
+        allow_magnetic=allow_magnetic, allow_mixed_theory=allow_mixed_theory,
+    )
 
     parameters = inspect.signature(generate).parameters
 
@@ -1076,13 +1285,38 @@ def for_calculation(
     # `incar_settings`, but IR takes `phonon_incar_settings` AND
     # `born_incar_settings`, and a magnetic system needs ISPIN on both.
     # Checking for the exact name silently skipped IR entirely.
-    if inherit_incar and context.inherited_incar:
+    #
+    # Only for the VASP route: FEFF and GPAW take no INCAR, and refuse one.
+    #
+    # NELECT is resolved here too, even with inherit_incar=False: it is the
+    # charge state, not an inherited preference, and a charged cell set up
+    # without it runs neutral.
+    #
+    # Not for PL's ground_/excited_incar_settings: the two branches are
+    # usually two charge states, and only the caller knows which.
+    core_hole = technique == "xas" or (
+        technique == "xps" and kwargs.get("method") == "final_state"
+    )
+    if kwargs.get("backend", "vasp") == "vasp":
         for name in parameters:
             if not name.endswith("incar_settings"):
                 continue
-            merged = dict(context.inherited_incar)
-            merged.update(kwargs.get(name) or {})
-            kwargs[name] = merged
+            user = kwargs.get(name) or {}
+            merged = dict(context.inherited_incar) if inherit_incar else {}
+            if name in _SAME_CELL_INCAR_PARAMETERS:
+                electrons, _ = context.resolve_electron_count(
+                    potcar_path=kwargs.get("potcar_path"), user_settings=user
+                )
+                merged.update(electrons)
+            merged.update(user)
+            # A core-hole run changes the valence count itself; its NUPDOWN is
+            # checked against ground NELECT +/- CLZ in backends/vasp.py.
+            if not core_hole:
+                check_spin_constraint(
+                    merged.get("NELECT"), merged.get("NUPDOWN"), label=context.label
+                )
+            if merged:
+                kwargs[name] = merged
 
     if context.is_shallow:
         warnings.warn(

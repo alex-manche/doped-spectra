@@ -214,7 +214,6 @@ def _defect_context_from_args(args: argparse.Namespace, technique: str):
         return None
 
     from .from_doped import (
-        _override_for,
         defect_context,
         load_defect_entries,
     )
@@ -245,19 +244,18 @@ def _defect_context_from_args(args: argparse.Namespace, technique: str):
 
     calc_type = getattr(args, "calc_type", None)
     try:
-        context.check_technique(technique, calc_type=calc_type)
-    except ValueError as exc:
-        # Which flag answers which refusal is decided in one place, in
-        # from_doped, so the CLI and the Python API cannot drift apart.
-        if not _override_for(
-            context,
+        # The waivers go in with the check, so that each refusal is
+        # answered by its own flag only -- the same call the Python API
+        # makes, so the two cannot drift apart.
+        context.check_technique(
             technique,
-            calc_type,
-            getattr(args, "allow_charged", False),
-            getattr(args, "allow_magnetic", False),
-            getattr(args, "allow_mixed_theory", False),
-        ):
-            raise CLIError(str(exc)) from exc
+            calc_type=calc_type,
+            allow_charged=getattr(args, "allow_charged", False),
+            allow_magnetic=getattr(args, "allow_magnetic", False),
+            allow_mixed_theory=getattr(args, "allow_mixed_theory", False),
+        )
+    except ValueError as exc:
+        raise CLIError(str(exc)) from exc
     return context
 
 
@@ -316,22 +314,63 @@ def _setup_structure(args: argparse.Namespace, technique: str):
     return context.structure
 
 
-def _inherited_incar_settings(args: argparse.Namespace, user_settings: dict | None) -> dict | None:
+def _inherited_incar_settings(
+    args: argparse.Namespace, user_settings: dict | None, *, core_hole: bool = False,
+    step: str | None = None,
+) -> dict | None:
     """Merge the source calculation's physical tags under the user's own.
 
     Priority, lowest first: this package's technique defaults, then what
-    the source calculation decided (ISPIN/MAGMOM/LDAU*/ENCUT), then
-    anything the user typed with ``--incar``. The middle layer is new and
-    is the point: without it, an NMR INCAR generated for a 24-Fe(III)
-    cell carried no ISPIN at all, so VASP ran it non-spin-polarised and
-    returned shieldings for an electronic structure that does not exist.
+    the source calculation decided (ISPIN/MAGMOM/NUPDOWN/LDAU*/ENCUT), then
+    the electron count for the entry's charge state (NELECT), then
+    anything the user typed with ``--incar``. The middle layers are the
+    point: without the first, an NMR INCAR generated for the 24-Fe(II)
+    NFPP cell carried no ISPIN at all, so VASP ran it non-spin-polarised
+    and returned shieldings for an electronic structure that does not
+    exist; without the second, every charged entry ran at the neutral
+    electron count. The result is refused when NELECT and NUPDOWN cannot
+    both be met with whole electrons (``check_spin_constraint``).
+
+    ``step`` names the calculation when a technique writes several (IR's
+    displacements and Born step), so the provenance sidecar keeps each
+    one's electron count instead of the last.
     """
     context = getattr(args, "_defect_context", None)
-    if context is None or not context.inherited_incar:
+    if context is None:
         return user_settings or None
+
+    from .from_doped import check_spin_constraint
+
     merged = dict(context.inherited_incar)
+    # NELECT between the inherited tags and the user's: it is the charge
+    # state in the only form VASP reads, so a charged entry can no longer
+    # reach VASP without it (see DefectContext.resolve_electron_count).
+    try:
+        electrons, provenance = context.resolve_electron_count(
+            potcar_path=getattr(args, "potcar", None), user_settings=user_settings
+        )
+    except ValueError as exc:
+        raise CLIError(str(exc)) from exc
+    merged.update(electrons)
     merged.update(user_settings or {})
-    return merged
+    # A core-hole calculation changes the valence count itself, so its
+    # NUPDOWN must match ground NELECT +/- CLZ, not the ground count: that
+    # check lives with the core-hole setup (backends/vasp.py).
+    if not core_hole:
+        try:
+            check_spin_constraint(merged.get("NELECT"), merged.get("NUPDOWN"), label=context.label)
+        except ValueError as exc:
+            raise CLIError(str(exc)) from exc
+    if step is None:
+        args._electron_count = provenance
+    else:
+        counts = getattr(args, "_electron_count", None)
+        counts = counts if isinstance(counts, dict) and "source" not in counts else {}
+        counts[step] = provenance
+        args._electron_count = counts
+    if "NELECT" in electrons:
+        _vprint(args, f"(NELECT = {electrons['NELECT']:g}: {provenance['source']})")
+    return merged or None
 
 
 def _parse_kpoints(spec: str):
@@ -596,6 +635,9 @@ def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
             "not_inherited": context.incar_provenance.get("skipped", {}),
             "source": context.incar_provenance.get("source"),
         },
+        # The charge state as VASP reads it: which NELECT was written (or
+        # left to VASP's neutral default) and on what evidence.
+        "electron_count": getattr(args, "_electron_count", None),
     }
     path = Path(output_dir) / "doped_provenance.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1291,8 +1333,18 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "ir")
     kpoints = _parse_kpoints(args.kpoints)
-    phonon_incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
-    born_incar_settings = _inherited_incar_settings(args, _parse_incar_overrides(args.born_incar))
+    phonon_overrides = _incar_overrides_with_shortcuts(args)
+    # Both steps describe the same cell, so the physics typed once
+    # (--incar, --encut, --ispin, a --u-sweep point) reaches the Born
+    # step too; --born-incar then overrides on top of it, for that step
+    # only (e.g. the neutral-count donor recipe). Before, --incar reached
+    # the displacements alone: `--ispin 2` gave a spin-polarised force set
+    # and a non-spin-polarised LEPSILON, with nothing to say so.
+    born_overrides = {**phonon_overrides, **_parse_incar_overrides(args.born_incar)}
+    phonon_incar_settings = _inherited_incar_settings(
+        args, phonon_overrides, step="phonon_displacements"
+    )
+    born_incar_settings = _inherited_incar_settings(args, born_overrides, step="born_charges")
 
     def _setup(output_dir: Path) -> dict:
         return ir.generate_ir_calculation(
@@ -1327,7 +1379,7 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--distance", type=float, default=0.01, help="Finite-displacement distance (Angstrom)")
     setup.add_argument("--no-diagonal", action="store_true", help="Disable diagonal displacements")
     setup.add_argument("--symprec", type=float, default=1e-5, help="Symmetry tolerance for displacement reduction")
-    setup.add_argument("--born-incar", action="append", metavar="KEY=VALUE", help="INCAR override for the born_charges/ LEPSILON calculation, repeatable")
+    setup.add_argument("--born-incar", action="append", metavar="KEY=VALUE", help="INCAR override for the born_charges/ LEPSILON calculation only, repeatable -- applied on top of --incar/--encut/--ispin, which reach both steps")
     setup.set_defaults(func=_cmd_ir_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
@@ -1463,6 +1515,47 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _elements_that_can_carry_a_moment(structure) -> list[str]:
+    """d- and f-block elements present, minus group 12 (Zn, Cd, Hg), whose
+    d10 shell is closed in every compound this package targets -- naming
+    Cd on every CdTe setup would teach users to ignore the warning."""
+    return sorted({
+        site.specie.symbol for site in structure
+        if getattr(site.specie, "block", None) in ("d", "f")
+        and getattr(site.specie, "group", None) != 12
+    })
+
+
+def _warn_if_shielding_magnetism_unknown(args: argparse.Namespace, structure, incar_settings) -> None:
+    """The ``--structure`` route's counterpart of the doped route's
+    magnetic guard: there is no source INCAR to read, so nothing can be
+    refused, but an LCHIMAG run with no ISPIN on a cell that *can* carry a
+    moment is exactly the silent wrong answer docs/pitfalls.md describes
+    (VASP defaults to ISPIN=1, and the parse-time guard then sees a
+    non-spin-polarised run and accepts it). Say so, without claiming to
+    know: low-spin Fe(II) is diamagnetic."""
+    if getattr(args, "_defect_context", None) is not None:
+        return  # the doped route has its own guard (from_doped.check_nmr_setup)
+    if getattr(args, "calc_type", None) not in (None, "shielding"):
+        return
+    if "ISPIN" in {str(key).upper() for key in (incar_settings or {})}:
+        return  # set deliberately (ISPIN=2 is refused by nmr_shielding_incar)
+    elements = _elements_that_can_carry_a_moment(structure)
+    if not elements:
+        return
+    warnings.warn(
+        f"Setting up an LCHIMAG (orbital shielding) calculation with no ISPIN for a "
+        f"structure containing {', '.join(elements)}, which can carry a local moment. "
+        "That is not a determination -- low-spin Fe(II) and plenty of other d-block "
+        "chemistry is diamagnetic -- but if this system is magnetic, VASP will run it "
+        "non-spin-polarised (ISPIN=1 is its default), the parse-time guard will see a "
+        "non-magnetic calculation and accept it, and the shieldings will describe an "
+        "electronic structure that does not exist. For a magnetic system use "
+        "--calc-type hyperfine (+ efg); see docs/nmr_validity.md.",
+        stacklevel=2,
+    )
+
+
 def _cmd_nmr_setup(args: argparse.Namespace) -> int:
     from . import nmr
 
@@ -1470,6 +1563,7 @@ def _cmd_nmr_setup(args: argparse.Namespace) -> int:
     kpoints = _parse_kpoints(args.kpoints)
     incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
     quad_efg = args.quad_efg
+    _warn_if_shielding_magnetism_unknown(args, structure, incar_settings)
 
     # Refused up front rather than left to generate_nmr_calculation, so a
     # missing flag reads as a missing flag instead of as a library error two
@@ -1821,7 +1915,9 @@ def _cmd_xps_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "xps")
     kpoints = _parse_kpoints(args.kpoints)
-    incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
+    incar_settings = _inherited_incar_settings(
+        args, _incar_overrides_with_shortcuts(args), core_hole=args.method == "final_state"
+    )
 
     def _setup(output_dir: Path) -> dict:
         return xps.generate_xps_calculation(
@@ -2159,9 +2255,11 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
         return _run_setup(args, _setup_feff, structure)
 
     kpoints = _parse_kpoints(args.kpoints)
-    incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
     if not args.potcar:
         raise CLIError("xas setup requires --potcar (needed to split out the absorber species)")
+    incar_settings = _inherited_incar_settings(
+        args, _incar_overrides_with_shortcuts(args), core_hole=True
+    )
 
     feff_only = {
         "--cluster-radius": args.cluster_radius is not None,
