@@ -2010,7 +2010,12 @@ def _add_xps_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--absorber-species", default=None, help="Required for --method final_state")
     setup.add_argument("--level", default=None, help="AO label, e.g. '3d' -- required for --method final_state")
     setup.add_argument("--cl-z", type=float, default=1.0, help="Core-hole charge (--method final_state)")
-    setup.add_argument("--core-hole-method", choices=("xch", "fch"), default="xch")
+    setup.add_argument(
+        "--core-hole-method", choices=("xch", "fch"), default="xch",
+        help="--method final_state: xch keeps the excited electron (conduction band), fch "
+             "removes it (compensating background). A NELECT given with --incar (or by "
+             "--from-json) is the cell's GROUND-state count; the core-hole count is derived",
+    )
     setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None)
     setup.add_argument("--max-radius", type=float, default=None, help="Truncate far sites to one representative beyond this radius (needs --defect-frac-coords)")
     setup.set_defaults(func=_cmd_xps_setup)
@@ -2668,7 +2673,13 @@ def _add_xas_region_parser(
         setup.add_argument("--gpaw-dks-energies", metavar="JSON",
                            help="GPAW only: JSON object mapping calculated site indices to DKS transition energies in eV")
         setup.add_argument("--cl-z", type=float, default=1.0, help="VASP backend only: core-hole charge")
-        setup.add_argument("--method", choices=("xch", "fch"), default="xch", help="VASP backend only")
+        setup.add_argument(
+            "--method", choices=("xch", "fch"), default="xch",
+            help="VASP backend only. xch: the excited electron stays, in the conduction band; "
+                 "fch: it leaves and a background compensates. A NELECT given with --incar "
+                 "(or by --from-json) is the cell's GROUND-state count; the core-hole count "
+                 "(+CLZ for xch) is derived from it",
+        )
         setup.add_argument("--nbands", type=int, default=None, help="VASP backend only. Default: a generous estimate from the neutral electron count (see vasp_electrons.resolve_nbands)")
     setup.add_argument(
         "--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None,

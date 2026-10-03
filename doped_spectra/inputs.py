@@ -699,20 +699,44 @@ def xas_sch_incar(
 
         - ``"xch"`` (default, and VASP's own default for ICORELEVEL=2):
           excited-electron-and-core-hole -- the electron goes into the
-          lowest conduction band. VASP "automatically increases NELECT by
-          CLZ" itself, so ``NELECT`` is left unset here; passing ``nelect``
-          with ``method="xch"`` raises.
-        - ``"fch"``: full core-hole -- the electron is removed entirely
-          and charge neutrality is restored via a uniform (jellium)
-          background instead, avoiding XCH's self-interaction error at
-          the cost of that approximation. Requires ``nelect`` (the
-          *neutral* electron count for this POSCAR/POTCAR, e.g. from
-          ``vasp_electrons.neutral_nelect``) since VASP does not adjust it
-          automatically for this method; ``NELECT = nelect - cl_z`` is
-          set explicitly.
+          lowest conduction band, so the valence count is the ground
+          count + CLZ. Without ``nelect``, ``NELECT`` is left unset and
+          VASP adds the CLZ itself; with ``nelect`` (a charged cell, whose
+          count has to be written anyway), ``NELECT = nelect + cl_z`` is
+          written, because an explicit NELECT switches VASP's automatic
+          increase off.
+        - ``"fch"``: full core-hole -- the electron leaves the cell and
+          its charge goes to a uniform (jellium) background instead,
+          avoiding XCH's self-interaction error at the cost of that
+          approximation. The valence count is the ground count, and it
+          has to be written (``NELECT = nelect``), since leaving NELECT
+          unset gets VASP's XCH default.
+
+        The electron counts, and their sources. VASP wiki, "Supercell
+        core-hole calculations": "By default, the XCH method is selected,
+        since VASP automatically increases the number of electrons NELECT
+        by CLZ if ICORELEVEL=2 is selected [...] To run an FCH
+        calculation the setup is completely analogous to an XCH
+        calculation except the number of electrons NELECT needs to be
+        decreased by CLZ (or set to the value as it was used without
+        ICORELEVEL=2)." -- i.e. FCH runs at the *ground* count, CLZ below
+        XCH's. How the automatic increase is made is visible in
+        ``tests/data/CdTe_bulk_XAS_TeK_OUTCAR`` (VASP 6.6.0, no NELECT in
+        its INCAR): the absorber's ZVAL is reported as 7.00 instead of
+        Te's 6.00, and NELECT = 577 = 32*12 + 31*6 + 1*7 is the default
+        count from those raised ZVALs. A NELECT written in the INCAR
+        therefore replaces it, CLZ included -- stated by VASP staff on
+        the VASP forum ("Core-level calculation in charged supercell",
+        2026-06-18: "NELECT in the INCAR takes precedence over this
+        automatic adjustment [...] VASP will not add the +1 on top of
+        your manual value"). Earlier versions wrote ``nelect - cl_z`` for
+        FCH, one CLZ too few: a core hole *and* a valence hole.
     nelect
-        Neutral-cell electron count, required for (and only for)
-        ``method="fch"``.
+        The **ground-state** electron count of this cell -- neutral(POTCAR)
+        minus the charge state, e.g. ``vasp_electrons.neutral_nelect`` for
+        a neutral cell. Required for ``method="fch"``; for ``"xch"``, give
+        it for a charged cell (leaving it out means VASP's neutral
+        default).
     nbands
         Number of bands. **Should be set generously, not left at VASP's
         ground-state default**: an ICORELEVEL=2 spectrum is the matrix
@@ -792,21 +816,26 @@ def xas_sch_incar(
     if nbands is not None:
         extra["NBANDS"] = nbands
 
+    # See the `method` parameter above for the sources of both counts.
+    if any(str(key).upper() == "NELECT" for key in (user_incar_settings or {})):
+        raise ValueError(
+            "NELECT in user_incar_settings would replace the core-hole electron "
+            "count, and whether it meant the ground or the excited count cannot be "
+            "told. Pass the cell's ground-state count as nelect= instead: FCH "
+            "writes it as is, XCH writes it + CLZ."
+        )
     if method == "fch":
         if nelect is None:
             raise ValueError(
-                "method='fch' requires nelect (the neutral-cell electron "
-                "count, e.g. from vasp_electrons.neutral_nelect) -- VASP does not "
-                "adjust NELECT automatically for FCH the way it does for "
-                "XCH."
+                "method='fch' requires nelect (the ground-state electron count "
+                "of this cell, e.g. vasp_electrons.neutral_nelect for a neutral "
+                "one) -- left unset, VASP adds CLZ electrons itself, which is XCH."
             )
-        extra["NELECT"] = nelect - cl_z
+        extra["NELECT"] = float(nelect)
     elif nelect is not None:
-        raise ValueError(
-            "nelect is only meaningful for method='fch' -- VASP handles "
-            "NELECT automatically for method='xch' (default), so leave it "
-            "unset."
-        )
+        # An explicit NELECT switches off VASP's automatic +CLZ, so the
+        # excited electron has to be written in.
+        extra["NELECT"] = float(nelect) + float(cl_z)
 
     return _merge(_BASE, extra, user_incar_settings)
 
