@@ -286,8 +286,8 @@ def contact_shift(
         negative-gamma nucleus gives a contact shift of the opposite
         sign, which is real and must not be absorbed.
     spin
-        S of the magnetic centre (e.g. 5/2 for high-spin Fe(III)), not
-        of the observed nucleus.
+        S of the magnetic centre (e.g. 2 for high-spin Fe(II), as in
+        NFPP; 5/2 for high-spin Fe(III)), not of the observed nucleus.
     g_electron
         The electron g-factor. Required rather than defaulted to the
         free-electron value: for a real ion it is not exactly 2, and the

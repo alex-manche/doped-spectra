@@ -1880,7 +1880,7 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
         "hyperfine-only directory takes this route without --paramagnetic too.",
     )
     pnmr.add_argument("--paramagnetic", action="store_true", help="Build the spectrum from Fermi-contact shifts instead of orbital shieldings")
-    pnmr.add_argument("--spin", type=float, default=None, metavar="S", help="S of the magnetic centre, e.g. 2.5 for high-spin Fe(III) -- not of the observed nucleus")
+    pnmr.add_argument("--spin", type=float, default=None, metavar="S", help="S of the magnetic centre, e.g. 2 for high-spin Fe(II) (NFPP), 2.5 for high-spin Fe(III) -- not of the observed nucleus")
     pnmr.add_argument("--g-electron", type=float, default=None, metavar="G", help="Electron g-factor (not defaulted to 2: for a real ion it is not exactly 2, and the spin-only assumption should be stated by whoever makes it)")
     pnmr.add_argument("--temperature", type=float, default=None, metavar="K", help="Temperature the shift is wanted at")
     pnmr.add_argument("--n-magnetic-centres", type=int, default=None, metavar="N", help="Aligned magnetic centres in the cell; cross-checked against <S_z>/S and refused on mismatch")

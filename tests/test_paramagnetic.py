@@ -24,17 +24,19 @@ from doped_spectra.paramagnetic import (
 )
 
 # A complete, self-consistent set of inputs for a 23Na nucleus next to
-# high-spin Fe(III) -- the NFPP case. Values are plumbing, not physics:
+# high-spin Fe(II) -- the NFPP case: Na4Fe3(PO4)2(P2O7) balances only with
+# Fe2+, and its bulk PBE+U run (tests/data/NFPP_bulk_LEFG_OUTCAR) carries
+# 96 muB over 24 Fe, i.e. S = 2 each. Values are plumbing, not physics:
 # what is asserted below is how the conversion responds to them.
 _NFPP_LIKE = {
     "a_tot_mhz": 1.5,
     "a_1c_mhz": -0.4,
     "include_core_polarisation": True,
     "gyromagnetic_ratio_mhz_per_t": 11.2687,  # 23Na
-    "spin": 2.5,  # high-spin Fe(III)
+    "spin": 2.0,  # high-spin Fe(II), d6
     "g_electron": 2.0023193,
     "temperature_k": 300.0,
-    "s_z_cell": 60.0,  # 24 Fe x 5/2
+    "s_z_cell": 48.0,  # 24 Fe x 2 (= 96 muB / 2)
     "n_magnetic_centres": 24,
     "magnetic_order": "FM",
 }
@@ -217,11 +219,11 @@ def test_the_shift_follows_one_over_temperature():
 
 def test_the_shift_follows_s_s_plus_one():
     low = contact_shift(**{**_NFPP_LIKE, "spin": 0.5, "s_z_cell": 0.5 * 24})
-    high = contact_shift(**_NFPP_LIKE)  # S = 5/2
-    # S(S+1): 0.75 vs 8.75, but A_ion also scales with <S_z>/S, which is
+    high = contact_shift(**_NFPP_LIKE)  # S = 2
+    # S(S+1): 0.75 vs 6, but A_ion also scales with <S_z>/S, which is
     # the same 24 centres either way -- so only the thermal factor moves.
     assert high.curie_factor_per_tesla / low.curie_factor_per_tesla == pytest.approx(
-        (2.5 * 3.5) / (0.5 * 1.5)
+        (2.0 * 3.0) / (0.5 * 1.5)
     )
 
 
@@ -302,9 +304,10 @@ def test_a_centre_count_that_disagrees_with_the_spin_is_refused():
     the state being assumed."""
     with pytest.raises(ValueError, match="did not converge to the state"):
         contact_shift(**{**_NFPP_LIKE, "n_magnetic_centres": 12})
-    # ... and the same mismatch seen from the spin side.
+    # ... and the same mismatch seen from the spin side: Fe(III)'s S = 5/2
+    # on a cell whose <S_z> says 24 x Fe(II).
     with pytest.raises(ValueError, match="did not converge to the state"):
-        contact_shift(**{**_NFPP_LIKE, "spin": 2.0})
+        contact_shift(**{**_NFPP_LIKE, "spin": 2.5})
 
 
 def test_zero_and_negative_temperatures_are_refused():

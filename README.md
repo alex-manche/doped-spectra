@@ -5,7 +5,7 @@
 Simulated spectroscopy (IR, Raman, NMR, XAS, XPS, UV-Vis/EELS, valence-band
 photoemission, photoluminescence, and transient absorption)
 of doped/defective solids from VASP
-(≥ 6.6.1), with FEFF/GPAW XAS and GPAW optical/EELS backends, designed to interoperate with
+(written and tested against 6.6.0), with FEFF/GPAW XAS and GPAW optical/EELS backends, designed to interoperate with
 [doped](https://github.com/SMTG-Bham/doped): take the relaxed bulk and
 defect supercells that `doped` produces, generate the spectroscopy inputs,
 parse the outputs, and compare pristine vs. doped spectra. Each technique
@@ -133,7 +133,7 @@ doped_spectra/                    grouped below by role
 |---|---|---|
 | IR | Phonopy phonons + LEPSILON Born charges | Pinned against real VASP 6.6.0 (Z\*=+2.335, eps_inf=8.72, one 139.3 cm⁻¹ T2 mode); ISPIN=1 and ISPIN=2 reruns give identical forces and Born charges |
 | Raman | Finite-diff d(eps)/dQ, vendored Phonopy-Spectroscopy maths | Wired end-to-end incl. mode-character targeting; checked against a real VASP 6.6.0 output (CdTe v_Cd neutral, 63 atoms, 9 selected modes, 32–154 cm⁻¹). The strongest line, 153.6 cm⁻¹, lies inside the bulk phonon band (bulk maximum 157.3 cm⁻¹ in the same 64-atom cell; bulk TO 139.3 cm⁻¹): consistent with a zone-boundary optical mode folded to Γ by the supercell and made Raman-active by the vacancy |
-| NMR | LCHIMAG shielding, LEFG quadrupolar | Shielding pinned against a real VASP 6.6.0 OUTCAR, and identical in an ISPIN=2 rerun (< 0.01 ppm); EFG (LEFG): `spec nmr parse` now reads an EFG-only run without referencing, to be checked on the real run |
+| NMR | LCHIMAG shielding, LEFG quadrupolar | Shielding pinned against a real VASP 6.6.0 OUTCAR, and identical in an ISPIN=2 rerun (< 0.01 ppm); EFG (LEFG) parsing pinned against real VASP 6.6.0 output too (NFPP bulk LEFG with `QUAD_EFG` set — `LEFG` without `QUAD_EFG` still has no real fixture); `spec nmr parse` now reads an EFG-only run without referencing, to be checked on the real run |
 | Paramagnetic NMR | VASP **LHYPERFINE** contact couplings | Curie-law contact shifts and transferable per-bond-pathway constants; [scope, guards and the <S_z> convention](docs/paramagnetic.md) |
 | XAS / EXAFS | VASP core hole, **FEFF** clusters or **GPAW** K-edge transition potential | Shared `Spectrum`/manifest contract; [GPAW scope and validation](docs/gpaw.md); FEFF EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
 | XPS | Core-level shifts (ICORELEVEL=1/2) | Initial-state pinned against a real OUTCAR; final-state untested, and a ΔSCF energy from its runs needs ISPIN=2 on one VASP 6.6.0 build, whose ISPIN=1 total energies are wrong: setup warns, `--force-ispin2` avoids it ([known issue](docs/pitfalls.md#known-issues)) |

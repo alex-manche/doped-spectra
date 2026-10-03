@@ -4,7 +4,9 @@ relaxation, or a ``doped`` ``DefectEntry``.
 
 Philosophy: mirror doped's approach — sensible, documented defaults that the
 user can override with ``user_incar_settings``. All settings below target
-VASP >= 6.6.1 and PBE(+U) semiconductors; hybrid caveats are flagged inline.
+VASP 6.6.0 (what these inputs were written and tested against; later
+versions not re-checked) and PBE(+U) semiconductors; hybrid caveats are
+flagged inline.
 
 Everything here produces plain pymatgen ``Incar`` objects (plus displaced
 structures where relevant) so it stays HPC-agnostic; job submission is up to

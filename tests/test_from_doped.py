@@ -691,7 +691,7 @@ def test_summary_does_not_call_a_generated_entry_parsed(entry):
 # ---------------------------------------------------------------------------
 #
 # The failure this closes, observed on NFPP (Na4Fe3(PO4)2(P2O7) with 24
-# high-spin Fe(III)): `spec nmr setup` wrote an INCAR with NO ISPIN at
+# high-spin Fe(II)): `spec nmr setup` wrote an INCAR with NO ISPIN at
 # all, because inputs._BASE sets none. VASP defaults to ISPIN=1, the run
 # finishes without error, and the shieldings describe a non-magnetic
 # electronic structure that does not exist. Silent, not loud.
