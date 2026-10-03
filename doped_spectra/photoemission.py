@@ -62,9 +62,12 @@ direct reproduction against Galore 0.9.2, not assumed). Both of the
 following are already fixed on Galore's own ``master`` branch (commit
 ``1e66eb9``, 2024-10-08, "Package modernisation: Python >= 3.9,
 pyproject.toml, tox", #57 -- checked directly against that commit's diff,
-not assumed) but not released to PyPI since: 0.9.2 itself was tagged
-2024-10-07, the day *before* that fix landed, and no release has picked it
-up in the time since:
+not assumed); 0.9.2 itself was tagged 2024-10-07, the day *before* that
+fix landed. **Galore 0.10.0 ships both fixes** -- checked in its installed
+source (``cross_sections.py`` imports ``importlib.resources.files`` and
+reads the Scofield coefficients with ``numpy.frombuffer``), and the full
+test suite, arbitrary-keV case included, passes against it. What follows
+applies to Galore <= 0.9.2:
 
 - Galore's ``cross_sections.py`` does ``from pkg_resources import
   resource_filename``, which fails if ``pkg_resources`` (shipped by
@@ -95,11 +98,11 @@ up in the time since:
   unaffected data path and are unaffected. There is no fix available
   from this package's side (it is entirely inside Galore's own
   ``get_cross_sections_scofield``); downgrading to ``numpy<2`` in the
-  same environment is the only known workaround until Galore's fix above
-  (which also replaces this exact ``fromstring`` call with
-  ``frombuffer``) is released. ``tests/test_photoemission.py``'s
-  float-weighting case is marked ``xfail`` for this reason, not silently
-  skipped.
+  same environment is the only workaround short of Galore 0.10.0
+  (which replaces this exact ``fromstring`` call with ``frombuffer``).
+  ``tests/test_photoemission.py``'s float-weighting case is a strict
+  ``xfail`` on Galore < 0.10.0 with NumPy >= 2, and must pass everywhere
+  else.
 
 2. What Galore actually does (called directly, not reimplemented)
 ------------------------------------------------------------------------
