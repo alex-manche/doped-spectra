@@ -3,6 +3,52 @@
 Moved here from `docs/tutorial.md` so it can be linked directly from the
 README without pulling in the whole tutorial. Real problems.
 
+## Known issues
+
+### ISPIN=1 total energies are wrong on one VASP 6.6.0 build
+
+Measured on the VASP 6.6.0 build on BlueBEAR (the build that wrote the
+6.6.0 fixtures under `tests/data/`): **every `ISPIN=1` run returns a wrong
+total energy, and a wrong stress.** The offset is not a constant; it
+depends on the settings:
+
+| Calculation | Error in the ISPIN=1 total energy |
+|---|---|
+| 64-atom CdTe cell, PBE | +8.76 eV/atom |
+| LOPTICS with many empty bands | +64 eV/atom |
+| Na metal | −22 eV/atom |
+
+Everything else checked is **identical** to `ISPIN=2`: forces (largest
+difference < 1e-4 eV/Å), Born charges (Z\* = ±2.335 either way),
+eigenvalues and band gaps, and NMR shieldings (difference < 0.01 ppm).
+Rerunning with `ISPIN = 2` and `MAGMOM = N*0.0` gives the right energy.
+
+So what is at risk is anything built from **total energies**: the
+configuration-coordinate energies of `spec pl`, a ΔSCF core-level binding
+energy taken from final-state (`ICORELEVEL=2`) runs, and defect formation
+energies. `spec pl setup` and `spec xps setup --method final_state` warn
+when they are about to write `ISPIN=1`. (`spec xps parse` itself reads
+the absorber's core *eigenvalue* from those runs, not a ΔSCF energy.)
+
+**The workaround, opt-in:** `--force-ispin2` on any `spec ... setup`, or
+`DOPED_SPECTRA_FORCE_ISPIN2=1` in the environment to apply it to every
+setup without typing it. From Python, wrap the `generate_*_calculation`
+call in `with inputs.force_ispin2(structure): ...`. Every INCAR that would
+otherwise run at `ISPIN=1` is written with `ISPIN = 2` and
+`MAGMOM = <natoms>*0.0`, except that:
+
+- a `MAGMOM` you set (with `--incar`, or inherited through `--from-json`)
+  is kept;
+- a structure that carries non-zero site moments gets `ISPIN = 2` but no
+  zeroed `MAGMOM`, and a warning to set one (this package does not copy
+  site moments into `MAGMOM`);
+- an INCAR that is already spin-polarised (hyperfine runs, or an explicit
+  `ISPIN=2`) or non-collinear is left alone;
+- an explicit `ISPIN=1` is overridden, with a warning;
+- an `LCHIMAG` (NMR shielding) INCAR stays at `ISPIN=1`, with a warning:
+  `nmr_shielding_incar` refuses `ISPIN=2` for a physics reason (see
+  [`nmr_validity.md`](nmr_validity.md)), and the shielding is unaffected.
+
 ## Which VASP binary to run is not a property of the k-mesh
 
 **`vasp_gam` is not the right binary merely because the k-mesh is

@@ -2509,3 +2509,104 @@ def test_u_sweep_parse_needs_the_setup_manifest(tmp_path, capsys):
         "--defect-frac-coords", "0", "0", "0",
     ]) == 1
     assert "run the setup stage with --u-sweep first" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# --force-ispin2 / DOPED_SPECTRA_FORCE_ISPIN2: ISPIN=2 with MAGMOM = N*0.0 in
+# every INCAR a setup writes (docs/pitfalls.md, "Known issues")
+# ---------------------------------------------------------------------------
+
+
+def _incars_under(root: Path) -> dict[str, str]:
+    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("INCAR"))}
+
+
+def test_force_ispin2_flag_reaches_every_incar_a_setup_writes(cdte_contcar, tmp_path, capsys):
+    """IR writes two different INCARs (phonon displacements and the
+    LEPSILON born_charges run); both have to carry it, which is what
+    implementing it once in inputs._merge buys."""
+    natoms = len(Structure.from_file(cdte_contcar))
+    out = tmp_path / "ir"
+    assert cli.main(["ir", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out),
+                     "--force-ispin2"]) == 0
+    incars = _incars_under(out)
+    assert any(name.startswith("born_charges") for name in incars)
+    assert any(name.startswith("phonon_displacements") for name in incars)
+    for name, text in incars.items():
+        assert "ISPIN = 2" in text, name
+        assert f"MAGMOM = {natoms}*0.0" in text, name
+    assert "ISPIN=2 forced by --force-ispin2" in capsys.readouterr().out
+
+
+def test_without_force_ispin2_setup_incars_are_unchanged(cdte_contcar, tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("DOPED_SPECTRA_FORCE_ISPIN2", raising=False)
+    out = tmp_path / "ir"
+    assert cli.main(["ir", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 0
+    for name, text in _incars_under(out).items():
+        assert "ISPIN" not in text, name
+        assert "MAGMOM" not in text, name
+    assert "forced" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES"])
+def test_force_ispin2_environment_variable(cdte_contcar, tmp_path, monkeypatch, value):
+    natoms = len(Structure.from_file(cdte_contcar))
+    monkeypatch.setenv("DOPED_SPECTRA_FORCE_ISPIN2", value)
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 0
+    text = (out / "INCAR").read_text()
+    assert "ISPIN = 2" in text
+    assert f"MAGMOM = {natoms}*0.0" in text
+
+
+@pytest.mark.parametrize("value", ["0", "", "off"])
+def test_force_ispin2_environment_variable_off(cdte_contcar, tmp_path, monkeypatch, value):
+    monkeypatch.setenv("DOPED_SPECTRA_FORCE_ISPIN2", value)
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 0
+    assert "ISPIN" not in (out / "INCAR").read_text()
+
+
+def test_force_ispin2_environment_variable_refuses_an_unclear_value(cdte_contcar, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DOPED_SPECTRA_FORCE_ISPIN2", "maybe")
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 2
+    assert "DOPED_SPECTRA_FORCE_ISPIN2='maybe' is neither on nor off" in capsys.readouterr().err
+    _assert_dir_empty_or_absent(out)
+
+
+def test_force_ispin2_keeps_a_magmom_given_with_incar(cdte_contcar, tmp_path):
+    natoms = len(Structure.from_file(cdte_contcar))
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out),
+                     "--force-ispin2", "--incar", f"MAGMOM={[0.5] * natoms}"]) == 0
+    text = (out / "INCAR").read_text()
+    assert "ISPIN = 2" in text
+    assert f"MAGMOM = {natoms}*0.5" in text
+
+
+def test_force_ispin2_shows_in_a_dry_run(cdte_contcar, tmp_path, capsys):
+    natoms = len(Structure.from_file(cdte_contcar))
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out),
+                     "--force-ispin2", "--dry-run"]) == 0
+    printed = capsys.readouterr().out
+    assert "ISPIN = 2" in printed
+    assert f"MAGMOM = {natoms}*0.0" in printed
+    _assert_dir_empty_or_absent(out)
+
+
+def test_force_ispin2_on_pl_setup_covers_both_branches(cdte_contcar, tmp_path):
+    """PL is the setup whose result is built from total energies, and the
+    one setup with its own argument list rather than the common one."""
+    pytest.importorskip("doped")
+    natoms = len(Structure.from_file(cdte_contcar))
+    out = tmp_path / "pl"
+    assert cli.main(["pl", "setup", "--ground-structure", str(cdte_contcar),
+                     "--excited-structure", str(cdte_contcar), "--output-dir", str(out),
+                     "--n-points", "3", "--force-ispin2"]) == 0
+    incars = _incars_under(out)
+    assert {name.split("/")[0] for name in incars} == {"ground", "excited"}
+    for name, text in incars.items():
+        assert "ISPIN = 2" in text, name
+        assert f"MAGMOM = {natoms}*0.0" in text, name

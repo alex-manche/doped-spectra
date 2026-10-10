@@ -72,6 +72,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import sys
 import tempfile
 import warnings
@@ -801,30 +802,87 @@ def _dispatch(args: argparse.Namespace) -> int:
     return _run_u_sweep_parse(args)
 
 
-def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict]) -> int:
+_FORCE_ISPIN2_ENV = "DOPED_SPECTRA_FORCE_ISPIN2"
+
+
+def _force_ispin2_source(args: argparse.Namespace) -> str | None:
+    """What asked for ``inputs.force_ispin2``, if anything: the flag, or
+    the environment variable for a user whose every run needs it (see
+    docs/pitfalls.md, "Known issues"). A value that is neither on nor off
+    is refused rather than read as either."""
+    if getattr(args, "force_ispin2", False):
+        return "--force-ispin2"
+    raw = os.environ.get(_FORCE_ISPIN2_ENV)
+    value = (raw or "").strip().lower()
+    if value in ("", "0", "false", "no", "off"):
+        return None
+    if value in ("1", "true", "yes", "on"):
+        return f"{_FORCE_ISPIN2_ENV}={raw}"
+    raise CLIError(
+        f"{_FORCE_ISPIN2_ENV}={raw!r} is neither on nor off. Set it to 1 to write "
+        "ISPIN=2 with MAGMOM = <natoms>*0.0 in every 'spec ... setup', or to 0 (or "
+        "unset it) for the default."
+    )
+
+
+def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict], structure) -> int:
     """Call ``setup_callable(output_dir)`` (a thin closure around the
     real ``generate_*_calculation``) -- redirected to a throwaway
     temporary directory and its resulting file tree printed instead of
     actually being written, if ``--dry-run`` was given. The exact same
     code path either way, so a dry run can never show something
     different from what a real run would actually write.
+
+    ``structure`` is the one being set up. It matters only under
+    ``--force-ispin2``/``DOPED_SPECTRA_FORCE_ISPIN2``, which wraps the call
+    in ``inputs.force_ispin2`` -- here, once, rather than in each handler.
+    It is required anyway so that a new handler cannot forget it.
     """
+    from contextlib import nullcontext
+
+    from .inputs import force_ispin2
+
+    source = _force_ispin2_source(args)
+    with (force_ispin2(structure, source=source) if source else nullcontext()) as forced:
+        if args.dry_run:
+            with tempfile.TemporaryDirectory() as tmp:
+                setup_callable(Path(tmp))
+                _print_dry_run_tree(Path(tmp), args.output_dir)
+        else:
+            output_dir = Path(args.output_dir)
+            info = setup_callable(output_dir)
+    # Said even in a dry run, and only when an INCAR actually changed: an
+    # environment variable set long ago is easy to forget, and a FEFF or
+    # GPAW setup writes no INCAR for it to change.
+    forced_note = (
+        f"(ISPIN=2 forced by {source}, with MAGMOM = <natoms>*0.0 wherever none "
+        "was set -- see docs/pitfalls.md, 'Known issues')"
+        if forced is not None and forced.applied
+        else None
+    )
     if args.dry_run:
-        with tempfile.TemporaryDirectory() as tmp:
-            setup_callable(Path(tmp))
-            _print_dry_run_tree(Path(tmp), args.output_dir)
+        if forced_note:
+            print(forced_note)
         return 0
 
-    output_dir = Path(args.output_dir)
-    info = setup_callable(output_dir)
     manifest_path = info.get("manifest_path")
     sidecar = _write_doped_provenance(args, output_dir)
     print(f"Wrote {output_dir}/" + (f" (manifest: {manifest_path})" if manifest_path else ""))
     if sidecar is not None:
         print(f"  inherited-INCAR provenance: {sidecar}")
+    if forced_note:
+        print(f"  {forced_note}")
     if "nbands" in info:
         _vprint(args, f"(nbands used: {info['nbands']}, recommended: {info.get('recommended_nbands')})")
     return 0
+
+
+_FORCE_ISPIN2_HELP = (
+    "Write ISPIN=2 with MAGMOM = <natoms>*0.0 into every INCAR that would otherwise "
+    "run at ISPIN=1 (MAGMOM is kept if set). The workaround for a VASP 6.6.0 build "
+    "whose ISPIN=1 total energies are wrong -- see docs/pitfalls.md, 'Known issues'. "
+    "Also on when DOPED_SPECTRA_FORCE_ISPIN2=1"
+)
 
 
 def _add_common_setup_args(
@@ -909,7 +967,7 @@ def _add_common_setup_args(
     )
     parser.add_argument("--output-dir", default=".", help="Where to write the inputs (default: current directory)")
     if not include_vasp_flags:
-        parser.set_defaults(potcar=None, kpoints="gamma", encut=None, ispin=None, incar=None)
+        parser.set_defaults(potcar=None, kpoints="gamma", encut=None, ispin=None, incar=None, force_ispin2=False)
         parser.add_argument("--dry-run", action="store_true", help="Show what would be written, without writing it")
         parser.add_argument("--verbose", action="store_true", help="Show derived defaults as they're resolved")
         return
@@ -931,6 +989,7 @@ def _add_common_setup_args(
         )
     parser.add_argument("--encut", type=float, default=None, help="Shortcut for --incar ENCUT=...")
     parser.add_argument("--ispin", type=int, choices=(1, 2), default=None, help="Shortcut for --incar ISPIN=...")
+    parser.add_argument("--force-ispin2", action="store_true", help=_FORCE_ISPIN2_HELP)
     parser.add_argument(
         "--incar", action="append", metavar="KEY=VALUE",
         help="Extra INCAR override, repeatable (e.g. --incar EDIFF=1e-6 --incar LREAL=False)",
@@ -1239,7 +1298,7 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
             kpoints=kpoints, potcar_path=args.potcar,
         )
 
-    return _run_setup(args, _setup)
+    return _run_setup(args, _setup, structure)
 
 
 def _cmd_ir_parse(args: argparse.Namespace) -> int:
@@ -1349,7 +1408,7 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
             raman_incar_settings=raman_incar_settings or None, kpoints=kpoints, potcar_path=args.potcar,
         )
 
-    return _run_setup(args, _setup)
+    return _run_setup(args, _setup, structure)
 
 
 def _cmd_raman_parse(args: argparse.Namespace) -> int:
@@ -1432,7 +1491,7 @@ def _cmd_nmr_setup(args: argparse.Namespace) -> int:
             ngyromag=args.ngyromag, magnetic_order=args.magnetic_order,
         )
 
-    return _run_setup(args, _setup)
+    return _run_setup(args, _setup, structure)
 
 
 def _cmd_nmr_parse_paramagnetic(args: argparse.Namespace) -> int:
@@ -1710,7 +1769,7 @@ def _cmd_xps_setup(args: argparse.Namespace) -> int:
             incar_settings=incar_settings or None, kpoints=kpoints,
         )
 
-    return _run_setup(args, _setup)
+    return _run_setup(args, _setup, structure)
 
 
 def _refuse_unaligned_charged_xps(directory: str) -> None:
@@ -1983,7 +2042,7 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
                 **gpaw_args,
             )
 
-        return _run_setup(args, _setup_gpaw)
+        return _run_setup(args, _setup_gpaw, structure)
 
     if args.backend == "feff":
         # Every VASP-only flag is rejected rather than ignored, matching
@@ -2030,7 +2089,7 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
                 feff_tags=_parse_incar_overrides(args.feff_tag) or None,
             )
 
-        return _run_setup(args, _setup_feff)
+        return _run_setup(args, _setup_feff, structure)
 
     kpoints = _parse_kpoints(args.kpoints)
     incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
@@ -2059,7 +2118,7 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
             nbands=args.nbands, incar_settings=incar_settings or None, kpoints=kpoints,
         )
 
-    return _run_setup(args, _setup)
+    return _run_setup(args, _setup, structure)
 
 
 def _apply_alignment(spectrum, alignment):
@@ -2784,7 +2843,7 @@ def _cmd_optical_setup(args: argparse.Namespace) -> int:
             backend=args.backend, **gpaw_options,
         )
 
-    return _run_setup(args, _setup)
+    return _run_setup(args, _setup, structure)
 
 
 def _cmd_optical_parse(args: argparse.Namespace) -> int:
@@ -2860,7 +2919,7 @@ def _cmd_photoemission_setup(args: argparse.Namespace) -> int:
             nedos=args.nedos, incar_settings=incar_settings or None,
         )
 
-    return _run_setup(args, _setup)
+    return _run_setup(args, _setup, structure)
 
 
 def _cmd_photoemission_parse(args: argparse.Namespace) -> int:
@@ -2937,7 +2996,7 @@ def _cmd_pl_setup(args: argparse.Namespace) -> int:
             kpoints=kpoints, potcar_path=args.potcar,
         )
 
-    return _run_setup(args, _setup)
+    return _run_setup(args, _setup, ground)
 
 
 def _cmd_pl_parse(args: argparse.Namespace) -> int:
@@ -2982,6 +3041,7 @@ def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--kpoints", default="gamma")
     setup.add_argument("--encut", type=float, default=None)
     setup.add_argument("--ispin", type=int, choices=(1, 2), default=None)
+    setup.add_argument("--force-ispin2", action="store_true", help=_FORCE_ISPIN2_HELP)
     setup.add_argument("--incar", action="append", metavar="KEY=VALUE", help="Applied to both branches")
     setup.add_argument("--ground-incar", action="append", metavar="KEY=VALUE", help="Ground-branch-only override, repeatable")
     setup.add_argument("--excited-incar", action="append", metavar="KEY=VALUE", help="Excited-branch-only override, repeatable")

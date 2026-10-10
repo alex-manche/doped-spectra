@@ -181,13 +181,13 @@ from typing import Sequence
 
 import numpy as np
 from pymatgen.core import Structure
-from pymatgen.io.vasp.inputs import Kpoints, Poscar
+from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
 from .geometry import distance_table, sites_within
-from .inputs import xps_initial_state_incar
+from .inputs import _warn_total_energies_at_ispin1, xps_initial_state_incar
 from .charge import Alignment
 from ._density_check import (
     ELECTRON_COUNT_TOL_E,
@@ -388,6 +388,19 @@ def _generate_final_state(
     )
 
     entries = [{**entry, "level": level} for entry in xas_info["entries"]]
+
+    # Read back rather than rebuilt: xas.py built these INCARs (part 2 of
+    # the module docstring), and what it wrote is what VASP will run.
+    if entries:
+        written = Incar.from_file(output_dir / entries[0]["dir"] / "INCAR")
+        _warn_total_energies_at_ispin1(
+            (written,),
+            "generate_xps_calculation(method='final_state'): these "
+            "ICORELEVEL=2 runs are where a delta-SCF binding energy, "
+            "E(core hole) - E(ground state), comes from (parse_xps_calculation "
+            "itself reads the absorber's core eigenvalue)",
+            stacklevel=3,
+        )
 
     # vasp_binary is computed once, inside generate_xas_calculation (from
     # the KPOINTS/INCAR it actually wrote) and returned -- this function

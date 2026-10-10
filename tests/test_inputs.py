@@ -1,14 +1,25 @@
-"""Direct tests of doped_spectra.inputs's INCAR builders -- currently
-just the NCORE=1 PEAD constraint on born_charges_incar/raman_dielectric_incar
-(everything else is exercised indirectly via ir.py/raman.py/nmr.py's own
-generate_*_calculation tests).
+"""Direct tests of doped_spectra.inputs's INCAR builders -- the NCORE=1
+PEAD constraint on born_charges_incar/raman_dielectric_incar, and
+force_ispin2 (everything else is exercised indirectly via
+ir.py/raman.py/nmr.py's own generate_*_calculation tests).
 """
 
 from __future__ import annotations
 
-import pytest
+import warnings
 
-from doped_spectra.inputs import born_charges_incar, raman_dielectric_incar
+import pytest
+from pymatgen.core import Lattice, Structure
+
+from doped_spectra.inputs import (
+    born_charges_incar,
+    cc_static_incar,
+    force_ispin2,
+    nmr_hyperfine_incar,
+    nmr_shielding_incar,
+    phonon_incar,
+    raman_dielectric_incar,
+)
 
 
 def test_born_charges_incar_forces_ncore_1_by_default():
@@ -32,3 +43,108 @@ def test_raman_dielectric_incar_inherits_ncore_1_constraint():
     with pytest.warns(UserWarning, match="PEAD"):
         incar = raman_dielectric_incar({"NCORE": 8})
     assert incar["NCORE"] == 1
+
+
+# ---------------------------------------------------------------------------
+# force_ispin2: the workaround for the VASP 6.6.0 build whose ISPIN=1 total
+# energies are wrong (docs/pitfalls.md, "Known issues")
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cdte8():
+    return Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+
+
+def test_force_ispin2_writes_ispin2_and_one_zero_moment_per_atom(cdte8):
+    with force_ispin2(cdte8) as forced:
+        incar = phonon_incar()
+    assert incar["ISPIN"] == 2
+    assert incar["MAGMOM"] == [0.0] * 8
+    assert "MAGMOM = 8*0.0" in incar.get_str()
+    assert forced.applied == 1
+
+
+def test_without_force_ispin2_nothing_changes(cdte8):
+    """Opt-in: outside the block, and after it, the INCAR is what it
+    always was -- no ISPIN, so VASP's own default of 1."""
+    with force_ispin2(cdte8):
+        pass
+    incar = phonon_incar()
+    assert "ISPIN" not in incar
+    assert "MAGMOM" not in incar
+
+
+def test_force_ispin2_is_undone_by_an_exception(cdte8):
+    with pytest.raises(RuntimeError):
+        with force_ispin2(cdte8):
+            raise RuntimeError("setup failed")
+    assert "ISPIN" not in cc_static_incar()
+
+
+def test_force_ispin2_keeps_a_magmom_that_was_set(cdte8):
+    with force_ispin2(cdte8):
+        incar = cc_static_incar({"MAGMOM": [1.0] * 8})
+    assert incar["ISPIN"] == 2
+    assert incar["MAGMOM"] == [1.0] * 8
+
+
+def test_force_ispin2_overrides_an_explicit_ispin1_and_says_so(cdte8):
+    with force_ispin2(cdte8, source="--force-ispin2"):
+        with pytest.warns(UserWarning, match="--force-ispin2: overriding ISPIN=1"):
+            incar = cc_static_incar({"ISPIN": 1})
+    assert incar["ISPIN"] == 2
+    assert incar["MAGMOM"] == [0.0] * 8
+
+
+def test_force_ispin2_leaves_spin_polarised_incars_alone(cdte8):
+    """Already ISPIN=2 -- hyperfine always, or because someone asked:
+    their moments (or VASP's default) are deliberate, and zeroing them
+    would quench the magnetism the calculation is about."""
+    with force_ispin2(cdte8) as forced:
+        hyperfine = nmr_hyperfine_incar([1.0, 2.0])
+        asked = cc_static_incar({"ISPIN": 2})
+    assert hyperfine["ISPIN"] == 2 and "MAGMOM" not in hyperfine
+    assert asked["ISPIN"] == 2 and "MAGMOM" not in asked
+    assert forced.applied == 0
+
+
+def test_force_ispin2_leaves_a_noncollinear_incar_alone(cdte8):
+    """Not an ISPIN=1 run, and its MAGMOM would need three values per
+    atom, not one."""
+    with force_ispin2(cdte8):
+        incar = cc_static_incar({"LSORBIT": True})
+    assert "ISPIN" not in incar
+    assert "MAGMOM" not in incar
+
+
+def test_force_ispin2_leaves_a_shielding_at_ispin1_with_a_warning(cdte8):
+    """nmr_shielding_incar refuses ISPIN=2 for a physics reason, and the
+    shielding is unaffected by the bug (< 0.01 ppm): left alone, said."""
+    with force_ispin2(cdte8) as forced:
+        with pytest.warns(UserWarning, match="leaving this LCHIMAG INCAR at ISPIN=1"):
+            incar = nmr_shielding_incar(structure=cdte8)
+    assert "ISPIN" not in incar
+    assert forced.applied == 0
+
+
+def test_force_ispin2_does_not_zero_moments_the_structure_carries(cdte8):
+    magnetic = cdte8.copy()
+    magnetic.add_site_property("magmom", [1.0] + [0.0] * 7)
+    with force_ispin2(magnetic):
+        with pytest.warns(UserWarning, match="structure carries magnetic moments"):
+            incar = cc_static_incar()
+    assert incar["ISPIN"] == 2
+    assert "MAGMOM" not in incar
+
+
+def test_force_ispin2_treats_all_zero_site_moments_as_none(cdte8):
+    quiet = cdte8.copy()
+    quiet.add_site_property("magmom", [0.0] * 8)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with force_ispin2(quiet):
+            incar = cc_static_incar()
+    assert incar["MAGMOM"] == [0.0] * 8

@@ -155,6 +155,8 @@ choice): [`docs/techniques.md`](docs/techniques.md).
   [`docs/doped_integration.md`](docs/doped_integration.md).
 - **VASP pitfalls** hit while developing this package (`NCORE`, `NBANDS`,
   semi-core POTCARs, THz vs. cm⁻¹): [`docs/pitfalls.md`](docs/pitfalls.md).
+  It opens with **known issues**: a VASP 6.6.0 build whose `ISPIN=1` total
+  energies are wrong, and `--force-ispin2`, the setup switch that avoids it.
 - **Architecture and design decisions** (module contract, plotting/style
   mechanism): [`docs/design.md`](docs/design.md).
 - **Licence details** (this package is MIT; Galore, an optional dependency,
