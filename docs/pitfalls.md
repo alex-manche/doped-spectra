@@ -49,6 +49,11 @@ otherwise run at `ISPIN=1` is written with `ISPIN = 2` and
   `nmr_shielding_incar` refuses `ISPIN=2` for a physics reason (see
   [`nmr_validity.md`](nmr_validity.md)), and the shielding is unaffected.
 
+Several of the 6.6.0 fixtures under `tests/data/` are `ISPIN=1` runs on
+this build. For the charged alignment pair and the IR Born-charge run,
+`tests/data/README.md` records why what the tests take from them is
+unaffected.
+
 ## Which VASP binary to run is not a property of the k-mesh
 
 **`vasp_gam` is not the right binary merely because the k-mesh is
