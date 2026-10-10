@@ -453,6 +453,72 @@ def _read_rows_json(path: str | Path) -> list[dict]:
     return json.loads(Path(path).read_text())
 
 
+# NMRSiteResult's own field names, so a key in the file is a field in the
+# Python result rather than a third spelling of the same quantity.
+_QUADRUPOLAR_SITE_KEYS = ("index", "species", "v_zz", "eta_efg", "c_q_mhz", "quadrupole_moment_mb")
+_QUADRUPOLAR_UNITS = {
+    "v_zz": "V/Angstrom^2",
+    "eta_efg": "dimensionless",
+    "c_q_mhz": "MHz",
+    "quadrupole_moment_mb": "mb",
+}
+
+
+def _spread(values: list[float], *, signed: bool) -> dict | None:
+    """``min``/``max`` plus a mean: of ``|x|`` for a signed quantity
+    (V_zz, C_Q), whose mean over sites can cancel to nothing, and of
+    ``x`` itself otherwise (eta, already in [0, 1])."""
+    if not values:
+        return None
+    mean_key, mean = (
+        ("mean_abs", float(np.mean(np.abs(values)))) if signed else ("mean", float(np.mean(values)))
+    )
+    return {"min": float(min(values)), "max": float(max(values)), mean_key: mean}
+
+
+def _quadrupolar_payload(result) -> dict:
+    """``spec nmr parse``'s output for an EFG-only calculation.
+
+    One JSON object, built like the rows JSON (plain dicts,
+    ``_json_default`` for numpy), with:
+
+    - ``sites``: one row per atom, keyed by ``NMRSiteResult``'s own field
+      names; ``c_q_mhz`` and ``quadrupole_moment_mb`` are ``null`` where
+      no moment is known (see ``nmr._parse_efg_sites``);
+    - ``species``: per species, in POTCAR order, the site count, the
+      moment C_Q was computed with, and the min/max/mean of V_zz, eta and
+      C_Q over its sites (``c_q_mhz`` ``null`` when it has none);
+    - ``units``, ``calc_type`` and the parse's ``metadata``, as in the
+      Spectrum JSON.
+
+    Unlike a shielding there is no reference to subtract and nothing to
+    broaden: V_zz, eta and C_Q are absolute, per-site numbers, so they
+    are written as such rather than forced into a ``Spectrum``.
+    """
+    sites = [{key: getattr(site, key) for key in _QUADRUPOLAR_SITE_KEYS} for site in result.sites]
+
+    groups: dict[str, list] = {}
+    for site in result.sites:
+        groups.setdefault(site.species if site.species is not None else "unknown", []).append(site)
+    summary = {}
+    for species, members in groups.items():
+        moments = sorted({m.quadrupole_moment_mb for m in members if m.quadrupole_moment_mb is not None})
+        summary[species] = {
+            "n_sites": len(members),
+            "quadrupole_moment_mb": (moments[0] if len(moments) == 1 else moments or None),
+            "v_zz": _spread([m.v_zz for m in members], signed=True),
+            "eta_efg": _spread([m.eta_efg for m in members], signed=False),
+            "c_q_mhz": _spread([m.c_q_mhz for m in members if m.c_q_mhz is not None], signed=True),
+        }
+    return {
+        "calc_type": result.calc_type,
+        "units": _QUADRUPOLAR_UNITS,
+        "sites": sites,
+        "species": summary,
+        "metadata": result.metadata,
+    }
+
+
 def _print_dry_run_tree(tmp_root: Path, display_root: str) -> None:
     print(f"DRY RUN -- nothing written. Would create, under {display_root}/:")
     paths = sorted(p for p in tmp_root.rglob("*") if p.is_file())
@@ -1429,6 +1495,39 @@ def _cmd_nmr_parse_paramagnetic(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_nmr_parse_quadrupolar(args: argparse.Namespace, result) -> int:
+    """An EFG-only calculation (LEFG without LCHIMAG): there is no
+    shielding, so nothing to reference and no shift spectrum -- the
+    per-site quadrupolar parameters are the result (``_quadrupolar_
+    payload`` describes the file)."""
+    if args.rows_output:
+        raise CLIError(
+            f"--rows-output writes the shift-vs-distance table, but {args.dir} is an "
+            "EFG-only calculation (no chemical shielding), so there are no shifts to "
+            "tabulate. Drop --rows-output: the quadrupolar parameters go to --output."
+        )
+    ignored = [flag for flag, value in (("--reference", args.reference),
+                                        ("--defect-frac-coords", args.defect_frac_coords))
+               if value is not None]
+    if ignored:
+        warnings.warn(
+            f"{' and '.join(ignored)} ignored: {args.dir} is an EFG-only calculation "
+            "(no chemical shielding), and referencing applies to shieldings only -- "
+            "V_zz, eta and C_Q are absolute.",
+            stacklevel=2,
+        )
+
+    payload = _quadrupolar_payload(result)
+    output = args.output or str(Path(args.dir) / "nmr_quadrupolar.json")
+    Path(output).write_text(json.dumps(payload, indent=2, default=_json_default))
+    with_cq = sum(site["c_q_mhz"] is not None for site in payload["sites"])
+    print(
+        f"Wrote {output} ({len(payload['sites'])} sites, EFG only -- no shielding to "
+        f"reference; C_Q on {with_cq})"
+    )
+    return 0
+
+
 def _cmd_nmr_parse(args: argparse.Namespace) -> int:
     from . import nmr
 
@@ -1438,20 +1537,27 @@ def _cmd_nmr_parse(args: argparse.Namespace) -> int:
     # Checked before doing any actual (possibly slow, possibly fallible
     # for unrelated reasons) parsing -- a bad flag combination should
     # fail fast with its own clear message, not get masked by whatever
-    # unrelated OUTCAR-parsing error happens to come first.
-    if args.defect_frac_coords is None and not args.reference:
-        raise CLIError("nmr parse needs either --defect-frac-coords (internal referencing) or --reference (a bulk directory)")
-    # Up here with the check above, not down at the --rows-output block: it
-    # depends on nothing but the flags themselves, and leaving it there meant
-    # `nmr parse --rows-output` without them re-parsed every OUTCAR, wrote
-    # nmr_spectrum.json, printed "Wrote ...", and only *then* exited 2 --
-    # half the requested output left behind, which is exactly what the
-    # comment above says this block exists to prevent.
+    # unrelated OUTCAR-parsing error happens to come first. Up here, not
+    # down at the --rows-output block: it depends on nothing but the flags
+    # themselves, and leaving it there meant `nmr parse --rows-output`
+    # without them re-parsed every OUTCAR, wrote nmr_spectrum.json, printed
+    # "Wrote ...", and only *then* exited 2 -- half the requested output
+    # left behind.
     if args.rows_output and (not args.structure or args.defect_frac_coords is None):
         raise CLIError("--rows-output needs both --structure and --defect-frac-coords")
 
     structure = _read_structure(args.structure) if args.structure else None
     result = nmr.parse_nmr_calculation(args.dir, structure=structure)
+
+    # Referencing is only needed for a chemical shift, and whether there is
+    # a shielding to shift is a property of the calculation: an LEFG run
+    # without LCHIMAG has none. So the check that the flags above could not
+    # make waits for the parse -- but still runs before anything is written.
+    has_shielding = any(site.sigma_iso_ppm is not None for site in result.sites)
+    if not has_shielding and any(site.v_zz is not None for site in result.sites):
+        return _cmd_nmr_parse_quadrupolar(args, result)
+    if args.defect_frac_coords is None and not args.reference:
+        raise CLIError("nmr parse needs either --defect-frac-coords (internal referencing) or --reference (a bulk directory)")
 
     # An explicit --reference selects the referencing mode and wins when
     # --defect-frac-coords is given too. The two flags are not alternatives:
@@ -1547,8 +1653,8 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Defect position: selects internal referencing (preferred, see nmr.nmr_shifts's docstring) unless --reference is also given, and supplies the geometry for --rows-output in either mode")
     parse.add_argument("--reference", default=None, help="A separate bulk calculation directory; takes precedence over --defect-frac-coords for referencing")
     parse.add_argument("--reference-radius", type=float, default=6.0, help="Internal-referencing radius (Angstrom); ignored when --reference is given")
-    parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/nmr_spectrum.json)")
-    parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON (needs --structure and --defect-frac-coords), for 'plot --mode distance'")
+    parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/nmr_spectrum.json). For an EFG-only calculation (LEFG without LCHIMAG), which needs no referencing, the quadrupolar-parameters JSON instead (default: <dir>/nmr_quadrupolar.json)")
+    parse.add_argument("--rows-output", default=None, help="Also write a distance-table JSON (needs --structure and --defect-frac-coords), for 'plot --mode distance'. Shieldings only")
     # Paramagnetic mode. Everything here is required together and nothing
     # is defaulted, because paramagnetic.contact_shift defaults none of it
     # either -- see that module's "Nothing has a default".

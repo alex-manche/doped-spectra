@@ -52,6 +52,24 @@ real LEFG `OUTCAR` was available to check whether `read_nmr_efg` has the
 same class of bug, so treat it as unverified until one is added under
 `tests/data/`. See `nmr.py`'s module docstring for the full story.
 
+**An EFG-only calculation needs no referencing.** `spec nmr parse` asks
+for `--defect-frac-coords` or `--reference` only when there is a shielding
+to turn into a shift. An LEFG run without LCHIMAG has none, so it is
+parsed without either flag (both are ignored, with a warning, if given;
+`--rows-output` is refused) and writes `<dir>/nmr_quadrupolar.json` (or
+`--output`) instead of a shift spectrum. The file holds `sites`, one row
+per atom keyed by `NMRSiteResult`'s own field names (`index`, `species`,
+`v_zz` in V/Å², `eta_efg`, `c_q_mhz`, `quadrupole_moment_mb`; the last two
+`null` where no moment is known), `species`, a summary per species in
+POTCAR order (`n_sites`, the moment C_Q was computed with, `min`/`max`
+and `mean_abs` of V_zz and C_Q, `min`/`max`/`mean` of η), plus `units`,
+`calc_type` and the parse's `metadata`. Without a structure, species are
+read from the OUTCAR header. C_Q is VASP's own when `QUAD_EFG` was set,
+and comes from `nmr.QUAD_EFG_MOMENTS` otherwise. Spin-1/2 species get
+none, quietly; a species with no known moment gets a warning. An OUTCAR
+carrying both a CSA block and an EFG table is still read as a shielding
+calculation, and its EFG is not parsed.
+
 ## XAS: version scope and NBANDS/k-mesh
 
 XAS's `ICORELEVEL=2` tags (`CLNT`/`CLN`/`CLL`/`CLZ`, `CH_LSPEC`/`CH_SIGMA`/
