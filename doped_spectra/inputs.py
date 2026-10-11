@@ -14,12 +14,17 @@ the user (or a later atomate2/jobflow layer).
 from __future__ import annotations
 
 import warnings
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 from typing import Sequence
 
+import numpy as np
 from pymatgen.io.vasp.inputs import Incar
 
 __all__ = [
+    "force_ispin2",
     "phonon_incar",
     "born_charges_incar",
     "raman_dielectric_incar",
@@ -66,10 +71,135 @@ _BASE = {
 }
 
 
+# Known issue (docs/pitfalls.md, "Known issues"): on one VASP 6.6.0 build,
+# every ISPIN=1 run returns a wrong total energy and stress, while forces,
+# Born charges, eigenvalues and NMR shieldings agree with ISPIN=2. The
+# cure is ISPIN=2 with an all-zero MAGMOM, and force_ispin2 applies it to
+# every INCAR built inside it -- in _merge, because every builder in this
+# module goes through _merge and nothing else assembles an INCAR.
+
+
+@dataclass
+class _ForcedISPIN2:
+    natoms: int
+    structure_has_moments: bool
+    source: str
+    applied: int = 0  # INCARs built with the change, so a caller can say so
+
+
+_FORCED_ISPIN2: ContextVar[_ForcedISPIN2 | None] = ContextVar("forced_ispin2", default=None)
+
+
+@contextmanager
+def force_ispin2(structure, *, source: str = "inputs.force_ispin2"):
+    """Write ``ISPIN = 2`` with ``MAGMOM = <natoms>*0.0`` into every
+    INCAR built inside this block that would otherwise run at ISPIN=1.
+
+    The workaround for the VASP 6.6.0 build in ``docs/pitfalls.md``
+    ("Known issues"), whose ISPIN=1 total energies are wrong. ``spec ...
+    setup --force-ispin2`` and ``DOPED_SPECTRA_FORCE_ISPIN2=1`` wrap the
+    setup in this; from Python, wrap the ``generate_*_calculation`` call.
+    ``structure`` supplies the atom count (every structure a setup writes
+    has the same one) and says whether moments are already present.
+
+    Left alone, each for its own reason:
+
+    - an INCAR already at ``ISPIN=2`` (hyperfine, or asked for): its
+      MAGMOM, or VASP's default, is someone's deliberate choice;
+    - a non-collinear one (``LNONCOLLINEAR``/``LSORBIT``): not an ISPIN=1
+      run, and its MAGMOM would need three values per atom;
+    - an ``LCHIMAG`` one, with a warning: ``nmr_shielding_incar`` refuses
+      ISPIN=2, and the shielding is unaffected by the defect anyway.
+
+    ``MAGMOM`` is not zeroed when the settings already carry one, or when
+    the structure has non-zero site moments -- this module never
+    transcribes those into MAGMOM, so that case warns instead.
+
+    Yields the state, whose ``applied`` counts the INCARs it changed.
+    """
+    magmoms = structure.site_properties.get("magmom")
+    has_moments = magmoms is not None and any(
+        np.any(np.asarray(m, dtype=float)) for m in magmoms
+    )
+    state = _ForcedISPIN2(len(structure), bool(has_moments), source)
+    token = _FORCED_ISPIN2.set(state)
+    try:
+        yield state
+    finally:
+        _FORCED_ISPIN2.reset(token)
+
+
+def _is_ispin1(settings) -> bool:
+    """Would VASP run these settings collinear and spin-unpolarised?"""
+    if settings.get("LNONCOLLINEAR") or settings.get("LSORBIT"):
+        return False
+    return settings.get("ISPIN", 1) != 2
+
+
+def _apply_forced_ispin2(d: dict, user: dict, forced: _ForcedISPIN2) -> None:
+    if not _is_ispin1(d):
+        return
+    if d.get("LCHIMAG"):
+        warnings.warn(
+            f"{forced.source}: leaving this LCHIMAG INCAR at ISPIN=1. "
+            "nmr_shielding_incar refuses ISPIN=2 (LCHIMAG is the orbital "
+            "response only, see docs/nmr_validity.md), and a shielding does "
+            "not need the workaround: on the affected build ISPIN=1 and "
+            "ISPIN=2 shieldings agree to within 0.01 ppm (docs/pitfalls.md, "
+            "'Known issues').",
+            stacklevel=4,
+        )
+        return
+    if "ISPIN" in user:
+        warnings.warn(
+            f"{forced.source}: overriding ISPIN={user['ISPIN']!r} from the "
+            "INCAR settings with ISPIN=2.",
+            stacklevel=4,
+        )
+    d["ISPIN"] = 2
+    forced.applied += 1
+    if "MAGMOM" in d:
+        return
+    if forced.structure_has_moments:
+        warnings.warn(
+            f"{forced.source}: the structure carries magnetic moments, so "
+            "MAGMOM is not zeroed -- but they are not copied into MAGMOM "
+            "either, so VASP will start every atom from its own default. "
+            "Set MAGMOM explicitly (--incar MAGMOM=...).",
+            stacklevel=4,
+        )
+        return
+    d["MAGMOM"] = [0.0] * forced.natoms
+
+
+def _warn_total_energies_at_ispin1(incars, what: str, *, stacklevel: int) -> None:
+    """Warn when a setup whose result is built from total energies is
+    about to write ISPIN=1 -- the quantity the known issue corrupts.
+
+    ``what`` names the setup and the energies it depends on.
+    """
+    if not any(_is_ispin1(incar) for incar in incars):
+        return
+    warnings.warn(
+        f"{what} -- and these INCARs run at ISPIN=1. On the VASP 6.6.0 "
+        "build in docs/pitfalls.md ('Known issues'), every ISPIN=1 run "
+        "returns a wrong total energy (+8.76 eV/atom on a 64-atom CdTe PBE "
+        "cell) while forces and eigenvalues are unaffected. If you run on "
+        "that build, set up again with --force-ispin2 (or "
+        "DOPED_SPECTRA_FORCE_ISPIN2=1; from Python, inside "
+        "inputs.force_ispin2(structure)) to write ISPIN=2 with "
+        "MAGMOM = <natoms>*0.0.",
+        stacklevel=stacklevel + 1,
+    )
+
+
 def _merge(base: dict, extra: dict, user: dict | None) -> Incar:
     d = {**base, **extra}
     if user:
         d.update(user)
+    forced = _FORCED_ISPIN2.get()
+    if forced is not None:
+        _apply_forced_ispin2(d, user or {}, forced)
     return Incar(d)
 
 

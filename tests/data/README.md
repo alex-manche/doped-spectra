@@ -157,6 +157,16 @@ Recorded FNV values: `mean_alignments = −0.007529786113336999 eV` (axes
 −0.0075300 / −0.0075128 / −0.0075466), `electrostatic = 0.683515 eV`, total
 ≈ 0.699 eV.
 
+**ISPIN=1 on the affected build: the total energies are invalid, nothing
+the tests read is.** Both OUTCARs were run with `ISPIN=1` on the VASP 6.6.0
+build whose `ISPIN=1` total energies are wrong (`docs/pitfalls.md`, "Known
+issues"). So their total energies are invalid, and so are the `sc_entry`
+and `bulk_entry` energies `parsed_entry.json` copied from them, along with
+any formation energy built on those. What the tests use is unaffected,
+as `ISPIN=2` reruns confirmed: the core electrostatic potentials and the
+alignment derived from them, and the charge read from the header. No test
+reads a total energy from this pair.
+
 **Why the agreement is stated as a tolerance and not an equality.** The two
 differ by **7.2 meV**, against a site-to-site scatter of **17 meV** across the
 33 far-field sites and a standard error of **3.0 meV**. That is what "the same
@@ -409,6 +419,11 @@ Two independent things pinned:
   read_lepsilon()` — see `ir.py::parse_born_charges`'s docstring. Also
   confirms the `LPEAD`/`NCORE=1` constraint from `inputs.
   born_charges_incar` was actually applied (`NCORE = 1` in the OUTCAR).
+  **Run with `ISPIN=1` on the affected VASP 6.6.0 build** (`docs/pitfalls.md`,
+  "Known issues"), so its total energy is invalid. The Born charges and
+  `eps_inf`, which are all the tests read from it, are unaffected, as
+  `ISPIN=2` reruns confirmed (Z\* = ±2.335 either way). No test reads its
+  total energy.
 
 Confirmed values (`tests/test_ir.py::test_pin_against_real_outcar`):
 Z*(Cd) = `+2.335` (diagonal, isotropic; Z*(Te) = `-2.335` by charge
