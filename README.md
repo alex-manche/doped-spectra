@@ -130,17 +130,17 @@ doped_spectra/                    grouped below by role
 
 | Technique | VASP route | Status |
 |---|---|---|
-| IR | Phonopy phonons + LEPSILON Born charges | Pinned against real VASP 6.6.0 (Z\*=+2.335, eps_inf=8.72, one 139.3 cm⁻¹ T2 mode) |
-| Raman | Finite-diff d(eps)/dQ, vendored Phonopy-Spectroscopy maths | Wired end-to-end incl. mode-character targeting; not yet pinned against real output |
-| NMR | LCHIMAG shielding, LEFG quadrupolar | Shielding pinned against real VASP 6.6.0; EFG (LEFG) still unverified |
+| IR | Phonopy phonons + LEPSILON Born charges | Pinned against real VASP 6.6.0 (Z\*=+2.335, eps_inf=8.72, one 139.3 cm⁻¹ T2 mode); ISPIN=1 and ISPIN=2 reruns give identical forces and Born charges |
+| Raman | Finite-diff d(eps)/dQ, vendored Phonopy-Spectroscopy maths | Wired end-to-end incl. mode-character targeting; checked against a real VASP 6.6.0 output (CdTe v_Cd neutral, 63 atoms, 9 selected modes, 32–154 cm⁻¹). The strongest line, 153.6 cm⁻¹, lies inside the bulk phonon band (bulk maximum 157.3 cm⁻¹ in the same 64-atom cell; bulk TO 139.3 cm⁻¹): consistent with a zone-boundary optical mode folded to Γ by the supercell and made Raman-active by the vacancy |
+| NMR | LCHIMAG shielding, LEFG quadrupolar | Shielding pinned against a real VASP 6.6.0 OUTCAR, and identical in an ISPIN=2 rerun (< 0.01 ppm); EFG (LEFG): `spec nmr parse` now reads an EFG-only run without referencing, to be checked on the real run |
 | Paramagnetic NMR | VASP **LHYPERFINE** contact couplings | Curie-law contact shifts and transferable per-bond-pathway constants; [scope, guards and the <S_z> convention](docs/paramagnetic.md) |
 | XAS / EXAFS | VASP core hole, **FEFF** clusters or **GPAW** K-edge transition potential | Shared `Spectrum`/manifest contract; [GPAW scope and validation](docs/gpaw.md); FEFF EXAFS gives chi(k) plus a k->R transform ([`docs/exafs.md`](docs/exafs.md)); the VASP fixture is NBANDS-starved ([`docs/xas-diagnosis.md`](docs/xas-diagnosis.md)) |
-| XPS | Core-level shifts (ICORELEVEL=1/2) | Initial-state pinned against a real OUTCAR; final-state untested |
-| UV-Vis / EELS | VASP LOPTICS or GPAW RPA dielectric response | Shared optical analysis; [GPAW workflow, scope and validation](docs/gpaw-optical.md); per-defect absorption cross-sections and differential absorption (`spec optical das`), independent of the supercell size |
+| XPS | Core-level shifts (ICORELEVEL=1/2) | Initial-state pinned against a real OUTCAR; final-state untested, and a ΔSCF energy from its runs needs ISPIN=2 on one VASP 6.6.0 build, whose ISPIN=1 total energies are wrong: setup warns, `--force-ispin2` avoids it ([known issue](docs/pitfalls.md#known-issues)) |
+| UV-Vis / EELS | VASP LOPTICS or GPAW RPA dielectric response | Shared optical analysis; [GPAW workflow, scope and validation](docs/gpaw-optical.md); checked against a complete real VASP 6.6.0 LOPTICS run (CdTe, 64 atoms, Γ-centred 2×2×2): eps1(0) = 9.43 vs the DFPT independent-particle head 8.99 (5 %), absorption onset ~0.54 eV (5 % of max) for a 0.68 eV gap with CSHIFT = 0.1. The coarse k-point sampling makes eps2 spiky: the parser is validated, the spectrum itself is not converged; per-defect absorption cross-sections and differential absorption (`spec optical das`), independent of the supercell size |
 | Transient absorption (TAS) | LOPTICS `WAVEDER` matrix elements, pump-on vs pump-off occupations (PyTASER's method) | Bulk host, plus defects in the dilute limit (`spec tas defect`, from the charge states' cross-sections, with charge balance); reproduces PyTASER to 1e-7 where the two agree, and every parse rebuilds VASP's own eps2 from the WAVEDER as a self-check; defect populations given, or from capture coefficients as an SRH steady state, with thermal emission when a dark Fermi level is given ([`docs/techniques.md`](docs/techniques.md#tas-pytasers-method-natively-and-where-it-departs)) |
 | Photoemission (UPS/XPS/HAXPES) | Projected DOS (LORBIT=11) via Galore | Wired for all three regimes; run against a real Na₄Fe₃(PO₄)₂(P₂O₇) `LORBIT=11` calculation (the gallery figure above, which is what surfaced the unoccupied-side and semi-core POTCAR pitfalls), though no PDOS fixture is small enough to ship in-repo |
 | Automated bulk-vs-defect analysis | Post-processing layer over every technique above | Validated on synthetic + real-matching (v$_{Cd}^0$) scenarios |
-| Photoluminescence | 1D configuration-coordinate model | Wired; 1D/single-mode/harmonic limits stated explicitly |
+| Photoluminescence | 1D configuration-coordinate model | Wired; 1D/single-mode/harmonic limits stated explicitly; its total energies are wrong at ISPIN=1 on one VASP 6.6.0 build: setup warns, `--force-ispin2` avoids it ([known issue](docs/pitfalls.md#known-issues)) |
 
 Full per-technique detail (what's pinned, what's open, why each design
 choice): [`docs/techniques.md`](docs/techniques.md).
@@ -158,6 +158,8 @@ choice): [`docs/techniques.md`](docs/techniques.md).
   [`docs/doped_integration.md`](docs/doped_integration.md).
 - **VASP pitfalls** hit while developing this package (`NCORE`, `NBANDS`,
   semi-core POTCARs, THz vs. cm⁻¹): [`docs/pitfalls.md`](docs/pitfalls.md).
+  It opens with **known issues**: a VASP 6.6.0 build whose `ISPIN=1` total
+  energies are wrong, and `--force-ispin2`, the setup switch that avoids it.
 - **Architecture and design decisions** (module contract, plotting/style
   mechanism): [`docs/design.md`](docs/design.md).
 - **Licence details** (this package is MIT; Galore, an optional dependency,

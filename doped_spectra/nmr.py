@@ -425,6 +425,17 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
     #             needs an isotopically enriched sample -- the moment is
     #             here because the calculation is meaningful, not because
     #             the experiment is easy
+    # -- common light elements whose NMR nucleus is spin-1/2 -------------
+    # None for the same reason as P above. Listed so that an EFG parse
+    # of a cell containing them reports "no C_Q" quietly instead of
+    # warning that no moment is known (see _parse_efg_sites).
+    "H": None,  # 1H, I=1/2, 99.99%. 2H (I=1) *is* quadrupolar: for a
+    #             deuterated sample supply its moment explicitly
+    #             (quad_efg_moments / isotopes) rather than reading this
+    #             entry as "hydrogen has none"
+    "C": None,  # 13C, I=1/2; 12C is I=0, so carbon has no quadrupolar
+    #             stable isotope at all
+    "F": None,  # 19F, I=1/2, 100%
 }
 
 
@@ -1205,9 +1216,44 @@ def _resolve_quad_moment(
 
 def _parse_efg_sites(
     outcar,
-    species: list[str] | None,
-    quad_efg_moments: dict[str, float] | None,
+    species: list[str] | None = None,
+    quad_efg_moments: dict[str, float | None] | None = None,
 ) -> list[NMRSiteResult]:
+    """Per-site EFG results from an LEFG OUTCAR.
+
+    ``outcar`` is a path (str or ``Path``) or a pymatgen ``Outcar``. A
+    path is loaded through ``_outcar.load_outcar_for_reading``, for the
+    reason ``parse_nmr_calculation`` gives, and the two EFG tables are
+    read here whenever the ``Outcar`` does not already hold them -- so
+    an object from ``Outcar(path)`` works too, whether or not its own
+    ``__init__`` happened to read them.
+
+    ``species`` (one symbol per atom, POSCAR order) defaults to what the
+    OUTCAR records about itself (``_species_from_outcar``), so a bare
+    OUTCAR with no structure beside it still gets labelled sites.
+
+    Where C_Q comes from, first match wins:
+
+    1. ``quad_efg_moments`` -- recomputed from V_zz, warning if it
+       contradicts a moment VASP was given (see below);
+    2. VASP's own "NMR quadrupolar parameters" table, present when
+       ``QUAD_EFG`` was set;
+    3. ``QUAD_EFG_MOMENTS``.
+
+    A species whose moment is ``None`` (I <= 1/2: 1H, 13C, 19F, 31P,
+    ground-state 57Fe, ...) gets no C_Q and no warning -- there is
+    nothing to compute. A species absent from every source gets no C_Q
+    either, but that *is* missing data, so it is named in one warning.
+    """
+    if isinstance(outcar, (str, Path)):
+        from ._outcar import load_outcar_for_reading
+
+        outcar = load_outcar_for_reading(outcar)
+    if "unsym_efg_tensor" not in outcar.data:
+        outcar.read_nmr_efg_tensor()
+    if "efg" not in outcar.data:
+        outcar.read_nmr_efg()
+
     raw_tensors = outcar.data.get("unsym_efg_tensor")
     if not raw_tensors:
         raise ValueError(
@@ -1215,6 +1261,24 @@ def _parse_efg_sites(
             "calculation?"
         )
     vasp_table = outcar.data.get("efg") or []
+
+    if species is None:
+        species = _species_from_outcar(_read_outcar_text(outcar.filename))
+        if species is not None and len(species) != len(raw_tensors):
+            species = None
+        if species is None:
+            warnings.warn(
+                f"{outcar.filename}: could not tell which species each EFG "
+                "site is from the OUTCAR header ('ions per type' plus one "
+                "TITEL/VRHFIN line per POTCAR), so species -- and any C_Q "
+                "VASP did not print itself -- stay None. Pass the "
+                "structure (or put its POSCAR beside the OUTCAR) to label "
+                "the sites.",
+                stacklevel=3,
+            )
+
+    known_moments = {**QUAD_EFG_MOMENTS, **(quad_efg_moments or {})}
+    unknown_species: list[str] = []
 
     sites = []
     for i, raw in enumerate(raw_tensors):
@@ -1258,6 +1322,15 @@ def _parse_efg_sites(
                 )
             q_mb = user_q
             cq_mhz = _cq_from_vzz(float(v_zz), user_q)
+        elif cq_mhz is None and sp is not None:
+            # No QUAD_EFG at calculation time and nothing supplied: fall
+            # back to this module's own sourced moments.
+            if sp not in known_moments:
+                if sp not in unknown_species:
+                    unknown_species.append(sp)
+            elif known_moments[sp] is not None:
+                q_mb = float(known_moments[sp])
+                cq_mhz = _cq_from_vzz(float(v_zz), q_mb)
 
         sites.append(
             NMRSiteResult(
@@ -1270,11 +1343,80 @@ def _parse_efg_sites(
                 c_q_mhz=cq_mhz,
             )
         )
+
+    if unknown_species:
+        warnings.warn(
+            f"No nuclear quadrupole moment known for {', '.join(unknown_species)}, "
+            "so c_q_mhz is None on those sites (V_zz and eta are unaffected). "
+            "QUAD_EFG was not set for this run and nmr.QUAD_EFG_MOMENTS has "
+            "no entry: pass quad_efg_moments={species: Q_mb} with a sourced "
+            "value (Pyykkoe's compilation), or set QUAD_EFG and rerun.",
+            stacklevel=3,
+        )
     return sites
 
 
 _NGYROMAG_RE = re.compile(r"^\s*NGYROMAG\s*=\s*(.+)$", re.MULTILINE)
 _IONS_PER_TYPE_RE = re.compile(r"ions per type\s*=\s*(.+)$", re.MULTILINE)
+# One of each per POTCAR block: "TITEL  = PAW_PBE Na_pv 19Sep2006" and
+# "VRHFIN =Cd : s2 d10" (the space before the colon is real -- see
+# tests/data/CdTe_bulk_XAS_TeK_OUTCAR). The "POTCAR:" summary lines at the
+# top of the file are deliberately not used: VASP repeats them a variable
+# number of times.
+_TITEL_RE = re.compile(r"^\s*TITEL\s*=\s*\S+\s+(\S+)", re.MULTILINE)
+_VRHFIN_RE = re.compile(r"^\s*VRHFIN\s*=\s*([A-Za-z]+)\s*:", re.MULTILINE)
+
+
+def _read_outcar_text(outcar_path) -> str:
+    from monty.io import zopen
+
+    with zopen(str(outcar_path), "rt", errors="replace") as handle:
+        return handle.read()
+
+
+def _element_of(potcar_symbol: str) -> str | None:
+    """``"Na_pv"`` / ``"H.75"`` / ``"Cd"`` -> the element, or ``None``
+    if the symbol does not start with one."""
+    from pymatgen.core.periodic_table import Element
+
+    match = re.match(r"[A-Z][a-z]?", potcar_symbol)
+    if match is None or not Element.is_valid_symbol(match.group(0)):
+        return None
+    return match.group(0)
+
+
+def _species_from_outcar(outcar_text: str) -> list[str] | None:
+    """One element symbol per atom, in POSCAR order, from the OUTCAR
+    alone: each POTCAR block's element (its TITEL line, cross-checked
+    against VRHFIN) repeated by the matching "ions per type" count.
+
+    ``None`` whenever the header does not settle it -- no "ions per
+    type" line, a different number of POTCAR blocks than counts, or
+    TITEL and VRHFIN naming different elements -- rather than a guess:
+    a list one block out of step would put every species on the wrong
+    atoms.
+    """
+    match = _IONS_PER_TYPE_RE.search(outcar_text)
+    if match is None:
+        return None
+    try:
+        counts = [int(token) for token in match.group(1).split()]
+    except ValueError:
+        return None
+
+    def _usable(elements: list[str | None]) -> list[str] | None:
+        if len(elements) != len(counts) or None in elements:
+            return None
+        return elements
+
+    from_titel = _usable([_element_of(s) for s in _TITEL_RE.findall(outcar_text)])
+    from_vrhfin = _usable([_element_of(s) for s in _VRHFIN_RE.findall(outcar_text)])
+    if from_titel and from_vrhfin and from_titel != from_vrhfin:
+        return None
+    elements = from_titel or from_vrhfin
+    if elements is None:
+        return None
+    return [element for element, count in zip(elements, counts) for _ in range(count)]
 
 # VASP's default is NGYROMAG = NTYP*1.0 ("If one does not set NGYROMAG in
 # the INCAR file, VASP assumes a factor of 1 for each species" -- its wiki
@@ -1818,7 +1960,9 @@ def parse_nmr_calculation(
     structure
         The structure the calculation was run on, for species labels and
         the integrity check. If omitted, read from ``root/POSCAR`` when
-        present; per-site ``species`` stays ``None`` otherwise.
+        present; otherwise an EFG result takes its species from the
+        OUTCAR header (``_parse_efg_sites``), and per-site ``species``
+        stays ``None`` for the other calculation types.
     force
         Bypass the physical-validity check (``nmr_validity.
         check_observable``) that refuses e.g. a chemical shielding read
@@ -1858,10 +2002,10 @@ def parse_nmr_calculation(
         Only used for ``calc_type="efg"``: ``{species: Q_mb}`` to compute
         ``NMRSiteResult.c_q_mhz`` from the parsed ``v_zz`` (via
         ``_cq_from_vzz``) for every site of that species -- independent of
-        whether ``QUAD_EFG`` was set in the original INCAR (VASP's own
-        computed Cq, when present, is used in preference; see
-        ``_parse_efg_sites``). Build with ``quad_efg_for``'s
-        ``QUAD_EFG_MOMENTS`` lookup, or supply directly.
+        whether ``QUAD_EFG`` was set in the original INCAR. For a species
+        it does not cover, VASP's own computed Cq is used when present,
+        and ``QUAD_EFG_MOMENTS`` otherwise; see ``_parse_efg_sites`` for
+        the order and for which species warn.
     metadata
         Merged into the returned ``NMRResult.metadata``.
 
@@ -2001,17 +2145,15 @@ def parse_nmr_calculation(
         extra_md = hyperfine_provenance
     elif calc_type == "efg":
         # EFG still goes through pymatgen's Outcar.read_nmr_efg_tensor --
-        # kept as-is, risk of the same class of bug documented but
-        # unverified (module docstring, "EFG (LEFG) -- pymatgen backend
-        # kept, risk documented, unverified") -- except that a bare
-        # ``Outcar(outcar_path)`` construction is exactly the previously-
-        # documented-but-unverified risk turning out to be real: pymatgen's
-        # eager, unrelated __init__ parse (e.g. its own "total plane-waves
-        # NPLWV=" requirement) can crash before this function ever gets to
-        # read_nmr_efg_tensor at all, on a real (truncated) or synthetic
-        # OUTCAR alike. Uses ``_outcar.load_outcar_for_reading`` instead
-        # (see that module's docstring) -- the actual EFG-table parsing
-        # below is untouched.
+        # kept as-is, and checked against a real LEFG OUTCAR (module
+        # docstring, "EFG (LEFG) -- pymatgen backend kept, now verified
+        # against real output") -- but not through a bare
+        # ``Outcar(outcar_path)``: pymatgen's eager, unrelated __init__
+        # parse (e.g. its own "total plane-waves NPLWV=" requirement) can
+        # crash before this function ever gets to read_nmr_efg_tensor at
+        # all, on a real (truncated) or synthetic OUTCAR alike. Uses
+        # ``_outcar.load_outcar_for_reading`` instead (see that module's
+        # docstring) -- the actual EFG-table parsing below is untouched.
         from ._outcar import load_outcar_for_reading
 
         outcar = load_outcar_for_reading(outcar_path)
