@@ -214,8 +214,30 @@ Moved here from the README so the README itself stays a one-page overview.
           carriers), transport and surface recombination, several defect
           species sharing the carriers, and density-dependent
           coefficients.
+      - **Several defect species, sharing the carriers.** *Done*:
+        `srh.DefectSpecies` and `shared_steady_state_trapping`,
+        `tas.defects_transient_absorption`, `kinetics.pump_probe_kinetics(
+        species=...)`, and `--defects FILE` on `spec tas defect` and `spec
+        tas kinetics`, with a `doped:` block that takes every species' dark
+        state from one `DefectThermodynamics`.
+        - The single-defect functions are now this with one species, so
+          one code path serves both, and the single-defect tests guard it.
+        - The shared solve keeps its shape. Capture only, every species
+          still depends on n/p alone: one monotone equation. With
+          emission, the nested (ln n, ln p) solve.
+        - Checked against invariants rather than one case:
+          - a defect split into two identical halves is the same defect,
+            in the steady state, the TAS and the kinetics;
+          - a negligible species changes nothing;
+          - each species sits on its own chain at the shared densities,
+            and charge balances over them all;
+          - with emission and no pump, every species is dark.
+        - Fixed on the way, in the kinetics: d ln n/dt is written without
+          dividing by n, which underflowed to zero once every pair had
+          recombined with no background. P(t) is counted from whichever
+          carrier gives more, so a snapshot's free densities never come
+          back below zero from the integrator's charge error.
       - **Next:**
-        - Several defect species at once, sharing the carriers.
         - Real defect LOPTICS data to pin sigma_q against.
 
       **Rejected: rescaling a supercell TAS to a real defect concentration.**
