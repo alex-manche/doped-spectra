@@ -668,12 +668,12 @@ def ngyromag_for(
     order -- the ordering helper for ``inputs.nmr_hyperfine_incar``,
     mirroring ``quad_efg_for`` for ``QUAD_EFG``.
 
-    ``ratios`` is merged over ``GYROMAGNETIC_RATIOS_MHZ_PER_T`` (which is
-    empty -- see its comment), so in practice it is where the values come
-    from today. A species with no value **raises**: NGYROMAG is
-    positional and defaults to 1.0 per species, so a silently-filled
-    placeholder would scale that species' couplings by a wrong constant
-    and report it as MHz.
+    ``ratios`` is merged over ``GYROMAGNETIC_RATIOS_MHZ_PER_T``, which
+    is derived from ``NUCLEAR_MOMENTS`` (plus CODATA for 1H) and so
+    covers only the species listed there. A species with no value
+    **raises**: NGYROMAG is positional and defaults to 1.0 per species,
+    so a silently-filled placeholder would scale that species' couplings
+    by a wrong constant and report it as MHz.
     """
     table = {**GYROMAGNETIC_RATIOS_MHZ_PER_T, **(ratios or {})}
     symbols = Poscar(structure).site_symbols  # POTCAR/POSCAR block order
@@ -681,14 +681,16 @@ def ngyromag_for(
     if missing:
         raise NotImplementedError(
             "No nuclear gyromagnetic ratio (MHz/T) available for "
-            f"{missing} -- nmr.GYROMAGNETIC_RATIOS_MHZ_PER_T is "
-            "deliberately empty, because an unsourced ratio would rescale "
-            "every hyperfine coupling and every contact shift derived from "
-            "it by a wrong constant factor without failing. Supply them "
-            'explicitly (ngyromag_for(structure, ratios={"Na": 11.2688, '
-            "...}) with values from a citable compilation), or build them "
-            "from a sourced nuclear magnetic moment and spin with "
-            "nmr.gyromagnetic_ratio_from_moment(mu_in_nuclear_magnetons, "
+            f"{missing}: nmr.GYROMAGNETIC_RATIOS_MHZ_PER_T covers only "
+            f"{sorted(GYROMAGNETIC_RATIOS_MHZ_PER_T)}, each derived from a "
+            "sourced moment and spin in nmr.NUCLEAR_MOMENTS, and it is not "
+            "filled in by guesswork because an unsourced ratio would "
+            "rescale every hyperfine coupling and every contact shift "
+            "derived from it by a wrong constant factor without failing. "
+            'Supply them explicitly (ngyromag_for(structure, ratios={"Na": '
+            "11.2688, ...}) with values from a citable compilation), or "
+            "build them from a sourced nuclear magnetic moment and spin "
+            "with nmr.gyromagnetic_ratio_from_moment(mu_in_nuclear_magnetons, "
             "spin), which does the CODATA unit conversion for you."
         )
     return [float(table[symbol]) for symbol in symbols]

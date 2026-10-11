@@ -313,7 +313,6 @@ def test_cli_setup_writes_a_hyperfine_calculation(tmp_path):
 
 
 @pytest.mark.parametrize("flags,expected", [
-    (["--calc-type", "hyperfine", "--magnetic-order", "FM"], "--ngyromag"),
     (["--calc-type", "hyperfine", "--ngyromag", "42.6"], "--magnetic-order"),
     (["--calc-type", "efg", "--ngyromag", "42.6"], "hyperfine only"),
 ])
@@ -323,6 +322,133 @@ def test_cli_setup_refuses_a_half_specified_hyperfine_run(tmp_path, capsys, flag
     assert main(["nmr", "setup", "--structure", str(structure),
                  "--output-dir", str(tmp_path / "out"), *flags]) != 0
     assert expected in capsys.readouterr().err
+
+
+def _iron_oxide_cell(order: tuple[str, str] = ("Fe", "O")) -> Structure:
+    """The small magnetic structure: a two-site Fe/O cell carrying a
+    moment on iron. Plumbing, not a physical FeO polymorph."""
+    cell = Structure(Lattice.cubic(4.3), list(order), [[0, 0, 0], [0.5, 0.5, 0.5]])
+    cell.add_site_property("magmom", [4.0 if s == "Fe" else 0.0 for s in order])
+    return cell
+
+
+@pytest.mark.parametrize("order", [("Fe", "O"), ("O", "Fe")])
+def test_cli_setup_takes_ngyromag_from_the_species(tmp_path, order):
+    """No --ngyromag: one ratio per species from the package's table, in
+    POTCAR order whichever way round the cell lists them, and ISPIN=2."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    structure = tmp_path / "FeO.json"
+    _iron_oxide_cell(order).to(filename=str(structure))
+    out = tmp_path / "setup"
+    assert main([
+        "nmr", "setup", "--structure", str(structure), "--calc-type", "hyperfine",
+        "--magnetic-order", "FM", "--output-dir", str(out),
+    ]) == 0
+
+    incar = Incar.from_file(out / "INCAR")
+    expected = [nmr_module.GYROMAGNETIC_RATIOS_MHZ_PER_T[s] for s in order]
+    assert incar["LHYPERFINE"] is True
+    assert incar["ISPIN"] == 2
+    assert incar["NGYROMAG"] == pytest.approx(expected, rel=1e-8)
+    # Iron's ratio is small and oxygen's negative: the sign survives too.
+    assert incar["NGYROMAG"][list(order).index("O")] < 0
+    manifest = yaml.safe_load((out / "nmr_manifest.yaml").read_text())
+    assert manifest["provenance"]["ngyromag"] == pytest.approx(expected, rel=1e-8)
+
+
+def test_cli_setup_refuses_a_species_the_table_does_not_cover(tmp_path, capsys):
+    """Mn has no sourced moment in nmr.NUCLEAR_MOMENTS, so there is no
+    ratio to take: refused, pointing at --ngyromag, rather than left to
+    VASP's 1.0 placeholder."""
+    structure = tmp_path / "MnO.json"
+    Structure(Lattice.cubic(4.4), ["Mn", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]]).to(filename=str(structure))
+    out = tmp_path / "setup"
+    assert main([
+        "nmr", "setup", "--structure", str(structure), "--calc-type", "hyperfine",
+        "--magnetic-order", "FM", "--output-dir", str(out),
+    ]) == 2
+    err = capsys.readouterr().err
+    assert "['Mn']" in err
+    assert "pass --ngyromag with one value per species in POTCAR order (Mn O)" in err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_cli_setup_keeps_hyperfine_at_ispin2(tmp_path, capsys):
+    """ISPIN=2 is mandatory for LHYPERFINE, so asking for ISPIN=1 is
+    refused rather than written."""
+    structure = tmp_path / "FeO.json"
+    _iron_oxide_cell().to(filename=str(structure))
+    assert main([
+        "nmr", "setup", "--structure", str(structure), "--calc-type", "hyperfine",
+        "--magnetic-order", "FM", "--ispin", "1", "--output-dir", str(tmp_path / "out"),
+    ]) == 1
+    assert "LHYPERFINE requires ISPIN=2" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# A hyperfine-only run without --paramagnetic: contact shifts, not a
+# request for a shielding reference
+# ---------------------------------------------------------------------------
+
+
+def test_cli_setup_then_parse_without_paramagnetic(tmp_path):
+    """Setup with NGYROMAG left to the table writes what the real run was
+    given (CODATA's proton ratio), and parsing that directory without
+    --paramagnetic gives the same spectrum --paramagnetic does."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    structure = tmp_path / "H.json"
+    _hydrogen_cell(1).to(filename=str(structure))
+    directory = tmp_path / "h1"
+    assert main([
+        "nmr", "setup", "--structure", str(structure), "--calc-type", "hyperfine",
+        "--magnetic-order", "FM", "--output-dir", str(directory),
+    ]) == 0
+    assert Incar.from_file(directory / "INCAR")["NGYROMAG"] == [42.577478461]
+    shutil.copy(_REAL_H, directory / "OUTCAR")  # stands in for running VASP
+
+    implicit = tmp_path / "implicit.json"
+    explicit = tmp_path / "explicit.json"
+    base = ["nmr", "parse", "--dir", str(directory), *_cli_conversion()]
+    assert main([*base, "--output", str(implicit)]) == 0
+    assert main([*base, "--paramagnetic", "--output", str(explicit)]) == 0
+    implicit_data = json.loads(implicit.read_text())
+    assert implicit_data["positions"] == json.loads(explicit.read_text())["positions"]
+    assert implicit_data["metadata"]["shift_kind"] == "paramagnetic_contact"
+
+
+def test_cli_hyperfine_run_asks_for_conversion_inputs_not_a_reference(tmp_path, capsys):
+    directory = _hydrogen_directory(tmp_path, 1)
+    assert main(["nmr", "parse", "--dir", str(directory)]) == 2
+    err = capsys.readouterr().err
+    assert "is a hyperfine (LHYPERFINE) calculation with no shielding" in err
+    assert "--spin" in err and "--orbital-shift-source" in err
+    assert "needs either --defect-frac-coords" not in err
+    assert not (directory / "nmr_spectrum.json").exists()
+
+
+def test_cli_hyperfine_run_ignores_a_reference_with_a_warning(tmp_path):
+    directory = _hydrogen_directory(tmp_path, 1)
+    output = tmp_path / "pnmr.json"
+    with pytest.warns(UserWarning, match="--reference ignored"):
+        rc = main(["nmr", "parse", "--dir", str(directory), *_cli_conversion(),
+                   "--reference", str(directory), "--output", str(output)])
+    assert rc == 0
+    assert len(json.loads(output.read_text())["positions"]) == 1
+
+
+def test_cli_hyperfine_run_refuses_rows_output(tmp_path, capsys):
+    directory = _hydrogen_directory(tmp_path, 1)
+    structure = tmp_path / "H.json"
+    _hydrogen_cell(1).to(filename=str(structure))
+    rows = tmp_path / "rows.json"
+    assert main(["nmr", "parse", "--dir", str(directory), *_cli_conversion(),
+                 "--structure", str(structure), "--defect-frac-coords", "0", "0", "0",
+                 "--rows-output", str(rows)]) == 2
+    assert "Drop --rows-output" in capsys.readouterr().err
+    assert not rows.exists()
+    assert not (directory / "nmr_spectrum.json").exists()
 
 
 def test_a_noncollinear_cell_has_no_single_sz_to_offer(tmp_path):
