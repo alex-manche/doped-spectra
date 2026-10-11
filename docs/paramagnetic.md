@@ -31,9 +31,20 @@ spec nmr parse --dir fe-hyperfine --paramagnetic \
     --orbital-shift 0 --orbital-shift-source omitted
 ```
 
+`NGYROMAG` comes from the structure's species, one ratio per species in
+POTCAR order from `nmr.GYROMAGNETIC_RATIOS_MHZ_PER_T` (derived from the
+sourced moments in `nmr.NUCLEAR_MOMENTS`). A species the table does not
+cover is refused, and `--ngyromag` then supplies the ratios by hand;
+nothing is left to VASP's own `NGYROMAG` default, a placeholder 1.0.
+`ISPIN=2` is written always and cannot be overridden.
+
 `--paramagnetic` takes no `--reference` and no `--defect-frac-coords`: a
 contact shift is already an absolute displacement from the diamagnetic
-position, so there is no reference shielding to subtract.
+position, so there is no reference shielding to subtract. On a
+hyperfine-only directory, `spec nmr parse` takes this route even without
+`--paramagnetic`, and asks for the conversion inputs below rather than
+for a shielding reference; there, `--reference` and `--defect-frac-coords`
+are ignored with a warning.
 
 **Nothing has a default**, and the CLI names every missing flag at once.
 `spin`, `g_electron`, `temperature`, `n_magnetic_centres`,

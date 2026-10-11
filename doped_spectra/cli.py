@@ -1466,21 +1466,30 @@ def _cmd_nmr_setup(args: argparse.Namespace) -> int:
     incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
     quad_efg = args.quad_efg
 
-    # Both are refused up front rather than left to generate_nmr_calculation,
-    # so a missing flag reads as a missing flag instead of as a library
-    # error two frames down.
+    # Refused up front rather than left to generate_nmr_calculation, so a
+    # missing flag reads as a missing flag instead of as a library error two
+    # frames down.
+    ngyromag = args.ngyromag
     if args.calc_type == "hyperfine":
-        missing = [name for name, value in (("--ngyromag", args.ngyromag),
-                                            ("--magnetic-order", args.magnetic_order))
-                   if value is None]
-        if missing:
+        if args.magnetic_order is None:
             raise CLIError(
-                "--calc-type hyperfine needs " + " and ".join(missing)
-                + ". Neither has a default: VASP's own NGYROMAG default scales every "
-                "coupling by a placeholder, and the magnetic order decides whether the "
-                "result can be rescaled into the paramagnetic regime at all "
-                "(docs/paramagnetic.md)."
+                "--calc-type hyperfine needs --magnetic-order. It has no default: the "
+                "magnetic order decides whether the result can be rescaled into the "
+                "paramagnetic regime at all (docs/paramagnetic.md)."
             )
+        if ngyromag is None:
+            # From the species, through the package's own sourced table --
+            # never VASP's NTYP*1.0 default, which is a placeholder.
+            try:
+                ngyromag = nmr.ngyromag_for(structure)
+            except NotImplementedError as exc:
+                from pymatgen.io.vasp.inputs import Poscar
+
+                raise CLIError(
+                    f"{exc} On the command line, pass --ngyromag with one value per "
+                    f"species in POTCAR order ({' '.join(Poscar(structure).site_symbols)})."
+                ) from exc
+            _vprint(args, f"(NGYROMAG from nmr.GYROMAGNETIC_RATIOS_MHZ_PER_T: {ngyromag})")
     elif args.ngyromag is not None or args.magnetic_order is not None:
         raise CLIError("--ngyromag and --magnetic-order apply to --calc-type hyperfine only")
 
@@ -1488,18 +1497,15 @@ def _cmd_nmr_setup(args: argparse.Namespace) -> int:
         return nmr.generate_nmr_calculation(
             structure, output_dir, calc_type=args.calc_type, quad_efg=quad_efg,
             incar_settings=incar_settings or None, kpoints=kpoints, potcar_path=args.potcar,
-            ngyromag=args.ngyromag, magnetic_order=args.magnetic_order,
+            ngyromag=ngyromag, magnetic_order=args.magnetic_order,
         )
 
     return _run_setup(args, _setup, structure)
 
 
-def _cmd_nmr_parse_paramagnetic(args: argparse.Namespace) -> int:
-    """``--paramagnetic``: hyperfine couplings -> contact shifts -> a
-    Spectrum. Split out rather than threaded through the referencing path
-    because it shares none of it -- there is no sigma_ref to subtract."""
-    from . import nmr
-
+def _missing_paramagnetic_flags(args: argparse.Namespace, needed_by: str) -> None:
+    """Refuse a contact-shift conversion with any of its inputs unsaid,
+    naming all of them at once."""
     required = {
         "--spin": args.spin,
         "--g-electron": args.g_electron,
@@ -1512,13 +1518,22 @@ def _cmd_nmr_parse_paramagnetic(args: argparse.Namespace) -> int:
     missing = [name for name, value in required.items() if value is None]
     if missing:
         raise CLIError(
-            "--paramagnetic needs " + ", ".join(sorted(missing)) + ". None of "
+            f"{needed_by} needs " + ", ".join(sorted(missing)) + ". None of "
             "them has a default: every one changes the answer and none can be "
             "read off the calculation (see paramagnetic.py). If the orbital "
             "term was not computed -- which is the usual case, LCHIMAG cannot "
             "do a magnetic system -- say so with --orbital-shift 0 "
             "--orbital-shift-source omitted."
         )
+
+
+def _cmd_nmr_parse_paramagnetic(args: argparse.Namespace) -> int:
+    """``--paramagnetic``: hyperfine couplings -> contact shifts -> a
+    Spectrum. Split out rather than threaded through the referencing path
+    because it shares none of it -- there is no sigma_ref to subtract."""
+    from . import nmr
+
+    _missing_paramagnetic_flags(args, "--paramagnetic")
     for flag, value in (("--reference", args.reference),
                         ("--defect-frac-coords", args.defect_frac_coords)):
         if value is not None:
@@ -1530,6 +1545,42 @@ def _cmd_nmr_parse_paramagnetic(args: argparse.Namespace) -> int:
 
     structure = _read_structure(args.structure) if args.structure else None
     result = nmr.parse_nmr_calculation(args.dir, structure=structure)
+    return _write_paramagnetic_spectrum(args, result)
+
+
+def _cmd_nmr_parse_hyperfine(args: argparse.Namespace, result) -> int:
+    """A hyperfine-only calculation reached without ``--paramagnetic``:
+    it has no shielding to reference, so it goes to the contact shifts
+    ``--paramagnetic`` would have produced -- the same conversion, the
+    same required inputs. Referencing flags are ignored with a warning,
+    as for an EFG-only run."""
+    if args.rows_output:
+        raise CLIError(
+            f"--rows-output writes the shift-vs-distance table of a referenced "
+            f"shielding, but {args.dir} is a hyperfine (LHYPERFINE) calculation with no "
+            "shielding. Drop --rows-output: its contact shifts go to --output."
+        )
+    _missing_paramagnetic_flags(
+        args,
+        f"{args.dir} is a hyperfine (LHYPERFINE) calculation with no shielding, so it "
+        "is turned into contact shifts as with --paramagnetic, which",
+    )
+    ignored = [flag for flag, value in (("--reference", args.reference),
+                                        ("--defect-frac-coords", args.defect_frac_coords))
+               if value is not None]
+    if ignored:
+        warnings.warn(
+            f"{' and '.join(ignored)} ignored: {args.dir} is a hyperfine calculation, "
+            "and a contact shift is already an absolute displacement from the "
+            "diamagnetic position -- there is no reference shielding to subtract.",
+            stacklevel=2,
+        )
+    return _write_paramagnetic_spectrum(args, result)
+
+
+def _write_paramagnetic_spectrum(args: argparse.Namespace, result) -> int:
+    from . import nmr
+
     spectrum = nmr.paramagnetic_stick_spectrum(
         result,
         spin=args.spin,
@@ -1610,11 +1661,14 @@ def _cmd_nmr_parse(args: argparse.Namespace) -> int:
 
     # Referencing is only needed for a chemical shift, and whether there is
     # a shielding to shift is a property of the calculation: an LEFG run
-    # without LCHIMAG has none. So the check that the flags above could not
-    # make waits for the parse -- but still runs before anything is written.
+    # without LCHIMAG has none, nor has an LHYPERFINE one. So the check that
+    # the flags above could not make waits for the parse -- but still runs
+    # before anything is written.
     has_shielding = any(site.sigma_iso_ppm is not None for site in result.sites)
     if not has_shielding and any(site.v_zz is not None for site in result.sites):
         return _cmd_nmr_parse_quadrupolar(args, result)
+    if not has_shielding and result.calc_type == "hyperfine":
+        return _cmd_nmr_parse_hyperfine(args, result)
     if args.defect_frac_coords is None and not args.reference:
         raise CLIError("nmr parse needs either --defect-frac-coords (internal referencing) or --reference (a bulk directory)")
 
@@ -1691,9 +1745,11 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument(
         "--ngyromag", type=float, nargs="+", default=None, metavar="MHZ_PER_T",
         help="--calc-type hyperfine only: gyromagnetic ratios in MHz/T, one per species in "
-             "POTCAR order (nmr.ngyromag_for builds them, and refuses to invent one it has "
-             "no source for). Required: VASP's own default silently scales every reported "
-             "coupling by a placeholder and prints a normal-looking table of meaningless MHz",
+             "POTCAR order. Default: from the structure's species via nmr.ngyromag_for "
+             "(nmr.GYROMAGNETIC_RATIOS_MHZ_PER_T), which refuses a species it has no "
+             "sourced value for -- give them here then. Never left to VASP, whose default "
+             "silently scales every reported coupling by a placeholder and prints a "
+             "normal-looking table of meaningless MHz",
     )
     setup.add_argument(
         "--magnetic-order", choices=("FM", "AFM", "other"), default=None,
@@ -1721,7 +1777,8 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
         "paramagnetic (--paramagnetic)",
         "Turn a calc_type='hyperfine' directory into contact shifts. Not "
         "referenced against anything: a contact shift is already an absolute "
-        "displacement, so --reference/--defect-frac-coords do not apply.",
+        "displacement, so --reference/--defect-frac-coords do not apply. A "
+        "hyperfine-only directory takes this route without --paramagnetic too.",
     )
     pnmr.add_argument("--paramagnetic", action="store_true", help="Build the spectrum from Fermi-contact shifts instead of orbital shieldings")
     pnmr.add_argument("--spin", type=float, default=None, metavar="S", help="S of the magnetic centre, e.g. 2.5 for high-spin Fe(III) -- not of the observed nucleus")
