@@ -15,10 +15,12 @@ never triggers; a small format-correct (real-layout) builder is also kept
 for a few structural/plumbing tests (manifest schema version, calc_type
 inference without a manifest, structure-hash mismatch warning) that don't
 care about specific shielding values. EFG (LEFG) still goes through
-pymatgen and is still synthetic-only here -- see
-``test_pin_against_real_lefg_outcar`` below and ``nmr.py``'s module
-docstring, "EFG (LEFG) -- pymatgen backend kept, risk documented,
-unverified", for why.
+pymatgen, and is pinned against a real VASP 6.6.0 OUTCAR as well
+(``tests/data/NFPP_bulk_LEFG_OUTCAR``, 208 atoms, QUAD_EFG set) -- see
+the "EFG (LEFG) against real output" section below and ``nmr.py``'s
+module docstring, "EFG (LEFG) -- pymatgen backend kept, now verified
+against real output". The one EFG case with no real file behind it is
+an LEFG run without QUAD_EFG, covered by a fixture derived from that one.
 """
 
 from __future__ import annotations
@@ -436,9 +438,8 @@ def test_parse_nmr_calculation_warns_on_structure_mismatch(cdte_2atom, tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# Parse layer: EFG (unchanged -- pymatgen backend, synthetic only; see
-# nmr.py's module docstring, "EFG (LEFG) -- pymatgen backend kept, risk
-# documented, unverified")
+# Parse layer: EFG on synthetic OUTCARs -- the plumbing (manifest round
+# trip, which C_Q wins). The real LEFG OUTCAR has its own section below.
 # ---------------------------------------------------------------------------
 
 
@@ -813,21 +814,20 @@ def test_quad_efg_for_isotope_override():
 
 
 # ---------------------------------------------------------------------------
-# Explicit placeholder for the real-LEFG-OUTCAR pin-down (see module + file
-# TODOs). Shielding's equivalent placeholder is gone -- it's pinned above.
+# Real-fixture tests: LEFG, and an anisotropic shielding
 # ---------------------------------------------------------------------------
 
 
-# The real-fixture tests for LEFG, and for an anisotropic shielding.
-# Both are written to run the moment the file exists and to skip with an
-# actionable reason until then -- so the assertions are reviewed now,
-# with the physics fresh, rather than written in a hurry against a file
-# that has just landed.
+# Both fixtures are committed: tests/data/NFPP_bulk_LEFG_OUTCAR and
+# tests/data/CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR. The tests were written
+# before either arrived, to skip with an actionable reason until then, so
+# that the assertions were reviewed with the physics fresh rather than in
+# a hurry against a file that had just landed.
 #
-# Each looks for a committed fixture under tests/data/ first (where every
-# other real OUTCAR here lives) and falls back to an environment
-# variable, so a file sitting on the cluster can be checked before it is
-# trimmed and committed.
+# Each still looks for a committed fixture under tests/data/ first (where
+# every other real OUTCAR here lives) and falls back to an environment
+# variable, so a different file sitting on the cluster can be checked
+# before it is trimmed and committed.
 #
 # **These assertions have been run**, not just written: both groups were
 # exercised against synthetic OUTCARs of the right shape before being
