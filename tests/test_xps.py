@@ -313,6 +313,50 @@ def test_generate_xps_final_state_actually_calls_xas_generate_xas_calculation(
         ), f"xps.py appears to define its own {helper} instead of reusing xas.py's"
 
 
+def test_generate_xps_final_state_warns_that_it_runs_at_ispin1(cdte, fake_potcar_path, tmp_path):
+    """ICORELEVEL=2 runs are what a delta-SCF binding energy is taken
+    from, a total-energy difference: ISPIN=1 is flagged, with the switch
+    that avoids it (docs/pitfalls.md, "Known issues")."""
+    with pytest.warns(UserWarning, match="--force-ispin2") as record:
+        generate_xps_calculation(
+            cdte, tmp_path / "xps", method="final_state",
+            absorber_species="Te", level="3d", potcar_path=fake_potcar_path,
+        )
+    message = next(str(w.message) for w in record if "--force-ispin2" in str(w.message))
+    assert "delta-SCF" in message
+
+
+def test_generate_xps_initial_state_does_not_warn_about_ispin(cdte, tmp_path):
+    """Core eigenvalues, not total energies: nothing for the ISPIN=1
+    defect to corrupt, so no warning."""
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        generate_xps_calculation(cdte, tmp_path / "xps", method="initial_state")
+    assert not [w for w in caught if "--force-ispin2" in str(w.message)]
+
+
+def test_generate_xps_final_state_under_force_ispin2(cdte, fake_potcar_path, tmp_path):
+    """The split-absorber POSCAR reorders atoms but keeps their number, so
+    one zero moment per atom is still the right MAGMOM -- and no warning."""
+    import warnings
+
+    from doped_spectra.inputs import force_ispin2
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with force_ispin2(cdte):
+            info = generate_xps_calculation(
+                cdte, tmp_path / "xps", method="final_state",
+                absorber_species="Te", level="3d", potcar_path=fake_potcar_path,
+            )
+    assert not [w for w in caught if "--force-ispin2" in str(w.message)]
+    text = (tmp_path / "xps" / info["entries"][0]["dir"] / "INCAR").read_text()
+    assert "ISPIN = 2" in text
+    assert f"MAGMOM = {len(cdte)}*0.0" in text
+
+
 def test_generate_xps_final_state_layout_and_incar(cdte, fake_potcar_path, tmp_path):
     info = generate_xps_calculation(
         cdte, tmp_path / "xps", method="final_state",
