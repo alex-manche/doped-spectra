@@ -2999,7 +2999,7 @@ def _cmd_tas_setup(args: argparse.Namespace) -> int:
             nedos=args.nedos, cshift=args.cshift, incar_settings=incar_settings or None,
         )
 
-    return _run_setup(args, _setup)
+    return _run_setup(args, _setup, structure)
 
 
 def _cmd_tas_parse(args: argparse.Namespace) -> int:
