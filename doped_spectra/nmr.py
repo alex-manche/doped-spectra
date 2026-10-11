@@ -2145,17 +2145,15 @@ def parse_nmr_calculation(
         extra_md = hyperfine_provenance
     elif calc_type == "efg":
         # EFG still goes through pymatgen's Outcar.read_nmr_efg_tensor --
-        # kept as-is, risk of the same class of bug documented but
-        # unverified (module docstring, "EFG (LEFG) -- pymatgen backend
-        # kept, risk documented, unverified") -- except that a bare
-        # ``Outcar(outcar_path)`` construction is exactly the previously-
-        # documented-but-unverified risk turning out to be real: pymatgen's
-        # eager, unrelated __init__ parse (e.g. its own "total plane-waves
-        # NPLWV=" requirement) can crash before this function ever gets to
-        # read_nmr_efg_tensor at all, on a real (truncated) or synthetic
-        # OUTCAR alike. Uses ``_outcar.load_outcar_for_reading`` instead
-        # (see that module's docstring) -- the actual EFG-table parsing
-        # below is untouched.
+        # kept as-is, and checked against a real LEFG OUTCAR (module
+        # docstring, "EFG (LEFG) -- pymatgen backend kept, now verified
+        # against real output") -- but not through a bare
+        # ``Outcar(outcar_path)``: pymatgen's eager, unrelated __init__
+        # parse (e.g. its own "total plane-waves NPLWV=" requirement) can
+        # crash before this function ever gets to read_nmr_efg_tensor at
+        # all, on a real (truncated) or synthetic OUTCAR alike. Uses
+        # ``_outcar.load_outcar_for_reading`` instead (see that module's
+        # docstring) -- the actual EFG-table parsing below is untouched.
         from ._outcar import load_outcar_for_reading
 
         outcar = load_outcar_for_reading(outcar_path)

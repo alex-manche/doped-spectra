@@ -47,10 +47,12 @@ every site — `NMRResult`/`NMRSiteResult` expose both explicitly (default:
 including G=0), and `nmr_shifts` refuses to reference two results that used
 different conventions, since the G=0 term is a sample-shape-dependent
 additive constant that only cancels when both sides agree; (2) EFG (LEFG)
-parsing still goes through pymatgen and is *not* similarly verified — no
-real LEFG `OUTCAR` was available to check whether `read_nmr_efg` has the
-same class of bug, so treat it as unverified until one is added under
-`tests/data/`. See `nmr.py`'s module docstring for the full story.
+parsing still goes through pymatgen, and a real LEFG `OUTCAR`
+(`tests/data/NFPP_bulk_LEFG_OUTCAR`, 208 atoms) showed it does *not* have
+the same class of bug: the parsed tensors reproduce VASP's raw block on
+every site. The one EFG case with no real file behind it is an LEFG run
+without `QUAD_EFG`, covered only by a fixture derived from that one. See
+`nmr.py`'s module docstring for the full story.
 
 **An EFG-only calculation needs no referencing.** `spec nmr parse` asks
 for `--defect-frac-coords` or `--reference` only when there is a shielding
