@@ -166,7 +166,7 @@ structure. On the `doped` route these are now inherited, **below** any
 | `MAGMOM` | Selects which magnetic state the SCF converges to |
 | `NUPDOWN` | A fixed total moment is a constraint on the state |
 | `ENCUT` | Left unset VASP takes the POTCAR's `ENMAX` |
-| `LDAU`, `LDAUTYPE`, `LDAUL`, `LDAUU`, `LDAUJ`, `LDAUPRINT` | +U changes the electronic structure outright |
+| `LDAU`, `LDAUTYPE`, `LDAUL`, `LDAUU`, `LDAUJ` | +U changes the electronic structure outright |
 | `LMAXMIX` | VASP ties it to the `LDAU` block (4 for *d*, 6 for *f*) |
 
 And what deliberately does **not**, because a static property
@@ -179,7 +179,7 @@ calculation is not the relaxation that produced the structure:
   a relaxation's;
 - **smearing** (`ISMEAR`, `SIGMA`) — a relaxation's `ISMEAR=-5` is wrong
   for several of these;
-- **output flags** (`LWAVE`, `LCHARG`, `LORBIT`, `NEDOS`);
+- **output flags** (`LWAVE`, `LCHARG`, `LORBIT`, `NEDOS`, `LDAUPRINT`);
 - **parallelisation** (`NCORE`, `NPAR`, `KPAR`) — machine-specific, and
   `NCORE` is forced to 1 on the PEAD/LEPSILON routes.
 
@@ -218,6 +218,11 @@ local moments — an inherited `NUPDOWN` far from the inherited `MAGMOM`
 total **warns**: the source calculation itself may describe a collapsed
 magnetic state.
 
+`LDAUPRINT` is not inherited but **set to 0** wherever +U is on, unless
+you pass it with `--incar`. At `LDAUPRINT = 2` VASP prints the occupation
+matrix of every +U atom at every electronic step: a 208-atom DFT+U
+supercell wrote 15 million lines (2.2 GB) of OUTCAR in 66 ionic steps.
+
 Two cases warn rather than guess. A **hybrid-functional** source
 (`LHFCALC`/`HFSCREEN`/`AEXX`) is neither carried nor silently dropped:
 `LCHIMAG`'s GIPAW linear response is a semilocal implementation and
@@ -230,10 +235,12 @@ loudly, because keeping neither would reintroduce the silent
 non-spin-polarised run.
 
 Every setup on this route writes **`doped_provenance.yaml`** beside the
-technique manifest, listing what was inherited (with the reason) and what
-was not (with the reason). It is a sidecar rather than a manifest field
-because the file route cannot produce it, and the adapter must not force
-seven modules to grow a key.
+technique manifest, listing what was inherited (with the reason), what
+was not (with the reason), what was set for the entry
+(`set_for_this_entry`: `LDAUPRINT`, with the value it replaced), and the
+`electron_count`. It is a sidecar rather than a manifest field because
+the file route cannot produce it, and the adapter must not force seven
+modules to grow a key.
 
 ### The setup-time magnetism guard
 

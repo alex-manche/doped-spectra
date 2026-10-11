@@ -2554,6 +2554,166 @@ def test_file_route_inherits_nothing_and_writes_no_sidecar(cdte_contcar, tmp_pat
 
 
 # ---------------------------------------------------------------------------
+# What the doped route decides for itself: --max-radius for a lone dopant,
+# a neutral FEFF cluster, and LDAUPRINT = 0
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def dopant_json(tmp_path):
+    """Zn_Cd in CdTe, neutral and +1, each source INCAR a +U, spin-
+    polarised run with LDAUPRINT = 2. The charged cell carries its net
+    charge on the Structure, as a doped entry for a charged defect can."""
+    pytest.importorskip("doped")
+    from doped.core import Defect, DefectEntry
+    from monty.serialization import dumpfn
+    from pymatgen.analysis.defects.core import Substitution
+    from pymatgen.core import PeriodicSite
+    from pymatgen.core.entries import ComputedStructureEntry
+
+    bulk = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    bulk.make_supercell([2, 2, 2])
+    doped_cell = bulk.copy()
+    doped_cell.replace(0, "Zn")
+    pmg_defect = Substitution(
+        structure=bulk, site=PeriodicSite("Zn", bulk[0].frac_coords, bulk.lattice)
+    )
+
+    entries = {}
+    for charge in (0, 1):
+        cell = doped_cell.copy()
+        if charge:
+            cell.set_charge(charge)
+        name = f"Zn_Cd_{charge:+d}" if charge else "Zn_Cd_0"
+        entry = DefectEntry(
+            defect=(
+                Defect.from_pmg_defect(pmg_defect)
+                if hasattr(Defect, "from_pmg_defect")
+                else pmg_defect
+            ),
+            charge_state=charge,
+            sc_entry=ComputedStructureEntry(cell, energy=-1.0),
+            sc_defect_frac_coords=tuple(bulk[0].frac_coords),
+            name=name,
+        )
+        entry.defect_supercell = cell
+        entry.bulk_supercell = bulk
+        incar = {"ISPIN": 2, "LDAU": True, "LDAUTYPE": 2, "LDAUPRINT": 2}
+        entry.calculation_metadata = {"run_metadata": {"defect_incar": incar}}
+        entries[name] = entry
+
+    path = tmp_path / "dopant.json"
+    dumpfn(entries, str(path))
+    return path
+
+
+def _xps_setup(json_path, name, out, *extra):
+    return cli.main([
+        "xps", "setup", "--from-json", str(json_path), "--defect-entry", name,
+        "--output-dir", str(out), *extra,
+    ])
+
+
+@pytest.mark.parametrize("command", ["xanes", "exafs"])
+def test_from_json_defaults_max_radius_to_the_lone_dopant(dopant_json, tmp_path, command):
+    """--from-json supplies the defect position; FEFF wants a radius with
+    it. For the dopant itself, alone in the cell, the radius that selects
+    just that atom is not a choice, so it is filled in."""
+    out = tmp_path / command
+    assert cli.main([
+        command, "setup", "--from-json", str(dopant_json), "--defect-entry", "Zn_Cd_0",
+        "--absorber-species", "Zn", "--output-dir", str(out),
+    ]) == 0
+    manifest = yaml.safe_load((out / "xas_manifest.yaml").read_text())
+    radius = manifest["provenance"]["max_radius"]
+    # Halfway from the Zn (on the defect site) to its Te neighbours, 2.806 A.
+    assert radius == pytest.approx(6.48 * 3**0.5 / 4 / 2)
+    [entry] = manifest["entries"]
+    assert entry["distance_to_defect"] == pytest.approx(0.0)
+    assert entry["is_representative"]
+
+
+def test_from_json_keeps_an_explicit_max_radius(dopant_json, tmp_path):
+    out = tmp_path / "xanes"
+    assert cli.main([
+        "xanes", "setup", "--from-json", str(dopant_json), "--defect-entry", "Zn_Cd_0",
+        "--absorber-species", "Zn", "--max-radius", "4.0", "--output-dir", str(out),
+    ]) == 0
+    manifest = yaml.safe_load((out / "xas_manifest.yaml").read_text())
+    assert manifest["provenance"]["max_radius"] == 4.0
+
+
+@pytest.mark.parametrize("json_fixture, name, absorber", [
+    ("dopant_json", "Zn_Cd_0", "Te"),  # a host species, 32 of it
+    ("doped_json", "v_Cd_0", "Cd"),  # a vacancy: no atom on the site
+])
+def test_from_json_asks_for_max_radius_when_it_is_a_choice(
+    json_fixture, name, absorber, tmp_path, capsys, request
+):
+    """With more than one absorber of the species, which of them count as
+    near the defect is a judgement, so the error says what to add."""
+    out = tmp_path / "xanes"
+    assert cli.main([
+        "xanes", "setup", "--from-json", str(request.getfixturevalue(json_fixture)),
+        "--defect-entry", name, "--absorber-species", absorber, "--output-dir", str(out),
+    ]) == 2
+    err = capsys.readouterr().err
+    assert "Add --max-radius" in err
+    assert "atoms" in err and absorber in err
+    _assert_dir_empty_or_absent(out)
+
+
+def test_feff_setup_of_a_charged_entry_writes_a_neutral_cluster(dopant_json, tmp_path):
+    """pymatgen's FEFF writer refuses a Structure with a net charge. The
+    cluster has no counterpart for it, so the charge is dropped, said so,
+    and recorded."""
+    out = tmp_path / "xanes"
+    with pytest.warns(UserWarning, match=r"net charge of \+1"):
+        assert cli.main([
+            "xanes", "setup", "--from-json", str(dopant_json), "--defect-entry", "Zn_Cd_+1",
+            "--absorber-species", "Zn", "--allow-charged", "--output-dir", str(out),
+        ]) == 0
+    manifest = yaml.safe_load((out / "xas_manifest.yaml").read_text())
+    assert manifest["provenance"]["net_charge_dropped"] == 1.0
+    assert (out / manifest["entries"][0]["dir"] / "feff.inp").exists()
+    # FEFF writes no INCAR, so nothing is set for it.
+    payload = yaml.safe_load((out / "doped_provenance.yaml").read_text())
+    assert payload["incar"]["set_for_this_entry"] == {}
+
+
+def test_doped_route_sets_ldauprint_to_zero(dopant_json, tmp_path, capsys):
+    """LDAUPRINT = 2 wrote 2.2 GB of OUTCAR on a 208-atom +U cell. It is
+    no longer inherited, and is written as 0 wherever +U is on."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    out = tmp_path / "xps"
+    assert _xps_setup(dopant_json, "Zn_Cd_0", out) == 0
+    incar = Incar.from_file(out / "INCAR")
+    assert incar["LDAU"] is True
+    assert incar["LDAUPRINT"] == 0
+    assert "LDAUPRINT = 0" in capsys.readouterr().out
+
+    payload = yaml.safe_load((out / "doped_provenance.yaml").read_text())
+    record = payload["incar"]["set_for_this_entry"]["LDAUPRINT"]
+    assert record["value"] == 0 and record["replaced"] == 2
+    assert "2.2 GB" in record["why"]
+    assert "LDAUPRINT" not in payload["incar"]["inherited_from_source_calculation"]
+    assert any("LDAUPRINT" in tags for tags in payload["incar"]["not_inherited"])
+
+
+def test_doped_route_keeps_an_explicit_ldauprint(dopant_json, tmp_path):
+    from pymatgen.io.vasp.inputs import Incar
+
+    out = tmp_path / "xps"
+    assert _xps_setup(dopant_json, "Zn_Cd_0", out, "--incar", "LDAUPRINT=2") == 0
+    assert Incar.from_file(out / "INCAR")["LDAUPRINT"] == 2
+    payload = yaml.safe_load((out / "doped_provenance.yaml").read_text())
+    assert payload["incar"]["set_for_this_entry"]["LDAUPRINT"]["set_explicitly"] is True
+
+
+# ---------------------------------------------------------------------------
 # --u-sweep: the same calculation at several Hubbard U values
 # ---------------------------------------------------------------------------
 

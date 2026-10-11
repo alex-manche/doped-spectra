@@ -134,7 +134,7 @@ from __future__ import annotations
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Collection, Sequence
 
 __all__ = [
     "DefectContext",
@@ -144,6 +144,7 @@ __all__ = [
     "summarise_entries",
     "source_incar",
     "inherited_incar_settings",
+    "defect_incar_settings",
     "magnetic_state",
     "check_spin_constraint",
     "DarkDefectState",
@@ -152,6 +153,7 @@ __all__ = [
     "CHARGED_CELL_UNSUPPORTED",
     "PROPAGATED_INCAR_TAGS",
     "NOT_PROPAGATED",
+    "FORCED_INCAR_TAGS",
 ]
 
 
@@ -199,7 +201,6 @@ PROPAGATED_INCAR_TAGS: dict[str, str] = {
     "LDAUL": "which angular-momentum channel U is applied to",
     "LDAUU": "the U values themselves",
     "LDAUJ": "the J values themselves",
-    "LDAUPRINT": "harmless, but carried with the rest of the LDAU block",
     "LMAXMIX": (
         "density-mixing cutoff, which VASP's own +U documentation ties to "
         "the LDAU block (4 for d, 6 for f); leaving it at the default "
@@ -222,8 +223,9 @@ NOT_PROPAGATED: dict[str, tuple[str, ...]] = {
     ),
     "smearing, which the technique picks (a relaxation's ISMEAR=-5 is "
     "wrong for several of these)": ("ISMEAR", "SIGMA"),
-    "output control, orthogonal to the physics": (
-        "LWAVE", "LCHARG", "LORBIT", "NEDOS", "LVHAR", "LVTOT", "LELF",
+    "output control, orthogonal to the physics (LDAUPRINT is set to 0 "
+    "instead -- see FORCED_INCAR_TAGS)": (
+        "LWAVE", "LCHARG", "LORBIT", "NEDOS", "LVHAR", "LVTOT", "LELF", "LDAUPRINT",
     ),
     "machine-specific parallelisation, not a property of the system (and "
     "NCORE is forced to 1 for the PEAD/LEPSILON routes)": (
@@ -254,6 +256,19 @@ _SAME_CELL_INCAR_PARAMETERS = (
 # fractions for a deliberate fractional charge; anything beyond rounding
 # noise is a real disagreement.
 _NELECT_TOL = 1e-6
+
+# Set on every VASP setup built from a DefectEntry, whatever the source
+# calculation had, unless the caller sets the tag explicitly. Neither
+# inherited nor a technique default: one value, for one stated reason.
+FORCED_INCAR_TAGS: dict[str, tuple[Any, str]] = {
+    "LDAUPRINT": (
+        0,
+        "LDAUPRINT = 2 prints the occupation matrix of every +U atom at every "
+        "electronic step: a 208-atom DFT+U supercell wrote 15 million lines "
+        "(2.2 GB) of OUTCAR in 66 ionic steps. It is diagnostic output, not "
+        "physics, so it is off unless asked for (--incar LDAUPRINT=...)",
+    ),
+}
 
 # Hybrid-functional tags: propagating them would be physically right and
 # practically wrong, so they are neither carried nor ignored -- they warn.
@@ -1015,6 +1030,48 @@ def inherited_incar_settings(entry, structure=None) -> tuple[dict, dict]:
     return settings, provenance
 
 
+def _is_true(value) -> bool:
+    """An INCAR logical as VASP reads it: ``True``, ``"T"``, ``".TRUE."``."""
+    if isinstance(value, str):
+        return value.strip().lstrip(".").upper().startswith("T")
+    return bool(value)
+
+
+def defect_incar_settings(
+    context: DefectContext,
+    settings: dict | None,
+    explicit: Collection[str] = (),
+) -> tuple[dict, dict]:
+    """``(settings, record)``: what a VASP setup built from ``context``
+    writes on top of ``settings``, and what was changed and why, for the
+    provenance file.
+
+    ``settings`` is already merged (technique < source calculation <
+    caller). ``explicit`` names the tags the caller set themselves, which
+    are never changed. ``LDAUPRINT`` is 0 wherever +U is on or the tag
+    would otherwise be written -- see ``FORCED_INCAR_TAGS``. With no +U
+    and no LDAUPRINT nothing is written, VASP's default being 0 already.
+    """
+    settings = dict(settings or {})
+    explicit = {str(tag).upper() for tag in explicit}
+    record: dict = {}
+
+    value, reason = FORCED_INCAR_TAGS["LDAUPRINT"]
+    if "LDAUPRINT" in explicit:
+        record["LDAUPRINT"] = {
+            "value": settings.get("LDAUPRINT"),
+            "set_explicitly": True,
+            "why": f"set explicitly, so the default of {value} was not applied",
+        }
+    elif "LDAUPRINT" in settings or _is_true(settings.get("LDAU", False)):
+        replaced = settings.get("LDAUPRINT", context.source_incar.get("LDAUPRINT"))
+        settings["LDAUPRINT"] = value
+        record["LDAUPRINT"] = {"value": value, "why": reason}
+        if replaced is not None and replaced != value:
+            record["LDAUPRINT"]["replaced"] = replaced
+    return settings, record
+
+
 def _require_doped(what: str):
     try:
         import doped  # noqa: F401
@@ -1240,6 +1297,10 @@ def for_calculation(
 
     ``technique`` (e.g. ``"ir"``) enables the charge-state guard; it is
     inferred from the function's module when not given.
+
+    ``inherit_incar=False`` stops the source calculation's tags being
+    carried over; ``defect_incar_settings`` still applies (LDAUPRINT = 0
+    under +U, unless set in the caller's own settings).
     """
     import inspect
 
@@ -1309,6 +1370,7 @@ def for_calculation(
                 )
                 merged.update(electrons)
             merged.update(user)
+            merged, _ = defect_incar_settings(context, merged, user)
             # A core-hole run changes the valence count itself; its NUPDOWN is
             # checked against ground NELECT +/- CLZ in backends/vasp.py.
             if not core_hole:

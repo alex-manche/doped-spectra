@@ -465,7 +465,13 @@ def generate_xas_calculation(
     elif (defect_frac_coords is None) != (max_radius is None) and (
         engine.REQUIRE_PAIRED_REGION or max_radius is not None
     ):
-        raise ValueError("defect_frac_coords and max_radius must be given together")
+        missing = "max_radius" if max_radius is None else "defect_frac_coords"
+        raise ValueError(
+            "defect_frac_coords and max_radius must be given together: "
+            f"backend={backend!r} uses the pair to decide which absorbers get a "
+            f"calculation of their own. Add {missing} (CLI: --"
+            f"{missing.replace('_', '-')}), or give neither."
+        )
 
     # Calculate the far site with the highest multiplicity (then lowest index).
     representative_idx = (

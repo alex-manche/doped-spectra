@@ -314,6 +314,74 @@ def _setup_structure(args: argparse.Namespace, technique: str):
     return context.structure
 
 
+def _dopant_radius(structure, frac_coords, species: str) -> tuple[float | None, str]:
+    """``(radius, "")`` for a sphere around ``frac_coords`` that holds the
+    one ``species`` atom and nothing else, or ``(None, why not)``.
+
+    Only defined when that atom is the only ``species`` in the cell and the
+    site nearest the defect position: an extrinsic dopant on its own site.
+    With more than one, which of them count as near the defect is a
+    judgement about how far its perturbation reaches, so not a default.
+    """
+    absorbers = [i for i, site in enumerate(structure) if site.specie.symbol == species]
+    if len(absorbers) != 1:
+        return None, (
+            f"the cell has {len(absorbers)} {species} atoms, so which of them count as "
+            "near the defect is a judgement about how far its perturbation reaches"
+            if absorbers else f"the cell has no {species}"
+        )
+    distances = structure.lattice.get_all_distances([frac_coords], structure.frac_coords)[0]
+    order = np.argsort(distances)
+    nearest, runner_up = int(order[0]), int(order[1])
+    if nearest != absorbers[0]:
+        return None, (
+            f"the atom nearest the defect position is {structure[nearest].specie.symbol} "
+            f"({distances[nearest]:.2f} A away), so {species} is not the atom on the "
+            "defect site"
+        )
+    if distances[runner_up] - distances[nearest] < 1e-3:
+        return None, f"another atom is as near the defect position as the {species}"
+    return float(distances[nearest] + distances[runner_up]) / 2, ""
+
+
+def _default_max_radius(
+    args: argparse.Namespace, structure, absorber_species: str, backend: str
+) -> None:
+    """Fill in ``--max-radius`` when ``--from-json`` supplied the defect
+    position and the radius is not a choice.
+
+    The VASP and FEFF XAS backends take the two as a pair: absorbers
+    within the radius get a calculation each, the rest share one. The
+    entry knows the position; the radius is only implied when the absorber
+    is the dopant itself, alone in the cell (``_dopant_radius``).
+    """
+    context = getattr(args, "_defect_context", None)
+    if context is None or args.max_radius is not None or args.defect_frac_coords is None:
+        return
+    from .backends import get_xas_backend
+
+    if not get_xas_backend(backend).REQUIRE_PAIRED_REGION:
+        return
+    radius, why_not = _dopant_radius(structure, args.defect_frac_coords, absorber_species)
+    if radius is None:
+        coords = " ".join(f"{c:g}" for c in args.defect_frac_coords)
+        raise CLIError(
+            f"--from-json gave {context.label}'s defect position ({coords}) but there "
+            f"is no --max-radius, and --backend {backend} takes the two together: "
+            f"{absorber_species} absorbers within the radius each get their own "
+            "calculation, the rest share one representative far-site calculation. "
+            f"It was not defaulted because {why_not}. Add --max-radius R (Angstrom); "
+            f"a radius past the farthest {absorber_species} keeps every inequivalent "
+            "site."
+        )
+    args.max_radius = radius
+    _vprint(
+        args,
+        f"(--max-radius defaulted to {radius:.3f} A: {absorber_species} is the dopant "
+        f"on {context.label}'s site and the only {absorber_species} in the cell)",
+    )
+
+
 def _inherited_incar_settings(
     args: argparse.Namespace, user_settings: dict | None, *, core_hole: bool = False,
     step: str | None = None,
@@ -334,12 +402,15 @@ def _inherited_incar_settings(
     ``step`` names the calculation when a technique writes several (IR's
     displacements and Born step), so the provenance sidecar keeps each
     one's electron count instead of the last.
+
+    Then ``from_doped.defect_incar_settings``: LDAUPRINT = 0 under +U
+    unless typed with ``--incar``.
     """
     context = getattr(args, "_defect_context", None)
     if context is None:
         return user_settings or None
 
-    from .from_doped import check_spin_constraint
+    from .from_doped import check_spin_constraint, defect_incar_settings
 
     merged = dict(context.inherited_incar)
     # NELECT between the inherited tags and the user's: it is the charge
@@ -353,6 +424,11 @@ def _inherited_incar_settings(
         raise CLIError(str(exc)) from exc
     merged.update(electrons)
     merged.update(user_settings or {})
+    merged, record = defect_incar_settings(context, merged, _explicit_incar_tags(args, user_settings))
+    # IR asks twice (phonon and Born INCARs); the main one is recorded.
+    recorded = vars(args).setdefault("_doped_incar_record", {})
+    for tag, entry in record.items():
+        recorded.setdefault(tag, entry)
     # A core-hole calculation changes the valence count itself, so its
     # NUPDOWN must match ground NELECT +/- CLZ, not the ground count: that
     # check lives with the core-hole setup (backends/vasp.py).
@@ -371,6 +447,15 @@ def _inherited_incar_settings(
     if "NELECT" in electrons:
         _vprint(args, f"(NELECT = {electrons['NELECT']:g}: {provenance['source']})")
     return merged or None
+
+
+def _explicit_incar_tags(args: argparse.Namespace, user_settings: dict | None) -> set[str]:
+    """The tags in ``user_settings`` the user typed: all of them except
+    what ``--u-sweep`` put there, unless typed with ``--incar`` too."""
+    swept = set(getattr(args, "_u_sweep_ldau", None) or {})
+    typed = set(_parse_incar_overrides(getattr(args, "incar", None)))
+    typed |= set(_parse_incar_overrides(getattr(args, "born_incar", None)))
+    return {tag for tag in (user_settings or {}) if tag not in swept or tag in typed}
 
 
 def _parse_kpoints(spec: str):
@@ -634,6 +719,9 @@ def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
             },
             "not_inherited": context.incar_provenance.get("skipped", {}),
             "source": context.incar_provenance.get("source"),
+            # LDAUPRINT (from_doped.defect_incar_settings): decided for
+            # this entry, not copied from its source.
+            "set_for_this_entry": getattr(args, "_doped_incar_record", None) or {},
         },
         # The charge state as VASP reads it: which NELECT was written (or
         # left to VASP's neutral default) and on what evidence.
@@ -917,6 +1005,13 @@ def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict],
     print(f"Wrote {output_dir}/" + (f" (manifest: {manifest_path})" if manifest_path else ""))
     if sidecar is not None:
         print(f"  inherited-INCAR provenance: {sidecar}")
+        decided = {
+            tag: entry["value"]
+            for tag, entry in (getattr(args, "_doped_incar_record", None) or {}).items()
+            if not entry.get("set_explicitly")
+        }
+        if decided:
+            print("  set for this entry: " + ", ".join(f"{t} = {v}" for t, v in decided.items()))
     if forced_note:
         print(f"  {forced_note}")
     if "nbands" in info:
@@ -1915,6 +2010,8 @@ def _cmd_xps_setup(args: argparse.Namespace) -> int:
 
     structure = _setup_structure(args, "xps")
     kpoints = _parse_kpoints(args.kpoints)
+    if args.method == "final_state" and args.absorber_species:
+        _default_max_radius(args, structure, args.absorber_species, "vasp")
     incar_settings = _inherited_incar_settings(
         args, _incar_overrides_with_shortcuts(args), core_hole=args.method == "final_state"
     )
@@ -2242,6 +2339,8 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
                 f"card, so there is no POTCAR, NBANDS or INCAR in the picture{note}"
             )
 
+        _default_max_radius(args, structure, args.absorber_species, "feff")
+
         def _setup_feff(output_dir: Path) -> dict:
             return xas.generate_xas_calculation(
                 structure, None, args.absorber_species, output_dir, edge=args.edge,
@@ -2257,6 +2356,7 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
     kpoints = _parse_kpoints(args.kpoints)
     if not args.potcar:
         raise CLIError("xas setup requires --potcar (needed to split out the absorber species)")
+    _default_max_radius(args, structure, args.absorber_species, "vasp")
     incar_settings = _inherited_incar_settings(
         args, _incar_overrides_with_shortcuts(args), core_hole=True
     )
@@ -2788,7 +2888,8 @@ def _add_xas_region_parser(
         "--max-radius", type=float, default=None,
         help="Only set up absorbers within this distance (Angstrom) of "
              "--defect-frac-coords; farther sites are recorded in the manifest but "
-             "not calculated",
+             "not calculated. With --from-json it is filled in when the absorber "
+             "is the dopant on the defect site and alone in the cell",
     )
     setup.add_argument(
         "--cluster-radius", type=float, default=None,
