@@ -106,16 +106,29 @@ Moved here from the README so the README itself stays a one-page overview.
         it is tested on synthetic OUTCARs only.
     - **Then defect TAS, as a superposition in the dilute limit**:
       `Delta alpha(E) = Delta alpha_host(E; n_free, p_free) + sum_q Delta N_q sigma_q(E)`.
-      - The host part is this module as it stands: a primitive cell on a
-        dense mesh, at the *free* carrier densities.
+      *Done, with the populations as an input*:
+      `tas.defect_transient_absorption` and `spec tas defect` (`tas.py`
+      part 6).
+      - The host part is the bulk TAS: a primitive cell on a dense mesh, at
+        the *free* carrier densities. For that, `band_occupations` now
+        takes the electron and hole densities separately, and either may
+        be zero.
       - The defect part is the change in charge-state populations under the
         pump, Delta N_q, times each state's cross-section.
-      - Charge balance links the two: carriers captured by defects are
-        subtracted from `n` and `p` before the host part is evaluated.
-      - Delta N_q is an explicit input first ("a fraction f of defects has
-        captured a hole"). A steady state from capture coefficients
-        (Shockley-Read-Hall, with `nonrad`/`CarrierCapture.jl` supplying
-        them) comes later.
+      - Charge balance links the two. A defect k states above its dark
+        charge has captured k holes, and k below, k electrons. Those
+        carriers leave the bands before the host part is evaluated, so
+        `n_free - p_free` equals the charge the defects took on.
+      - Refused rather than half-handled:
+        - a scissor, which has no single right form for transitions into
+          and out of a defect level;
+        - populations that capture more carriers than the pump made;
+        - a populated charge state with no cross-section.
+      - **Next: the populations themselves.** A Shockley-Read-Hall steady
+        state from capture coefficients, which `nonrad`/`CarrierCapture.jl`
+        supply, would replace the explicit fractions. It couples back
+        through charge balance, because the free densities set the capture
+        rates.
 
       **Rejected: rescaling a supercell TAS to a real defect concentration.**
       One defect in a 64-atom CdTe cell is ~4-5e20 cm^-3, above typical TAS

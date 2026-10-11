@@ -1842,6 +1842,7 @@ def plot_tas(
     xlim: tuple[float, float] | None = None,
     label: str | None = None,
     show_gap: bool = True,
+    defect_parts: bool = True,
     ax: Axes | None = None,
     style_file: str | None = None,
     filename: str | None = None,
@@ -1852,7 +1853,9 @@ def plot_tas(
     Parameters
     ----------
     spectrum
-        ``tas.transient_absorption``'s ``Spectrum`` (``kind="tas"``).
+        ``tas.transient_absorption``'s or ``tas.defect_transient_absorption``'s
+        ``Spectrum`` (``kind="tas"``). For a defect TAS the channels and band
+        pairs are the host term's.
     components
         Draw the four channels (bleach, stimulated emission, hole and
         electron absorption) as thin lines under the total. They sum to
@@ -1880,6 +1883,12 @@ def plot_tas(
     show_gap
         Mark the band gap the spectrum was computed with, after any
         scissor.
+    defect_parts
+        For a defect TAS, draw each charge state's part (dashed), e.g.
+        "defect, q = +1": the dark state's absorption bleached, the new
+        state's added. With the host channels they sum to the total. Parts
+        under 1% of the total's largest magnitude are left out, as channels
+        are.
     ax, style_file, filename
         As every other plot here.
     """
@@ -1915,6 +1924,21 @@ def plot_tas(
             name, color = _TAS_CHANNEL_STYLE.get(key, (key, MUTED_COLOR))
             used.add(color)
             ax.plot(_x(energies[shown]), values[shown], color=color, lw=1.0, zorder=2, label=name)
+
+    if defect_parts:
+        # A defect TAS's charge states (tas.py part 6), in series colours no
+        # channel has taken.
+        free = [c for c in spectra_palette()[1:] if c not in used] + [BULK_COLOR, MUTED_COLOR]
+        drawn = 0
+        for key, values in (md.get("defect_components_cm-1") or {}).items():
+            values = np.asarray(values, dtype=float)
+            if scale == 0.0 or np.max(np.abs(values[shown])) < 0.01 * scale:
+                continue
+            color = free[drawn % len(free)]
+            used.add(color)
+            drawn += 1
+            ax.plot(_x(energies[shown]), values[shown], color=color, lw=1.0, ls="--", zorder=2,
+                    label=f"defect, {key}")
 
     if band_pairs:
         # Series colours after the total's, minus any a channel took, so a

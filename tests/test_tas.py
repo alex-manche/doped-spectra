@@ -157,10 +157,41 @@ def test_a_density_the_bands_cannot_hold_is_refused():
         tas.band_occupations(_toy(), 300, 1e23)
 
 
-@pytest.mark.parametrize("temperature,density", [(0, 1e19), (-5, 1e19), (300, 0.0), (300, -1e19)])
-def test_non_positive_conditions_are_refused(temperature, density):
+@pytest.mark.parametrize("temperature,density", [(0, 1e19), (-5, 1e19)])
+def test_a_non_positive_temperature_is_refused(temperature, density):
     with pytest.raises(ValueError, match="positive"):
         tas.band_occupations(_toy(), temperature, density)
+
+
+@pytest.mark.parametrize("electrons,holes", [(-1e19, None), (1e19, -1e18)])
+def test_a_negative_density_is_refused(electrons, holes):
+    with pytest.raises(ValueError, match="non-negative"):
+        tas.band_occupations(_toy(), 300, electrons, hole_density=holes)
+
+
+def test_electrons_and_holes_can_differ_and_each_holds_its_own_density():
+    """After a defect has captured some of one kind (part 6), n != p."""
+    occ = tas.band_occupations(_toy(), 300, 1e20, hole_density=3e19)
+    assert occ.realised_electron_density_cm3 == pytest.approx(1e20, rel=1e-8)
+    assert occ.realised_hole_density_cm3 == pytest.approx(3e19, rel=1e-8)
+
+
+def test_no_holes_leave_the_valence_band_dark():
+    """All holes captured: the valence band is as it was, so hole absorption
+    vanishes and the bleach comes from the electrons alone."""
+    toy = _toy()
+    occ = tas.band_occupations(toy, 300, 1e20, hole_density=0.0)
+    assert occ.hole_quasi_fermi_eV is None and occ.realised_hole_density_cm3 == 0.0
+    np.testing.assert_array_equal(occ.light[occ.valence[:, 0]], 1.0)
+    spectrum = tas.transient_absorption(toy, 300, 1e20, hole_density=0.0, energy_range=(0.0, 6.0))
+    assert not np.any(spectrum.metadata["components_cm-1"]["hole_absorption"])
+    assert spectrum.metadata["vbm_minus_hole_quasi_fermi_eV"] is None
+    assert spectrum.metadata["components_cm-1"]["bleach"].min() < 0
+
+
+def test_no_carriers_at_all_give_no_signal():
+    spectrum = tas.transient_absorption(_toy(), 300, 0.0)
+    assert not np.any(spectrum.intensities)
 
 
 def test_channels_and_band_pairs_each_sum_exactly_to_the_total():
