@@ -77,20 +77,23 @@ def test_kramers_kronig_is_pymatgens_row_by_row():
 
 
 def test_alpha_is_optical_absorption_coefficient_until_eps2_turns_negative():
-    """One formula, not two that drift: for an absorbing state, tas's
-    alpha is optical.absorption_coefficient's. For a population-inverted
-    one it goes negative (gain), where optical.py's k is clipped at zero.
+    """One formula, not two that drift. tas.py takes its alpha from
+    optical._signed_alpha. For an absorbing state that is
+    optical.absorption_coefficient's alpha; for a population-inverted
+    one it goes negative (gain), where absorption_coefficient's k is
+    clipped at zero.
 
-    They agree to 1e-6, not to rounding. optical.py's k = sqrt((|eps| -
-    eps1) / 2) cancels to ~1e-7 where eps2 << eps1, just above the
-    onset; Im sqrt(eps) does not."""
+    They agree to 1e-6, not to rounding. absorption_coefficient's k =
+    sqrt((|eps| - eps1) / 2) cancels to ~1e-7 where eps2 << eps1, just
+    above the onset; Im sqrt(eps) does not."""
+    assert tas._signed_alpha is optical._signed_alpha
     energies = np.linspace(0.0, 5.0, 400)
     eps1 = 7.0 + np.sin(energies)
     eps2 = np.clip(energies - 1.0, 0.0, None) ** 1.5
     diel = optical.DielectricFunction(energies, np.zeros((energies.size, 3, 3), complex), eps1, eps2)
-    np.testing.assert_allclose(tas._alpha(eps1 + 1j * eps2, energies),
+    np.testing.assert_allclose(optical._signed_alpha(eps1 + 1j * eps2, energies),
                                optical.absorption_coefficient(diel).intensities, rtol=1e-6, atol=1e-9)
-    gain = tas._alpha(eps1 - 1j * eps2, energies)
+    gain = optical._signed_alpha(eps1 - 1j * eps2, energies)
     assert np.all(gain[eps2 > 0] < 0)
 
 

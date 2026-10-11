@@ -80,17 +80,30 @@ Moved here from the README so the README itself stays a one-page overview.
     PyTASER's method, reimplemented and pinned against PyTASER's own CdTe
     fixtures; see `docs/techniques.md`. The follow-ups below are decided,
     not open questions, and are done in this order.
-    - **DAS first**: a per-defect absorption cross-section. Add
-      `sigma_q(E) = [alpha_supercell,q(E) - alpha_supercell,bulk(E)] * V_supercell`
-      (cm^2) for a defect in charge state q. It comes from each charge
-      state's own ground-state LOPTICS run and the bulk supercell on the same
-      mesh, through the existing `optical.py` route: no WAVEDER, and no
-      alignment, because LOPTICS energies are differences within one run.
-      It replaces "expose `subgap_absorption`'s excess as a signed Spectrum":
-      a cross-section is that excess divided by the supercell's defect
-      concentration, so it no longer depends on the cell. A differential
-      absorption spectrum at any real defect concentration N_d is then
-      `N_d * sigma_q`.
+    - **DAS first**: a per-defect absorption cross-section. *Done*:
+      `optical.absorption_cross_section`, `defect_absorption` and
+      `differential_absorption`, with `spec optical das` and
+      `plotting.plot_differential_absorption` (`optical.py` part 4b).
+      - For a defect in charge state q, sigma_q(E) is the dilute-limit
+        slope d alpha / d N at N -> 0:
+        `V (4 pi E / hc) Im[(eps_q - eps_bulk) / (2 sqrt(eps_bulk))]`, in
+        cm^2.
+      - It comes from each charge state's own ground-state LOPTICS run and
+        the bulk supercell, through the existing `optical.py` route. There
+        is no WAVEDER, and no alignment, because LOPTICS energies are
+        differences within one run.
+      - It is not the chord `V (alpha_q - alpha_bulk)` first written here.
+        That chord runs to the supercell's own concentration, so it still
+        depends on the cell. Its distance from the slope is kept as a
+        convergence diagnostic, and warned about above 20%.
+      - The bulk is resampled onto the defect's energy grid with a cubic
+        spline. Linear interpolation near a sharp host peak made errors of
+        55% of the signal.
+      - A differential absorption spectrum at a real concentration N_d is
+        `N_d * sigma_q`, which warns above the supercell's own
+        concentration.
+      - Still to pin: real defect LOPTICS output. Like `optical.py` itself,
+        it is tested on synthetic OUTCARs only.
     - **Then defect TAS, as a superposition in the dilute limit**:
       `Delta alpha(E) = Delta alpha_host(E; n_free, p_free) + sum_q Delta N_q sigma_q(E)`.
       - The host part is this module as it stands: a primitive cell on a
