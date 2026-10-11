@@ -3144,6 +3144,147 @@ def _charge_map(pairs: list[list[str]] | None, flag: str, convert) -> dict:
     return mapping
 
 
+_SINGLE_DEFECT_FLAGS = (
+    ("--cross-section", "cross_section"), ("--dark-charge", "dark_charge"),
+    ("--dark-fermi-level", "dark_fermi_level"), ("--doped-thermodynamics", "doped_thermodynamics"),
+    ("--defect", "defect"), ("--defect-concentration", "defect_concentration"),
+    ("--electron-capture", "electron_capture"), ("--hole-capture", "hole_capture"),
+    ("--transition-level", "transition_level"), ("--light-population", "light_population"),
+    ("--chempot-limit", "chempot_limit"), ("--annealing-temperature", "annealing_temperature"),
+    ("--bulk-dos", "bulk_dos"), ("--gap-tolerance", "gap_tolerance"),
+)
+_DEFECT_FILE_KEYS = {"concentration", "dark_charge", "transition_levels", "doped_name", "cross_sections",
+                     "electron_capture", "hole_capture", "light_populations"}
+_DOPED_FILE_KEYS = {"thermodynamics", "chempot_limit", "annealing_temperature", "bulk_dos", "gap_tolerance"}
+
+
+def _defects_file(args: argparse.Namespace, host, *, kinetics: bool) -> SimpleNamespace:
+    """Several defect species from --defects FILE (YAML or JSON), resolved
+    as the single-defect flags resolve one: their dark states, cross-
+    sections and capture coefficients, sharing one dark Fermi level.
+    Paths in the file are relative to it."""
+    import yaml
+
+    from . import srh, tas
+
+    stray = [flag for flag, attr in _SINGLE_DEFECT_FLAGS if getattr(args, attr, None) not in (None, [])]
+    if stray:
+        raise CLIError(f"--defects describes every defect, so {', '.join(stray)} do not go with it")
+    path = Path(args.defects)
+    data = yaml.safe_load(path.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("defects"), dict) or not data["defects"]:
+        raise CLIError(f"{path}: expected a mapping with a 'defects' mapping of name: settings")
+    extra = set(data) - {"defects", "dark_fermi_level", "doped"}
+    if extra:
+        raise CLIError(f"{path}: unknown key(s) {sorted(extra)}; expected defects, dark_fermi_level, doped")
+    base = path.parent
+
+    def charges(mapping, what, name, convert=float):
+        try:
+            return {int(q): convert(v) for q, v in (mapping or {}).items()}
+        except (TypeError, ValueError) as exc:
+            raise CLIError(f"{path}: {name}'s {what} must map charge states to values: {exc}") from None
+
+    doped = data.get("doped")
+    dark_fermi_level = None if data.get("dark_fermi_level") is None else float(data["dark_fermi_level"])
+    thermo = None
+    if doped is not None:
+        if not isinstance(doped, dict) or "thermodynamics" not in doped:
+            raise CLIError(f"{path}: 'doped' needs at least 'thermodynamics', the DefectThermodynamics JSON")
+        extra = set(doped) - _DOPED_FILE_KEYS
+        if extra:
+            raise CLIError(f"{path}: unknown key(s) under 'doped': {sorted(extra)}")
+        from . import from_doped
+
+        thermo = from_doped._load_thermodynamics(base / doped["thermodynamics"])
+
+    species, cross_sections, light, records = [], {}, {}, {}
+    any_capture = any_light = False
+    fermi_levels = set()
+    for name, settings in data["defects"].items():
+        name = str(name)
+        settings = settings or {}
+        extra = set(settings) - _DEFECT_FILE_KEYS
+        if extra:
+            raise CLIError(f"{path}: unknown key(s) for {name}: {sorted(extra)}; expected {sorted(_DEFECT_FILE_KEYS)}")
+        cross = charges(settings.get("cross_sections"), "cross_sections", name, convert=lambda v: _read_spectrum_json(base / v))
+        if not cross:
+            raise CLIError(f"{path}: {name} needs cross_sections")
+        electron_capture = charges(settings.get("electron_capture"), "electron_capture", name)
+        hole_capture = charges(settings.get("hole_capture"), "hole_capture", name)
+        light_populations = charges(settings.get("light_populations"), "light_populations", name)
+        capture = bool(electron_capture or hole_capture)
+        if kinetics and light_populations:
+            raise CLIError(f"{path}: {name}: light_populations are for 'tas defect'; the kinetics compute them")
+        if capture and light_populations:
+            raise CLIError(f"{path}: {name} has both capture coefficients and light_populations")
+        any_capture |= capture
+        any_light |= not capture
+        links = set(electron_capture) | {q + 1 for q in hole_capture}
+        concentration = settings.get("concentration")
+        concentration = None if concentration is None else float(concentration)
+        if thermo is not None:
+            from . import from_doped
+
+            if "dark_charge" in settings or "transition_levels" in settings:
+                raise CLIError(f"{path}: with 'doped', {name}'s dark state comes from doped: "
+                               "drop its dark_charge and transition_levels")
+            state = from_doped.dark_defect_state(
+                thermo, str(settings.get("doped_name", name)), temperature=args.temperature,
+                fermi_level=dark_fermi_level, annealing_temperature=doped.get("annealing_temperature"),
+                limit=doped.get("chempot_limit"),
+                bulk_dos=None if doped.get("bulk_dos") is None else str(base / doped["bulk_dos"]),
+            )
+            tolerance = doped.get("gap_tolerance", from_doped.HOST_GAP_TOLERANCE_EV)
+            mismatch = state.check_host_gap(host.band_gap_eV, tolerance=float(tolerance))
+            state = state.restricted_to(links | {q - 1 for q in links} if capture else set(cross))
+            dark = state.populations
+            fermi_levels.add(round(state.fermi_level_eV, 12))
+            if concentration is None:
+                concentration = state.defect_concentration_cm3
+            records[name] = {**state.summary(), "host_band_gap_eV": host.band_gap_eV,
+                             "band_gap_mismatch_eV": mismatch}
+        elif dark_fermi_level is not None:
+            levels = charges(settings.get("transition_levels"), "transition_levels", name)
+            if "dark_charge" in settings:
+                raise CLIError(f"{path}: with dark_fermi_level, {name}'s dark state comes from its "
+                               "transition_levels: drop its dark_charge")
+            if not levels or (capture and set(levels) != links):
+                raise CLIError(f"{path}: with dark_fermi_level, {name} needs transition_levels "
+                               "for each link of its chain")
+            dark = srh.equilibrium_populations(levels, dark_fermi_level, args.temperature)
+        else:
+            if "dark_charge" not in settings:
+                raise CLIError(f"{path}: {name} needs a dark_charge (or give the file a dark_fermi_level "
+                               "and transition_levels, or a 'doped' block)")
+            dark = int(settings["dark_charge"])
+        if concentration is None:
+            raise CLIError(f"{path}: {name} needs a concentration (doped gives none without chemical potentials)")
+        if kinetics and not capture:
+            raise CLIError(f"{path}: {name} needs electron_capture and hole_capture: the kinetics follow "
+                           "its populations from them")
+        species.append(srh.DefectSpecies(name, concentration, dark, electron_capture or None, hole_capture or None))
+        cross_sections[name] = cross
+        light[name] = light_populations
+    if any_capture and any_light:
+        raise CLIError(f"{path}: either every defect has capture coefficients (their shared SRH steady "
+                       "state) or none does (light_populations), not a mixture: the defects share the carriers")
+    if thermo is not None:
+        if len(fermi_levels) > 1:  # pragma: no cover - one thermodynamics gives one Fermi level
+            raise CLIError(f"{path}: doped gave the defects different Fermi levels: {sorted(fermi_levels)}")
+        dark_fermi_level = fermi_levels.pop()
+    background = None if dark_fermi_level is None else tas.dark_carrier_densities(host, args.temperature,
+                                                                                  dark_fermi_level)
+    _vprint(args, "(defects: " + "; ".join(
+        f"{sp.name} at {sp.concentration_cm3:.3g} cm^-3, dark "
+        + (f"q = {srh._charge_label(sp.dark)}" if isinstance(sp.dark, int) else ", ".join(
+            f"q = {srh._charge_label(q)}: {f:.3g}" for q, f in sorted(sp.dark.items())))
+        for sp in species) + ")")
+    return SimpleNamespace(species=species, cross_sections=cross_sections, light=light, capture=any_capture,
+                           dark_fermi_level=dark_fermi_level, background=background,
+                           metadata={"doped_dark_states": records} if records else None)
+
+
 def _tas_defect_inputs(args: argparse.Namespace, *, defect: bool = True) -> SimpleNamespace:
     """What `tas defect` and `tas kinetics` share: the host, the defect's
     cross-sections and capture coefficients, and its dark state, resolved
@@ -3153,6 +3294,8 @@ def _tas_defect_inputs(args: argparse.Namespace, *, defect: bool = True) -> Simp
     meaningful."""
     from . import srh, tas
 
+    if defect and not args.cross_section:
+        raise CLIError("Give the defect's --cross-section for each charge state, or --defects FILE for several")
     if args.doped_thermodynamics is None:
         stray = [flag for flag, value in (("--defect", args.defect), ("--chempot-limit", args.chempot_limit),
                                           ("--annealing-temperature", args.annealing_temperature),
@@ -3250,6 +3393,8 @@ def _tas_defect_inputs(args: argparse.Namespace, *, defect: bool = True) -> Simp
 def _cmd_tas_defect(args: argparse.Namespace) -> int:
     from . import srh, tas
 
+    if args.defects:
+        return _tas_defects_from_file(args)
     populations = _charge_map(args.light_population, "--light-population", float)
     if populations and (args.electron_capture or args.hole_capture):
         raise CLIError(
@@ -3297,9 +3442,52 @@ def _cmd_tas_defect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tas_defects_from_file(args: argparse.Namespace) -> int:
+    """`tas defect --defects FILE`: several species sharing the carriers."""
+    from . import srh, tas
+
+    host = tas.parse_tas_calculation(args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
+                                     check_against_vasp=not args.no_vasp_check)
+    inputs = _defects_file(args, host, kinetics=False)
+    light = inputs.light
+    if inputs.capture:
+        light = srh.shared_steady_state_trapping(inputs.species, args.carrier_density, background=inputs.background)
+        _vprint(args, "(SRH steady state, shared: " + "; ".join(
+            f"{name}: " + ", ".join(f"q = {srh._charge_label(q)}: {f:.3g}" for q, f in sorted(state.populations.items()))
+            for name, state in light.species.items())
+            + f"; recombination {light.recombination_rate_cm3_s:.3g} cm^-3 s^-1)")
+    spectrum = tas.defects_transient_absorption(
+        host, inputs.species, inputs.cross_sections, light, args.temperature, args.carrier_density,
+        dark_fermi_level=inputs.dark_fermi_level, sigma=args.sigma, cshift=args.cshift,
+        energy_range=(args.emin, args.emax), quasi_fermi_levels=args.quasi_fermi_levels,
+        band_window_eV=args.band_window, metadata=inputs.metadata,
+    )
+    md = spectrum.metadata
+    _vprint(args, f"(captured per cm^3: {md['electrons_captured_cm-3']:.3g} electrons, "
+                  f"{md['holes_captured_cm-3']:.3g} holes; free: n = {md['free_electron_density_cm-3']:.3g}, "
+                  f"p = {md['free_hole_density_cm-3']:.3g})")
+    output = args.output or str(Path(args.host) / "tas_defect_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output}")
+    return 0
+
+
 def _cmd_tas_kinetics(args: argparse.Namespace) -> int:
     from . import kinetics, tas
 
+    start, stop = args.delays
+    if not 0 < start < stop:
+        raise CLIError(f"--delays MIN MAX needs 0 < MIN < MAX (s), got {start:g} {stop:g}")
+    if args.defects:
+        host = tas.parse_tas_calculation(args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
+                                         check_against_vasp=not args.no_vasp_check)
+        inputs = _defects_file(args, host, kinetics=True)
+        trajectory = kinetics.pump_probe_kinetics(
+            args.carrier_density, np.geomspace(start, stop, args.n_delays), species=inputs.species,
+            background=inputs.background, radiative=args.radiative, auger_electron=args.auger_electron,
+            auger_hole=args.auger_hole)
+        return _write_tas_map(args, host, trajectory, inputs.cross_sections, inputs.dark_fermi_level,
+                              inputs.metadata)
     defect = bool(args.cross_section)
     if defect and not (args.electron_capture and args.hole_capture):
         raise CLIError("The defect's populations across delays come from its capture coefficients: "
@@ -3309,9 +3497,6 @@ def _cmd_tas_kinetics(args: argparse.Namespace) -> int:
     if not defect and not (args.radiative or args.auger_electron or args.auger_hole):
         raise CLIError("Nothing recombines: give a defect (--cross-section and its capture "
                        "coefficients), or --radiative/--auger-electron/--auger-hole")
-    start, stop = args.delays
-    if not 0 < start < stop:
-        raise CLIError(f"--delays MIN MAX needs 0 < MIN < MAX (s), got {start:g} {stop:g}")
     delays = np.geomspace(start, stop, args.n_delays)
 
     inputs = _tas_defect_inputs(args, defect=defect)
@@ -3326,17 +3511,25 @@ def _cmd_tas_kinetics(args: argparse.Namespace) -> int:
             background=background, **band)
     else:
         trajectory = kinetics.pump_probe_kinetics(args.carrier_density, delays, background=background, **band)
+    return _write_tas_map(args, host, trajectory, inputs.cross_sections or None, inputs.dark_fermi_level,
+                          inputs.metadata)
+
+
+def _write_tas_map(args: argparse.Namespace, host, trajectory, cross_sections, dark_fermi_level, metadata) -> int:
+    from . import tas
+
+    delays = trajectory.delays_s
     _vprint(args, f"(pairs left: {trajectory.pairs_cm3[0]:.3g} cm^-3 at {delays[0]:.3g} s, "
                   f"{trajectory.pairs_cm3[-1]:.3g} at {delays[-1]:.3g} s; charge conserved to "
                   f"{trajectory.metadata['charge_residual']:.1e})")
     tas_map = tas.transient_absorption_kinetics(
-        host, trajectory, args.temperature, inputs.cross_sections or None,
-        dark_fermi_level=inputs.dark_fermi_level, sigma=args.sigma, cshift=args.cshift,
+        host, trajectory, args.temperature, cross_sections,
+        dark_fermi_level=dark_fermi_level, sigma=args.sigma, cshift=args.cshift,
         energy_range=(args.emin, args.emax), quasi_fermi_levels=args.quasi_fermi_levels,
         band_window_eV=args.band_window,
     )
-    if inputs.metadata:
-        tas_map.metadata.update(inputs.metadata)
+    if metadata:
+        tas_map.metadata.update(metadata)
     output = args.output or str(Path(args.host) / "tas_kinetics_map.json")
     Path(output).write_text(json.dumps(tas_map.to_dict(), default=_json_default))
     print(f"Wrote {output}")
@@ -3378,10 +3571,17 @@ def _add_tas_defect_args(parser: argparse.ArgumentParser, *, kinetics: bool) -> 
     parser.add_argument("--vasprun", default=None, help="vasprun file name in --host (default: vasprun.xml, else vasprun.xml.gz)")
     parser.add_argument("--waveder", default="WAVEDER", help="WAVEDER file name in --host (default: WAVEDER)")
     parser.add_argument(
-        "--cross-section", action="append", nargs=2, metavar=("CHARGE", "JSON"), required=not kinetics,
+        "--cross-section", action="append", nargs=2, metavar=("CHARGE", "JSON"),
         help="A charge state's per-defect cross-section, from 'spec optical das'; repeatable, "
              "e.g. --cross-section 0 q0.json --cross-section -1 qm1.json"
              + (". Leave out, with the capture coefficients, for the host alone" if kinetics else ""),
+    )
+    parser.add_argument(
+        "--defects", default=None, metavar="FILE",
+        help="Instead of the single-defect flags: several defect species sharing the carriers, from a "
+             "YAML or JSON file (docs/techniques.md shows one). Each has its concentration, dark state, "
+             "cross-sections and capture coefficients"
+             + ("" if kinetics else " or light_populations"),
     )
     parser.add_argument("--defect-concentration", type=float, default=None, metavar="CM-3",
                         help="The defect's concentration, all charge states together. With "

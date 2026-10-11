@@ -212,6 +212,11 @@ host::
 
     Delta alpha(E) = Delta alpha_host(E; n_free, p_free) + N_X sum_q Delta f_q sigma_q(E)
 
+``defects_transient_absorption`` does the same for several species,
+which share the carriers: the host term is taken at the free densities
+they leave between them, and each species adds its own sum
+(srh.py's module docstring, part 4).
+
 - **The host term** is ``transient_absorption`` on the bulk (primitive)
   cell at the *free* carrier densities: the pump's pairs and any
   background carriers, minus what the defects captured.
@@ -309,6 +314,7 @@ __all__ = [
     "band_occupations",
     "transient_absorption",
     "defect_transient_absorption",
+    "defects_transient_absorption",
     "thermal_emission_densities",
     "dark_carrier_densities",
     "TASMap",
@@ -1603,17 +1609,166 @@ def defect_transient_absorption(
         dark Fermi level; or an ``srh`` steady state solved for something
         else.
     """
-    if defect_concentration <= 0:
-        raise ValueError(f"defect_concentration must be positive (cm^-3), got {defect_concentration}")
     if carrier_density < 0:
         raise ValueError(f"carrier_density must be non-negative (cm^-3), got {carrier_density}")
+    background = _background(host, temperature, dark_fermi_level)
+    part = _defect_part(cross_sections, defect_concentration, dark_charge, light_populations, carrier_density,
+                        dark_fermi_level, background)
+    host_spectrum, free = _host_term(host, [part], temperature, carrier_density, background, dark_fermi_level,
+                                     dict(sigma=sigma, cshift=cshift, energy_range=energy_range,
+                                          quasi_fermi_levels=quasi_fermi_levels, band_window_eV=band_window_eV,
+                                          band_pair_cutoff=band_pair_cutoff))
+    components = _part_components(part, host_spectrum.positions, "defect_transient_absorption")
+    defect_total = (np.sum(list(components.values()), axis=0) if components
+                    else np.zeros_like(host_spectrum.positions))
+    md = {
+        **host_spectrum.metadata,
+        "quantity": "defect_transient_absorption",
+        "host_delta_alpha_cm-1": host_spectrum.intensities,
+        "defect_delta_alpha_cm-1": defect_total,
+        "defect_components_cm-1": components,
+        **_part_record(part),
+        "photogenerated_pairs_cm-3": float(carrier_density),
+        **free,
+        "srh": part.srh_record,
+        **(metadata or {}),
+    }
+    return Spectrum(positions=host_spectrum.positions, intensities=host_spectrum.intensities + defect_total,
+                    kind="tas", units="eV", is_stick=False, metadata=md)
+
+
+def defects_transient_absorption(
+    host: OpticalTransitions,
+    species,
+    cross_sections: dict[str, dict[int, Spectrum]],
+    light_populations,
+    temperature: float,
+    carrier_density: float,
+    *,
+    dark_fermi_level: float | None = None,
+    sigma: float = 0.1,
+    cshift: float | None = None,
+    energy_range: tuple[float, float] = (0.0, 5.0),
+    quasi_fermi_levels: str = "eigenvalues",
+    band_window_eV: float | None = None,
+    band_pair_cutoff: float = 0.01,
+    metadata: dict | None = None,
+) -> Spectrum:
+    """TAS of a host containing several defect species, which share the
+    carriers (module docstring, part 6): the host's TAS at the free
+    densities they leave between them, plus each species' change in its
+    own absorption.
+
+    Parameters
+    ----------
+    species
+        ``srh.DefectSpecies``: each one's name, concentration and dark
+        state. Their capture coefficients are not used here.
+    cross_sections
+        ``{name: {charge: Spectrum}}``, as ``defect_transient_absorption``
+        takes for one.
+    light_populations
+        ``{name: {charge: fraction}}``, each as ``defect_transient_absorption``
+        takes for one; or an ``srh.shared_steady_state_trapping`` result
+        (or a kinetics snapshot) for these species, N_X and pair density.
+    temperature, carrier_density, dark_fermi_level, sigma, cshift, energy_range, quasi_fermi_levels, band_window_eV, band_pair_cutoff
+        As ``defect_transient_absorption``.
+
+    Returns
+    -------
+    ``Spectrum(kind="tas")`` as ``defect_transient_absorption``'s, with
+    ``defect_components_cm-1`` keyed "name, q = ..." and each species'
+    record under ``metadata["defects"][name]``.
+    """
+    if carrier_density < 0:
+        raise ValueError(f"carrier_density must be non-negative (cm^-3), got {carrier_density}")
+    species = list(species)
+    names = [sp.name for sp in species]
+    if not species or len(set(names)) != len(names):
+        raise ValueError(f"defects_transient_absorption needs defect species with distinct names, got {names}")
+    absent = [name for name in names if name not in cross_sections]
+    if absent:
+        raise ValueError(f"No cross_sections for {', '.join(absent)}")
+    background = _background(host, temperature, dark_fermi_level)
+    shared = None
+    if hasattr(light_populations, "species"):  # an srh.SharedTrappingState, or a kinetics snapshot
+        shared = light_populations
+        if set(shared.species) != set(names):
+            raise ValueError(
+                f"The steady state was solved for {sorted(shared.species)}; this call has {sorted(names)}"
+            )
+        per_species = shared.species
+    else:
+        per_species = {name: (light_populations or {}).get(name, {}) for name in names}
+    parts = [_defect_part(cross_sections[sp.name], sp.concentration_cm3, sp.dark, per_species[sp.name],
+                          carrier_density, dark_fermi_level, background, name=sp.name)
+             for sp in species]
+    host_spectrum, free = _host_term(host, parts, temperature, carrier_density, background, dark_fermi_level,
+                                     dict(sigma=sigma, cshift=cshift, energy_range=energy_range,
+                                          quasi_fermi_levels=quasi_fermi_levels, band_window_eV=band_window_eV,
+                                          band_pair_cutoff=band_pair_cutoff))
+    components: dict[str, np.ndarray] = {}
+    for part in parts:
+        components.update(_part_components(part, host_spectrum.positions, "defects_transient_absorption"))
+    defect_total = (np.sum(list(components.values()), axis=0) if components
+                    else np.zeros_like(host_spectrum.positions))
+    md = {
+        **host_spectrum.metadata,
+        "quantity": "defect_transient_absorption",
+        "host_delta_alpha_cm-1": host_spectrum.intensities,
+        "defect_delta_alpha_cm-1": defect_total,
+        "defect_components_cm-1": components,
+        "defects": {part.name: {**_part_record(part), "srh": part.srh_record} for part in parts},
+        "photogenerated_pairs_cm-3": float(carrier_density),
+        **free,
+        "srh": None if shared is None else {key: value for key, value in shared.summary().items() if key != "defects"},
+        **(metadata or {}),
+    }
+    return Spectrum(positions=host_spectrum.positions, intensities=host_spectrum.intensities + defect_total,
+                    kind="tas", units="eV", is_stick=False, metadata=md)
+
+
+@dataclass
+class _DefectPart:
+    """One species' share of a defect TAS, before the host term is known."""
+
+    name: str | None  # None: the single-defect function's one defect
+    n_x: float
+    single: int | None
+    dark: dict[int, float]
+    populations: dict[int, float]
+    changes: dict[int, float]
+    cross: dict[int, Spectrum]
+    electrons: float  # captured, per cm^3
+    holes: float
+    srh_record: dict | None
+
+
+def _background(host: OpticalTransitions, temperature: float, dark_fermi_level: float | None) -> tuple[float, float]:
+    if dark_fermi_level is None:
+        return 0.0, 0.0
+    return _densities_at(host, temperature, {"dark": float(dark_fermi_level)}, lambda _: "dark_fermi_level")["dark"]
+
+
+def _defect_part(cross_sections: dict, defect_concentration: float, dark_charge, light_populations,
+                 carrier_density: float, dark_fermi_level: float | None, background: tuple[float, float],
+                 name: str | None = None) -> _DefectPart:
+    """Checks and bookkeeping for one species (module docstring, part 6):
+    its populations, which states change, and the carriers it took."""
+    whose = "" if name is None else f"{name}'s "
+    if defect_concentration <= 0:
+        raise ValueError(f"{whose}defect_concentration must be positive (cm^-3), got {defect_concentration}")
     single, dark = _dark_state(dark_charge, dark_fermi_level)
-    n0, p0 = (0.0, 0.0) if dark_fermi_level is None else _densities_at(
-        host, temperature, {"dark": float(dark_fermi_level)}, lambda _: "dark_fermi_level")["dark"]
     srh_record = None
     if hasattr(light_populations, "summary"):  # an srh.TrappingSteadyState
         trapping = light_populations
-        _check_solved_for(trapping, defect_concentration, dark, carrier_density, dark_fermi_level, (n0, p0))
+        shared_with = (trapping.metadata or {}).get("shared_with")
+        if shared_with and name is None:
+            raise ValueError(
+                "This steady state was solved together with " + ", ".join(shared_with) + ", which "
+                "took carriers too: pass all of them to tas.defects_transient_absorption"
+            )
+        _check_solved_for(trapping, defect_concentration, dark, carrier_density, dark_fermi_level, background)
         srh_record = trapping.summary()
         light_populations = trapping.populations
     cross = {}
@@ -1621,7 +1776,7 @@ def defect_transient_absorption(
         quantity = (spectrum.metadata or {}).get("quantity")
         if quantity != "absorption_cross_section":
             raise ValueError(
-                f"cross_sections[{charge!r}] has quantity={quantity!r}; this needs "
+                f"{whose}cross_sections[{charge!r}] has quantity={quantity!r}; this needs "
                 "optical.absorption_cross_section's per-defect cross-section (cm^2)"
             )
         cross[int(charge)] = spectrum
@@ -1633,95 +1788,97 @@ def defect_transient_absorption(
     missing = sorted(q for q, change in changes.items() if change != 0.0 and q not in cross)
     if missing:
         raise ValueError(
-            "No cross-section for charge state(s) "
+            f"No cross-section for {whose}charge state(s) "
             + ", ".join(_charge_label(q) for q in missing)
             + ". The pump moves defects into or out of them, so their absorption "
             "enters the difference (optical.absorption_cross_section, one LOPTICS "
             "run per charge state)."
         )
-
     # Counted along the chain (srh.py's module docstring, part 3). With one
     # dark state: k states below it captured k electrons, k above k holes.
     electrons, holes = captured_carriers(dark, populations)
-    electrons_captured = defect_concentration * electrons
-    holes_captured = defect_concentration * holes
+    return _DefectPart(name, float(defect_concentration), single, dark, populations, changes, cross,
+                       defect_concentration * electrons, defect_concentration * holes, srh_record)
+
+
+def _host_term(host, parts: list[_DefectPart], temperature: float, carrier_density: float,
+               background: tuple[float, float], dark_fermi_level: float | None, options: dict):
+    """The host's TAS at the free densities every species leaves, and the
+    record of them (charge balance, module docstring part 6)."""
+    n0, p0 = background
+    electrons_captured = sum(part.electrons for part in parts)
+    holes_captured = sum(part.holes for part in parts)
     excess_electrons = carrier_density - electrons_captured  # over the dark n_0
     excess_holes = carrier_density - holes_captured
     free_electrons, free_holes = n0 + excess_electrons, p0 + excess_holes
-    if -1e-9 * (n0 + p0 + carrier_density + defect_concentration) < min(free_electrons, free_holes) < 0:
+    scale = n0 + p0 + carrier_density + sum(part.n_x for part in parts)
+    if -1e-9 * scale < min(free_electrons, free_holes) < 0:
         # Rounding, as when a kinetics snapshot's carriers are all captured:
         # none of that kind left, not fewer than none.
         excess_electrons, excess_holes = max(excess_electrons, -n0), max(excess_holes, -p0)
         free_electrons, free_holes = n0 + excess_electrons, p0 + excess_holes
     if free_electrons < 0 or free_holes < 0:
-        background = (f", on top of the {n0:.3g} electrons and {p0:.3g} holes the dark host holds"
-                      if dark_fermi_level is not None else "")
+        background_text = (f", on top of the {n0:.3g} electrons and {p0:.3g} holes the dark host holds"
+                           if dark_fermi_level is not None else "")
         raise ValueError(
             f"These populations take {electrons_captured:.3g} electrons and {holes_captured:.3g} "
             f"holes per cm^3 out of the bands, but the pump made {carrier_density:.3g} pairs"
-            f"{background}. A defect can only capture carriers that exist: lower the captured "
+            f"{background_text}. A defect can only capture carriers that exist: lower the captured "
             "fractions or the defect concentration, or raise carrier_density."
         )
-
-    host_spectrum = transient_absorption(
-        host, temperature, excess_electrons, hole_density=excess_holes, dark_fermi_level=dark_fermi_level,
-        sigma=sigma, cshift=cshift, energy_range=energy_range, quasi_fermi_levels=quasi_fermi_levels,
-        band_window_eV=band_window_eV, band_pair_cutoff=band_pair_cutoff,
-    )
-    energies = host_spectrum.positions
-    components: dict[str, np.ndarray] = {}
-    for charge in sorted(changes):
-        change = changes[charge]
-        if change == 0.0:
-            continue
-        spectrum = cross[charge]
-        if energies.min() < spectrum.positions.min() - 1e-6 or energies.max() > spectrum.positions.max() + 1e-6:
-            raise ValueError(
-                f"The q = {_charge_label(charge)} cross-section covers "
-                f"{spectrum.positions.min():g}-{spectrum.positions.max():g} eV, which does not "
-                f"reach across energy_range ({energies.min():g}-{energies.max():g} eV)"
-            )
-        supercell = (spectrum.metadata or {}).get("supercell_defect_concentration_cm-3")
-        if supercell and defect_concentration > supercell:
-            warnings.warn(
-                f"defect_transient_absorption: {defect_concentration:.3g} cm^-3 is above the "
-                f"q = {_charge_label(charge)} supercell's own defect concentration "
-                f"({supercell:.3g} cm^-3); its cross-section is the dilute limit, so this "
-                "extrapolates past what the calculation contains.",
-                stacklevel=2,
-            )
-        components[f"q = {_charge_label(charge)}"] = defect_concentration * change * np.interp(
-            energies, spectrum.positions, spectrum.intensities
-        )
-
-    defect_total = np.sum(list(components.values()), axis=0) if components else np.zeros_like(energies)
-    used = sorted(q for q, change in changes.items() if change != 0.0)
-    md = {
-        **host_spectrum.metadata,
-        "quantity": "defect_transient_absorption",
-        "host_delta_alpha_cm-1": host_spectrum.intensities,
-        "defect_delta_alpha_cm-1": defect_total,
-        "defect_components_cm-1": components,
-        "defect_concentration_cm-3": float(defect_concentration),
-        "dark_charge": single,  # None: a distribution, in dark_populations
-        "dark_populations": {_charge_label(q): f for q, f in sorted(dark.items())},
-        "light_populations": {_charge_label(q): f for q, f in sorted(populations.items())},
-        "photogenerated_pairs_cm-3": float(carrier_density),
+    host_spectrum = transient_absorption(host, temperature, excess_electrons, hole_density=excess_holes,
+                                         dark_fermi_level=dark_fermi_level, **options)
+    return host_spectrum, {
         "electrons_captured_cm-3": float(electrons_captured),
         "holes_captured_cm-3": float(holes_captured),
         "free_electron_density_cm-3": float(free_electrons),
         "free_hole_density_cm-3": float(free_holes),
-        "srh": srh_record,
+    }
+
+
+def _part_components(part: _DefectPart, energies: np.ndarray, caller: str) -> dict[str, np.ndarray]:
+    """N_X Delta f_q sigma_q for each of the species' states that changes."""
+    prefix = "" if part.name is None else f"{part.name}, "
+    components = {}
+    for charge in sorted(part.changes):
+        change = part.changes[charge]
+        if change == 0.0:
+            continue
+        spectrum = part.cross[charge]
+        if energies.min() < spectrum.positions.min() - 1e-6 or energies.max() > spectrum.positions.max() + 1e-6:
+            raise ValueError(
+                f"The {prefix}q = {_charge_label(charge)} cross-section covers "
+                f"{spectrum.positions.min():g}-{spectrum.positions.max():g} eV, which does not "
+                f"reach across energy_range ({energies.min():g}-{energies.max():g} eV)"
+            )
+        supercell = (spectrum.metadata or {}).get("supercell_defect_concentration_cm-3")
+        if supercell and part.n_x > supercell:
+            warnings.warn(
+                f"{caller}: {part.n_x:.3g} cm^-3 is above the {prefix}q = {_charge_label(charge)} "
+                f"supercell's own defect concentration ({supercell:.3g} cm^-3); its cross-section is "
+                "the dilute limit, so this extrapolates past what the calculation contains.",
+                stacklevel=3,
+            )
+        components[f"{prefix}q = {_charge_label(charge)}"] = part.n_x * change * np.interp(
+            energies, spectrum.positions, spectrum.intensities
+        )
+    return components
+
+
+def _part_record(part: _DefectPart) -> dict:
+    used = sorted(q for q, change in part.changes.items() if change != 0.0)
+    return {
+        "defect_concentration_cm-3": part.n_x,
+        "dark_charge": part.single,  # None: a distribution, in dark_populations
+        "dark_populations": {_charge_label(q): f for q, f in sorted(part.dark.items())},
+        "light_populations": {_charge_label(q): f for q, f in sorted(part.populations.items())},
         "cross_sections": {
-            _charge_label(q): {key: (cross[q].metadata or {}).get(key) for key in
+            _charge_label(q): {key: (part.cross[q].metadata or {}).get(key) for key in
                                ("defect_dir", "optical_manifest_path",
                                 "supercell_defect_concentration_cm-3", "supercell_nonlinearity")}
             for q in used
         },
-        **(metadata or {}),
     }
-    return Spectrum(positions=energies, intensities=host_spectrum.intensities + defect_total,
-                    kind="tas", units="eV", is_stick=False, metadata=md)
 
 
 def _densities_at(host: OpticalTransitions, temperature: float, levels: dict, what, *,
@@ -1904,12 +2061,25 @@ def transient_absorption_kinetics(
             )
     if kinetics.has_defect and not cross_sections:
         raise ValueError("The kinetics have a defect: its charge states' cross_sections are needed")
+    several = len(kinetics.species) > 1
+    if len(kinetics.species) == 1 and cross_sections and set(cross_sections) == set(kinetics.species):
+        cross_sections = next(iter(cross_sections.values()))  # {name: {charge: ...}} for the one species
+    if several:
+        absent = [name for name in kinetics.species if name not in cross_sections]
+        if absent:
+            raise ValueError("With several defect species, cross_sections is {name: {charge: Spectrum}}; "
+                             f"there is none for {', '.join(absent)}")
 
     options = dict(dark_fermi_level=dark_fermi_level, sigma=sigma, cshift=cshift, energy_range=energy_range,
                    quasi_fermi_levels=quasi_fermi_levels, band_window_eV=band_window_eV)
     spectra = []
     for i, delay in enumerate(kinetics.delays_s):
-        if kinetics.has_defect:
+        if several:
+            snapshot = kinetics.snapshot(i)
+            spectrum = defects_transient_absorption(
+                host, kinetics.defect_species(), cross_sections, snapshot, temperature,
+                snapshot.carrier_density_cm3, metadata={"delay_s": float(delay)}, **options)
+        elif kinetics.has_defect:
             snapshot = kinetics.snapshot(i)
             dark = dict(kinetics.dark_populations) if kinetics.emission else snapshot.dark_charge
             spectrum = defect_transient_absorption(
@@ -1935,14 +2105,21 @@ def transient_absorption_kinetics(
         "sigma_eV": float(sigma),
         "kinetics": {
             "carrier_density_cm-3": kinetics.carrier_density_cm3,
-            "defect_concentration_cm-3": kinetics.defect_concentration_cm3,
             "pairs_cm-3": kinetics.pairs_cm3,
             "free_electron_density_cm-3": kinetics.electron_density_cm3,
             "free_hole_density_cm-3": kinetics.hole_density_cm3,
-            "populations": {_charge_label(q): f for q, f in sorted(kinetics.populations.items())},
-            "dark_populations": {_charge_label(q): f for q, f in sorted(kinetics.dark_populations.items())},
             "rates_cm-3_s-1": kinetics.rates_cm3_s,
             "thermal_emission": kinetics.emission,
+            **({"defects": {
+                name: {"defect_concentration_cm-3": sp.concentration_cm3,
+                       "populations": {_charge_label(q): f for q, f in sorted(sp.populations.items())},
+                       "dark_populations": {_charge_label(q): f for q, f in sorted(sp.dark_populations.items())},
+                       "rates_cm-3_s-1": sp.rates_cm3_s}
+                for name, sp in kinetics.species.items()}} if several else {
+                "defect_concentration_cm-3": kinetics.defect_concentration_cm3,
+                "populations": {_charge_label(q): f for q, f in sorted(kinetics.populations.items())},
+                "dark_populations": {_charge_label(q): f for q, f in sorted(kinetics.dark_populations.items())},
+            }),
             **kinetics.metadata,
         },
     }

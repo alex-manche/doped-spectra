@@ -118,6 +118,27 @@ Emission needs a dark state that has carriers to emit into.
   (ln n, ln p). The inner one is monotone in n; the outer one runs from
   "no free holes" to "all of them", with a sign change guaranteed at the
   ends.
+
+4. Several defect species
+-------------------------
+Defects of several kinds in one sample share the free carriers. Each
+species follows the same n and p, and what any of them holds is gone
+from the bands for all of them (``shared_steady_state_trapping``, with
+one ``DefectSpecies`` each)::
+
+    n = n_0 + P - sum_X N_X e_X,    p = p_0 + P - sum_X N_X h_X
+
+Each species keeps its own chain, dark state and coefficients, and the
+solve is the one for a single species with sums in it:
+
+- **Capture only:** every species still depends on n/p alone, so it is
+  still one monotone equation in ln(n/p).
+- **With emission:** the nested solve in (ln n, ln p).
+
+The species must all be capture only, or all have a dark distribution at
+the one dark Fermi level. A plentiful species that captures fast starves
+the others, which then see far fewer carriers than they would alone.
+``steady_state_trapping`` is this with one species.
 """
 
 from __future__ import annotations
@@ -125,15 +146,19 @@ from __future__ import annotations
 import warnings
 from dataclasses import dataclass, field
 from math import fsum
+from typing import Sequence
 
 import numpy as np
 
 __all__ = [
+    "DefectSpecies",
+    "SharedTrappingState",
     "TrappingSteadyState",
     "captured_carriers",
     "chain_populations",
     "detailed_balance_densities",
     "equilibrium_populations",
+    "shared_steady_state_trapping",
     "steady_state_trapping",
 ]
 
@@ -397,27 +422,115 @@ def steady_state_trapping(
     """
     if defect_concentration <= 0:
         raise ValueError(f"defect_concentration must be positive (cm^-3), got {defect_concentration}")
-    if carrier_density < 0:
-        raise ValueError(f"carrier_density must be non-negative (cm^-3), got {carrier_density}")
-    electron_capture = {int(q): float(c) for q, c in electron_capture.items()}
-    hole_capture = {int(q): float(c) for q, c in hole_capture.items()}
+    shared = shared_steady_state_trapping(
+        [DefectSpecies("defect", defect_concentration, dark, electron_capture, hole_capture, thermal_densities)],
+        carrier_density, background=background, _stacklevel=4,
+    )
+    return shared.species["defect"]
+
+
+@dataclass
+class DefectSpecies:
+    """One defect species, to share the carriers with others in
+    ``shared_steady_state_trapping`` or ``kinetics.pump_probe_kinetics``
+    (module docstring, part 4). The fields are ``steady_state_trapping``'s
+    arguments for one defect; ``name`` keeps the species apart."""
+
+    name: str
+    concentration_cm3: float
+    dark: int | dict[int, float]
+    electron_capture: dict[int, float]
+    hole_capture: dict[int, float]
+    thermal_densities: dict[int, tuple[float, float]] | None = None  # the capture-only check
+
+
+@dataclass
+class SharedTrappingState:
+    """Several defect species in one SRH steady state, sharing the free
+    carriers (module docstring, part 4). Each species' own state is in
+    ``species``, with the shared free densities and its own populations,
+    captured carriers and recombination rate."""
+
+    species: dict[str, TrappingSteadyState]
+    carrier_density_cm3: float
+    free_electron_density_cm3: float
+    free_hole_density_cm3: float
+    recombination_rate_cm3_s: float  # through all of them
+    pair_lifetime_s: float | None
+    dark_electron_density_cm3: float = 0.0
+    dark_hole_density_cm3: float = 0.0
+    emission: bool = False
+    metadata: dict = field(default_factory=dict)
+
+    def summary(self) -> dict:
+        """JSON-ready record, for a spectrum's metadata."""
+        return {
+            "populations_from": "srh_steady_state",
+            "thermal_emission": self.emission,
+            "free_electron_density_cm-3": self.free_electron_density_cm3,
+            "free_hole_density_cm-3": self.free_hole_density_cm3,
+            "dark_electron_density_cm-3": self.dark_electron_density_cm3,
+            "dark_hole_density_cm-3": self.dark_hole_density_cm3,
+            "recombination_rate_cm-3_s-1": self.recombination_rate_cm3_s,
+            "pair_lifetime_s": self.pair_lifetime_s,
+            "defects": {name: state.summary() for name, state in self.species.items()},
+            **self.metadata,
+        }
+
+
+@dataclass
+class _Species:
+    """A ``DefectSpecies``, checked and ready to solve: its chain, its dark
+    fractions over it, and its emission densities (None: capture only)."""
+
+    name: str
+    n_x: float
+    states: list[int]
+    electron_capture: dict[int, float]
+    hole_capture: dict[int, float]
+    dark: dict[int, float]
+    dark_charge: int | None
+    thermal: dict[int, tuple[float, float]] | None
+    check: dict | None
+    record: dict
+
+
+def _prepare(species: DefectSpecies, background: tuple[float, float] | None) -> _Species:
+    n_x = float(species.concentration_cm3)
+    if not n_x > 0:
+        raise ValueError(f"The concentration of {species.name} must be positive (cm^-3), got {species.concentration_cm3}")
+    electron_capture = {int(q): float(c) for q, c in (species.electron_capture or {}).items()}
+    hole_capture = {int(q): float(c) for q, c in (species.hole_capture or {}).items()}
+    dark = species.dark
     record = {
         "electron_capture_cm3_s": {_charge_label(q): c for q, c in sorted(electron_capture.items())},
         "hole_capture_cm3_s": {_charge_label(q): c for q, c in sorted(hole_capture.items())},
-        "thermal_densities_cm-3": (
-            {_charge_label(int(q)): [float(v) for v in pair] for q, pair in sorted(thermal_densities.items())}
-            if thermal_densities else None
-        ),
     }
     if background is not None:
-        if thermal_densities is not None:
+        if species.thermal_densities is not None:
             raise ValueError(
                 "thermal_densities is the capture-only check (srh.py's module docstring, part "
                 "2). With background, the emission rates come from detailed balance with the "
                 "dark state instead (part 3), so leave thermal_densities out."
             )
-        return _with_emission(float(defect_concentration), dark, float(carrier_density), electron_capture,
-                              hole_capture, background, record)
+        if not isinstance(dark, dict):
+            raise ValueError(
+                "Thermal emission takes its rates from detailed balance with the dark state, so "
+                "it needs that state as a distribution over the chain: equilibrium_populations "
+                "at the dark Fermi level (srh.py's module docstring, part 3), not one charge state"
+            )
+        fractions = {int(q): float(f) for q, f in dark.items()}
+        if any(f < 0 for f in fractions.values()) or abs(sum(fractions.values()) - 1.0) > 1e-9:
+            raise ValueError(f"The dark populations must be fractions summing to 1, got {dark}")
+        states = _chain(electron_capture, hole_capture)
+        extra = set(fractions) - set(states)
+        if extra:
+            raise ValueError(f"The dark populations include charge states the chain does not: {sorted(extra)}")
+        dark_full = {q: fractions.get(q, 0.0) for q in states}
+        thermal = detailed_balance_densities(dark_full, background)
+        record.update({"thermal_densities_from": "detailed_balance",
+                       "thermal_densities_cm-3": {_charge_label(q): [n1, p1] for q, (n1, p1) in sorted(thermal.items())}})
+        return _Species(species.name, n_x, states, electron_capture, hole_capture, dark_full, None, thermal, None, record)
     if isinstance(dark, dict):
         raise ValueError(
             "A dark state spread over several charge states only exists with thermal "
@@ -426,24 +539,119 @@ def steady_state_trapping(
         )
     dark_charge = int(dark)
     states = _chain(electron_capture, hole_capture, dark_charge)
-    single = {dark_charge: 1.0}
-    if carrier_density == 0:
-        # No pairs, nothing to capture: the dark state, as tas.py assumes.
-        return TrappingSteadyState({q: float(q == dark_charge) for q in states}, float(defect_concentration),
-                                   dark_charge, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, record)
+    check = species.thermal_densities
+    record["thermal_densities_cm-3"] = (
+        {_charge_label(int(q)): [float(v) for v in pair] for q, pair in sorted(check.items())} if check else None
+    )
+    return _Species(species.name, n_x, states, electron_capture, hole_capture,
+                    {q: float(q == dark_charge) for q in states}, dark_charge, None, check, record)
 
-    pairs, n_x = float(carrier_density), float(defect_concentration)
 
-    def free(u: float) -> tuple[float, float, dict]:
-        populations = _populations(states, electron_capture, hole_capture, u, 0.0)
-        electrons, holes = captured_carriers(single, populations)
-        return pairs - n_x * electrons, pairs - n_x * holes, populations
+def shared_steady_state_trapping(
+    species: Sequence[DefectSpecies],
+    carrier_density: float,
+    *,
+    background: tuple[float, float] | None = None,
+    _stacklevel: int = 2,
+) -> SharedTrappingState:
+    """The SRH steady state of several defect species sharing
+    ``carrier_density`` pairs (cm^-3) with the bands (module docstring,
+    part 4): each one's populations, and the free densities they leave
+    together.
+
+    Every species is as ``steady_state_trapping`` takes one: all capture
+    only (one dark charge state each, no ``background``), or all with
+    thermal emission (dark distributions at one dark Fermi level, and its
+    ``background``). The species need distinct names.
+    """
+    if carrier_density < 0:
+        raise ValueError(f"carrier_density must be non-negative (cm^-3), got {carrier_density}")
+    species = list(species)
+    if not species:
+        raise ValueError("No defect species given")
+    names = [sp.name for sp in species]
+    if len(set(names)) != len(names):
+        raise ValueError(f"The defect species need distinct names, got {names}")
+    if background is not None:
+        n0, p0 = (float(v) for v in background)
+        if n0 < 0 or p0 < 0:
+            raise ValueError(f"background densities must be non-negative, got n_0={n0}, p_0={p0}")
+        background = (n0, p0)
+    prepared = [_prepare(sp, background) for sp in species]
+    pairs = float(carrier_density)
+    if background is None:
+        return _capture_only(prepared, pairs, _stacklevel + 1)
+    return _with_emission(prepared, pairs, background)
+
+
+def _sum_captured(prepared: list[_Species], populations: list[dict]) -> tuple[float, float]:
+    """Electrons and holes per cm^3 all species hold beyond their dark states."""
+    electrons = holes = 0.0
+    for sp, pops in zip(prepared, populations):
+        e, h = captured_carriers(sp.dark, pops)
+        electrons += sp.n_x * e
+        holes += sp.n_x * h
+    return electrons, holes
+
+
+def _shared_state(prepared: list[_Species], populations: list[dict], pairs: float, n: float, p: float,
+                  recombination: list[float], background: tuple[float, float] | None) -> SharedTrappingState:
+    total = float(sum(recombination))
+    lifetime = pairs / total if total > 0 and pairs > 0 else None
+    n0, p0 = background if background is not None else (0.0, 0.0)
+    names = [sp.name for sp in prepared]
+    states = {}
+    for sp, pops, rate in zip(prepared, populations, recombination):
+        electrons, holes = captured_carriers(sp.dark, pops)
+        record = dict(sp.record)
+        if len(prepared) > 1:
+            record["shared_with"] = [name for name in names if name != sp.name]
+        states[sp.name] = TrappingSteadyState(
+            populations=pops,
+            defect_concentration_cm3=sp.n_x,
+            dark_charge=sp.dark_charge,
+            carrier_density_cm3=pairs,
+            free_electron_density_cm3=float(n),
+            free_hole_density_cm3=float(p),
+            electrons_captured_cm3=sp.n_x * electrons,
+            holes_captured_cm3=sp.n_x * holes,
+            recombination_rate_cm3_s=float(rate),
+            pair_lifetime_s=lifetime,
+            metadata=record,
+            dark_populations=dict(sp.dark) if background is not None else None,
+            dark_electron_density_cm3=n0,
+            dark_hole_density_cm3=p0,
+            emission=background is not None,
+        )
+    return SharedTrappingState(
+        species=states, carrier_density_cm3=pairs, free_electron_density_cm3=float(n),
+        free_hole_density_cm3=float(p), recombination_rate_cm3_s=total, pair_lifetime_s=lifetime,
+        dark_electron_density_cm3=n0, dark_hole_density_cm3=p0, emission=background is not None,
+    )
+
+
+def _capture_only(prepared: list[_Species], pairs: float, stacklevel: int) -> SharedTrappingState:
+    """Capture only (module docstring, parts 1 and 4): every species'
+    populations depend on n/p alone, so the shared solve is still one
+    monotone equation in u = ln(n/p)."""
+    from scipy.optimize import brentq
+
+    if pairs == 0:
+        # No pairs, nothing to capture: the dark states, as tas.py assumes.
+        populations = [dict(sp.dark) for sp in prepared]
+        return _shared_state(prepared, populations, 0.0, 0.0, 0.0, [0.0] * len(prepared), None)
+    total = sum(sp.n_x for sp in prepared)
+
+    def free(u: float) -> tuple[float, float, list]:
+        populations = [_populations(sp.states, sp.electron_capture, sp.hole_capture, u, 0.0) for sp in prepared]
+        electrons, holes = _sum_captured(prepared, populations)
+        return pairs - electrons, pairs - holes, populations
 
     def phi(u: float) -> float:
         n, p, _ = free(u)
         if n <= 0 and p <= 0:
             raise ValueError(
-                f"{n_x:.3g} cm^-3 of these defects hold more carriers than the {pairs:.3g} "
+                f"{total:.3g} cm^-3 of these defects hold more carriers than the {pairs:.3g} "
                 "cm^-3 pairs the pump made, for any split between electrons and holes"
             )
         if p <= 0:
@@ -451,8 +659,6 @@ def steady_state_trapping(
         if n <= 0:
             return -1e300
         return float(np.log(n) - np.log(p) - u)
-
-    from scipy.optimize import brentq
 
     lo, hi = -50.0, 50.0
     while phi(lo) <= 0:
@@ -465,25 +671,12 @@ def steady_state_trapping(
             raise RuntimeError("No upper bracket for the SRH steady state")
     u = brentq(phi, lo, hi, xtol=1e-13, maxiter=500)
     n, p, populations = free(u)
-    electrons, holes = captured_carriers(single, populations)
-
-    recombination = n_x * sum(populations[upper] * electron_capture[upper] * n for upper in states[:-1])
-    if thermal_densities:
-        _warn_where_emission_matters(thermal_densities, states, n, p)
-
-    return TrappingSteadyState(
-        populations=populations,
-        defect_concentration_cm3=n_x,
-        dark_charge=dark_charge,
-        carrier_density_cm3=pairs,
-        free_electron_density_cm3=float(n),
-        free_hole_density_cm3=float(p),
-        electrons_captured_cm3=n_x * electrons,
-        holes_captured_cm3=n_x * holes,
-        recombination_rate_cm3_s=float(recombination),
-        pair_lifetime_s=pairs / recombination if recombination > 0 else None,
-        metadata=record,
-    )
+    recombination = [sp.n_x * sum(pops[upper] * sp.electron_capture[upper] * n for upper in sp.states[:-1])
+                     for sp, pops in zip(prepared, populations)]
+    for sp in prepared:
+        if sp.check:
+            _warn_where_emission_matters(sp.check, sp.states, n, p, stacklevel=stacklevel)
+    return _shared_state(prepared, populations, pairs, n, p, recombination, None)
 
 
 def detailed_balance_densities(
@@ -527,48 +720,29 @@ _LOG_SPAN = 80.0
 _LOG_ROUNDING = 1e-9
 
 
-def _with_emission(n_x: float, dark, pairs: float, electron_capture: dict, hole_capture: dict,
-                   background, record: dict) -> TrappingSteadyState:
+def _with_emission(prepared: list[_Species], pairs: float, background: tuple[float, float]) -> SharedTrappingState:
     """The steady state with thermal emission and background carriers
-    (module docstring, part 3)."""
+    (module docstring, parts 3 and 4)."""
     from scipy.optimize import brentq
 
-    n0, p0 = (float(v) for v in background)
-    if n0 < 0 or p0 < 0:
-        raise ValueError(f"background densities must be non-negative, got n_0={n0}, p_0={p0}")
-    if not isinstance(dark, dict):
-        raise ValueError(
-            "Thermal emission takes its rates from detailed balance with the dark state, so "
-            "it needs that state as a distribution over the chain: equilibrium_populations "
-            "at the dark Fermi level (srh.py's module docstring, part 3), not one charge state"
-        )
-    dark_populations = {int(q): float(f) for q, f in dark.items()}
-    if any(f < 0 for f in dark_populations.values()) or abs(sum(dark_populations.values()) - 1.0) > 1e-9:
-        raise ValueError(f"The dark populations must be fractions summing to 1, got {dark}")
-    states = _chain(electron_capture, hole_capture)
-    missing = set(dark_populations) - set(states)
-    if missing:
-        raise ValueError(f"The dark populations include charge states the chain does not: {sorted(missing)}")
-    dark_full = {q: dark_populations.get(q, 0.0) for q in states}
-    thermal = detailed_balance_densities(dark_full, (n0, p0))
-    record = {**record, "thermal_densities_from": "detailed_balance",
-              "thermal_densities_cm-3": {_charge_label(q): [n1, p1] for q, (n1, p1) in sorted(thermal.items())}}
-
+    n0, p0 = background
     n_cap, p_cap = n0 + pairs, p0 + pairs
     if not (n_cap > 0 and p_cap > 0):
         raise ValueError(
             f"With n_0={n0:.3g}, p_0={p0:.3g} and {pairs:.3g} pairs there are no carriers of one "
             "kind at all, so the chain has no steady state"
         )
+    total = sum(sp.n_x for sp in prepared)
 
-    def state(log_n: float, log_p: float) -> tuple[dict, float, float]:
-        populations = _populations(states, electron_capture, hole_capture, log_n, log_p, thermal)
-        electrons, holes = captured_carriers(dark_full, populations)
+    def state(log_n: float, log_p: float) -> tuple[list, float, float]:
+        populations = [_populations(sp.states, sp.electron_capture, sp.hole_capture, log_n, log_p, sp.thermal)
+                       for sp in prepared]
+        electrons, holes = _sum_captured(prepared, populations)
         return populations, electrons, holes
 
     def electrons_left(log_n: float, log_p: float) -> float:
         _, electrons, _ = state(log_n, log_p)
-        return np.exp(log_n) - (n_cap - n_x * electrons)
+        return np.exp(log_n) - (n_cap - electrons)
 
     def solve_n(log_p: float) -> float:
         lo, hi = np.log(n_cap) - _LOG_SPAN, np.log(n_cap) + _LOG_ROUNDING
@@ -578,48 +752,34 @@ def _with_emission(n_x: float, dark, pairs: float, electron_capture: dict, hole_
 
     def holes_left(log_p: float) -> float:
         _, _, holes = state(solve_n(log_p), log_p)
-        return np.exp(log_p) - (p_cap - n_x * holes)
+        return np.exp(log_p) - (p_cap - holes)
 
     lo_p, hi_p = np.log(p_cap) - _LOG_SPAN, np.log(p_cap) + _LOG_ROUNDING
     if holes_left(lo_p) >= 0:
         raise ValueError(
-            f"{n_x:.3g} cm^-3 of these defects would hold more holes than the {p_cap:.3g} "
+            f"{total:.3g} cm^-3 of these defects would hold more holes than the {p_cap:.3g} "
             "cm^-3 the bands have, even with none left free"
         )
     log_p = brentq(holes_left, lo_p, hi_p, xtol=1e-13, maxiter=500)
     log_n = solve_n(log_p)
     populations, electrons, holes = state(log_n, log_p)
     n, p = float(np.exp(log_n)), float(np.exp(log_p))
-    if abs(n - (n_cap - n_x * electrons)) > 1e-6 * n_cap:
+    if abs(n - (n_cap - electrons)) > 1e-6 * n_cap:
         raise ValueError(
-            f"{n_x:.3g} cm^-3 of these defects would hold more electrons than the {n_cap:.3g} "
+            f"{total:.3g} cm^-3 of these defects would hold more electrons than the {n_cap:.3g} "
             "cm^-3 the bands have, even with none left free"
         )
-
-    recombination = n_x * sum(
-        populations[upper] * electron_capture[upper] * n - populations[upper - 1] * electron_capture[upper] * thermal[upper][0]
-        for upper in states[:-1]
-    )
-    return TrappingSteadyState(
-        populations=populations,
-        defect_concentration_cm3=n_x,
-        dark_charge=None,
-        carrier_density_cm3=pairs,
-        free_electron_density_cm3=n,
-        free_hole_density_cm3=p,
-        electrons_captured_cm3=n_x * electrons,
-        holes_captured_cm3=n_x * holes,
-        recombination_rate_cm3_s=float(recombination),
-        pair_lifetime_s=pairs / recombination if recombination > 0 and pairs > 0 else None,
-        metadata=record,
-        dark_populations=dark_full,
-        dark_electron_density_cm3=n0,
-        dark_hole_density_cm3=p0,
-        emission=True,
-    )
+    recombination = [
+        sp.n_x * sum(pops[upper] * sp.electron_capture[upper] * n
+                     - pops[upper - 1] * sp.electron_capture[upper] * sp.thermal[upper][0]
+                     for upper in sp.states[:-1])
+        for sp, pops in zip(prepared, populations)
+    ]
+    return _shared_state(prepared, populations, pairs, n, p, recombination, background)
 
 
-def _warn_where_emission_matters(thermal_densities: dict, states: list[int], n: float, p: float) -> None:
+def _warn_where_emission_matters(thermal_densities: dict, states: list[int], n: float, p: float,
+                                 stacklevel: int = 3) -> None:
     for upper in states[:-1]:
         if upper not in thermal_densities:
             continue
@@ -633,5 +793,5 @@ def _warn_where_emission_matters(thermal_densities: dict, states: list[int], n: 
                 "This steady state is capture-only, the deep-level limit (srh.py, part 2), "
                 "and this level is too shallow for it at this temperature. Give the dark "
                 "Fermi level, and emission is included (part 3).",
-                stacklevel=3,
+                stacklevel=stacklevel,
             )

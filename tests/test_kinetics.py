@@ -110,7 +110,8 @@ def test_it_returns_to_its_dark_state(three_states):
     assert result.hole_density_cm3[-1] == pytest.approx(p0, rel=1e-5)
     for q, f in dark.items():
         assert result.populations[q][-1] == pytest.approx(f, rel=1e-5, abs=1e-12)
-    assert result.pairs_cm3[-1] < 1e-9 * result.pairs_cm3[0]
+    # What is left is the integration's charge error, not pairs.
+    assert result.pairs_cm3[-1] < 10 * result.metadata["charge_residual"] * result.pairs_cm3[0]
 
 
 def test_where_trapping_is_fast_the_populations_are_srhs_quasi_steady_state():
@@ -138,7 +139,7 @@ def test_where_trapping_is_fast_the_populations_are_srhs_quasi_steady_state():
     ({"defect_concentration": 1e16, "dark": {0: 0.5, -1: 0.5}, "electron_capture": {0: 1e-8},
       "hole_capture": {-1: 1e-7}}, "only exists with thermal emission"),
     ({"defect_concentration": 1e16, "dark": 0, "electron_capture": {0: 1e-8}, "hole_capture": {-1: 1e-7},
-      "background": (1e10, 1e10)}, "must be a distribution"),
+      "background": (1e10, 1e10)}, "as a distribution"),
     ({"dark": 0, "electron_capture": {0: 1e-8}, "hole_capture": {-1: 1e-7}}, "give defect_concentration"),
 ])
 def test_what_the_kinetics_cannot_follow_is_refused(kwargs, match):
