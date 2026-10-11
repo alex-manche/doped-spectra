@@ -14,8 +14,9 @@ reproduces its numbers wherever the two are meant to agree, and pins
 the differences where they are not.
 
 **A bulk host, with defects added in part 6.** The occupation model
-below assumes a clean gap between a full valence band and an empty
-conduction band: the host. A defect enters through
+below assumes a clean gap between the valence and conduction bands: the
+host, undoped, or doped only through a dark Fermi level (part 1). A
+defect enters through
 ``defect_transient_absorption`` (part 6), which adds its charge states'
 absorption cross-sections to the host's TAS in the dilute limit. A
 defect supercell is never run through this occupation model.
@@ -74,11 +75,14 @@ kept signed here, because a population-inverted state has eps2 < 0 and
 gain rather than absorption.
 
 - Pump off ("dark"): every valence state is full, every conduction
-  state empty.
+  state empty. Or, with ``dark_fermi_level``, every state follows
+  Fermi-Dirac statistics at that level: a doped host, whose bands hold
+  background densities n_0 and p_0 (``dark_carrier_densities``).
 - Pump on ("light"): electrons fill the conduction band up to
   quasi-Fermi level mu_e, and holes empty the valence band down to
-  mu_h, both at temperature T. Each carrier density equals the given
-  ``carrier_density``: one electron-hole pair per absorbed photon.
+  mu_h, both at temperature T. Each carrier density exceeds the dark one
+  by the given ``carrier_density``: one electron-hole pair per absorbed
+  photon.
 - TAS: Delta alpha(E) = alpha_light(E) - alpha_dark(E). Negative means
   bleach (fewer valence-to-conduction transitions left) plus stimulated
   emission. Positive means photoinduced absorption by the new carriers:
@@ -209,20 +213,28 @@ host::
     Delta alpha(E) = Delta alpha_host(E; n_free, p_free) + N_X sum_q Delta f_q sigma_q(E)
 
 - **The host term** is ``transient_absorption`` on the bulk (primitive)
-  cell at the *free* carrier densities: the pump's pairs, minus what the
-  defects captured.
+  cell at the *free* carrier densities: the pump's pairs and any
+  background carriers, minus what the defects captured.
 - **sigma_q** is the per-defect absorption cross-section of charge state
   q, from ``optical.absorption_cross_section`` (optical.py part 4b). It
   needs one ground-state LOPTICS run per charge state, against the bulk
   supercell.
 - **Delta f_q** is the change in the fraction of defects in state q.
-  With the pump off, all of them sit in ``dark_charge``; with it on, they
-  follow ``light_populations``. So the dark state's own absorption is
-  bleached as the new states' absorption appears.
-- **Charge balance** fixes the free densities. A defect that ends k
-  charge states below ``dark_charge`` has captured k electrons; one that
-  ends k above has captured k holes. Neutrality then holds by
-  construction: n_free - p_free = N_X sum_q (q - q_dark) f_q.
+  With the pump off, all of them sit in ``dark_charge``, or, with a dark
+  Fermi level, they are spread over their charge states in equilibrium
+  (``srh.equilibrium_populations``). With it on, they follow
+  ``light_populations``. So the dark state's own absorption is bleached
+  as the new states' absorption appears.
+- **Charge balance** fixes the free densities. Across each link of the
+  chain, the net population that moved below it captured that many
+  electrons, and the net that moved above it that many holes (srh.py's
+  module docstring, part 3). From a single dark state, a defect that
+  ends k charge states below it has captured k electrons, and one that
+  ends k above, k holes. Neutrality then holds by construction:
+  n_free - p_free = n_0 - p_0 + N_X sum_q q Delta f_q.
+- **A dark Fermi level** gives the host background carriers n_0 and p_0,
+  and the defects may take some of those too. The host term's excess
+  over the background can then be negative.
 
 Why not rescale a supercell TAS instead? One defect in 64 CdTe atoms is
 ~4-5e20 cm^-3, above any TAS carrier density. Inside the supercell, the
@@ -234,15 +246,17 @@ and the defect term is linear in N_X, which is what "dilute" means.
 The assumptions:
 
 - **The populations are an input:** either given directly, or taken from
-  ``srh.steady_state_trapping``. The latter is the capture-only
-  Shockley-Read-Hall steady state for given capture coefficients, solved
-  together with the charge balance above. Its own assumptions are in
-  srh.py's module docstring: the deep-level limit, and traps in quasi-steady
-  state with the free carriers.
+  ``srh.steady_state_trapping``. The latter is the Shockley-Read-Hall
+  steady state for given capture coefficients, solved together with the
+  charge balance above. Without a dark Fermi level it is capture-only,
+  the deep-level limit. With one it includes thermal emission, at rates
+  set by detailed balance with the dark state. Its own assumptions are in
+  srh.py's module docstring: traps in quasi-steady state with the free
+  carriers, and a non-degenerate host.
 - **A captured carrier sits in the relaxed ground state of its new
   charge state,** which is what that state's LOPTICS run describes.
 - **No recombination through the defect within the snapshot.** Each
-  defect's change of state is counted as captures of one carrier type. A
+  change of state is counted as the fewest captures that make it. A
   defect that captured an electron and then a hole is back in its dark
   state, and invisible here, as it would be to a probe.
 - **No scissor (``band_gap``).** A rigid shift of the conduction band has
@@ -268,6 +282,7 @@ from ._manifest import read_manifest
 from .core import Spectrum
 from .inputs import tas_incar
 from .optical import _HC_EV_CM, _signed_alpha
+from .srh import captured_carriers
 from .vasp_binary import is_single_gamma_kpoint, vasp_binary_for
 from .vasp_electrons import resolve_nbands
 
@@ -281,6 +296,7 @@ __all__ = [
     "transient_absorption",
     "defect_transient_absorption",
     "thermal_emission_densities",
+    "dark_carrier_densities",
 ]
 
 _MANIFEST_SCHEMA_VERSION = 1
@@ -301,6 +317,11 @@ _OCCUPATION_CHANGE_TOLERANCE = 1e-10
 # Pairs per chunk when building transitions: bounds the (pairs, kpoints)
 # temporaries, not the result.
 _PAIR_CHUNK = 20000
+
+# dark_carrier_densities warns where a dark density falls this far below its
+# Boltzmann value: a degenerate band, outside what SRH's constant capture
+# coefficients describe (srh.py's module docstring, part 3).
+_DEGENERACY_WARNING = 0.1
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +385,12 @@ class BandOccupations:
     method: str
     scissor_eV: float = 0.0
     hole_density_cm3: float | None = None  # holes requested; None means as many as electrons
+    # With a dark Fermi level: the dark state's own carriers, which the
+    # requested densities are an excess above. The realised densities are
+    # totals.
+    dark_fermi_level_eV: float | None = None
+    dark_electron_density_cm3: float = 0.0
+    dark_hole_density_cm3: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -712,12 +739,21 @@ def band_occupations(
     carrier_density: float,
     *,
     hole_density: float | None = None,
+    dark_fermi_level: float | None = None,
     quasi_fermi_levels: str = "eigenvalues",
     band_gap: float | None = None,
 ) -> BandOccupations:
     """Pump-off and pump-on occupations at ``temperature`` (K), with
     ``carrier_density`` (cm^-3) electrons in the conduction band and, unless
     ``hole_density`` says otherwise, as many holes in the valence band.
+
+    ``dark_fermi_level`` (eV above the VBM, inside the gap) gives the dark
+    state background carriers. The pump-off occupations are then
+    Fermi-Dirac at that level, not a full valence band and an empty
+    conduction band, and the two densities are the pump's *excess* above
+    the dark n_0 and p_0. An excess may be negative, down to -n_0 or -p_0,
+    which is a defect taking background carriers (srh.py's module
+    docstring, part 3). It needs ``quasi_fermi_levels="eigenvalues"``.
 
     ``hole_density`` is for when the two differ: after defects have taken
     some of one kind (``defect_transient_absorption``, module docstring part
@@ -736,12 +772,18 @@ def band_occupations(
     holes = electrons if hole_density is None else float(hole_density)
     if temperature <= 0:
         raise ValueError(f"temperature must be positive (K), got {temperature}")
-    if electrons < 0 or holes < 0:
+    if dark_fermi_level is None and (electrons < 0 or holes < 0):
         raise ValueError(
             f"carrier densities must be non-negative (cm^-3), got electrons={electrons}, holes={holes}"
         )
     if quasi_fermi_levels not in ("eigenvalues", "dos"):
         raise ValueError(f"quasi_fermi_levels must be 'eigenvalues' or 'dos', got {quasi_fermi_levels!r}")
+    if dark_fermi_level is not None and quasi_fermi_levels != "eigenvalues":
+        raise ValueError(
+            "dark_fermi_level needs quasi_fermi_levels='eigenvalues': the dark densities are "
+            "counted on the k-point states, and the pump-on levels have to be solved on the "
+            "same states for the excess over them to mean anything"
+        )
 
     valence, vbm, _ = _band_edges(transitions)
     eigenvalues, scissor = _scissored(transitions, valence, band_gap)
@@ -751,6 +793,28 @@ def band_occupations(
     weights = np.broadcast_to(transitions.kweights[None, :, None], eigenvalues.shape)
     prefactor = transitions.spin_factor / (transitions.volume_A3 * 1e-24)
     kT = _boltzmann_eV_per_K() * temperature
+
+    if dark_fermi_level is None:
+        dark = np.where(states_v, 1.0, 0.0)
+        n0 = p0 = 0.0
+    else:
+        gap = float(eigenvalues[states_c].min() - eigenvalues[states_v].max())
+        if not 0.0 < dark_fermi_level < gap:
+            raise ValueError(
+                f"dark_fermi_level {dark_fermi_level:g} eV is not inside the gap (0 to "
+                f"{gap:.3f} eV above the VBM{', after the scissor' if scissor else ''}, on "
+                "this calculation's energy scale)"
+            )
+        dark = _fermi(eigenvalues, vbm + dark_fermi_level, kT)
+        n0, p0 = _carrier_densities(eigenvalues, states_c, weights, prefactor, kT,
+                                    vbm + dark_fermi_level, vbm + dark_fermi_level)
+    if n0 + electrons < 0 or p0 + holes < 0:
+        raise ValueError(
+            f"The pump's excess (electrons {electrons:.3g}, holes {holes:.3g} cm^-3) takes more "
+            f"carriers than the dark state holds (n_0 = {n0:.3g}, p_0 = {p0:.3g})"
+        )
+    electrons_requested, holes_requested = electrons, holes
+    electrons, holes = n0 + electrons, p0 + holes  # the totals the light state holds
 
     mu_e = mu_h = None
     if quasi_fermi_levels == "eigenvalues":
@@ -773,12 +837,10 @@ def band_occupations(
         if holes > 0:
             mu_h = float(fermi_dos.get_fermi(holes, temperature))
 
-    dark = np.where(states_v, 1.0, 0.0)
     light_valence = 1.0 if mu_h is None else _fermi(eigenvalues, mu_h, kT)
     light_conduction = 0.0 if mu_e is None else _fermi(eigenvalues, mu_e, kT)
     light = np.where(states_v, light_valence, light_conduction)
-    n_real = prefactor * float(np.sum(weights[states_c] * light[states_c]))
-    p_real = prefactor * float(np.sum(weights[states_v] * (1.0 - light[states_v])))
+    n_real, p_real = _carrier_densities(eigenvalues, states_c, weights, prefactor, kT, mu_e, mu_h)
 
     if quasi_fermi_levels == "dos":
         for carrier, requested, realised in (("electron", electrons, n_real), ("hole", holes, p_real)):
@@ -804,13 +866,32 @@ def band_occupations(
         electron_quasi_fermi_eV=mu_e,
         hole_quasi_fermi_eV=mu_h,
         temperature_K=float(temperature),
-        carrier_density_cm3=electrons,
+        carrier_density_cm3=electrons_requested,
         realised_electron_density_cm3=n_real,
         realised_hole_density_cm3=p_real,
         method=quasi_fermi_levels,
         scissor_eV=scissor,
-        hole_density_cm3=holes,
+        hole_density_cm3=holes_requested,
+        dark_fermi_level_eV=dark_fermi_level,
+        dark_electron_density_cm3=n0,
+        dark_hole_density_cm3=p0,
     )
+
+
+def _carrier_densities(eigenvalues: np.ndarray, states_c: np.ndarray, weights: np.ndarray, prefactor: float,
+                       kT: float, mu_e: float | None, mu_h: float | None) -> tuple[float, float]:
+    """``(n, p)``, cm^-3: the electrons in the conduction states filled to
+    ``mu_e``, and the holes in the valence states emptied to ``mu_h`` (None:
+    none of that kind). A hole's occupancy 1 - f is evaluated as itself,
+    not as a difference from 1, which would round a minority density of
+    1e-17 per state to nothing."""
+    from scipy.special import expit
+
+    n = 0.0 if mu_e is None else prefactor * float(
+        np.sum(weights[states_c] * expit((mu_e - eigenvalues[states_c]) / kT)))
+    p = 0.0 if mu_h is None else prefactor * float(
+        np.sum(weights[~states_c] * expit((eigenvalues[~states_c] - mu_h) / kT)))
+    return n, p
 
 
 def _band_edges(transitions: OpticalTransitions) -> tuple[np.ndarray, float, float]:
@@ -915,10 +996,13 @@ def _quasi_fermi_level(
         x = sign * (mu - energies) / kT
         return float(logsumexp(-np.logaddexp(0.0, -x), b=weights)) - target
 
-    pad = 200.0 * kT + 1.0
+    # A density d sits about kT ln(capacity / d) beyond its band edge, so
+    # the bracket reaches that far out for the tiny minority densities of a
+    # dark Fermi level, not only for pump densities.
+    capacity = prefactor * float(np.sum(weights))
+    pad = kT * (200.0 + max(0.0, float(np.log(capacity) - np.log(density)))) + 1.0
     lo, hi = float(energies.min()) - pad, float(energies.max()) + pad
     if not excess(lo) * excess(hi) < 0:
-        capacity = prefactor * float(np.sum(weights))
         band = "conduction" if carrier == "electron" else "valence"
         raise ValueError(
             f"A {carrier} density of {density:.3g} cm^-3 does not fit in the "
@@ -939,6 +1023,7 @@ def transient_absorption(
     carrier_density: float,
     *,
     hole_density: float | None = None,
+    dark_fermi_level: float | None = None,
     sigma: float = 0.1,
     cshift: float | None = None,
     band_gap: float | None = None,
@@ -955,9 +1040,11 @@ def transient_absorption(
     ----------
     transitions
         From ``parse_tas_calculation``.
-    temperature, carrier_density, hole_density
+    temperature, carrier_density, hole_density, dark_fermi_level
         The pump-on state: K, then electrons per cm^3 and, unless
-        ``hole_density`` differs, as many holes (see ``band_occupations``). The
+        ``hole_density`` differs, as many holes. With ``dark_fermi_level``
+        the dark state has background carriers, and the densities are the
+        pump's excess over them (see ``band_occupations``). The
         pump-probe delay enters only through the carrier density.
     sigma
         Gaussian width (eV) of every transition, in VASP's SIGMA
@@ -991,7 +1078,8 @@ def transient_absorption(
     photoinduced absorption. ``metadata`` holds ``alpha_dark_cm-1`` and
     ``alpha_light_cm-1`` on the same energies, ``components_cm-1`` (the
     four channels), ``band_pairs``, the quasi-Fermi levels, and the
-    carrier densities actually realised.
+    carrier densities actually realised: totals, over the dark n_0 and p_0
+    it also records.
     """
     if sigma <= 0:
         raise ValueError(f"sigma must be positive (eV), got {sigma}")
@@ -1003,6 +1091,7 @@ def transient_absorption(
 
     t = transitions
     occ = band_occupations(t, temperature, carrier_density, hole_density=hole_density,
+                           dark_fermi_level=dark_fermi_level,
                            quasi_fermi_levels=quasi_fermi_levels, band_gap=band_gap)
     eigenvalues, _ = _scissored(t, occ.valence, band_gap)
     in_window = _band_window(eigenvalues, t.efermi_eV, band_window_eV)
@@ -1052,6 +1141,9 @@ def transient_absorption(
         "temperature_K": occ.temperature_K,
         "carrier_density_cm-3": occ.carrier_density_cm3,
         "hole_density_cm-3": occ.hole_density_cm3,
+        "dark_fermi_level_eV": occ.dark_fermi_level_eV,
+        "dark_electron_density_cm-3": occ.dark_electron_density_cm3,
+        "dark_hole_density_cm-3": occ.dark_hole_density_cm3,
         "realised_electron_density_cm-3": occ.realised_electron_density_cm3,
         "realised_hole_density_cm-3": occ.realised_hole_density_cm3,
         "quasi_fermi_levels": occ.method,
@@ -1325,32 +1417,98 @@ def _charge_label(charge: int) -> str:
     return "0" if charge == 0 else f"{charge:+d}"
 
 
-def _pump_populations(dark_charge: int, light_populations: dict) -> dict[int, float]:
-    """``light_populations`` as fractions summing to 1, with the dark state
-    given the remainder when it is not named."""
+def _pump_populations(dark_charge: int | None, light_populations: dict) -> dict[int, float]:
+    """``light_populations`` as fractions summing to 1, with a single dark
+    state given the remainder when it is not named. Against a dark
+    distribution (``dark_charge`` None) there is no one state to give it
+    to, so every state has to be named."""
     populations = {int(q): float(f) for q, f in light_populations.items()}
     if any(f < 0 for f in populations.values()):
         raise ValueError(f"light_populations are fractions of the defects, so non-negative; got {light_populations}")
-    if dark_charge not in populations:
+    if dark_charge is not None and dark_charge not in populations:
         rest = 1.0 - sum(populations.values())
         if rest < -1e-9:
             raise ValueError(f"light_populations sum to {1.0 - rest:g}, more than all the defects")
         populations[dark_charge] = max(rest, 0.0)
     total = sum(populations.values())
     if abs(total - 1.0) > 1e-9:
-        raise ValueError(f"light_populations must sum to 1 (fractions of the defects), got {total:g}")
+        raise ValueError(
+            f"light_populations must sum to 1 (fractions of the defects), got {total:g}"
+            + ("; against a dark distribution no state takes the remainder, so name them all"
+               if dark_charge is None else "")
+        )
     return populations
+
+
+def _dark_state(dark_charge, dark_fermi_level: float | None) -> tuple[int | None, dict[int, float]]:
+    """``(single, fractions)``: the dark charge state (None for a
+    distribution), and the dark fractions either way."""
+    if not isinstance(dark_charge, dict):
+        return int(dark_charge), {int(dark_charge): 1.0}
+    if dark_fermi_level is None:
+        raise ValueError(
+            "A dark state spread over several charge states needs dark_fermi_level: it is the "
+            "dark Fermi level that spreads it, and that level comes with background carriers "
+            "the defects exchange with (srh.py's module docstring, part 3)"
+        )
+    fractions = {int(q): float(f) for q, f in dark_charge.items()}
+    if any(f < 0 for f in fractions.values()) or abs(sum(fractions.values()) - 1.0) > 1e-9:
+        raise ValueError(f"The dark populations must be fractions summing to 1, got {dark_charge}")
+    return None, fractions
+
+
+def _describe_dark(fractions: dict[int, float]) -> str:
+    held = [q for q, f in fractions.items() if f > 0]
+    if len(held) == 1 and fractions[held[0]] == 1.0:
+        return f"dark charge {_charge_label(held[0])}"
+    return "dark populations {" + ", ".join(f"{_charge_label(q)}: {f:.3g}" for q, f in sorted(fractions.items())) + "}"
+
+
+def _check_solved_for(trapping, defect_concentration: float, dark: dict[int, float], carrier_density: float,
+                      dark_fermi_level: float | None, background: tuple[float, float]) -> None:
+    """Refuse an ``srh`` steady state solved for another defect state, pump
+    or dark state than this call's."""
+    theirs = trapping.dark_distribution()
+    same_dark = all(abs(theirs.get(q, 0.0) - dark.get(q, 0.0)) <= 1e-9 for q in set(theirs) | set(dark))
+    if (not np.isclose(trapping.defect_concentration_cm3, defect_concentration, rtol=1e-9) or not same_dark
+            or not np.isclose(trapping.carrier_density_cm3, carrier_density, rtol=1e-9)):
+        raise ValueError(
+            f"The steady state was solved for N_X={trapping.defect_concentration_cm3:.3g}, "
+            f"{_describe_dark(theirs)}, P={trapping.carrier_density_cm3:.3g}; this call has "
+            f"N_X={defect_concentration:.3g}, {_describe_dark(dark)}, P={carrier_density:.3g}"
+        )
+    if trapping.emission and dark_fermi_level is None:
+        raise ValueError(
+            "The steady state was solved with thermal emission, at a dark Fermi level: pass "
+            "the same dark_fermi_level here, so the host holds the same background carriers"
+        )
+    if not trapping.emission and dark_fermi_level is not None:
+        raise ValueError(
+            "The steady state was solved capture-only, with no background carriers, but this "
+            "call has a dark Fermi level. Solve it with background= and the dark distribution "
+            "(srh.py's module docstring, part 3), or drop dark_fermi_level."
+        )
+    if trapping.emission:
+        solved = (trapping.dark_electron_density_cm3, trapping.dark_hole_density_cm3)
+        if not np.allclose(solved, background, rtol=1e-6, atol=0.0):
+            raise ValueError(
+                f"The steady state's background (n_0 = {solved[0]:.4g}, p_0 = {solved[1]:.4g} cm^-3) "
+                f"is not the host's at dark_fermi_level {dark_fermi_level:g} eV (n_0 = "
+                f"{background[0]:.4g}, p_0 = {background[1]:.4g}). Take it from "
+                "tas.dark_carrier_densities, on this host at this temperature."
+            )
 
 
 def defect_transient_absorption(
     host: OpticalTransitions,
     cross_sections: dict[int, Spectrum],
     defect_concentration: float,
-    dark_charge: int,
+    dark_charge: int | dict[int, float],
     light_populations: dict[int, float],
     temperature: float,
     carrier_density: float,
     *,
+    dark_fermi_level: float | None = None,
     sigma: float = 0.1,
     cshift: float | None = None,
     energy_range: tuple[float, float] = (0.0, 5.0),
@@ -1376,17 +1534,29 @@ def defect_transient_absorption(
     defect_concentration
         N_X, all charge states together, in cm^-3.
     dark_charge
-        The defect's charge state with the pump off.
+        The defect's charge state with the pump off. Or, with
+        ``dark_fermi_level``, ``{charge: fraction}``: a dark state spread
+        over several charge states, such as ``srh.equilibrium_populations``
+        at that level.
     light_populations
-        ``{charge: fraction}`` of the defects with the pump on. If
+        ``{charge: fraction}`` of the defects with the pump on. If a single
         ``dark_charge`` is not named, it gets the remainder, so ``{+1:
-        0.3}`` means 30% of the defects have captured a hole. Or an
-        ``srh.steady_state_trapping`` result for this defect, N_X and pair
-        density: the populations its capture coefficients give. Its record
-        goes into ``metadata["srh"]``.
+        0.3}`` means 30% of the defects have captured a hole. Against a
+        dark distribution every state has to be named, and ``{}`` leaves
+        every defect as it is in the dark. Or an
+        ``srh.steady_state_trapping`` result for this defect, N_X, dark
+        state and pair density: the populations its capture coefficients
+        give. Its record goes into ``metadata["srh"]``.
     temperature, carrier_density
         K, and the electron-hole pairs the pump made (cm^-3) before any
         were captured.
+    dark_fermi_level
+        eV above the host's VBM, on its energy scale. The dark host then
+        holds background carriers n_0 and p_0 (``dark_carrier_densities``),
+        and the defects may take some of those too: the free densities are
+        n_0 + P less the electrons captured, and p_0 + P less the holes. An
+        ``srh`` steady state solved with thermal emission needs the same
+        level, and one solved without it is refused.
     sigma, cshift, energy_range, quasi_fermi_levels, band_window_eV, band_pair_cutoff
         As ``transient_absorption``, for the host term. There is no
         ``band_gap``; module docstring part 6 says why.
@@ -1406,25 +1576,22 @@ def defect_transient_absorption(
     ValueError
         Populations that are not fractions summing to 1; a charge state that
         changes but has no cross-section; a cross-section that is not one,
-        or that does not cover ``energy_range``; or populations that capture
-        more carriers than the pump made.
+        or that does not cover ``energy_range``; populations that capture
+        more carriers than the bands hold; a dark distribution without a
+        dark Fermi level; or an ``srh`` steady state solved for something
+        else.
     """
     if defect_concentration <= 0:
         raise ValueError(f"defect_concentration must be positive (cm^-3), got {defect_concentration}")
     if carrier_density < 0:
         raise ValueError(f"carrier_density must be non-negative (cm^-3), got {carrier_density}")
-    dark_charge = int(dark_charge)
+    single, dark = _dark_state(dark_charge, dark_fermi_level)
+    n0, p0 = (0.0, 0.0) if dark_fermi_level is None else _densities_at(
+        host, temperature, {"dark": float(dark_fermi_level)}, lambda _: "dark_fermi_level")["dark"]
     srh_record = None
     if hasattr(light_populations, "summary"):  # an srh.TrappingSteadyState
         trapping = light_populations
-        solved_for = (trapping.defect_concentration_cm3, trapping.dark_charge, trapping.carrier_density_cm3)
-        if (not np.isclose(solved_for[0], defect_concentration, rtol=1e-9) or solved_for[1] != dark_charge
-                or not np.isclose(solved_for[2], carrier_density, rtol=1e-9)):
-            raise ValueError(
-                f"The steady state was solved for N_X={solved_for[0]:.3g}, dark charge "
-                f"{_charge_label(solved_for[1])}, P={solved_for[2]:.3g}; this call has "
-                f"N_X={defect_concentration:.3g}, {_charge_label(dark_charge)}, P={carrier_density:.3g}"
-            )
+        _check_solved_for(trapping, defect_concentration, dark, carrier_density, dark_fermi_level, (n0, p0))
         srh_record = trapping.summary()
         light_populations = trapping.populations
     cross = {}
@@ -1437,8 +1604,10 @@ def defect_transient_absorption(
             )
         cross[int(charge)] = spectrum
 
-    populations = _pump_populations(dark_charge, light_populations)
-    changes = {q: f - (1.0 if q == dark_charge else 0.0) for q, f in populations.items()}
+    if single is None and not light_populations:
+        light_populations = dark  # none named: every defect stays as it is in the dark
+    populations = _pump_populations(single, light_populations)
+    changes = {q: populations.get(q, 0.0) - dark.get(q, 0.0) for q in sorted(set(populations) | set(dark))}
     missing = sorted(q for q, change in changes.items() if change != 0.0 and q not in cross)
     if missing:
         raise ValueError(
@@ -1449,23 +1618,27 @@ def defect_transient_absorption(
             "run per charge state)."
         )
 
-    electrons_captured = defect_concentration * sum((dark_charge - q) * f for q, f in populations.items()
-                                                    if q < dark_charge)
-    holes_captured = defect_concentration * sum((q - dark_charge) * f for q, f in populations.items()
-                                                if q > dark_charge)
-    free_electrons = carrier_density - electrons_captured
-    free_holes = carrier_density - holes_captured
+    # Counted along the chain (srh.py's module docstring, part 3). With one
+    # dark state: k states below it captured k electrons, k above k holes.
+    electrons, holes = captured_carriers(dark, populations)
+    electrons_captured = defect_concentration * electrons
+    holes_captured = defect_concentration * holes
+    excess_electrons = carrier_density - electrons_captured  # over the dark n_0
+    excess_holes = carrier_density - holes_captured
+    free_electrons, free_holes = n0 + excess_electrons, p0 + excess_holes
     if free_electrons < 0 or free_holes < 0:
+        background = (f", on top of the {n0:.3g} electrons and {p0:.3g} holes the dark host holds"
+                      if dark_fermi_level is not None else "")
         raise ValueError(
             f"These populations take {electrons_captured:.3g} electrons and {holes_captured:.3g} "
-            f"holes per cm^3 out of the bands, but the pump made {carrier_density:.3g} pairs. "
-            "A defect can only capture carriers that exist: lower the captured fractions "
-            "or the defect concentration, or raise carrier_density."
+            f"holes per cm^3 out of the bands, but the pump made {carrier_density:.3g} pairs"
+            f"{background}. A defect can only capture carriers that exist: lower the captured "
+            "fractions or the defect concentration, or raise carrier_density."
         )
 
     host_spectrum = transient_absorption(
-        host, temperature, free_electrons, hole_density=free_holes, sigma=sigma, cshift=cshift,
-        energy_range=energy_range, quasi_fermi_levels=quasi_fermi_levels,
+        host, temperature, excess_electrons, hole_density=excess_holes, dark_fermi_level=dark_fermi_level,
+        sigma=sigma, cshift=cshift, energy_range=energy_range, quasi_fermi_levels=quasi_fermi_levels,
         band_window_eV=band_window_eV, band_pair_cutoff=band_pair_cutoff,
     )
     energies = host_spectrum.positions
@@ -1503,7 +1676,8 @@ def defect_transient_absorption(
         "defect_delta_alpha_cm-1": defect_total,
         "defect_components_cm-1": components,
         "defect_concentration_cm-3": float(defect_concentration),
-        "dark_charge": dark_charge,
+        "dark_charge": single,  # None: a distribution, in dark_populations
+        "dark_populations": {_charge_label(q): f for q, f in sorted(dark.items())},
         "light_populations": {_charge_label(q): f for q, f in sorted(populations.items())},
         "photogenerated_pairs_cm-3": float(carrier_density),
         "electrons_captured_cm-3": float(electrons_captured),
@@ -1521,6 +1695,39 @@ def defect_transient_absorption(
     }
     return Spectrum(positions=energies, intensities=host_spectrum.intensities + defect_total,
                     kind="tas", units="eV", is_stick=False, metadata=md)
+
+
+def _densities_at(host: OpticalTransitions, temperature: float, levels: dict, what, *,
+                  boltzmann: bool = False) -> dict:
+    """``{key: (n, p)}``: the free densities the host holds with its Fermi
+    level at each ``levels[key]`` eV above its VBM, on its own k-point
+    states. ``what(key)`` names the level in the error for one outside the
+    gap. With ``boltzmann``, ``(n, p, n_B, p_B)``: the same sums without
+    the Pauli factor as well, which a non-degenerate band matches."""
+    if temperature <= 0:
+        raise ValueError(f"temperature must be positive (K), got {temperature}")
+    valence, vbm, cbm = _band_edges(host)
+    gap = cbm - vbm
+    eigenvalues = host.eigenvalues_eV
+    states_c = (~valence)[:, None, :] & np.ones(eigenvalues.shape, dtype=bool)
+    weights = np.broadcast_to(host.kweights[None, :, None], eigenvalues.shape)
+    prefactor = host.spin_factor / (host.volume_A3 * 1e-24)
+    kT = _boltzmann_eV_per_K() * temperature
+    densities = {}
+    for key, level in levels.items():
+        if not 0.0 < level < gap:
+            raise ValueError(
+                f"{what(key)} {level:g} eV is not inside the host's gap (0 to {gap:.3f} eV "
+                "above its VBM). It has to be on this calculation's energy scale."
+            )
+        mu = vbm + level
+        densities[key] = _carrier_densities(eigenvalues, states_c, weights, prefactor, kT, mu, mu)
+        if boltzmann:  # both exponents are negative for a level inside the gap
+            densities[key] += (
+                prefactor * float(np.sum(weights[states_c] * np.exp((mu - eigenvalues[states_c]) / kT))),
+                prefactor * float(np.sum(weights[~states_c] * np.exp((eigenvalues[~states_c] - mu) / kT))),
+            )
+    return densities
 
 
 def thermal_emission_densities(
@@ -1541,28 +1748,37 @@ def thermal_emission_densities(
 
     Computed on the host's own k-point states, the same states the TAS uses,
     with no effective-mass approximation. ``srh.steady_state_trapping`` uses
-    the result only to check where its capture-only steady state holds
-    (srh.py's module docstring, part 2).
+    them as emission rates when it has a dark Fermi level, and otherwise only
+    to check where its capture-only steady state holds (srh.py's module
+    docstring, parts 2-3).
     """
-    if temperature <= 0:
-        raise ValueError(f"temperature must be positive (K), got {temperature}")
-    valence, vbm, cbm = _band_edges(host)
-    gap = cbm - vbm
-    eigenvalues = host.eigenvalues_eV
-    states_c = (~valence)[:, None, :] & np.ones(eigenvalues.shape, dtype=bool)
-    weights = np.broadcast_to(host.kweights[None, :, None], eigenvalues.shape)
-    prefactor = host.spin_factor / (host.volume_A3 * 1e-24)
-    kT = _boltzmann_eV_per_K() * temperature
-    densities = {}
-    for charge, level in transition_levels.items():
-        if not 0.0 < level < gap:
-            raise ValueError(
-                f"The ({_charge_label(int(charge))}/{_charge_label(int(charge) - 1)}) level "
-                f"{level:g} eV is not inside the host's gap (0 to {gap:.3f} eV above its VBM). "
-                "It has to be on this calculation's energy scale."
+    levels = {int(q): float(e) for q, e in transition_levels.items()}
+    return _densities_at(host, temperature, levels,
+                         lambda q: f"The ({_charge_label(q)}/{_charge_label(q - 1)}) level")
+
+
+def dark_carrier_densities(host: OpticalTransitions, temperature: float, fermi_level: float) -> tuple[float, float]:
+    """``(n_0, p_0)`` in cm^-3: the host's free densities at a dark Fermi
+    level ``fermi_level`` eV above its VBM, on its own states. This is the
+    background ``srh.steady_state_trapping`` needs for thermal emission
+    (srh.py's module docstring, part 3). The level has to be on this
+    calculation's energy scale, inside its gap.
+
+    Warns where the dark host is degenerate: where either density falls
+    more than 10% below its Boltzmann value, so that the band's own filling
+    blocks capture and emission. SRH with one rate constant per carrier
+    assumes it does not.
+    """
+    n0, p0, n_b, p_b = _densities_at(host, temperature, {"dark": float(fermi_level)},
+                                     lambda _: "The dark Fermi level", boltzmann=True)["dark"]
+    for carrier, band, density, classical in (("electron", "conduction", n0, n_b), ("hole", "valence", p0, p_b)):
+        if classical > 0 and density < (1.0 - _DEGENERACY_WARNING) * classical:
+            warnings.warn(
+                f"tas.dark_carrier_densities: with the dark Fermi level {fermi_level:g} eV above "
+                f"the VBM, the {band} band is degenerate: its {carrier} density is "
+                f"{density / classical:.2g}x the Boltzmann value. SRH's capture coefficients, "
+                "and the emission rates it takes from detailed balance with this dark state, "
+                "assume a non-degenerate host (srh.py's module docstring, part 3).",
+                stacklevel=2,
             )
-        occupation = _fermi(eigenvalues, vbm + level, kT)
-        n1 = prefactor * float(np.sum((weights * occupation)[states_c]))
-        p1 = prefactor * float(np.sum((weights * (1.0 - occupation))[~states_c]))
-        densities[int(charge)] = (n1, p1)
-    return densities
+    return n0, p0

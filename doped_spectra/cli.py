@@ -3149,14 +3149,16 @@ def _cmd_tas_parse(args: argparse.Namespace) -> int:
     )
     spectrum = tas.transient_absorption(
         transitions, args.temperature, args.carrier_density, hole_density=args.hole_density,
-        sigma=args.sigma, cshift=args.cshift, band_gap=args.band_gap,
-        energy_range=(args.emin, args.emax), quasi_fermi_levels=args.quasi_fermi_levels,
-        band_window_eV=args.band_window,
+        dark_fermi_level=args.dark_fermi_level, sigma=args.sigma, cshift=args.cshift,
+        band_gap=args.band_gap, energy_range=(args.emin, args.emax),
+        quasi_fermi_levels=args.quasi_fermi_levels, band_window_eV=args.band_window,
     )
     check = transitions.metadata.get("dielectric_self_check") or {}
     if check.get("compared"):
         _vprint(args, f"(WAVEDER self-check: rebuilt eps2 within "
                       f"{check['max_relative_deviation_eps2']:.1e} of VASP's own)")
+    if args.dark_fermi_level is not None:
+        _vprint(args, _background_summary(spectrum.metadata))
     _vprint(args, _quasi_fermi_summary(spectrum.metadata))
     output = args.output or str(Path(args.dir) / "tas_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -3170,6 +3172,11 @@ def _quasi_fermi_summary(md: dict) -> str:
 
     return (f"(mu_e - CBM = {level(md['electron_quasi_fermi_minus_cbm_eV'])}, "
             f"VBM - mu_h = {level(md['vbm_minus_hole_quasi_fermi_eV'])})")
+
+
+def _background_summary(md: dict) -> str:
+    return (f"(dark Fermi level {md['dark_fermi_level_eV']:.3f} eV above the VBM: background "
+            f"n_0 = {md['dark_electron_density_cm-3']:.3g}, p_0 = {md['dark_hole_density_cm-3']:.3g} cm^-3)")
 
 
 def _charge_map(pairs: list[list[str]] | None, flag: str, convert) -> dict:
@@ -3206,33 +3213,61 @@ def _cmd_tas_defect(args: argparse.Namespace) -> int:
     electron_capture = _charge_map(args.electron_capture, "--electron-capture", float)
     hole_capture = _charge_map(args.hole_capture, "--hole-capture", float)
     levels = _charge_map(args.transition_level, "--transition-level", float)
-    if populations and (electron_capture or hole_capture):
+    capture = bool(electron_capture or hole_capture)
+    if populations and capture:
         raise CLIError(
             "Give either --light-population (the populations themselves) or "
             "--electron-capture/--hole-capture (the SRH steady state they come from), not both"
         )
-    if levels and not (electron_capture or hole_capture):
-        raise CLIError("--transition-level only checks the SRH steady state; it needs --electron-capture/--hole-capture")
-    if electron_capture or hole_capture:
-        from . import srh
+    from . import srh
 
-        thermal = tas.thermal_emission_densities(host, args.temperature, levels) if levels else None
-        populations = srh.steady_state_trapping(
-            args.defect_concentration, args.dark_charge, args.carrier_density,
-            electron_capture, hole_capture, thermal_densities=thermal,
-        )
+    dark = args.dark_charge
+    if args.dark_fermi_level is None:
+        if levels and not capture:
+            raise CLIError(
+                "--transition-level needs --electron-capture/--hole-capture (it checks where their "
+                "capture-only steady state holds) or --dark-fermi-level (it spreads the dark state)"
+            )
+    else:
+        links = set(electron_capture) | {q + 1 for q in hole_capture}
+        if not levels or (capture and set(levels) != links):
+            wanted = ", ".join(f"({srh._charge_label(q)}/{srh._charge_label(q - 1)})" for q in sorted(links, reverse=True))
+            raise CLIError(
+                "--dark-fermi-level spreads the dark defect over its charge states by their "
+                "transition levels, so it needs --transition-level "
+                + (f"for each link the capture coefficients make, and no others: {wanted}" if capture
+                   else "for each link of the chain")
+            )
+        dark = srh.equilibrium_populations(levels, args.dark_fermi_level, args.temperature)
+        _vprint(args, "(dark state: " + ", ".join(f"q = {srh._charge_label(q)}: {f:.3g}"
+                                                  for q, f in sorted(dark.items())) + ")")
+    if capture:
+        if args.dark_fermi_level is None:
+            thermal = tas.thermal_emission_densities(host, args.temperature, levels) if levels else None
+            populations = srh.steady_state_trapping(
+                args.defect_concentration, dark, args.carrier_density,
+                electron_capture, hole_capture, thermal_densities=thermal,
+            )
+        else:
+            background = tas.dark_carrier_densities(host, args.temperature, args.dark_fermi_level)
+            populations = srh.steady_state_trapping(
+                args.defect_concentration, dark, args.carrier_density,
+                electron_capture, hole_capture, background=background,
+            )
         lifetime = populations.pair_lifetime_s
-        _vprint(args, "(SRH steady state: " + ", ".join(
-            f"q = {srh._charge_label(q)}: {f:.3g}" for q, f in sorted(populations.populations.items()))
-            + f"; recombination {populations.recombination_rate_cm3_s:.3g} cm^-3 s^-1"
-            + (f", pair lifetime {lifetime:.3g} s)" if lifetime else ")"))
+        _vprint(args, "(SRH steady state" + (", with thermal emission" if populations.emission else "") + ": "
+                + ", ".join(f"q = {srh._charge_label(q)}: {f:.3g}" for q, f in sorted(populations.populations.items()))
+                + f"; recombination {populations.recombination_rate_cm3_s:.3g} cm^-3 s^-1"
+                + (f", pair lifetime {lifetime:.3g} s)" if lifetime else ")"))
     spectrum = tas.defect_transient_absorption(
-        host, cross_sections, args.defect_concentration, args.dark_charge, populations,
-        args.temperature, args.carrier_density, sigma=args.sigma, cshift=args.cshift,
-        energy_range=(args.emin, args.emax), quasi_fermi_levels=args.quasi_fermi_levels,
-        band_window_eV=args.band_window,
+        host, cross_sections, args.defect_concentration, dark, populations,
+        args.temperature, args.carrier_density, dark_fermi_level=args.dark_fermi_level,
+        sigma=args.sigma, cshift=args.cshift, energy_range=(args.emin, args.emax),
+        quasi_fermi_levels=args.quasi_fermi_levels, band_window_eV=args.band_window,
     )
     md = spectrum.metadata
+    if args.dark_fermi_level is not None:
+        _vprint(args, _background_summary(md))
     _vprint(args, f"(captured per cm^3: {md['electrons_captured_cm-3']:.3g} electrons, "
                   f"{md['holes_captured_cm-3']:.3g} holes; free: n = {md['free_electron_density_cm-3']:.3g}, "
                   f"p = {md['free_hole_density_cm-3']:.3g})")
@@ -3283,6 +3318,12 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
     )
     parse.add_argument("--hole-density", type=float, default=None, metavar="CM-3",
                        help="Holes per cm^3, when they differ from --carrier-density (electrons); default: equal")
+    parse.add_argument(
+        "--dark-fermi-level", type=float, default=None, metavar="EV",
+        help="The Fermi level with the pump off, eV above the VBM on this calculation's energy "
+             "scale. The dark state then holds background carriers, and --carrier-density and "
+             "--hole-density are the pump's excess over them. Default: none (an undoped host)",
+    )
     parse.add_argument("--temperature", type=float, default=300.0, help="K (default: 300)")
     parse.add_argument("--band-gap", type=float, default=None, help="Scissor every conduction band to this gap (eV) before anything is computed")
     parse.add_argument("--sigma", type=float, default=0.1, help="Gaussian width of each transition (eV, VASP's SIGMA convention; default: 0.1)")
@@ -3320,11 +3361,21 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
     )
     defect.add_argument("--defect-concentration", type=float, required=True, metavar="CM-3",
                         help="The defect's concentration, all charge states together")
-    defect.add_argument("--dark-charge", type=int, required=True, help="The defect's charge state with the pump off")
+    dark = defect.add_mutually_exclusive_group(required=True)
+    dark.add_argument("--dark-charge", type=int, help="The defect's charge state with the pump off")
+    dark.add_argument(
+        "--dark-fermi-level", type=float, metavar="EV",
+        help="Instead of --dark-charge: the Fermi level with the pump off, eV above the host's "
+             "VBM on its own energy scale (doped's equilibrium Fermi level, say, placed on it). "
+             "The dark defect is spread over its charge states in equilibrium, by "
+             "--transition-level; the host holds background carriers; and the SRH steady "
+             "state includes thermal emission (srh.py, part 3)",
+    )
     defect.add_argument(
         "--light-population", action="append", nargs=2, metavar=("CHARGE", "FRACTION"),
         help="Fraction of the defects in CHARGE with the pump on; repeatable. The dark state "
-             "keeps the rest: --light-population -1 0.3 means 30%% have captured an electron",
+             "keeps the rest: --light-population -1 0.3 means 30%% have captured an electron. "
+             "With --dark-fermi-level there is no one dark state, so name them all",
     )
     defect.add_argument(
         "--electron-capture", action="append", nargs=2, metavar=("CHARGE", "CM3_S"),
@@ -3339,7 +3390,9 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
     defect.add_argument(
         "--transition-level", action="append", nargs=2, metavar=("CHARGE", "EV"),
         help="The (CHARGE/CHARGE-1) level, eV above the host's VBM on its own energy scale; "
-             "repeatable. Only checks where the capture-only SRH steady state holds",
+             "repeatable. With --dark-fermi-level, one per link: they spread the dark state, "
+             "and so set the emission rates. Without it they only check where the capture-only "
+             "SRH steady state holds",
     )
     defect.add_argument("--carrier-density", type=float, required=True, metavar="CM-3",
                         help="Electron-hole pairs per cm^3 the pump made, before any were captured")
@@ -3352,7 +3405,7 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
     defect.add_argument("--band-window", type=float, default=None, help="As 'parse'")
     defect.add_argument("--no-vasp-check", action="store_true", help="As 'parse'")
     defect.add_argument("--output", default=None, help="Default: <host>/tas_defect_spectrum.json")
-    defect.add_argument("--verbose", action="store_true", help="Show the captured and free carrier densities")
+    defect.add_argument("--verbose", action="store_true", help="Show the dark state, the SRH steady state, and the captured and free carrier densities")
     defect.set_defaults(func=_cmd_tas_defect)
 
     plot = stages.add_parser("plot", help="Plot a TAS Spectrum JSON: the total and its channels")
