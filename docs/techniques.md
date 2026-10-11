@@ -284,3 +284,14 @@ charge balance.
   an `--annealing-temperature`; the charge-state fractions, with
   degeneracy factors; and the concentration. The TAS host then has to be
   on doped's functional: its gap must match doped's to 0.05 eV.
+
+**Across pump-probe delays.** `spec tas kinetics`
+(`kinetics.pump_probe_kinetics`, then `tas.transient_absorption_kinetics`)
+integrates the carriers and the defect in time after the pulse: capture
+and emission at the defect, and radiative (B) and Auger recombination in
+the bands. It then computes the TAS at each delay, giving the delay-energy
+map a TAS experiment measures, with `spec tas plot --trace-energy` for the
+kinetic traces. It reproduces the closed-form radiative and Auger decays
+and the low-injection SRH lifetime. Where trapping is fast it settles to
+the single-delay SRH snapshot, and where it is not, at early delays or for
+a defect that empties slowly, it does not.

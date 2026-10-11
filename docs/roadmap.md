@@ -192,9 +192,30 @@ Moved here from the README so the README itself stays a one-page overview.
           its energy scale. The Fermi level crosses as "eV above the VBM",
           which needs host and doped on one functional, as defect TAS does
           anyway, so a host gap more than 0.05 eV from doped's is refused.
+      - **Carrier kinetics across delays.** *Done*: `kinetics.py`
+        (`pump_probe_kinetics`), `tas.transient_absorption_kinetics` and
+        `TASMap`, `plotting.plot_tas_map` and `plot_tas_kinetics`, and
+        `spec tas kinetics`.
+        - Rate equations from t = 0, with P_0 pairs and the defect in its
+          dark state: capture and emission on each link of the chain, and
+          radiative B(np - n_0 p_0) and Auger (C_n n + C_p p)(np - n_0 p_0)
+          in the bands. All vanish in the dark state, where it returns.
+        - Integrated with BDF in ln n, ln p and the fractions, which keeps
+          the densities positive across many orders of magnitude. Charge
+          and the fractions' sum are recorded as residuals, not imposed.
+        - Each delay hands defect TAS a snapshot that counts the pairs as
+          srh.py does, so the free densities come out as the integrated
+          ones.
+        - Checked against the closed forms (second-order radiative,
+          third-order Auger, exponential low-injection SRH), against the
+          dark state at long delays, and against srh.py's snapshot where
+          trapping is fast.
+        - Not modelled: hot-carrier cooling (the TAS assumes thermalised
+          carriers), transport and surface recombination, several defect
+          species sharing the carriers, and density-dependent
+          coefficients.
       - **Next:**
-        - Carrier kinetics across delays, rather than one quasi-steady
-          snapshot.
+        - Several defect species at once, sharing the carriers.
         - Real defect LOPTICS data to pin sigma_q against.
 
       **Rejected: rescaling a supercell TAS to a real defect concentration.**
