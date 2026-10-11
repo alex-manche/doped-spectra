@@ -124,11 +124,28 @@ Moved here from the README so the README itself stays a one-page overview.
           and out of a defect level;
         - populations that capture more carriers than the pump made;
         - a populated charge state with no cross-section.
-      - **Next: the populations themselves.** A Shockley-Read-Hall steady
-        state from capture coefficients, which `nonrad`/`CarrierCapture.jl`
-        supply, would replace the explicit fractions. It couples back
-        through charge balance, because the free densities set the capture
-        rates.
+      - **The populations from capture coefficients.** *Done, capture
+        only*: `srh.steady_state_trapping`, and `spec tas defect
+        --electron-capture/--hole-capture`. The coefficients come from
+        `nonrad`/`CarrierCapture.jl`; nothing here computes them.
+        - The steady state is solved together with charge balance. The
+          populations depend on n and p only through n/p, so this is one
+          strictly monotone equation in ln(n/p), with a unique root.
+        - It records the recombination rate R through the defect, and P/R:
+          how fast the pairs themselves decay, which bounds the delays the
+          snapshot applies to.
+        - It checks itself against the thermal emission densities, n_1 and
+          p_1, computed on the host's own states, and warns where emission
+          would compete with capture.
+      - **Next:**
+        - Thermal emission, properly. It needs the dark Fermi level and
+          its background carriers, for instance from doped's
+          `DefectThermodynamics`. The host's dark state here has no free
+          carriers at all, so capture-only is the self-consistent limit
+          until then.
+        - Carrier kinetics across delays, rather than one quasi-steady
+          snapshot.
+        - Real defect LOPTICS data to pin sigma_q against.
 
       **Rejected: rescaling a supercell TAS to a real defect concentration.**
       One defect in a 64-atom CdTe cell is ~4-5e20 cm^-3, above typical TAS

@@ -267,5 +267,8 @@ tas defect`), a dilute-limit superposition:
   populations.
 
 Charge balance takes the captured carriers out of the bands. The
-populations are an input for now; a Shockley-Read-Hall steady state is
-next (`docs/roadmap.md`, item 13).
+populations are either given, or come from the capture coefficients
+through `srh.steady_state_trapping` (`--electron-capture`,
+`--hole-capture`). That is a capture-only Shockley-Read-Hall steady state,
+solved with the charge balance. Given the transition levels, it also
+warns where thermal emission would compete (`docs/roadmap.md`, item 13).
