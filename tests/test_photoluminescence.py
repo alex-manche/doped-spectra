@@ -317,6 +317,45 @@ def test_generate_cc_calculation_layout(tmp_path, cdte):
     assert manifest["provenance"]["n_points"] == 5
 
 
+def test_generate_cc_calculation_warns_that_its_energies_run_at_ispin1(tmp_path, cdte):
+    """The PES is fitted to total energies, the one quantity the ISPIN=1
+    defect on the affected VASP 6.6.0 build corrupts (docs/pitfalls.md,
+    "Known issues") -- so writing ISPIN=1 here says so, and points to the
+    switch."""
+    with pytest.warns(UserWarning, match="--force-ispin2") as record:
+        pl.generate_cc_calculation(cdte, cdte, tmp_path / "cc", n_points=3)
+    message = next(str(w.message) for w in record if "--force-ispin2" in str(w.message))
+    assert "total energy" in message
+    assert "DOPED_SPECTRA_FORCE_ISPIN2=1" in message
+
+
+def test_generate_cc_calculation_warns_if_either_branch_is_ispin1(tmp_path, cdte):
+    with pytest.warns(UserWarning, match="--force-ispin2"):
+        pl.generate_cc_calculation(
+            cdte, cdte, tmp_path / "cc", n_points=3,
+            ground_incar_settings={"ISPIN": 2}, excited_incar_settings={"ISPIN": 1},
+        )
+
+
+def test_generate_cc_calculation_is_quiet_once_spin_polarised(tmp_path, cdte):
+    """Under force_ispin2 every point runs ISPIN=2 with zero moments, and
+    there is nothing left to warn about."""
+    import warnings
+
+    from doped_spectra.inputs import force_ispin2
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with force_ispin2(cdte):
+            out = pl.generate_cc_calculation(cdte, cdte, tmp_path / "cc", n_points=3)
+    assert not [w for w in caught if "--force-ispin2" in str(w.message)]
+    for entry in out["entries"]:
+        for branch_key in ("ground_dir", "excited_dir"):
+            text = (out["output_dir"] / entry[branch_key] / "INCAR").read_text()
+            assert "ISPIN = 2" in text
+            assert f"MAGMOM = {len(cdte)}*0.0" in text
+
+
 def test_generate_cc_calculation_spans_extrapolation_range(tmp_path, cdte):
     excited = cdte.copy()
     excited.translate_sites([0], [0.01, 0.0, 0.0], frac_coords=True)

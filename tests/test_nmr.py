@@ -15,10 +15,12 @@ never triggers; a small format-correct (real-layout) builder is also kept
 for a few structural/plumbing tests (manifest schema version, calc_type
 inference without a manifest, structure-hash mismatch warning) that don't
 care about specific shielding values. EFG (LEFG) still goes through
-pymatgen and is still synthetic-only here -- see
-``test_pin_against_real_lefg_outcar`` below and ``nmr.py``'s module
-docstring, "EFG (LEFG) -- pymatgen backend kept, risk documented,
-unverified", for why.
+pymatgen, and is pinned against a real VASP 6.6.0 OUTCAR as well
+(``tests/data/NFPP_bulk_LEFG_OUTCAR``, 208 atoms, QUAD_EFG set) -- see
+the "EFG (LEFG) against real output" section below and ``nmr.py``'s
+module docstring, "EFG (LEFG) -- pymatgen backend kept, now verified
+against real output". The one EFG case with no real file behind it is
+an LEFG run without QUAD_EFG, covered by a fixture derived from that one.
 """
 
 from __future__ import annotations
@@ -436,9 +438,8 @@ def test_parse_nmr_calculation_warns_on_structure_mismatch(cdte_2atom, tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# Parse layer: EFG (unchanged -- pymatgen backend, synthetic only; see
-# nmr.py's module docstring, "EFG (LEFG) -- pymatgen backend kept, risk
-# documented, unverified")
+# Parse layer: EFG on synthetic OUTCARs -- the plumbing (manifest round
+# trip, which C_Q wins). The real LEFG OUTCAR has its own section below.
 # ---------------------------------------------------------------------------
 
 
@@ -813,21 +814,20 @@ def test_quad_efg_for_isotope_override():
 
 
 # ---------------------------------------------------------------------------
-# Explicit placeholder for the real-LEFG-OUTCAR pin-down (see module + file
-# TODOs). Shielding's equivalent placeholder is gone -- it's pinned above.
+# Real-fixture tests: LEFG, and an anisotropic shielding
 # ---------------------------------------------------------------------------
 
 
-# The real-fixture tests for LEFG, and for an anisotropic shielding.
-# Both are written to run the moment the file exists and to skip with an
-# actionable reason until then -- so the assertions are reviewed now,
-# with the physics fresh, rather than written in a hurry against a file
-# that has just landed.
+# Both fixtures are committed: tests/data/NFPP_bulk_LEFG_OUTCAR and
+# tests/data/CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR. The tests were written
+# before either arrived, to skip with an actionable reason until then, so
+# that the assertions were reviewed with the physics fresh rather than in
+# a hurry against a file that had just landed.
 #
-# Each looks for a committed fixture under tests/data/ first (where every
-# other real OUTCAR here lives) and falls back to an environment
-# variable, so a file sitting on the cluster can be checked before it is
-# trimmed and committed.
+# Each still looks for a committed fixture under tests/data/ first (where
+# every other real OUTCAR here lives) and falls back to an environment
+# variable, so a different file sitting on the cluster can be checked
+# before it is trimmed and committed.
 #
 # **These assertions have been run**, not just written: both groups were
 # exercised against synthetic OUTCARs of the right shape before being
@@ -974,12 +974,23 @@ def test_real_lefg_outcar_parses_without_a_quadrupolar_parameters_block(
     unconditionally on the strength of.
 
     The tensors must come through untouched, since nothing about them
-    depends on a nuclear moment; only C_Q and Q disappear.
+    depends on a nuclear moment. C_Q no longer comes from VASP, so it
+    falls back to QUAD_EFG_MOMENTS: Na and O get one from this package's
+    sourced moments, while Fe and P -- I = 1/2 for NMR -- get none.
     """
+    from doped_spectra.nmr import _cq_from_vzz
+
     stripped = real_lefg_result_without_quadrupolar_block
     assert len(stripped.sites) == 208
-    assert all(site.c_q_mhz is None for site in stripped.sites)
-    assert all(site.quadrupole_moment_mb is None for site in stripped.sites)
+    for site in stripped.sites:
+        moment = QUAD_EFG_MOMENTS[site.species]
+        if moment is None:
+            assert site.species in ("Fe", "P")
+            assert site.c_q_mhz is None
+            assert site.quadrupole_moment_mb is None
+        else:
+            assert site.quadrupole_moment_mb == moment
+            assert site.c_q_mhz == pytest.approx(_cq_from_vzz(site.v_zz, moment))
 
     for full, bare in zip(real_lefg_result.sites, stripped.sites):
         assert bare.v_zz == pytest.approx(full.v_zz)
@@ -1281,6 +1292,171 @@ def test_real_efg_low_symmetry_sites_have_a_non_zero_gradient(real_lefg_result):
     tensors were never actually read."""
     v_zz = np.array([site.v_zz for site in real_lefg_result.sites])
     assert np.any(np.abs(v_zz) > 1e-6)
+
+
+# ---------------------------------------------------------------------------
+# _parse_efg_sites on its own: what it accepts, where species come from,
+# and which missing moments are worth a warning
+# ---------------------------------------------------------------------------
+
+_REAL_LEFG_OUTCAR = Path(__file__).parent / "data" / "NFPP_bulk_LEFG_OUTCAR"
+_NFPP_SPECIES = ["Na"] * 32 + ["Fe"] * 24 + ["P"] * 32 + ["O"] * 120
+
+
+def _potcar_header(titels: list[str], vrhfins: list[str], counts: list[int]) -> str:
+    """The three header lines ``_species_from_outcar`` reads, in the real
+    layout: a VRHFIN/TITEL pair per POTCAR, then "ions per type"."""
+    lines = []
+    for titel, vrhfin in zip(titels, vrhfins):
+        lines.append(f"   VRHFIN ={vrhfin}: s2p4")
+        lines.append(f"   TITEL  = PAW_PBE {titel} 06Sep2000")
+    lines.append("   ions per type =    " + "  ".join(f"{n:3d}" for n in counts))
+    return "\n".join(lines) + "\n"
+
+
+def _efg_tensors(n: int) -> list[np.ndarray]:
+    base = np.array([[1.0, 0.1, 0.2], [0.1, -2.0, 0.3], [0.2, 0.3, 1.0]])
+    return [base * (k + 1) for k in range(n)]
+
+
+@pytest.mark.skipif(not _REAL_LEFG_OUTCAR.exists(), reason=f"{_REAL_LEFG_OUTCAR} not present")
+def test_parse_efg_sites_accepts_a_path_a_string_and_an_outcar():
+    """Regression: a Path used to raise ``AttributeError: 'PosixPath'
+    object has no attribute 'data'``. The ``Outcar`` here has had neither
+    EFG table read yet, which ``_parse_efg_sites`` now does itself."""
+    from doped_spectra._outcar import load_outcar_for_reading
+    from doped_spectra.nmr import _parse_efg_sites
+
+    from_path = _parse_efg_sites(_REAL_LEFG_OUTCAR)
+    from_str = _parse_efg_sites(str(_REAL_LEFG_OUTCAR))
+    from_outcar = _parse_efg_sites(load_outcar_for_reading(_REAL_LEFG_OUTCAR))
+
+    assert len(from_path) == 208
+    for a, b, c in zip(from_path, from_str, from_outcar):
+        assert (a.species, a.v_zz, a.eta_efg, a.c_q_mhz) == (b.species, b.v_zz, b.eta_efg, b.c_q_mhz)
+        assert (a.species, a.v_zz, a.eta_efg, a.c_q_mhz) == (c.species, c.v_zz, c.eta_efg, c.c_q_mhz)
+
+
+@pytest.mark.skipif(not _REAL_LEFG_OUTCAR.exists(), reason=f"{_REAL_LEFG_OUTCAR} not present")
+def test_parse_efg_sites_reads_species_from_the_outcar_itself():
+    """No structure given: species come from "ions per type" and the
+    POTCAR blocks. The check that they land on the right atoms is
+    independent of the header: VASP's own quadrupolar table carries one
+    moment per *species* (the INCAR's QUAD_EFG), so each derived species
+    must see exactly one of them, and the right one."""
+    from doped_spectra.nmr import _parse_efg_sites
+
+    sites = _parse_efg_sites(_REAL_LEFG_OUTCAR)
+    assert [site.species for site in sites] == _NFPP_SPECIES
+
+    moments: dict[str, set] = {}
+    for site in sites:
+        moments.setdefault(site.species, set()).add(site.quadrupole_moment_mb)
+    assert moments == {"Na": {104.1}, "Fe": {160.0}, "P": {0.0}, "O": {-25.58}}
+
+
+def test_species_from_outcar_on_real_headers():
+    """Two real layouts beyond NFPP's: a split-absorber XAS run, whose
+    POTCAR lists Te twice, and a VASP 5.4.4 header whose VRHFIN reads
+    ``=Cd : s2 d10`` with a space before the colon."""
+    from doped_spectra.nmr import _read_outcar_text, _species_from_outcar
+
+    data = Path(__file__).parent / "data"
+    xas = _species_from_outcar(_read_outcar_text(data / "CdTe_bulk_XAS_TeK_OUTCAR"))
+    assert xas == ["Cd"] * 32 + ["Te"] * 31 + ["Te"]
+    old = _species_from_outcar(_read_outcar_text(data / "CdTe_vCd-2_dNELECT_head_OUTCAR"))
+    assert old == ["Cd"] * 31 + ["Te"] * 32
+
+
+@pytest.mark.parametrize(
+    "header, expected",
+    [
+        (_potcar_header(["Na_pv", "O"], ["Na", "O"], [1, 2]), ["Na", "O", "O"]),
+        # TITEL is the primary source; VRHFIN alone still settles it.
+        ("   VRHFIN =Cl: s2p5\n   ions per type =    2\n", ["Cl", "Cl"]),
+        # The two lines naming different elements: refuse rather than pick.
+        (_potcar_header(["Na_pv"], ["K"], [1]), None),
+        # One POTCAR block too many for the counts.
+        (_potcar_header(["Na_pv", "O", "P"], ["Na", "O", "P"], [1, 2]), None),
+        # No counts at all.
+        (_potcar_header(["Na_pv"], ["Na"], [1]).replace("ions per type", "ions"), None),
+    ],
+)
+def test_species_from_outcar_refuses_to_guess(header, expected):
+    from doped_spectra.nmr import _species_from_outcar
+
+    assert _species_from_outcar(header) == expected
+
+
+def test_parse_efg_sites_warns_once_for_a_species_with_no_known_moment(tmp_path):
+    """In is not in QUAD_EFG_MOMENTS and QUAD_EFG was not set: its C_Q is
+    missing data, said once for the species rather than once per site.
+    Cd sits beside it to show the I = 1/2 entries stay quiet."""
+    from doped_spectra.nmr import _parse_efg_sites
+
+    path = tmp_path / "OUTCAR"
+    path.write_text(
+        _MINIMAL_HEADER
+        + _potcar_header(["In_d", "Cd"], ["In", "Cd"], [2, 1])
+        + _efg_tensor_block(_efg_tensors(3))
+    )
+    with pytest.warns(UserWarning, match="No nuclear quadrupole moment known for In") as record:
+        sites = _parse_efg_sites(path)
+    assert sum("quadrupole moment known" in str(w.message) for w in record) == 1
+    assert "Cd" not in str(record[0].message)
+    assert [site.species for site in sites] == ["In", "In", "Cd"]
+    assert all(site.c_q_mhz is None for site in sites)
+
+
+def test_parse_efg_sites_is_quiet_about_spin_half_nuclei(tmp_path):
+    """1H, 13C, 19F, 31P and ground-state 57Fe have no quadrupole moment:
+    no C_Q, and nothing to warn about."""
+    import warnings
+
+    from doped_spectra.nmr import _parse_efg_sites
+
+    symbols = ["H", "C", "F", "P", "Fe"]
+    path = tmp_path / "OUTCAR"
+    path.write_text(
+        _MINIMAL_HEADER
+        + _potcar_header(symbols, symbols, [1] * len(symbols))
+        + _efg_tensor_block(_efg_tensors(len(symbols)))
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sites = _parse_efg_sites(path)
+    assert not caught, [str(w.message) for w in caught]
+    assert [site.species for site in sites] == symbols
+    assert all(site.c_q_mhz is None for site in sites)
+
+
+def test_parse_efg_sites_warns_when_the_header_cannot_name_the_species(tmp_path):
+    """A header without "ions per type" leaves species unknown, and says
+    so instead of returning None quietly."""
+    from doped_spectra.nmr import _parse_efg_sites
+
+    path = tmp_path / "OUTCAR"
+    path.write_text(_MINIMAL_HEADER + _efg_tensor_block(_efg_tensors(2)))
+    with pytest.warns(UserWarning, match="could not tell which species"):
+        sites = _parse_efg_sites(path)
+    assert all(site.species is None and site.c_q_mhz is None for site in sites)
+
+
+def test_parse_efg_sites_keeps_species_it_is_given(tmp_path):
+    """An explicit species list wins over the header, and C_Q follows it:
+    Cl gets QUAD_EFG_MOMENTS' moment with no QUAD_EFG table present."""
+    from doped_spectra.nmr import _cq_from_vzz, _parse_efg_sites
+
+    path = tmp_path / "OUTCAR"
+    path.write_text(
+        _MINIMAL_HEADER
+        + _potcar_header(["Na_pv", "O"], ["Na", "O"], [1, 1])
+        + _efg_tensor_block(_efg_tensors(2))
+    )
+    cd, cl = _parse_efg_sites(path, species=["Cd", "Cl"])
+    assert (cd.species, cd.c_q_mhz) == ("Cd", None)
+    assert cl.species == "Cl"
+    assert cl.c_q_mhz == pytest.approx(_cq_from_vzz(cl.v_zz, QUAD_EFG_MOMENTS["Cl"]))
 
 
 # ---------------------------------------------------------------------------
