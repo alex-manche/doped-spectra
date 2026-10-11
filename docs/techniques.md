@@ -295,3 +295,34 @@ kinetic traces. It reproduces the closed-form radiative and Auger decays
 and the low-injection SRH lifetime. Where trapping is fast it settles to
 the single-delay SRH snapshot, and where it is not, at early delays or for
 a defect that empties slowly, it does not.
+
+**Several defect species.** Real samples have several kinds of defect,
+which share the carriers: each sees the n and p the others leave. `--defects
+FILE` on `spec tas defect` and `spec tas kinetics` takes them all
+(`srh.shared_steady_state_trapping`, `tas.defects_transient_absorption`,
+`kinetics.pump_probe_kinetics(species=...)`). Paths in the file are
+relative to it:
+
+```yaml
+dark_fermi_level: 0.3          # or a doped: block, as below; or neither, with a dark_charge each
+defects:
+  v_Cd:
+    concentration: 1.0e16
+    transition_levels: {0: 0.48, -1: 0.22}
+    cross_sections: {0: vCd_0.json, -1: vCd_m1.json, -2: vCd_m2.json}
+    electron_capture: {0: 1.0e-8, -1: 1.0e-9}
+    hole_capture: {-1: 1.0e-7, -2: 1.0e-6}
+  Te_Cd:
+    concentration: 3.0e15
+    transition_levels: {2: 0.21, 1: 0.34}
+    cross_sections: {2: TeCd_p2.json, 1: TeCd_p1.json, 0: TeCd_0.json}
+    electron_capture: {2: 1.0e-8, 1: 1.0e-8}
+    hole_capture: {1: 1.0e-7, 0: 1.0e-7}
+```
+
+With a `doped:` block (`thermodynamics`, `chempot_limit`,
+`annealing_temperature`, `bulk_dos`, `gap_tolerance`) in place of
+`dark_fermi_level`, every defect's dark state and concentration come from
+doped, at one Fermi level. Every defect has capture coefficients (their
+shared SRH steady state) or none does (`light_populations`, for `tas
+defect` only).
