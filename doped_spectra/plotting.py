@@ -118,6 +118,8 @@ __all__ = [
     "plot_exafs_k",
     "plot_exafs_r",
     "plot_tas",
+    "plot_tas_map",
+    "plot_tas_kinetics",
 ]
 
 _XLABELS = {
@@ -1986,4 +1988,100 @@ def plot_tas(
     if xlim is not None:
         ax.set_xlim(*xlim)
     _legend(ax)
+    return ax
+
+
+# ---------------------------------------------------------------------------
+# Transient absorption across pump-probe delays
+# ---------------------------------------------------------------------------
+
+
+def _tas_map_delays(tas_map) -> np.ndarray:
+    """The delays a log axis can show: all but a t = 0."""
+    return np.asarray(tas_map.delays_s, dtype=float) > 0
+
+
+@styled_plot(family="spectrum")
+def plot_tas_map(
+    tas_map,
+    xaxis: str = "energy",
+    xlim: tuple[float, float] | None = None,
+    colormap: str = "RdBu_r",
+    show_gap: bool = True,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    r"""A TAS map: :math:`\Delta\alpha` against photon energy (or
+    wavelength) and pump-probe delay, from ``tas.transient_absorption_kinetics``.
+
+    The delay axis is logarithmic, so a delay of 0 is left out. The colour
+    scale is symmetric about zero: with the default ``"RdBu_r"``, bleach
+    and stimulated emission are blue and photoinduced absorption red.
+    """
+    if xaxis not in ("energy", "wavelength"):
+        raise ValueError(f"xaxis must be 'energy' or 'wavelength', got {xaxis!r}")
+    if ax is None:
+        _, ax = plt.subplots()
+    shown = _tas_map_delays(tas_map)
+    if not shown.any():
+        raise ValueError("A TAS map needs at least one delay after t = 0 to draw on a log axis")
+    energies = np.asarray(tas_map.energies_eV, dtype=float)
+    keep = np.ones(energies.shape, dtype=bool)
+    if xaxis == "wavelength":
+        keep = energies > max(2.0 * float(tas_map.metadata.get("sigma_eV", 0.0)), 0.0)
+    x = _HC_EV_NM / energies[keep] if xaxis == "wavelength" else energies[keep]
+    values = np.asarray(tas_map.delta_alpha_cm1, dtype=float)[shown][:, keep]
+    limit = float(np.max(np.abs(values))) or 1.0
+    # A registered name directly: doped's get_colormap only takes listed
+    # (discrete) maps, and a diverging map here wants to stay continuous.
+    cmap = plt.get_cmap(colormap) if colormap in plt.colormaps() else get_colormap(colormap)
+    mesh = ax.pcolormesh(x, np.asarray(tas_map.delays_s)[shown], values, shading="nearest",
+                         cmap=cmap, vmin=-limit, vmax=limit)
+    cbar = plt.colorbar(mesh, ax=ax)
+    cbar.set_label(r"$\Delta\alpha$ (cm$^{-1}$)")
+    gap = tas_map.metadata.get("band_gap_eV")
+    if show_gap and gap:
+        ax.axvline(_HC_EV_NM / gap if xaxis == "wavelength" else gap, color=MUTED_COLOR, lw=1.0, ls="--")
+    ax.set_yscale("log")
+    ax.set_xlabel("Wavelength (nm)" if xaxis == "wavelength" else _XLABELS["tas"])
+    ax.set_ylabel("Pump-probe delay (s)")
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_tas_kinetics(
+    tas_map,
+    energies: Sequence[float],
+    normalise: bool = False,
+    colormap: str | None = None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    r"""Kinetic traces: :math:`\Delta\alpha` against delay at each of
+    ``energies`` (eV), each at the map's nearest grid energy. With
+    ``normalise``, each trace is divided by its largest magnitude, so
+    decays of different size can be compared."""
+    if not len(energies):
+        raise ValueError("Give at least one probe energy")
+    if ax is None:
+        _, ax = plt.subplots()
+    shown = _tas_map_delays(tas_map)
+    delays = np.asarray(tas_map.delays_s, dtype=float)[shown]
+    _, colors = bulk_defect_colors(len(energies), colormap)
+    ax.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
+    grid = np.asarray(tas_map.energies_eV, dtype=float)
+    for energy, color in zip(energies, colors):
+        trace = tas_map.trace(energy)[shown]
+        if normalise:
+            trace = trace / (float(np.max(np.abs(trace))) or 1.0)
+        nearest = grid[int(np.argmin(np.abs(grid - energy)))]
+        ax.plot(delays, trace, color=color, lw=1.5, zorder=3, label=f"{nearest:.2f} eV")
+    ax.set_xscale("log")
+    ax.set_xlabel("Pump-probe delay (s)")
+    ax.set_ylabel(r"$\Delta\alpha$ (normalised)" if normalise else r"$\Delta\alpha$ (cm$^{-1}$)")
+    _legend(ax, n_entries=len(energies))
     return ax

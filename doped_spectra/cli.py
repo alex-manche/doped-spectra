@@ -81,6 +81,7 @@ import sys
 import tempfile
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Sequence
 
 import numpy as np
@@ -3200,7 +3201,13 @@ def _charge_map(pairs: list[list[str]] | None, flag: str, convert) -> dict:
     return mapping
 
 
-def _cmd_tas_defect(args: argparse.Namespace) -> int:
+def _tas_defect_inputs(args: argparse.Namespace, *, defect: bool = True) -> SimpleNamespace:
+    """What `tas defect` and `tas kinetics` share: the host, the defect's
+    cross-sections and capture coefficients, and its dark state, resolved
+    from --dark-charge, --dark-fermi-level (+ --transition-level) or
+    --doped-thermodynamics. With ``defect`` False (a bulk-only `tas
+    kinetics`) only --dark-fermi-level, for the host's background, is
+    meaningful."""
     from . import srh, tas
 
     if args.doped_thermodynamics is None:
@@ -3209,20 +3216,29 @@ def _cmd_tas_defect(args: argparse.Namespace) -> int:
                                           ("--bulk-dos", args.bulk_dos)) if value is not None]
         if stray:
             raise CLIError(f"{', '.join(stray)} only go with --doped-thermodynamics")
-        if args.dark_charge is None and args.dark_fermi_level is None:
+        if defect and args.dark_charge is None and args.dark_fermi_level is None:
             raise CLIError(
                 "Give the defect's dark state: --dark-charge, --dark-fermi-level (with "
                 "--transition-level), or --doped-thermodynamics"
             )
-        if args.defect_concentration is None:
+        if defect and args.defect_concentration is None:
             raise CLIError("--defect-concentration is needed, unless --doped-thermodynamics gives it")
     else:
+        if not defect:
+            raise CLIError("--doped-thermodynamics describes a defect: give its --cross-section too")
         if args.dark_charge is not None:
             raise CLIError("--doped-thermodynamics gives the dark state, so --dark-charge does not go with it")
         if args.transition_level:
             raise CLIError("--doped-thermodynamics gives the transition levels, so --transition-level does not go with it")
         if args.defect is None:
             raise CLIError("--doped-thermodynamics needs --defect: the defect's name in it, without a charge (v_Cd)")
+    if not defect:
+        stray = [flag for flag, value in (("--dark-charge", args.dark_charge),
+                                          ("--defect-concentration", args.defect_concentration),
+                                          ("--transition-level", args.transition_level or None))
+                 if value is not None]
+        if stray:
+            raise CLIError(f"{', '.join(stray)} describe a defect: give its --cross-section too")
 
     host = tas.parse_tas_calculation(
         args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
@@ -3230,21 +3246,16 @@ def _cmd_tas_defect(args: argparse.Namespace) -> int:
     )
     cross_sections = {q: _read_spectrum_json(path)
                       for q, path in _charge_map(args.cross_section, "--cross-section", str).items()}
-    populations = _charge_map(args.light_population, "--light-population", float)
     electron_capture = _charge_map(args.electron_capture, "--electron-capture", float)
     hole_capture = _charge_map(args.hole_capture, "--hole-capture", float)
     levels = _charge_map(args.transition_level, "--transition-level", float)
     capture = bool(electron_capture or hole_capture)
-    if populations and capture:
-        raise CLIError(
-            "Give either --light-population (the populations themselves) or "
-            "--electron-capture/--hole-capture (the SRH steady state they come from), not both"
-        )
-
     links = set(electron_capture) | {q + 1 for q in hole_capture}
     dark, dark_fermi_level, defect_concentration = args.dark_charge, args.dark_fermi_level, args.defect_concentration
     metadata = None
-    if args.doped_thermodynamics is not None:
+    if not defect:
+        pass  # the host alone: --dark-fermi-level, if any, only sets its background
+    elif args.doped_thermodynamics is not None:
         from . import from_doped
 
         state = from_doped.dark_defect_state(
@@ -3287,6 +3298,25 @@ def _cmd_tas_defect(args: argparse.Namespace) -> int:
             "--transition-level needs --electron-capture/--hole-capture (it checks where their "
             "capture-only steady state holds) or --dark-fermi-level (it spreads the dark state)"
         )
+    return SimpleNamespace(host=host, cross_sections=cross_sections, electron_capture=electron_capture,
+                           hole_capture=hole_capture, levels=levels, capture=capture, dark=dark,
+                           dark_fermi_level=dark_fermi_level, defect_concentration=defect_concentration,
+                           metadata=metadata)
+
+
+def _cmd_tas_defect(args: argparse.Namespace) -> int:
+    from . import srh, tas
+
+    populations = _charge_map(args.light_population, "--light-population", float)
+    if populations and (args.electron_capture or args.hole_capture):
+        raise CLIError(
+            "Give either --light-population (the populations themselves) or "
+            "--electron-capture/--hole-capture (the SRH steady state they come from), not both"
+        )
+    inputs = _tas_defect_inputs(args)
+    host, cross_sections, levels, capture = inputs.host, inputs.cross_sections, inputs.levels, inputs.capture
+    electron_capture, hole_capture, metadata = inputs.electron_capture, inputs.hole_capture, inputs.metadata
+    dark, dark_fermi_level, defect_concentration = inputs.dark, inputs.dark_fermi_level, inputs.defect_concentration
     if capture:
         if dark_fermi_level is None:
             thermal = tas.thermal_emission_densities(host, args.temperature, levels) if levels else None
@@ -3324,9 +3354,70 @@ def _cmd_tas_defect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tas_kinetics(args: argparse.Namespace) -> int:
+    from . import kinetics, tas
+
+    defect = bool(args.cross_section)
+    if defect and not (args.electron_capture and args.hole_capture):
+        raise CLIError("The defect's populations across delays come from its capture coefficients: "
+                       "give --electron-capture and --hole-capture")
+    if not defect and (args.electron_capture or args.hole_capture):
+        raise CLIError("Capture coefficients describe a defect: give its --cross-section too")
+    if not defect and not (args.radiative or args.auger_electron or args.auger_hole):
+        raise CLIError("Nothing recombines: give a defect (--cross-section and its capture "
+                       "coefficients), or --radiative/--auger-electron/--auger-hole")
+    start, stop = args.delays
+    if not 0 < start < stop:
+        raise CLIError(f"--delays MIN MAX needs 0 < MIN < MAX (s), got {start:g} {stop:g}")
+    delays = np.geomspace(start, stop, args.n_delays)
+
+    inputs = _tas_defect_inputs(args, defect=defect)
+    host = inputs.host
+    background = (None if inputs.dark_fermi_level is None
+                  else tas.dark_carrier_densities(host, args.temperature, inputs.dark_fermi_level))
+    band = dict(radiative=args.radiative, auger_electron=args.auger_electron, auger_hole=args.auger_hole)
+    if defect:
+        trajectory = kinetics.pump_probe_kinetics(
+            args.carrier_density, delays, defect_concentration=inputs.defect_concentration, dark=inputs.dark,
+            electron_capture=inputs.electron_capture, hole_capture=inputs.hole_capture,
+            background=background, **band)
+    else:
+        trajectory = kinetics.pump_probe_kinetics(args.carrier_density, delays, background=background, **band)
+    _vprint(args, f"(pairs left: {trajectory.pairs_cm3[0]:.3g} cm^-3 at {delays[0]:.3g} s, "
+                  f"{trajectory.pairs_cm3[-1]:.3g} at {delays[-1]:.3g} s; charge conserved to "
+                  f"{trajectory.metadata['charge_residual']:.1e})")
+    tas_map = tas.transient_absorption_kinetics(
+        host, trajectory, args.temperature, inputs.cross_sections or None,
+        dark_fermi_level=inputs.dark_fermi_level, sigma=args.sigma, cshift=args.cshift,
+        energy_range=(args.emin, args.emax), quasi_fermi_levels=args.quasi_fermi_levels,
+        band_window_eV=args.band_window,
+    )
+    if inputs.metadata:
+        tas_map.metadata.update(inputs.metadata)
+    output = args.output or str(Path(args.host) / "tas_kinetics_map.json")
+    Path(output).write_text(json.dumps(tas_map.to_dict(), default=_json_default))
+    print(f"Wrote {output}")
+    return 0
+
+
 def _cmd_tas_plot(args: argparse.Namespace) -> int:
     from . import plotting
 
+    data = json.loads(Path(args.input).read_text())
+    if data.get("quantity") == "transient_absorption_map":
+        from .tas import TASMap
+
+        tas_map = TASMap.from_dict(data)
+        xlim = tuple(args.xlim) if args.xlim is not None else None
+        if args.trace_energy:
+            plotting.plot_tas_kinetics(tas_map, args.trace_energy, normalise=args.normalise,
+                                       filename=args.output)
+        else:
+            plotting.plot_tas_map(tas_map, xaxis=args.xaxis, xlim=xlim, filename=args.output)
+        print(f"Wrote {args.output}")
+        return 0
+    if args.trace_energy:
+        raise CLIError("--trace-energy is for a TAS map ('tas kinetics'), not a single spectrum")
     spectrum = _read_spectrum_json(args.input)
     plotting.plot_tas(
         spectrum, components=args.components, band_pairs=args.band_pairs,
@@ -3335,6 +3426,92 @@ def _cmd_tas_plot(args: argparse.Namespace) -> int:
     )
     print(f"Wrote {args.output}")
     return 0
+
+
+def _add_tas_defect_args(parser: argparse.ArgumentParser, *, kinetics: bool) -> None:
+    """The flags `tas defect` and `tas kinetics` share: the host, the
+    defect, its dark state, and the host term's numerics."""
+    parser.add_argument("--host", required=True, help="The bulk host's TAS calculation (as 'parse --dir')")
+    parser.add_argument("--vasprun", default=None, help="vasprun file name in --host (default: vasprun.xml, else vasprun.xml.gz)")
+    parser.add_argument("--waveder", default="WAVEDER", help="WAVEDER file name in --host (default: WAVEDER)")
+    parser.add_argument(
+        "--cross-section", action="append", nargs=2, metavar=("CHARGE", "JSON"), required=not kinetics,
+        help="A charge state's per-defect cross-section, from 'spec optical das'; repeatable, "
+             "e.g. --cross-section 0 q0.json --cross-section -1 qm1.json"
+             + (". Leave out, with the capture coefficients, for the host alone" if kinetics else ""),
+    )
+    parser.add_argument("--defect-concentration", type=float, default=None, metavar="CM-3",
+                        help="The defect's concentration, all charge states together. With "
+                             "--doped-thermodynamics, default: doped's")
+    dark = parser.add_mutually_exclusive_group()
+    dark.add_argument("--dark-charge", type=int, help="The defect's charge state with the pump off")
+    dark.add_argument(
+        "--dark-fermi-level", type=float, metavar="EV",
+        help="Instead of --dark-charge: the Fermi level with the pump off, eV above the host's "
+             "VBM on its own energy scale (doped's equilibrium Fermi level, say, placed on it). "
+             "The dark defect is spread over its charge states in equilibrium, by "
+             "--transition-level; the host holds background carriers; and the SRH steady "
+             "state includes thermal emission (srh.py, part 3). With --doped-thermodynamics, "
+             "it replaces the Fermi level doped would solve for",
+    )
+    parser.add_argument(
+        "--doped-thermodynamics", default=None, metavar="JSON",
+        help="Instead: a doped DefectThermodynamics JSON, which gives the dark Fermi level (solved "
+             "by doped unless --dark-fermi-level is given), the defect's charge-state fractions "
+             "with degeneracy factors, and its concentration. Needs --defect. The TAS host must be "
+             "on doped's functional's energy scale (--gap-tolerance)",
+    )
+    parser.add_argument("--defect", default=None, metavar="NAME",
+                        help="With --doped-thermodynamics: the defect's name there, without a charge (v_Cd)")
+    parser.add_argument("--chempot-limit", default=None, metavar="LIMIT",
+                        help="With --doped-thermodynamics: the chemical potential limit, e.g. CdTe-Te")
+    parser.add_argument(
+        "--annealing-temperature", type=float, default=None, metavar="K",
+        help="With --doped-thermodynamics: solve for the quenched Fermi level, with the defect "
+             "concentrations frozen in at this temperature and re-equilibrated at --temperature. "
+             "Default: the equilibrium one at --temperature",
+    )
+    parser.add_argument("--bulk-dos", default=None, metavar="VASPRUN",
+                        help="With --doped-thermodynamics: the bulk DOS doped solves the Fermi level "
+                             "with, if the file carries none")
+    parser.add_argument(
+        "--gap-tolerance", type=float, default=None, metavar="EV",
+        help="With --doped-thermodynamics: how far the host's band gap may differ from doped's "
+             "(default 0.05 eV). For a k-point mesh that misses an indirect edge, not for two functionals",
+    )
+    if not kinetics:
+        parser.add_argument(
+            "--light-population", action="append", nargs=2, metavar=("CHARGE", "FRACTION"),
+            help="Fraction of the defects in CHARGE with the pump on; repeatable. The dark state "
+                 "keeps the rest: --light-population -1 0.3 means 30%% have captured an electron. "
+                 "With --dark-fermi-level there is no one dark state, so name them all",
+        )
+    parser.add_argument(
+        "--electron-capture", action="append", nargs=2, metavar=("CHARGE", "CM3_S"),
+        help=("Electron capture coefficient of CHARGE (to CHARGE-1), cm^3/s, e.g. from nonrad; "
+              "repeatable. With --hole-capture, "
+              + ("they drive the defect's populations across delays" if kinetics else
+                 "instead of --light-population: the populations are the SRH steady state (srh.py)")),
+    )
+    parser.add_argument(
+        "--hole-capture", action="append", nargs=2, metavar=("CHARGE", "CM3_S"),
+        help="Hole capture coefficient of CHARGE (to CHARGE+1), cm^3/s; repeatable",
+    )
+    parser.add_argument(
+        "--transition-level", action="append", nargs=2, metavar=("CHARGE", "EV"),
+        help="The (CHARGE/CHARGE-1) level, eV above the host's VBM on its own energy scale; "
+             "repeatable. With --dark-fermi-level, one per link: they spread the dark state, "
+             "and so set the emission rates. Without it they only check where the capture-only "
+             "SRH steady state holds",
+    )
+    parser.add_argument("--temperature", type=float, default=300.0, help="K (default: 300)")
+    parser.add_argument("--sigma", type=float, default=0.1, help="Gaussian width for the host term (eV; default: 0.1)")
+    parser.add_argument("--cshift", type=float, default=None, help="Kramers-Kronig complex shift for the host term (eV)")
+    parser.add_argument("--emin", type=float, default=0.0, help="Lowest photon energy kept (eV, default: 0)")
+    parser.add_argument("--emax", type=float, default=5.0, help="Highest photon energy kept (eV, default: 5)")
+    parser.add_argument("--quasi-fermi-levels", choices=("eigenvalues", "dos"), default="eigenvalues")
+    parser.add_argument("--band-window", type=float, default=None, help="As 'parse'")
+    parser.add_argument("--no-vasp-check", action="store_true", help="As 'parse'")
 
 
 def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
@@ -3397,91 +3574,35 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
         help="TAS of the host with a defect in it: the host's TAS at the free carrier densities, "
              "plus the defect's charge states' cross-sections (tas.py, part 6)",
     )
-    defect.add_argument("--host", required=True, help="The bulk host's TAS calculation (as 'parse --dir')")
-    defect.add_argument("--vasprun", default=None, help="vasprun file name in --host (default: vasprun.xml, else vasprun.xml.gz)")
-    defect.add_argument("--waveder", default="WAVEDER", help="WAVEDER file name in --host (default: WAVEDER)")
-    defect.add_argument(
-        "--cross-section", action="append", nargs=2, metavar=("CHARGE", "JSON"), required=True,
-        help="A charge state's per-defect cross-section, from 'spec optical das'; repeatable, "
-             "e.g. --cross-section 0 q0.json --cross-section -1 qm1.json",
-    )
-    defect.add_argument("--defect-concentration", type=float, default=None, metavar="CM-3",
-                        help="The defect's concentration, all charge states together. With "
-                             "--doped-thermodynamics, default: doped's")
-    dark = defect.add_mutually_exclusive_group()
-    dark.add_argument("--dark-charge", type=int, help="The defect's charge state with the pump off")
-    dark.add_argument(
-        "--dark-fermi-level", type=float, metavar="EV",
-        help="Instead of --dark-charge: the Fermi level with the pump off, eV above the host's "
-             "VBM on its own energy scale (doped's equilibrium Fermi level, say, placed on it). "
-             "The dark defect is spread over its charge states in equilibrium, by "
-             "--transition-level; the host holds background carriers; and the SRH steady "
-             "state includes thermal emission (srh.py, part 3). With --doped-thermodynamics, "
-             "it replaces the Fermi level doped would solve for",
-    )
-    defect.add_argument(
-        "--doped-thermodynamics", default=None, metavar="JSON",
-        help="Instead: a doped DefectThermodynamics JSON, which gives the dark Fermi level (solved "
-             "by doped unless --dark-fermi-level is given), the defect's charge-state fractions "
-             "with degeneracy factors, and its concentration. Needs --defect. The TAS host must be "
-             "on doped's functional's energy scale (--gap-tolerance)",
-    )
-    defect.add_argument("--defect", default=None, metavar="NAME",
-                        help="With --doped-thermodynamics: the defect's name there, without a charge (v_Cd)")
-    defect.add_argument("--chempot-limit", default=None, metavar="LIMIT",
-                        help="With --doped-thermodynamics: the chemical potential limit, e.g. CdTe-Te")
-    defect.add_argument(
-        "--annealing-temperature", type=float, default=None, metavar="K",
-        help="With --doped-thermodynamics: solve for the quenched Fermi level, with the defect "
-             "concentrations frozen in at this temperature and re-equilibrated at --temperature. "
-             "Default: the equilibrium one at --temperature",
-    )
-    defect.add_argument("--bulk-dos", default=None, metavar="VASPRUN",
-                        help="With --doped-thermodynamics: the bulk DOS doped solves the Fermi level "
-                             "with, if the file carries none")
-    defect.add_argument(
-        "--gap-tolerance", type=float, default=None, metavar="EV",
-        help="With --doped-thermodynamics: how far the host's band gap may differ from doped's "
-             "(default 0.05 eV). For a k-point mesh that misses an indirect edge, not for two functionals",
-    )
-    defect.add_argument(
-        "--light-population", action="append", nargs=2, metavar=("CHARGE", "FRACTION"),
-        help="Fraction of the defects in CHARGE with the pump on; repeatable. The dark state "
-             "keeps the rest: --light-population -1 0.3 means 30%% have captured an electron. "
-             "With --dark-fermi-level there is no one dark state, so name them all",
-    )
-    defect.add_argument(
-        "--electron-capture", action="append", nargs=2, metavar=("CHARGE", "CM3_S"),
-        help="Instead of --light-population: electron capture coefficient of CHARGE (to "
-             "CHARGE-1), cm^3/s, e.g. from nonrad; repeatable. With --hole-capture, the "
-             "populations are the SRH steady state (srh.py)",
-    )
-    defect.add_argument(
-        "--hole-capture", action="append", nargs=2, metavar=("CHARGE", "CM3_S"),
-        help="Hole capture coefficient of CHARGE (to CHARGE+1), cm^3/s; repeatable",
-    )
-    defect.add_argument(
-        "--transition-level", action="append", nargs=2, metavar=("CHARGE", "EV"),
-        help="The (CHARGE/CHARGE-1) level, eV above the host's VBM on its own energy scale; "
-             "repeatable. With --dark-fermi-level, one per link: they spread the dark state, "
-             "and so set the emission rates. Without it they only check where the capture-only "
-             "SRH steady state holds",
-    )
+    _add_tas_defect_args(defect, kinetics=False)
     defect.add_argument("--carrier-density", type=float, required=True, metavar="CM-3",
                         help="Electron-hole pairs per cm^3 the pump made, before any were captured")
-    defect.add_argument("--temperature", type=float, default=300.0, help="K (default: 300)")
-    defect.add_argument("--sigma", type=float, default=0.1, help="Gaussian width for the host term (eV; default: 0.1)")
-    defect.add_argument("--cshift", type=float, default=None, help="Kramers-Kronig complex shift for the host term (eV)")
-    defect.add_argument("--emin", type=float, default=0.0, help="Lowest photon energy kept (eV, default: 0)")
-    defect.add_argument("--emax", type=float, default=5.0, help="Highest photon energy kept (eV, default: 5)")
-    defect.add_argument("--quasi-fermi-levels", choices=("eigenvalues", "dos"), default="eigenvalues")
-    defect.add_argument("--band-window", type=float, default=None, help="As 'parse'")
-    defect.add_argument("--no-vasp-check", action="store_true", help="As 'parse'")
     defect.add_argument("--output", default=None, help="Default: <host>/tas_defect_spectrum.json")
     defect.add_argument("--verbose", action="store_true", help="Show the dark state, the SRH steady state, and the captured and free carrier densities")
     defect.set_defaults(func=_cmd_tas_defect)
 
-    plot = stages.add_parser("plot", help="Plot a TAS Spectrum JSON: the total and its channels")
+    kinetics = stages.add_parser(
+        "kinetics",
+        help="TAS across pump-probe delays: the carriers and the defect integrated in time after "
+             "the pulse, and one spectrum per delay (kinetics.py; tas.py, part 7)",
+    )
+    _add_tas_defect_args(kinetics, kinetics=True)
+    kinetics.add_argument("--carrier-density", type=float, required=True, metavar="CM-3",
+                          help="Electron-hole pairs per cm^3 the pulse left at t = 0")
+    kinetics.add_argument("--delays", type=float, nargs=2, required=True, metavar=("MIN", "MAX"),
+                          help="Delays to report, s, log-spaced, e.g. 1e-12 1e-6")
+    kinetics.add_argument("--n-delays", type=int, default=25, help="How many delays (default: 25)")
+    kinetics.add_argument("--radiative", type=float, default=0.0, metavar="CM3_S",
+                          help="Band-to-band radiative coefficient B (cm^3/s; default: 0)")
+    kinetics.add_argument("--auger-electron", type=float, default=0.0, metavar="CM6_S",
+                          help="Auger coefficient for eeh (cm^6/s; default: 0)")
+    kinetics.add_argument("--auger-hole", type=float, default=0.0, metavar="CM6_S",
+                          help="Auger coefficient for hhe (cm^6/s; default: 0)")
+    kinetics.add_argument("--output", default=None, help="Default: <host>/tas_kinetics_map.json")
+    kinetics.add_argument("--verbose", action="store_true", help="Show the dark state and how many pairs are left")
+    kinetics.set_defaults(func=_cmd_tas_kinetics)
+
+    plot = stages.add_parser("plot", help="Plot a TAS Spectrum JSON (the total and its channels), or a TAS map from 'tas kinetics'")
     plot.add_argument("--input", required=True, help="TAS Spectrum JSON (from 'tas parse')")
     plot.add_argument("--output", required=True, help="Figure file to write (e.g. tas.png)")
     plot.add_argument("--xaxis", choices=("energy", "wavelength"), default="energy", help="Photon energy in eV (default) or wavelength in nm")
@@ -3493,6 +3614,12 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
     plot.add_argument("--band-pairs", type=int, default=0, metavar="N", help="Draw the N largest band-to-band contributions instead (default: 0)")
     plot.add_argument("--xlim", type=float, nargs=2, metavar=("MIN", "MAX"), default=None, help="Explicit x-axis window, in --xaxis units")
     plot.add_argument("--label", default=None, help="Legend label for the total")
+    plot.add_argument(
+        "--trace-energy", type=float, action="append", default=None, metavar="EV",
+        help="For a TAS map ('tas kinetics'): draw delta alpha against delay at this probe "
+             "energy instead of the map; repeatable",
+    )
+    plot.add_argument("--normalise", action="store_true", help="With --trace-energy: scale each trace to its largest magnitude")
     plot.add_argument("--verbose", action="store_true", help="Show the figure style actually applied")
     _add_figure_style_args(plot)
     plot.set_defaults(func=_cmd_tas_plot)

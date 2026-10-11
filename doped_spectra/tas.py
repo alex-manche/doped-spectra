@@ -269,6 +269,16 @@ The assumptions:
   defect calculations on the same functional's energy scale instead.
 - **Each part keeps its own broadening:** the host its ``sigma`` and
   CSHIFT, each defect run its own SIGMA and CSHIFT.
+
+7. Across pump-probe delays
+---------------------------
+``transient_absorption_kinetics`` turns ``kinetics.pump_probe_kinetics``
+into a ``TASMap``: Delta alpha against energy and delay. Each delay's
+spectrum is the single-delay one above, at that delay's state:
+``defect_transient_absorption`` on the kinetics' snapshot with a defect,
+``transient_absorption`` at its free densities without. The delay enters
+only through the carriers and the populations, as before; kinetics.py's
+module docstring says what the time evolution assumes.
 """
 
 from __future__ import annotations
@@ -301,6 +311,8 @@ __all__ = [
     "defect_transient_absorption",
     "thermal_emission_densities",
     "dark_carrier_densities",
+    "TASMap",
+    "transient_absorption_kinetics",
 ]
 
 _MANIFEST_SCHEMA_VERSION = 1
@@ -1636,6 +1648,11 @@ def defect_transient_absorption(
     excess_electrons = carrier_density - electrons_captured  # over the dark n_0
     excess_holes = carrier_density - holes_captured
     free_electrons, free_holes = n0 + excess_electrons, p0 + excess_holes
+    if -1e-9 * (n0 + p0 + carrier_density + defect_concentration) < min(free_electrons, free_holes) < 0:
+        # Rounding, as when a kinetics snapshot's carriers are all captured:
+        # none of that kind left, not fewer than none.
+        excess_electrons, excess_holes = max(excess_electrons, -n0), max(excess_holes, -p0)
+        free_electrons, free_holes = n0 + excess_electrons, p0 + excess_holes
     if free_electrons < 0 or free_holes < 0:
         background = (f", on top of the {n0:.3g} electrons and {p0:.3g} holes the dark host holds"
                       if dark_fermi_level is not None else "")
@@ -1792,3 +1809,142 @@ def dark_carrier_densities(host: OpticalTransitions, temperature: float, fermi_l
                 stacklevel=2,
             )
     return n0, p0
+
+
+# ---------------------------------------------------------------------------
+# Across pump-probe delays
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TASMap:
+    """Delta alpha against photon energy and pump-probe delay: one TAS
+    spectrum per delay of a ``kinetics.PumpProbeKinetics`` (module
+    docstring, part 7)."""
+
+    energies_eV: np.ndarray
+    delays_s: np.ndarray
+    delta_alpha_cm1: np.ndarray  # (delays, energies)
+    host_delta_alpha_cm1: np.ndarray  # the host term alone, (delays, energies)
+    spectra: list[Spectrum]  # each delay's, with its full metadata
+    metadata: dict = field(default_factory=dict)
+
+    def trace(self, energy_eV: float) -> np.ndarray:
+        """Delta alpha against delay at the grid energy nearest ``energy_eV``."""
+        return self.delta_alpha_cm1[:, int(np.argmin(np.abs(self.energies_eV - energy_eV)))]
+
+    def to_dict(self) -> dict:
+        """JSON-ready, without the per-delay spectra."""
+        return {
+            "quantity": "transient_absorption_map",
+            "energies_eV": self.energies_eV,
+            "delays_s": self.delays_s,
+            "delta_alpha_cm-1": self.delta_alpha_cm1,
+            "host_delta_alpha_cm-1": self.host_delta_alpha_cm1,
+            "metadata": self.metadata,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> TASMap:
+        if data.get("quantity") != "transient_absorption_map":
+            raise ValueError("Not a TAS map: its quantity is not 'transient_absorption_map'")
+        return cls(
+            energies_eV=np.asarray(data["energies_eV"], dtype=float),
+            delays_s=np.asarray(data["delays_s"], dtype=float),
+            delta_alpha_cm1=np.asarray(data["delta_alpha_cm-1"], dtype=float),
+            host_delta_alpha_cm1=np.asarray(data["host_delta_alpha_cm-1"], dtype=float),
+            spectra=[],
+            metadata=dict(data.get("metadata") or {}),
+        )
+
+
+def transient_absorption_kinetics(
+    host: OpticalTransitions,
+    kinetics,
+    temperature: float,
+    cross_sections: dict[int, Spectrum] | None = None,
+    *,
+    dark_fermi_level: float | None = None,
+    sigma: float = 0.1,
+    cshift: float | None = None,
+    energy_range: tuple[float, float] = (0.0, 5.0),
+    quasi_fermi_levels: str = "eigenvalues",
+    band_window_eV: float | None = None,
+) -> TASMap:
+    """The TAS at every delay of ``kinetics`` (a ``kinetics.
+    PumpProbeKinetics``), as a ``TASMap`` (module docstring, part 7).
+
+    With a defect, each delay is ``defect_transient_absorption`` on that
+    delay's snapshot, and ``cross_sections`` are needed for its charge
+    states. Without one, each is ``transient_absorption`` at that delay's
+    free densities. ``dark_fermi_level`` must be the one the kinetics'
+    background came from: the host's own densities there are checked
+    against it.
+    """
+    from .kinetics import PumpProbeKinetics
+
+    if not isinstance(kinetics, PumpProbeKinetics):
+        raise TypeError(f"kinetics must be a kinetics.PumpProbeKinetics, got {type(kinetics).__name__}")
+    n0, p0 = kinetics.dark_electron_density_cm3, kinetics.dark_hole_density_cm3
+    if dark_fermi_level is None:
+        if n0 or p0:
+            raise ValueError(
+                "The kinetics have background carriers, so the host needs the dark Fermi level "
+                "they came from: give dark_fermi_level"
+            )
+    else:
+        host_n0, host_p0 = _densities_at(host, temperature, {"dark": float(dark_fermi_level)},
+                                         lambda _: "dark_fermi_level")["dark"]
+        if not np.allclose((n0, p0), (host_n0, host_p0), rtol=1e-6, atol=0.0):
+            raise ValueError(
+                f"The kinetics' background (n_0 = {n0:.4g}, p_0 = {p0:.4g} cm^-3) is not the host's "
+                f"at dark_fermi_level {dark_fermi_level:g} eV (n_0 = {host_n0:.4g}, p_0 = "
+                f"{host_p0:.4g}). Take it from tas.dark_carrier_densities, on this host at this "
+                "temperature."
+            )
+    if kinetics.has_defect and not cross_sections:
+        raise ValueError("The kinetics have a defect: its charge states' cross_sections are needed")
+
+    options = dict(dark_fermi_level=dark_fermi_level, sigma=sigma, cshift=cshift, energy_range=energy_range,
+                   quasi_fermi_levels=quasi_fermi_levels, band_window_eV=band_window_eV)
+    spectra = []
+    for i, delay in enumerate(kinetics.delays_s):
+        if kinetics.has_defect:
+            snapshot = kinetics.snapshot(i)
+            dark = dict(kinetics.dark_populations) if kinetics.emission else snapshot.dark_charge
+            spectrum = defect_transient_absorption(
+                host, cross_sections, kinetics.defect_concentration_cm3, dark, snapshot, temperature,
+                snapshot.carrier_density_cm3, metadata={"delay_s": float(delay)}, **options)
+        else:
+            excess_electrons = float(kinetics.electron_density_cm3[i]) - n0
+            excess_holes = float(kinetics.hole_density_cm3[i]) - p0
+            spectrum = transient_absorption(host, temperature, excess_electrons, hole_density=excess_holes,
+                                            metadata={"delay_s": float(delay)}, **options)
+        spectra.append(spectrum)
+
+    energies = spectra[0].positions
+    totals = np.array([s.intensities for s in spectra])
+    hosts = np.array([s.metadata.get("host_delta_alpha_cm-1", s.intensities) for s in spectra])
+    md = {
+        "technique": "tas",
+        "quantity": "transient_absorption_map",
+        "intensity_units": "cm^-1",
+        "temperature_K": float(temperature),
+        "dark_fermi_level_eV": dark_fermi_level,
+        "band_gap_eV": spectra[0].metadata.get("band_gap_eV"),
+        "sigma_eV": float(sigma),
+        "kinetics": {
+            "carrier_density_cm-3": kinetics.carrier_density_cm3,
+            "defect_concentration_cm-3": kinetics.defect_concentration_cm3,
+            "pairs_cm-3": kinetics.pairs_cm3,
+            "free_electron_density_cm-3": kinetics.electron_density_cm3,
+            "free_hole_density_cm-3": kinetics.hole_density_cm3,
+            "populations": {_charge_label(q): f for q, f in sorted(kinetics.populations.items())},
+            "dark_populations": {_charge_label(q): f for q, f in sorted(kinetics.dark_populations.items())},
+            "rates_cm-3_s-1": kinetics.rates_cm3_s,
+            "thermal_emission": kinetics.emission,
+            **kinetics.metadata,
+        },
+    }
+    return TASMap(energies_eV=energies, delays_s=np.asarray(kinetics.delays_s, dtype=float),
+                  delta_alpha_cm1=totals, host_delta_alpha_cm1=hosts, spectra=spectra, metadata=md)
