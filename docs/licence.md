@@ -46,3 +46,11 @@ Aggarwal, S. R. Kavanagh, Y. W. Woo, L. G. Verga, A. M. Ganose and A. Walsh,
 "PyTASER: Simulating transient absorption spectroscopy (TAS) for crystals
 from first principles", *J. Open Source Softw.* 9, 5999 (2024),
 doi:10.21105/joss.05999.
+
+doped's own CdTe example thermodynamics (`examples/CdTe/
+CdTe_LZ_thermo_wout_meta.json.gz`, **MIT**) is copied into
+`tests/data/CdTe_doped_thermo/` for `from_doped.dark_defect_state`'s
+tests, with doped's licence text alongside. Citation: S. R. Kavanagh et
+al., "doped: Python toolkit for robust and repeatable charged defect
+supercell calculations", *J. Open Source Softw.* 9, 6433 (2024),
+doi:10.21105/joss.06433.

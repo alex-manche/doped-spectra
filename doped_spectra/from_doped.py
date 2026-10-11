@@ -89,6 +89,44 @@ duplicated:
   whatever structure it is handed, which in this package's workflows is
   the relaxed one. Comparing the two plots x-axis to x-axis without
   setting ``relaxed_distances=True`` compares different quantities.
+
+The dark state of a defect (transient absorption)
+-------------------------------------------------
+``dark_defect_state`` reads from a ``DefectThermodynamics`` what
+``srh.steady_state_trapping`` and ``tas.defect_transient_absorption``
+take as a defect with the pump off:
+
+* **The Fermi level**, given, or solved by doped from charge neutrality
+  with its bulk DOS. That is either the equilibrium one at the
+  measurement temperature, or the quenched one, with the defect
+  concentrations frozen in at an annealing temperature, which doped
+  recommends for a real sample.
+* **The charge-state fractions** at that level. They include the
+  entries' degeneracy factors, which ``srh.equilibrium_populations``
+  takes as 1. For v_Cd in CdTe those are 6, 8 and 1: at its quenched
+  Fermi level they put 3% of it in the -2 state rather than 16%, and
+  where it is mostly -2 they make the metastable -1 state 8 times more
+  likely. They are computed from the formation energies in log space,
+  not taken from doped's concentrations (``_charge_states`` says why).
+* **The single-electron levels** (q/q-1) between adjacent charge states,
+  metastable ones included. A capture moves one electron, so a
+  negative-U defect such as v_Cd needs its (0/-1) and (-1/-2) levels,
+  not doped's stable (0/-2).
+* **The concentration**, all charge states together: the frozen-in one
+  when quenched, otherwise the equilibrium one at the Fermi level. It
+  needs chemical potentials.
+
+Only the Fermi level crosses over to the TAS host. The emission rates
+come from detailed balance with the dark fractions (srh.py, part 3), so
+the levels never need placing on the host's energy scale, and the
+fractions stay on doped's, where they are right. The Fermi level crosses
+as "eV above the VBM", which means the same thing only when the host and
+doped share a functional, as defect TAS requires anyway (tas.py, part 6).
+``DarkDefectState.check_host_gap`` therefore refuses a host whose gap
+differs from doped's by more than 0.05 eV, about 2 kT at 300 K. doped's
+own carrier densities are kept for comparison. On the PBE fixture host,
+at doped's quenched Fermi level for v_Cd, the host would hold 3.9e15
+holes per cm^3 against doped's 3.0e13, which is what the check is for.
 """
 
 from __future__ import annotations
@@ -107,6 +145,9 @@ __all__ = [
     "source_incar",
     "inherited_incar_settings",
     "magnetic_state",
+    "DarkDefectState",
+    "dark_defect_state",
+    "HOST_GAP_TOLERANCE_EV",
     "CHARGED_CELL_UNSUPPORTED",
     "PROPAGATED_INCAR_TAGS",
     "NOT_PROPAGATED",
@@ -1054,3 +1095,279 @@ def for_calculation(
             stacklevel=2,
         )
     return generate(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# A defect's dark state, from doped's thermodynamics (transient absorption)
+# ---------------------------------------------------------------------------
+
+#: How far (eV) the TAS host's band gap may differ from doped's before
+#: ``DarkDefectState.check_host_gap`` refuses to carry the Fermi level from
+#: one to the other: about 2 kT at 300 K, beyond which a density at the far
+#: band edge is off by e^2.
+HOST_GAP_TOLERANCE_EV = 0.05
+
+
+def _charge_label(charge: int) -> str:
+    return "0" if charge == 0 else f"{charge:+d}"
+
+
+@dataclass
+class DarkDefectState:
+    """One defect with the pump off, as ``doped``'s thermodynamics has it:
+    what ``tas.defect_transient_absorption`` and ``srh.steady_state_trapping``
+    take as the dark state. Made by :func:`dark_defect_state`.
+
+    Energies are in eV above the VBM, on doped's energy scale.
+    """
+
+    defect: str
+    fermi_level_eV: float
+    temperature_K: float
+    populations: dict[int, float]  # fraction in each charge state, degeneracy factors included
+    transition_levels: dict[int, float]  # single-electron (q/q-1) levels, metastable ones included
+    defect_concentration_cm3: float | None  # all charge states; None without chemical potentials
+    band_gap_eV: float  # doped's
+    electron_density_cm3: float | None = None  # doped's own, from its bulk DOS, when it solved E_F
+    hole_density_cm3: float | None = None
+    metadata: dict = field(default_factory=dict)
+
+    def restricted_to(self, charges: Sequence[int], *, max_dropped: float = 1e-3) -> DarkDefectState:
+        """The same state over ``charges`` only, renormalised: the charge
+        states a capture chain links, say, or the ones with cross-sections.
+        Refuses to drop more than ``max_dropped`` of the defects."""
+        from dataclasses import replace
+        from math import fsum
+
+        charges = {int(q) for q in charges}
+        absent = sorted(charges - set(self.populations), reverse=True)
+        if absent:
+            raise ValueError(
+                f"doped has no {self.defect} entry in charge state(s) "
+                + ", ".join(_charge_label(q) for q in absent)
+                + "; its charge states are "
+                + ", ".join(_charge_label(q) for q in sorted(self.populations, reverse=True))
+            )
+        dropped = {q: f for q, f in self.populations.items() if q not in charges}
+        lost = fsum(dropped.values())
+        if lost > max_dropped:
+            raise ValueError(
+                f"In the dark, {lost:.3g} of the {self.defect} defects sit in charge state(s) "
+                + ", ".join(_charge_label(q) for q in sorted(dropped, reverse=True))
+                + f", outside the ones kept, more than max_dropped={max_dropped:g}. Include "
+                "those states (their capture coefficients and cross-sections), or raise "
+                "max_dropped knowingly."
+            )
+        kept = {q: f for q, f in self.populations.items() if q in charges}
+        total = fsum(kept.values())
+        return replace(
+            self,
+            populations={q: f / total for q, f in kept.items()},
+            metadata={**self.metadata, "dropped_fraction": lost,
+                      "dropped_charge_states": {_charge_label(q): f for q, f in sorted(dropped.items())}},
+        )
+
+    def check_host_gap(self, host_band_gap_eV: float, *, tolerance: float = HOST_GAP_TOLERANCE_EV) -> float:
+        """The TAS host's gap minus doped's, after refusing a host the Fermi
+        level cannot be carried to. It moves between the two as "eV above
+        the VBM", which means the same thing only on one functional's energy
+        scale; defect TAS needs host and defects on one scale anyway (tas.py's
+        module docstring, part 6). ``tolerance`` allows for a k-point mesh
+        that misses an indirect band edge, not for two functionals."""
+        mismatch = float(host_band_gap_eV) - self.band_gap_eV
+        if abs(mismatch) > tolerance:
+            raise ValueError(
+                f"doped's band gap ({self.band_gap_eV:.3f} eV) and the TAS host's "
+                f"({host_band_gap_eV:.3f} eV) differ by {mismatch:+.3f} eV, more than "
+                f"{tolerance:g} eV. The Fermi level only carries over between calculations on "
+                "one functional's energy scale: run the host's LOPTICS with doped's "
+                "functional, or raise the tolerance if the difference is the k-point mesh."
+            )
+        if not 0.0 < self.fermi_level_eV < host_band_gap_eV:
+            raise ValueError(
+                f"The dark Fermi level, {self.fermi_level_eV:.3f} eV above the VBM, is not inside "
+                f"the TAS host's gap (0 to {host_band_gap_eV:.3f} eV)"
+            )
+        return mismatch
+
+    def summary(self) -> dict:
+        """JSON-ready record, for a spectrum's metadata."""
+        return {
+            "defect": self.defect,
+            "fermi_level_eV": self.fermi_level_eV,
+            "temperature_K": self.temperature_K,
+            "populations": {_charge_label(q): f for q, f in sorted(self.populations.items(), reverse=True)},
+            "transition_levels_eV": {f"({_charge_label(q)}/{_charge_label(q - 1)})": e
+                                     for q, e in sorted(self.transition_levels.items(), reverse=True)},
+            "defect_concentration_cm-3": self.defect_concentration_cm3,
+            "band_gap_eV": self.band_gap_eV,
+            "electron_density_cm-3": self.electron_density_cm3,
+            "hole_density_cm-3": self.hole_density_cm3,
+            **self.metadata,
+        }
+
+
+def _load_thermodynamics(thermodynamics):
+    """A ``DefectThermodynamics``, or one loaded from its JSON file."""
+    if isinstance(thermodynamics, (str, Path)):
+        from monty.serialization import loadfn
+
+        loaded = loadfn(str(thermodynamics))
+        if not hasattr(loaded, "get_equilibrium_fermi_level"):
+            raise ValueError(
+                f"{thermodynamics} holds a {type(loaded).__name__}, not a doped "
+                "DefectThermodynamics (DefectThermodynamics.to_json writes one)"
+            )
+        return loaded
+    return thermodynamics
+
+
+def _charge_states(thermo, defect: str, fermi_level: float, temperature: float):
+    """``(populations, levels, degeneracies)`` for ``defect`` at
+    ``fermi_level``: each charge state's fraction, the single-electron
+    levels between adjacent ones, and each state's degeneracy factor.
+
+    Taken from the entries' formation energies and degeneracy factors in
+    log space, with every configuration of a charge state summed, rather
+    than from doped's concentrations. Those are floored per site (at
+    1e-150 in doped 3.2.1), which would put a floor under a rare charge
+    state's fraction too, and its tables round energies to 1 meV. doped's
+    site-competition factor is left out: it only matters near saturation.
+    """
+    import numpy as np
+    from scipy.constants import physical_constants
+
+    kT = physical_constants["Boltzmann constant in eV/K"][0] * temperature
+    log_weights: dict[int, float] = {}
+    lowest: dict[int, float] = {}
+    degeneracies: dict[int, float] = {}
+    with warnings.catch_warnings():
+        # Every charge state of one defect has the same atoms, so the
+        # chemical potentials shift all their formation energies alike and
+        # cancel from fractions and levels: doped's warning about leaving
+        # them out does not apply.
+        warnings.filterwarnings("ignore", message="No chemical potentials supplied")
+        for entry in thermo.all_entries[defect]:
+            charge = int(entry.charge_state)
+            energy = float(entry.formation_energy(vbm=thermo.vbm, fermi_level=0.0))
+            g = float(entry.defect.multiplicity) * float(np.prod(list((entry.degeneracy_factors or {}).values())))
+            log_weights[charge] = float(np.logaddexp(log_weights.get(charge, -np.inf),
+                                                     np.log(g) - (energy + charge * fermi_level) / kT))
+            if energy < lowest.get(charge, np.inf):
+                lowest[charge], degeneracies[charge] = energy, g
+    charges = sorted(log_weights, reverse=True)
+    logs = np.array([log_weights[q] for q in charges])
+    weights = np.exp(logs - logs.max())
+    weights /= weights.sum()
+    levels = {q: lowest[q - 1] - lowest[q] for q in charges if q - 1 in lowest}
+    return {q: float(w) for q, w in zip(charges, weights)}, levels, degeneracies
+
+
+def dark_defect_state(
+    thermodynamics,
+    defect: str,
+    *,
+    temperature: float = 300.0,
+    fermi_level: float | None = None,
+    annealing_temperature: float | None = None,
+    limit: str | None = None,
+    chempots: dict | None = None,
+    el_refs: dict | None = None,
+    bulk_dos=None,
+) -> DarkDefectState:
+    """``defect``'s dark state from a ``doped`` ``DefectThermodynamics`` (or
+    the path of its JSON): its Fermi level, its charge states' fractions and
+    their single-electron levels, and its concentration. The module
+    docstring's "The dark state of a defect" says how each is taken.
+
+    Parameters
+    ----------
+    thermodynamics
+        A ``DefectThermodynamics``, or its JSON file.
+    defect
+        One of its ``defect_names``, without a charge: ``"v_Cd"``.
+    temperature
+        Where the TAS is measured (K). The charge states are spread over at
+        this temperature, and a quenched Fermi level is solved for it.
+    fermi_level
+        eV above the VBM. Default: doped solves for it, by charge neutrality
+        with its bulk DOS. That is the equilibrium one at ``temperature``,
+        or with ``annealing_temperature`` the quenched one: defect
+        concentrations frozen in at the annealing temperature, their charge
+        states and the carriers re-equilibrated at ``temperature``.
+    annealing_temperature
+        K. See ``fermi_level``; not with it.
+    limit, chempots, el_refs
+        Passed to doped: the chemical potential limit (``"CdTe-Te"``) or
+        explicit chemical potentials. They set the defect's concentration,
+        and doped needs them to solve for the Fermi level. Without them,
+        and with a given ``fermi_level``, the concentration is ``None``.
+    bulk_dos
+        doped's ``bulk_dos`` (a vasprun.xml), if the thermodynamics does not
+        carry one and the Fermi level is to be solved.
+    """
+    _require_doped("dark_defect_state")
+    import doped
+
+    thermo = _load_thermodynamics(thermodynamics)
+    names = list(thermo.defect_names)
+    if defect not in names:
+        raise ValueError(f"{defect!r} is not a defect in this DefectThermodynamics; it has {', '.join(names)}")
+    if temperature <= 0:
+        raise ValueError(f"temperature must be positive (K), got {temperature}")
+    if fermi_level is not None and annealing_temperature is not None:
+        raise ValueError(
+            "fermi_level fixes the Fermi level, and annealing_temperature asks doped to solve for "
+            "the quenched one: give one or the other"
+        )
+    have_chempots = chempots is not None or thermo.chempots is not None
+    doped_kwargs = {"chempots": chempots, "limit": limit, "el_refs": el_refs}
+    electrons = holes = concentration = None
+    if fermi_level is None:
+        if bulk_dos is None and thermo.bulk_dos is None:
+            raise ValueError(
+                "doped needs the bulk DOS to solve for the Fermi level, and this "
+                "DefectThermodynamics carries none: give bulk_dos (a vasprun.xml), or fermi_level"
+            )
+        if not have_chempots:
+            raise ValueError(
+                "doped needs chemical potentials to solve for the Fermi level, and this "
+                "DefectThermodynamics carries none: give chempots (and limit), or fermi_level"
+            )
+        if annealing_temperature is None:
+            fermi_level, electrons, holes = thermo.get_equilibrium_fermi_level(
+                bulk_dos=bulk_dos, temperature=temperature, return_concs=True, **doped_kwargs)
+            fermi_level_from = "equilibrium"
+        else:
+            fermi_level, electrons, holes, frame = thermo.get_fermi_level_and_concentrations(
+                bulk_dos=bulk_dos, annealing_temperature=annealing_temperature,
+                quenched_temperature=temperature, per_charge=True, skip_formatting=True, **doped_kwargs)
+            concentration = float(frame.loc[defect]["Concentration (cm^-3)"].sum())
+            fermi_level_from = "quenched"
+    else:
+        fermi_level_from = "given"
+    if concentration is None and have_chempots:
+        frame = thermo.get_equilibrium_concentrations(
+            temperature=temperature, fermi_level=fermi_level, per_charge=True, skip_formatting=True, **doped_kwargs)
+        concentration = float(frame.loc[defect]["Concentration (cm^-3)"].sum())
+
+    populations, levels, degeneracies = _charge_states(thermo, defect, float(fermi_level), temperature)
+    return DarkDefectState(
+        defect=defect,
+        fermi_level_eV=float(fermi_level),
+        temperature_K=float(temperature),
+        populations=populations,
+        transition_levels=levels,
+        defect_concentration_cm3=concentration,
+        band_gap_eV=float(thermo.band_gap),
+        electron_density_cm3=None if electrons is None else float(electrons),
+        hole_density_cm3=None if holes is None else float(holes),
+        metadata={
+            "source": "doped",
+            "doped_version": getattr(doped, "__version__", None),
+            "fermi_level_from": fermi_level_from,
+            "annealing_temperature_K": annealing_temperature,
+            "limit": limit,
+            "degeneracy_factors": {_charge_label(q): g for q, g in sorted(degeneracies.items(), reverse=True)},
+        },
+    )
