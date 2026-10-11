@@ -289,7 +289,7 @@ from scipy.special import iv as _modified_bessel_i
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum, gaussian as _gaussian_kernel
-from .inputs import cc_static_incar
+from .inputs import _warn_total_energies_at_ispin1, cc_static_incar
 from .vasp_binary import vasp_binary_for
 
 __all__ = [
@@ -871,6 +871,12 @@ def generate_cc_calculation(
     kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
     incar_ground = cc_static_incar(user_incar_settings=ground_incar_settings)
     incar_excited = cc_static_incar(user_incar_settings=excited_incar_settings)
+    _warn_total_energies_at_ispin1(
+        (incar_ground, incar_excited),
+        "generate_cc_calculation: the configuration-coordinate diagram is "
+        "fitted to each point's total energy (parse_cc_calculation)",
+        stacklevel=2,
+    )
     vasp_binary = vasp_binary_for(kpts, incar_ground)
 
     entries = []

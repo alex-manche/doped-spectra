@@ -577,12 +577,22 @@ def test_bad_kpoints_spec_exits_two(cdte_contcar):
     assert rc == 2
 
 
-def test_nmr_parse_without_reference_or_defect_coords_exits_two(cdte_contcar, tmp_path):
+def test_nmr_parse_without_reference_or_defect_coords_exits_two(cdte_contcar, tmp_path, capsys):
+    """A shielding calculation still needs one of the two, with the same
+    message as before. The check now runs after parsing (only the parse
+    can say whether there is a shielding at all -- see the EFG-only tests
+    below), so the OUTCAR has to be a readable one for it to be reached."""
     output_dir = tmp_path / "nmr_out"
     cli.main(["nmr", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir)])
-    (output_dir / "OUTCAR").write_text(" vasp.6.4.0 complex\n LCHIMAG   =      T\n")
+    _write_fake_lchimag_outcar(output_dir / "OUTCAR", len(Structure.from_file(cdte_contcar)))
+    capsys.readouterr()
     rc = cli.main(["nmr", "parse", "--dir", str(output_dir)])  # no --defect-frac-coords, no --reference
     assert rc == 2
+    assert (
+        "nmr parse needs either --defect-frac-coords (internal referencing) or "
+        "--reference (a bulk directory)"
+    ) in capsys.readouterr().err
+    assert not (output_dir / "nmr_spectrum.json").exists()
 
 
 def test_argparse_usage_error_exits_via_system_exit():
@@ -847,6 +857,181 @@ def _write_fake_lchimag_outcar(path, natoms: int, constant_iso: float | None = N
         " --------------------------------------------------------------------------",
     ]
     path.write_text(header + "\n".join(lines) + "\n")
+
+
+def _fake_efg_block(natoms: int) -> str:
+    """VASP's raw "Electric field gradients (V/A^2)" table, in the layout
+    tests/test_nmr.py's builder (and pymatgen's reader) expect: a
+    traceless tensor per ion, distinct per ion."""
+    lines = [
+        " Electric field gradients (V/A^2)",
+        "-----------------------------------------------------",
+        " ion      V_xx      V_yy      V_zz      V_xy      V_xz      V_yz",
+        "-----------------------------------------------------",
+    ]
+    for i in range(1, natoms + 1):
+        scale = 0.1 * i
+        lines.append(
+            f"    {i}     {scale:.4f}   {-2 * scale:.4f}   {scale:.4f}   0.0100   0.0200   0.0300"
+        )
+    lines.append("-----------------------------------------------------")
+    return "\n".join(lines) + "\n"
+
+
+def _write_fake_lefg_outcar(path, natoms: int) -> None:
+    """An LEFG OUTCAR with no shielding: the same non-spin-polarised
+    header as _write_fake_lchimag_outcar, minus LCHIMAG, plus the EFG
+    table."""
+    header = (
+        " vasp.6.6.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
+        " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
+        " IBRION =     -1\n LEFG   =      T\n"
+        "   ISPIN  =      1    spin polarized calculation?\n"
+        "   LNONCOLLINEAR =      F non collinear calculations\n"
+        "   LSORBIT =      F    spin-orbit coupling\n\n"
+        "  band No.  band energies     occupation\n"
+        "      1      -5.0000      2.00000\n"
+        "      2       5.0000      0.00000\n\n"
+    )
+    path.write_text(header + _fake_efg_block(natoms))
+
+
+# ---------------------------------------------------------------------------
+# nmr parse on an EFG-only calculation: nothing to reference
+# ---------------------------------------------------------------------------
+
+_REAL_LEFG_OUTCAR = Path(__file__).parent / "data" / "NFPP_bulk_LEFG_OUTCAR"
+
+
+@pytest.fixture
+def real_efg_dir(tmp_path):
+    """The real NFPP LEFG OUTCAR (VASP 6.6.0, ISPIN=2, 208 atoms, no
+    LCHIMAG), alone in a directory: no manifest, no POSCAR."""
+    if not _REAL_LEFG_OUTCAR.exists():
+        pytest.skip(f"{_REAL_LEFG_OUTCAR} not present")
+    directory = tmp_path / "efg"
+    directory.mkdir()
+    (directory / "OUTCAR").write_bytes(_REAL_LEFG_OUTCAR.read_bytes())
+    return directory
+
+
+def test_nmr_parse_efg_only_needs_no_referencing(real_efg_dir):
+    """The first of the two failures this fixes: without
+    --defect-frac-coords/--reference, parse used to refuse outright,
+    though an EFG has nothing to reference."""
+    rc = cli.main(["nmr", "parse", "--dir", str(real_efg_dir)])
+    assert rc == 0
+    assert not (real_efg_dir / "nmr_spectrum.json").exists()
+
+    payload = json.loads((real_efg_dir / "nmr_quadrupolar.json").read_text())
+    assert set(payload) == {"calc_type", "units", "sites", "species", "metadata"}
+    assert payload["calc_type"] == "efg"
+    assert payload["units"]["v_zz"] == "V/Angstrom^2"
+    assert payload["units"]["c_q_mhz"] == "MHz"
+
+    sites = payload["sites"]
+    assert len(sites) == 208
+    assert set(sites[0]) == {"index", "species", "v_zz", "eta_efg", "c_q_mhz", "quadrupole_moment_mb"}
+    # Ion 1, as pinned in tests/test_nmr.py: Na, Cq = -2.800 MHz at Q = 104.1 mb.
+    assert sites[0]["species"] == "Na"
+    assert sites[0]["c_q_mhz"] == pytest.approx(-2.8)
+    assert sites[0]["quadrupole_moment_mb"] == pytest.approx(104.1)
+
+    summary = payload["species"]
+    assert list(summary) == ["Na", "Fe", "P", "O"]  # POTCAR order
+    assert {sp: entry["n_sites"] for sp, entry in summary.items()} == {
+        "Na": 32, "Fe": 24, "P": 32, "O": 120,
+    }
+    na = summary["Na"]
+    na_cq = [site["c_q_mhz"] for site in sites if site["species"] == "Na"]
+    assert na["c_q_mhz"]["min"] == pytest.approx(min(na_cq))
+    assert na["c_q_mhz"]["max"] == pytest.approx(max(na_cq))
+    assert na["c_q_mhz"]["mean_abs"] == pytest.approx(sum(abs(c) for c in na_cq) / len(na_cq))
+    assert 0.0 <= na["eta_efg"]["min"] <= na["eta_efg"]["mean"] <= na["eta_efg"]["max"] <= 1.0
+    assert payload["metadata"]["technique"] == "NMR"
+
+
+def test_nmr_parse_efg_only_ignores_reference_with_a_warning(real_efg_dir, tmp_path):
+    """The second failure: --reference pointing at the same directory
+    used to reach nmr_shifts and raise "No reference sites with
+    sigma_iso_ppm available". Referencing is skipped, and said to be."""
+    output = tmp_path / "quad.json"
+    with pytest.warns(UserWarning, match="--reference ignored"):
+        rc = cli.main([
+            "nmr", "parse", "--dir", str(real_efg_dir), "--reference", str(real_efg_dir),
+            "--output", str(output),
+        ])
+    assert rc == 0
+    assert len(json.loads(output.read_text())["sites"]) == 208
+    assert not (real_efg_dir / "nmr_quadrupolar.json").exists()
+
+
+def test_nmr_parse_efg_only_without_moments_writes_null_cq(vcd_contcar, tmp_path):
+    """A set-up EFG directory on CdTe: both species are I = 1/2, so every
+    site gets V_zz and eta but a null C_Q, and the summary says so."""
+    efg_dir = tmp_path / "efg"
+    assert cli.main([
+        "nmr", "setup", "--structure", str(vcd_contcar), "--calc-type", "efg",
+        "--output-dir", str(efg_dir),
+    ]) == 0
+    _write_fake_lefg_outcar(efg_dir / "OUTCAR", len(Structure.from_file(vcd_contcar)))
+
+    assert cli.main(["nmr", "parse", "--dir", str(efg_dir)]) == 0
+    payload = json.loads((efg_dir / "nmr_quadrupolar.json").read_text())
+    assert all(site["c_q_mhz"] is None for site in payload["sites"])
+    assert {sp: entry["c_q_mhz"] for sp, entry in payload["species"].items()} == {"Cd": None, "Te": None}
+    assert payload["species"]["Cd"]["quadrupole_moment_mb"] is None
+
+
+def test_nmr_parse_efg_only_refuses_rows_output_before_writing(vcd_contcar, tmp_path):
+    """--rows-output asks for a shift table an EFG cannot produce: refused,
+    and nothing is left behind."""
+    efg_dir = tmp_path / "efg"
+    assert cli.main([
+        "nmr", "setup", "--structure", str(vcd_contcar), "--calc-type", "efg",
+        "--output-dir", str(efg_dir),
+    ]) == 0
+    _write_fake_lefg_outcar(efg_dir / "OUTCAR", len(Structure.from_file(vcd_contcar)))
+
+    rows_path = tmp_path / "rows.json"
+    rc = cli.main([
+        "nmr", "parse", "--dir", str(efg_dir), "--structure", str(vcd_contcar),
+        "--defect-frac-coords", "0", "0", "0", "--rows-output", str(rows_path),
+    ])
+    assert rc == 2
+    assert not rows_path.exists()
+    assert not (efg_dir / "nmr_quadrupolar.json").exists()
+    assert not (efg_dir / "nmr_spectrum.json").exists()
+
+
+def test_nmr_parse_with_shielding_and_efg_keeps_the_shielding_route(vcd_contcar, tmp_path, capsys):
+    """An OUTCAR carrying both blocks is read as a shielding calculation
+    exactly as before: referencing is still required, and the output is
+    the shift spectrum. The EFG block in it is not parsed at all
+    (parse_nmr_calculation infers calc_type="shielding" from the CSA
+    block), so no quadrupolar file appears -- pinned here so that adding
+    one is a decision, not a side effect."""
+    natoms = len(Structure.from_file(vcd_contcar))
+    nmr_dir = tmp_path / "both"
+    assert cli.main(["nmr", "setup", "--structure", str(vcd_contcar), "--output-dir", str(nmr_dir)]) == 0
+    # No manifest: what the OUTCAR contains is all there is to go on.
+    (nmr_dir / "nmr_manifest.yaml").unlink()
+    _write_fake_lchimag_outcar(nmr_dir / "OUTCAR", natoms)
+    with open(nmr_dir / "OUTCAR", "a") as handle:
+        handle.write(_fake_efg_block(natoms))
+
+    capsys.readouterr()
+    assert cli.main(["nmr", "parse", "--dir", str(nmr_dir)]) == 2
+    assert "nmr parse needs either --defect-frac-coords" in capsys.readouterr().err
+
+    rc = cli.main([
+        "nmr", "parse", "--dir", str(nmr_dir), "--structure", str(vcd_contcar),
+        "--defect-frac-coords", "0", "0", "0",
+    ])
+    assert rc == 0
+    spectrum = json.loads((nmr_dir / "nmr_spectrum.json").read_text())
+    assert len(spectrum["positions"]) == natoms
+    assert not (nmr_dir / "nmr_quadrupolar.json").exists()
 
 
 def test_nmr_parse_does_not_apply_defect_structure_to_bulk_reference(
@@ -2324,3 +2509,104 @@ def test_u_sweep_parse_needs_the_setup_manifest(tmp_path, capsys):
         "--defect-frac-coords", "0", "0", "0",
     ]) == 1
     assert "run the setup stage with --u-sweep first" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# --force-ispin2 / DOPED_SPECTRA_FORCE_ISPIN2: ISPIN=2 with MAGMOM = N*0.0 in
+# every INCAR a setup writes (docs/pitfalls.md, "Known issues")
+# ---------------------------------------------------------------------------
+
+
+def _incars_under(root: Path) -> dict[str, str]:
+    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("INCAR"))}
+
+
+def test_force_ispin2_flag_reaches_every_incar_a_setup_writes(cdte_contcar, tmp_path, capsys):
+    """IR writes two different INCARs (phonon displacements and the
+    LEPSILON born_charges run); both have to carry it, which is what
+    implementing it once in inputs._merge buys."""
+    natoms = len(Structure.from_file(cdte_contcar))
+    out = tmp_path / "ir"
+    assert cli.main(["ir", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out),
+                     "--force-ispin2"]) == 0
+    incars = _incars_under(out)
+    assert any(name.startswith("born_charges") for name in incars)
+    assert any(name.startswith("phonon_displacements") for name in incars)
+    for name, text in incars.items():
+        assert "ISPIN = 2" in text, name
+        assert f"MAGMOM = {natoms}*0.0" in text, name
+    assert "ISPIN=2 forced by --force-ispin2" in capsys.readouterr().out
+
+
+def test_without_force_ispin2_setup_incars_are_unchanged(cdte_contcar, tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("DOPED_SPECTRA_FORCE_ISPIN2", raising=False)
+    out = tmp_path / "ir"
+    assert cli.main(["ir", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 0
+    for name, text in _incars_under(out).items():
+        assert "ISPIN" not in text, name
+        assert "MAGMOM" not in text, name
+    assert "forced" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES"])
+def test_force_ispin2_environment_variable(cdte_contcar, tmp_path, monkeypatch, value):
+    natoms = len(Structure.from_file(cdte_contcar))
+    monkeypatch.setenv("DOPED_SPECTRA_FORCE_ISPIN2", value)
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 0
+    text = (out / "INCAR").read_text()
+    assert "ISPIN = 2" in text
+    assert f"MAGMOM = {natoms}*0.0" in text
+
+
+@pytest.mark.parametrize("value", ["0", "", "off"])
+def test_force_ispin2_environment_variable_off(cdte_contcar, tmp_path, monkeypatch, value):
+    monkeypatch.setenv("DOPED_SPECTRA_FORCE_ISPIN2", value)
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 0
+    assert "ISPIN" not in (out / "INCAR").read_text()
+
+
+def test_force_ispin2_environment_variable_refuses_an_unclear_value(cdte_contcar, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DOPED_SPECTRA_FORCE_ISPIN2", "maybe")
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out)]) == 2
+    assert "DOPED_SPECTRA_FORCE_ISPIN2='maybe' is neither on nor off" in capsys.readouterr().err
+    _assert_dir_empty_or_absent(out)
+
+
+def test_force_ispin2_keeps_a_magmom_given_with_incar(cdte_contcar, tmp_path):
+    natoms = len(Structure.from_file(cdte_contcar))
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out),
+                     "--force-ispin2", "--incar", f"MAGMOM={[0.5] * natoms}"]) == 0
+    text = (out / "INCAR").read_text()
+    assert "ISPIN = 2" in text
+    assert f"MAGMOM = {natoms}*0.5" in text
+
+
+def test_force_ispin2_shows_in_a_dry_run(cdte_contcar, tmp_path, capsys):
+    natoms = len(Structure.from_file(cdte_contcar))
+    out = tmp_path / "xps"
+    assert cli.main(["xps", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out),
+                     "--force-ispin2", "--dry-run"]) == 0
+    printed = capsys.readouterr().out
+    assert "ISPIN = 2" in printed
+    assert f"MAGMOM = {natoms}*0.0" in printed
+    _assert_dir_empty_or_absent(out)
+
+
+def test_force_ispin2_on_pl_setup_covers_both_branches(cdte_contcar, tmp_path):
+    """PL is the setup whose result is built from total energies, and the
+    one setup with its own argument list rather than the common one."""
+    pytest.importorskip("doped")
+    natoms = len(Structure.from_file(cdte_contcar))
+    out = tmp_path / "pl"
+    assert cli.main(["pl", "setup", "--ground-structure", str(cdte_contcar),
+                     "--excited-structure", str(cdte_contcar), "--output-dir", str(out),
+                     "--n-points", "3", "--force-ispin2"]) == 0
+    incars = _incars_under(out)
+    assert {name.split("/")[0] for name in incars} == {"ground", "excited"}
+    for name, text in incars.items():
+        assert "ISPIN = 2" in text, name
+        assert f"MAGMOM = {natoms}*0.0" in text, name
