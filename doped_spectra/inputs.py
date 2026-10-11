@@ -35,6 +35,7 @@ __all__ = [
     "xas_sch_incar",
     "xps_initial_state_incar",
     "optical_incar",
+    "tas_incar",
     "pdos_incar",
     "cc_static_incar",
 ]
@@ -883,6 +884,45 @@ def optical_incar(
         "CSHIFT": cshift,
     }
     return _merge(_BASE, extra, user_incar_settings)
+
+
+def tas_incar(
+    nbands: int,
+    nedos: int = 3000,
+    cshift: float = 0.1,
+    user_incar_settings: dict | None = None,
+) -> Incar:
+    """Ground-state ``LOPTICS`` calculation whose ``WAVEDER`` feeds
+    ``tas.py``'s transient absorption: ``optical_incar`` (the same NBANDS/
+    NEDOS/CSHIFT physics, see there) plus ``LVEL=.TRUE.``.
+
+    ``LVEL`` has no VASP wiki page (pymatgen's ``Waveder`` docstring calls
+    it a "hidden" flag). With it the ``WAVEDER`` holds the derivative
+    between every pair of bands, NBANDS x NBANDS. Without it VASP 6.3.0
+    writes an NBANDS x NELECT block (checked directly against PyTASER's
+    CdTe fixtures). ``tas.py`` can work from that smaller block when the
+    pump only changes occupations inside it (its module docstring, part
+    0), but the tag costs little, so it is on here. That way the limit
+    doesn't turn up only after the run.
+
+    Symmetry is left **on**: no ``ISYM`` is written. PyTASER sets
+    ``ISYM=0`` because pymatgen's ``DielectricFunctionCalculator`` refuses
+    anything else. The isotropic response ``tas.py`` computes does not
+    need it (part 0 again), and switching symmetry off multiplies the
+    k-point count: 36 k-points against 8 irreducible ones for a Γ-centred
+    4x4x4 CdTe mesh. Pass ``{"ISYM": 0}`` to reproduce PyTASER's own
+    setting.
+
+    ``LWAVE`` stays ``.FALSE.`` (``_BASE``): ``LOPTICS`` writes the
+    ``WAVEDER`` itself. PyTASER's TiO2 fixture (VASP 6.4.1, ``LWAVE=F``)
+    has one.
+    """
+    return optical_incar(
+        nbands=nbands,
+        nedos=nedos,
+        cshift=cshift,
+        user_incar_settings={"LVEL": True, **(user_incar_settings or {})},
+    )
 
 
 def pdos_incar(

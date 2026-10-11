@@ -83,7 +83,7 @@ def _assert_dir_empty_or_absent(path) -> None:
 
 @pytest.mark.parametrize(
     "technique",
-    ["ir", "raman", "nmr", "xps", "xas", "xanes", "exafs", "optical", "photoemission", "pl"],
+    ["ir", "raman", "nmr", "xps", "xas", "xanes", "exafs", "optical", "photoemission", "tas", "pl"],
 )
 def test_every_technique_has_setup_parse_plot_stages(technique):
     parser = cli.build_parser()

@@ -135,7 +135,9 @@ def _effective_linewidth(spectrum: Spectrum, fwhm: float | None) -> float:
 
     from scipy.signal import find_peaks, peak_widths
 
-    y = spectrum.intensities
+    # |y|: a signed spectrum's features are its extrema of either sign (a
+    # TAS bleach is a negative peak). Identical for a non-negative one.
+    y = np.abs(spectrum.intensities)
     span = float(spectrum.positions.max() - spectrum.positions.min()) or 1.0
     if y.size == 0 or y.max() <= 0:
         return span * 0.01
@@ -214,9 +216,12 @@ def _windows_from_reference_diff(
     y_defect = _on_grid(spectrum)
     y_bulk = _on_grid(reference)
 
-    scale = y_bulk.max()
+    # Largest magnitude, not maximum: for a mostly negative (signed)
+    # spectrum the maximum is ~0, and dividing by the 1e-30 fallback flagged
+    # the whole range. Identical for a non-negative spectrum.
+    scale = float(np.max(np.abs(y_bulk)))
     if scale <= 0:
-        scale = max(y_defect.max(), 1e-30)
+        scale = max(float(np.max(np.abs(y_defect))), 1e-30)
     diff = np.abs(y_defect - y_bulk) / scale
 
     regions = _merge_regions(_connected_regions(diff > threshold), x, merge_distance)
@@ -253,7 +258,7 @@ def _windows_from_outliers(
     else:
         from scipy.signal import find_peaks
 
-        y = spectrum.intensities
+        y = np.abs(spectrum.intensities)  # extrema of either sign, as _effective_linewidth
         if y.size == 0 or y.max() <= 0:
             return []
         peak_idx, _ = find_peaks(y, prominence=0.05 * y.max())

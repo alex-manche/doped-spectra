@@ -63,6 +63,24 @@ def test_single_shifted_line_gives_one_window_centred_on_it():
     assert w["method"] == "bulk_diff"
 
 
+def test_a_bleach_is_a_feature_and_the_diff_is_scaled_by_its_magnitude():
+    """Signed (TAS) spectra. The bulk-difference scale is the largest
+    magnitude, not the maximum. For a bleach the maximum is ~0, and the
+    1e-30 fallback used to flag every point where the two curves differed
+    at all: here, everywhere the added Gaussian had not yet underflowed,
+    most of the 5 eV range."""
+    x = np.linspace(0.0, 5.0, 1001)
+    reference = _spectrum(x, -1000.0 * np.exp(-(((x - 2.0) / 0.2) ** 2)), kind="tas", is_stick=False)
+    changed = _spectrum(x, reference.intensities - 300.0 * np.exp(-(((x - 3.5) / 0.1) ** 2)),
+                        kind="tas", is_stick=False)
+
+    windows = interesting_windows(changed, reference=reference)
+
+    assert len(windows) == 1
+    assert windows[0]["xmin"] < 3.5 < windows[0]["xmax"]
+    assert windows[0]["xmax"] - windows[0]["xmin"] < 1.5
+
+
 def test_identical_spectra_give_no_windows():
     positions = np.array([50.0, 120.0, 200.0])
     intensities = np.array([1.0, 0.8, 0.6])

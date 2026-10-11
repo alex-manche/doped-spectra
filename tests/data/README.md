@@ -34,8 +34,59 @@ Generated: **2026-08-12** (per each OUTCAR's own `executed on` timestamp).
 | `NFPP_bulk_LEFG_OUTCAR` | **NFPP** — Na4Fe3(PO4)2(P2O7), Na32Fe24P32O120 (208 atoms), PBE+U (U=4 on Fe), `ISPIN=2`, static | NMR EFG | Cd and Te are both I=1/2: a perfect CdTe site has **no EFG signal to parse at all**. Generated 2026-09-11. |
 | `CdTe_vCd-2_dNELECT_head_OUTCAR`, `CdTe_vCd-2_fnv_parsed.json` | CdTe with a **−2 Cd vacancy**, Cd31Te32 (63 atoms), `NELECT=566` (neutral 564), `LSORBIT=T`, `NSW=0`/`IBRION=-1`, `LVHAR=T`, `LORBIT=11`, ENCUT 450 eV, single point with SOC | Potential alignment (`charge.py`) | Every other fixture here is **neutral**, and the two bugs this one caught fire only on charged cells. VASP **5.4.4.18Apr17**, executed **2020-05-09**. See below. |
 | `CdTe_vCd-2_charged_pair/` (`bulk/` and `defect/`, each `OUTCAR`+`POSCAR`+`INCAR`+`KPOINTS`, plus `parsed_entry.json`) | CdTe 64 atoms + v_Cd(−2), Cd31Te32, `NELECT=566`, static PBE SCF, ENCUT 450, Γ-centred 2×2×2, **`LVHAR=.TRUE.`** | Potential alignment, eFNV branch + two-route cross-check | The archived charged run has no core-potential block, so `doped` could only take the FNV route. This pair was **recomputed so both schemes run on the same potentials**. VASP **6.6.0**, executed **2026-09-18**. See below. |
+| `CdTe_prim_LOPTICS/lvel_isym0/`, `CdTe_prim_LOPTICS/no_lvel_symmetry_on/` (each `vasprun.xml.gz` + `WAVEDER`) | CdTe **primitive cell** (2 atoms), PBE, Γ-centred 4×4×4, `LOPTICS=T NBANDS=24 NEDOS=2000 ISMEAR=0 SIGMA=0.05`. `lvel_isym0` adds `LVEL=T ISYM=0` (36 k-points); `no_lvel_symmetry_on` has neither (8 irreducible k-points) | Transient absorption (`tas.py`) | TAS needs a WAVEDER on a dense mesh, which the Γ-only 64-atom cells cannot give. These are **PyTASER's own fixtures**, so they are also the reference for its numbers. VASP **6.3.0**, not 6.6.0. See below. |
 
 ## What each fixture pins, and why
+
+### `CdTe_prim_LOPTICS/` (transient absorption: PyTASER's own CdTe runs)
+
+**Provenance.** Copied from [PyTASER](https://github.com/WMD-group/PyTASER)
+(MIT; v2.3.1 source tree). Its licence text is alongside, as
+`CdTe_prim_LOPTICS/LICENSE`. The method citation is in `tas.py`'s module
+docstring and `docs/licence.md`.
+
+- `lvel_isym0/` is PyTASER's `examples/CdTe/k666_Optics/`. The directory
+  name says 6×6×6, but its `vasprun.xml` records a Γ-centred **4×4×4** mesh.
+- `no_lvel_symmetry_on/` is PyTASER's
+  `tests/data_cdte/error_testing/CdTe_symmetry_on_{vasprun.xml,WAVEDER}`,
+  renamed to `vasprun.xml`/`WAVEDER`.
+
+Both `vasprun.xml` files are gzipped here, which pymatgen reads as-is. The
+`WAVEDER`s are byte-for-byte copies. VASP **6.3.0** (`20Jan22` build).
+SHA-256 of the originals, before gzipping:
+
+| File | SHA-256 |
+|---|---|
+| `k666_Optics/vasprun.xml` | `383b79761d25cc3f745a0960ca835104fc420d358c9c3b597ed822b13f9ddbf3` |
+| `k666_Optics/WAVEDER` | `ff1167497d131e1153929852233b8e4ea02f772d2a8fca353c1a2e1d99935728` |
+| `CdTe_symmetry_on_vasprun.xml` | `a622297cce74cb72675f5630d856edfa68f69ddb322aef5007b757ebb2f57bd6` |
+| `CdTe_symmetry_on_WAVEDER` | `8f2c710156ac8d78030437a17b6c1575ca895d7854d09d524666c003d7c483cf` |
+
+**What it pins.**
+
+* **The WAVEDER reader, against VASP itself.** The ground-state eps2
+  rebuilt from `lvel_isym0`'s matrix elements, with the run's own
+  occupations, SIGMA and CSHIFT, reproduces VASP's LOPTICS eps2 in the same
+  `vasprun.xml` to 4.7e-4 of its maximum (eps1 to 8e-4). This is the
+  comparison `parse_tas_calculation` repeats on every calculation.
+* **Symmetry and LVEL don't matter for the isotropic response.**
+  `no_lvel_symmetry_on` holds 8 irreducible k-points and an NBANDS × NELECT
+  (24 × 18) WAVEDER. Its TAS agrees with `lvel_isym0`'s (36 k-points, a
+  24 × 24 WAVEDER) to 5e-5 of the peak. The test allows 1e-3, because
+  these are two separate VASP runs.
+* **PyTASER as the reference.** Its occupations are reproduced exactly.
+  Its pump-off absorption, and its pump-on absorption once its 0.01
+  occupation cut is lowered to 1e-10, agree to 1.1e-7. That is the ratio of
+  the two codes' hc constants: PyTASER's 1.23984212e-4 eV cm against
+  CODATA's 1.239841984e-4.
+* **Where the two are meant to differ** (`tas.py`, module docstring part 2):
+  - PyTASER's DOS-route quasi-Fermi level sits 0.158 eV *below* the CBM.
+    For a requested 1e19 cm⁻³ at 300 K, its k-point occupations then hold
+    only 0.0995× the electrons and 0.0500× the holes.
+  - Its 0.01 occupation cut drops about 2% of the peak signal, all of it
+    photoinduced absorption.
+  - Its separate absorption/emission conversion differs from the net one
+    by 0.2% at 1e19 cm⁻³ and 1.8% at 1e20.
 
 ### `CdTe_vCd-2_charged_pair/` (potential alignment: eFNV, and the sign settled by measurement)
 

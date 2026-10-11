@@ -49,6 +49,17 @@ def test_is_stick_survives_normalised_and_shifted():
     assert stick.shifted(1.0).is_stick is True
 
 
+def test_normalised_scales_by_the_largest_magnitude_and_keeps_signs():
+    """A bleach-only TAS spectrum has a maximum of 0. Dividing by the
+    maximum used to hand it back unscaled, without a word."""
+    bleach = Spectrum(np.array([1.0, 2.0, 3.0]), np.array([-4.0, -8.0, -2.0]), kind="tas", units="eV", is_stick=False)
+    np.testing.assert_allclose(bleach.normalised().intensities, [-0.5, -1.0, -0.25])
+    mixed = Spectrum(np.array([1.0, 2.0]), np.array([2.0, -4.0]), kind="tas", units="eV", is_stick=False)
+    np.testing.assert_allclose(mixed.normalised().intensities, [0.5, -1.0])
+    positive = Spectrum(np.array([1.0, 2.0]), np.array([1.0, 4.0]), kind="ir", units="cm-1", is_stick=True)
+    np.testing.assert_allclose(positive.normalised().intensities, [0.25, 1.0])
+
+
 def test_broadened_warns_on_non_stick_spectrum():
     s = Spectrum(np.linspace(-5, 5, 50), np.ones(50), kind="xas", units="eV", is_stick=False)
     with pytest.warns(UserWarning, match="non-stick"):

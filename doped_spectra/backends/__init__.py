@@ -44,7 +44,7 @@ class BackendCapabilities:
 
 _CAPABILITIES = {
     "vasp": BackendCapabilities(
-        "vasp", ("ir", "raman", "nmr", "xas", "xanes", "xps", "optical", "eels", "photoemission", "pl"),
+        "vasp", ("ir", "raman", "nmr", "xas", "xanes", "xps", "optical", "eels", "photoemission", "pl", "tas"),
         ("VASP",),
         ("XAS energies require alignment between calculations.",
          "Technique-specific physical validity checks still apply (including NMR)."),
