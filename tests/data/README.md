@@ -34,9 +34,33 @@ Generated: **2026-08-12** (per each OUTCAR's own `executed on` timestamp).
 | `NFPP_bulk_LEFG_OUTCAR` | **NFPP** — Na4Fe3(PO4)2(P2O7), Na32Fe24P32O120 (208 atoms), PBE+U (U=4 on Fe), `ISPIN=2`, static | NMR EFG | Cd and Te are both I=1/2: a perfect CdTe site has **no EFG signal to parse at all**. Generated 2026-09-11. |
 | `CdTe_vCd-2_dNELECT_head_OUTCAR`, `CdTe_vCd-2_fnv_parsed.json` | CdTe with a **−2 Cd vacancy**, Cd31Te32 (63 atoms), `NELECT=566` (neutral 564), `LSORBIT=T`, `NSW=0`/`IBRION=-1`, `LVHAR=T`, `LORBIT=11`, ENCUT 450 eV, single point with SOC | Potential alignment (`charge.py`) | Every other fixture here is **neutral**, and the two bugs this one caught fire only on charged cells. VASP **5.4.4.18Apr17**, executed **2020-05-09**. See below. |
 | `CdTe_vCd-2_charged_pair/` (`bulk/` and `defect/`, each `OUTCAR`+`POSCAR`+`INCAR`+`KPOINTS`, plus `parsed_entry.json`) | CdTe 64 atoms + v_Cd(−2), Cd31Te32, `NELECT=566`, static PBE SCF, ENCUT 450, Γ-centred 2×2×2, **`LVHAR=.TRUE.`** | Potential alignment, eFNV branch + two-route cross-check | The archived charged run has no core-potential block, so `doped` could only take the FNV route. This pair was **recomputed so both schemes run on the same potentials**. VASP **6.6.0**, executed **2026-09-18**. See below. |
+| `CdTe_doped_thermo/CdTe_LZ_thermo_wout_meta.json.gz` | CdTe intrinsic defects (v_Cd, v_Te, Cd_Te, Te_Cd, Cd_i, Te_i), band gap 1.499 eV, chemical potential limits `Cd-CdTe` and `CdTe-Te`, bulk DOS included | Dark defect state for TAS (`from_doped.dark_defect_state`) | Not VASP output at all: a doped `DefectThermodynamics`, parsed by doped from its authors' CdTe runs. **doped's own example**, so doped's numbers are the reference. See below. |
 | `CdTe_prim_LOPTICS/lvel_isym0/`, `CdTe_prim_LOPTICS/no_lvel_symmetry_on/` (each `vasprun.xml.gz` + `WAVEDER`) | CdTe **primitive cell** (2 atoms), PBE, Γ-centred 4×4×4, `LOPTICS=T NBANDS=24 NEDOS=2000 ISMEAR=0 SIGMA=0.05`. `lvel_isym0` adds `LVEL=T ISYM=0` (36 k-points); `no_lvel_symmetry_on` has neither (8 irreducible k-points) | Transient absorption (`tas.py`) | TAS needs a WAVEDER on a dense mesh, which the Γ-only 64-atom cells cannot give. These are **PyTASER's own fixtures**, so they are also the reference for its numbers. VASP **6.3.0**, not 6.6.0. See below. |
 
 ## What each fixture pins, and why
+
+### `CdTe_doped_thermo/` (dark defect states: doped's own CdTe example)
+
+**Provenance.** Copied unchanged from
+[doped](https://github.com/SMTG-Bham/doped)'s
+`examples/CdTe/CdTe_LZ_thermo_wout_meta.json.gz` (MIT; the 3.2.1 era source
+tree), the file doped's thermodynamics tutorial loads. Its licence text is
+alongside, as `CdTe_doped_thermo/LICENSE`.
+
+What it pins (`tests/test_doped_dark_state.py`):
+
+- The Fermi level, equilibrium and quenched, and the concentrations, are
+  doped's own: Te-rich, annealed at 873 K and measured at 300 K, E_F =
+  0.329 eV and 2.85e15 cm^-3 of v_Cd.
+- The charge-state fractions match doped's concentrations to 1e-9, with
+  the degeneracy factors (6, 8, 1 for v_Cd 0, -1, -2) inside the ratios.
+  At 100 K they keep the Boltzmann ratio where doped's per-site floor
+  sets in.
+- The single-electron levels match doped's metastable (0/-1*) and
+  (-1*/-2) to its 1 meV rounding: v_Cd is negative-U.
+- Its gap is HSE-level, the TAS host fixture's PBE. So the host is
+  refused, which is the point of the gap check; the tests that need both
+  move the host's conduction bands up to doped's gap.
 
 ### `CdTe_prim_LOPTICS/` (transient absorption: PyTASER's own CdTe runs)
 

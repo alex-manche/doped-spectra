@@ -279,3 +279,8 @@ charge balance.
   its charge states in equilibrium. Thermal emission is included, at the
   rates detailed balance with that dark state sets, so with the pump off
   nothing changes and nothing recombines (`docs/roadmap.md`, item 13).
+- Or the dark state comes from doped (`--doped-thermodynamics`,
+  `--defect`). That gives the Fermi level, at equilibrium or quenched from
+  an `--annealing-temperature`; the charge-state fractions, with
+  degeneracy factors; and the concentration. The TAS host then has to be
+  on doped's functional: its gap must match doped's to 0.05 eV.

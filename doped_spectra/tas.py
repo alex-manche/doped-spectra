@@ -235,6 +235,10 @@ host::
 - **A dark Fermi level** gives the host background carriers n_0 and p_0,
   and the defects may take some of those too. The host term's excess
   over the background can then be negative.
+- **From doped.** ``from_doped.dark_defect_state`` reads the dark state
+  from a ``DefectThermodynamics``: the Fermi level, solved by doped or
+  given; the charge-state fractions, with degeneracy factors; and the
+  concentration.
 
 Why not rescale a supercell TAS instead? One defect in 64 CdTe atoms is
 ~4-5e20 cm^-3, above any TAS carrier density. Inside the supercell, the
@@ -363,6 +367,12 @@ class OpticalTransitions:
         """Electrons per band: 2 for ISPIN=1, 1 for ISPIN=2 (pymatgen's
         ``rspin``)."""
         return 3 - self.nspin
+
+    @property
+    def band_gap_eV(self) -> float:
+        """The calculation's own gap, CBM minus VBM over its k-points."""
+        _, vbm, cbm = _band_edges(self)
+        return cbm - vbm
 
 
 @dataclass

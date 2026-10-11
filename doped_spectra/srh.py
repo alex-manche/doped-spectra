@@ -81,7 +81,9 @@ Emission needs a dark state that has carriers to emit into.
       N_(q-1) / N_q = exp((E_F - eps(q/q-1)) / kT)
 
   This is doped's own charge-state ratio at E_F, with degeneracy factors
-  taken as 1.
+  taken as 1. ``from_doped.dark_defect_state`` gives the distribution
+  with them, from doped itself, and detailed balance carries them into
+  the emission rates.
 - **Emission rates, by detailed balance with the dark state.** Electron
   emission from q-1 is C_n^q n_1, and hole emission from q is C_p^(q-1)
   p_1. In the dark, each capture is balanced by its own reverse emission,

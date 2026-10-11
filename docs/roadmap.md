@@ -172,10 +172,27 @@ Moved here from the README so the README itself stays a one-page overview.
         - A degenerate dark host (either density more than 10% below its
           Boltzmann value) is warned about: one capture coefficient per
           carrier does not describe it.
+      - **The dark state from doped.** *Done*:
+        `from_doped.dark_defect_state` and `spec tas defect
+        --doped-thermodynamics --defect`.
+        - The Fermi level is given, or doped solves for it: the
+          equilibrium one, or the quenched one with concentrations frozen
+          in at `--annealing-temperature`.
+        - The charge-state fractions carry the degeneracy factors, which
+          `srh.equilibrium_populations` takes as 1. At v_Cd's quenched
+          Fermi level they put 3% of it in -2 rather than 16%. They are
+          computed from the formation energies in log space. doped's own
+          concentrations are floored per site, and its tables round to
+          1 meV.
+        - The levels are the single-electron ones, metastable included,
+          since a capture moves one electron: v_Cd's (0/-1) and (-1/-2),
+          not its stable (0/-2).
+        - Only the Fermi level crosses to the TAS host. With the emission
+          rates from detailed balance, the levels never need placing on
+          its energy scale. The Fermi level crosses as "eV above the VBM",
+          which needs host and doped on one functional, as defect TAS does
+          anyway, so a host gap more than 0.05 eV from doped's is refused.
       - **Next:**
-        - Reading the dark Fermi level and the transition levels from
-          doped's `DefectThermodynamics`, and placing them on the TAS
-          host's energy scale. Both are inputs for now.
         - Carrier kinetics across delays, rather than one quasi-steady
           snapshot.
         - Real defect LOPTICS data to pin sigma_q against.
