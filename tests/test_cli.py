@@ -668,6 +668,53 @@ def test_xps_parse_alignment_is_applied_and_recorded(vcd_contcar, tmp_path):
         assert after == pytest.approx(before - 0.25)
 
 
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_xps_parse_skips_a_dopant_the_reference_lacks(cdte_supercell_contcar, tmp_path):
+    """Zn_Cd against bulk CdTe: Zn has no reference, so it is left out and
+    recorded, and the Cd and Te sites are referenced as usual."""
+    bulk = Structure.from_file(str(cdte_supercell_contcar))
+    doped = bulk.copy()
+    doped.replace(0, "Zn")
+    doped_contcar = tmp_path / "Zn_Cd_CONTCAR"
+    doped.to(filename=str(doped_contcar))
+
+    for contcar, d in ((doped_contcar, tmp_path / "doped"), (cdte_supercell_contcar, tmp_path / "bulk")):
+        assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
+        _write_fake_xps_outcar(d / "OUTCAR", len(bulk))
+
+    out = tmp_path / "xps.json"
+    assert cli.main([
+        "xps", "parse", "--dir", str(tmp_path / "doped"), "--reference", str(tmp_path / "bulk"),
+        "--alignment", "0", "--output", str(out),
+    ]) == 0
+    data = json.loads(out.read_text())
+    assert data["metadata"]["unreferenced_species"] == {"3d": ["Zn"]}
+    # One entry per inequivalent site, weighted by multiplicity: every
+    # atom but the Zn.
+    assert sum(data["intensities"]) == len(bulk) - 1
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_xps_parse_refuses_a_reference_with_none_of_the_species(cdte_supercell_contcar, tmp_path, capsys):
+    """Skipping a dopant is fine; a reference sharing no species at all is
+    the wrong reference, and an empty spectrum would hide that."""
+    cdte = Structure.from_file(str(cdte_supercell_contcar))
+    znse = cdte.copy()
+    znse.replace_species({"Cd": "Zn", "Te": "Se"})
+    znse_contcar = tmp_path / "ZnSe_CONTCAR"
+    znse.to(filename=str(znse_contcar))
+    for contcar, d in ((cdte_supercell_contcar, tmp_path / "cdte"), (znse_contcar, tmp_path / "znse")):
+        assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
+        _write_fake_xps_outcar(d / "OUTCAR", len(cdte))
+
+    assert cli.main([
+        "xps", "parse", "--dir", str(tmp_path / "cdte"), "--reference", str(tmp_path / "znse"),
+        "--alignment", "0", "--output", str(tmp_path / "x.json"),
+    ]) == 2
+    assert "No site could be referenced" in capsys.readouterr().err
+    assert not (tmp_path / "x.json").exists()
+
+
 def test_xps_parse_refuses_a_charged_cell_without_an_alignment(vcd_contcar, tmp_path):
     """The refusal the charge unlocks at parse time: --reference compares
     two supercells, and on a charged one the offset is of order a volt."""

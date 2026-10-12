@@ -192,6 +192,13 @@ for what this module explicitly does *not* attempt to reproduce
 (photoionisation cross-sections, Shirley background, spin-orbit
 splitting — no simulated XPS lineshape is claimed).
 
+Each species is referenced against its own sites at the same level, so a
+**dopant** has no reference: a bulk cell does not contain it, and in a
+self-referenced cell its only site is the defect. Its shift is left out,
+with a warning, and listed under `unreferenced_species` in the spectrum's
+metadata; the host species are referenced as usual. A reference that
+shares no species with the defect cell at all is refused.
+
 ## UV-Vis/EELS needs a real k-mesh and a lot of empty bands
 
 Unlike every other module here. `optical.py`'s `generate_optical_calculation`

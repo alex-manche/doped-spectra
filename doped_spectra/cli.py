@@ -2103,22 +2103,39 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
 
     levels = sorted({site.level for site in result.sites})
     positions, intensities = [], []
+    unreferenced: dict[str, list[str]] = {}
     for level in levels:
         shifts = xps.core_level_shifts(
             result, reference, level, reference_radius=args.reference_radius,
             defect_frac_coords=args.defect_frac_coords,
             alignment_shift=alignment if alignment is not None else 0.0,
         )
+        skipped = sorted({
+            str(site.species) for site in result.sites
+            if site.level == level and site.index not in shifts
+        })
+        if skipped:
+            unreferenced[level] = skipped
         for site in result.sites:
             if site.level != level or site.index not in shifts:
                 continue
             positions.append(shifts[site.index])
             intensities.append(site.multiplicity)
+    if not positions:
+        raise CLIError(
+            "No site could be referenced: none of the species in "
+            f"{args.dir} has a reference site at the same level"
+            + (f" in {args.reference}" if args.reference else " far from the defect")
+            + ". Check that the reference is the same host."
+        )
 
     spectrum = Spectrum(
         positions=positions, intensities=intensities, kind="xps", units="eV", is_stick=True,
         metadata={
             "technique": "XPS", "quantity": "core_level_shift",
+            # Species with no reference at a level (a dopant, typically):
+            # their shifts are undefined and left out, not set to zero.
+            **({"unreferenced_species": unreferenced} if unreferenced else {}),
             **(alignment.as_metadata() if alignment is not None else {}),
         },
     )

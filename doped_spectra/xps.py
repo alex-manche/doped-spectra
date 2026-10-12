@@ -856,13 +856,28 @@ def core_level_shifts(
         for sp in {sp for sp, _ in ref_candidates}:
             be_ref_by_species[sp] = float(np.mean([v for s, v in ref_candidates if s == sp]))
 
-        missing = {site_species[idx] for idx in site_values if site_species[idx] not in be_ref_by_species}
+        # A species with no reference at this level is skipped, not refused:
+        # a dopant has no counterpart in a bulk reference, and in a
+        # self-referenced cell its only site is the defect itself. Its
+        # shift is undefined; every other species' shift is unaffected.
+        missing = sorted(
+            {str(site_species[idx]) for idx in site_values if site_species[idx] not in be_ref_by_species}
+        )
         if missing:
-            raise ValueError(
-                f"No reference sites with level {level!r} for species "
-                f"{sorted((str(m) for m in missing))}"
+            warnings.warn(
+                f"core_level_shifts: no reference sites with level {level!r} for "
+                f"{', '.join(missing)}, so {'its' if len(missing) == 1 else 'their'} "
+                "shifts are not reported. A dopant has no counterpart in a bulk "
+                "reference (and, self-referenced, no site far from the defect); "
+                "the other species are referenced as usual. The absolute binding "
+                "energies are still in the parsed result.",
+                stacklevel=2,
             )
-        return {idx: v - be_ref_by_species[site_species[idx]] for idx, v in site_values.items()}
+        return {
+            idx: v - be_ref_by_species[site_species[idx]]
+            for idx, v in site_values.items()
+            if site_species[idx] in be_ref_by_species
+        }
 
     be_ref = float(reference)
     return {idx: v - be_ref for idx, v in site_values.items()}
