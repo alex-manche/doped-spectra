@@ -251,7 +251,7 @@ Moved here from the README so the README itself stays a one-page overview.
       linear in N_d, which is what "dilute" means. The trapped carrier sits
       in its own relaxed charge state, so there is also no need to classify
       supercell states by hand.
-    - **Pin a VASP 6.6.1 WAVEDER when a cluster run is next made.** No VASP
+    - **Pin a VASP 6.6.0 WAVEDER when a cluster run is next made.** No VASP
       runs on the development machine, and the fixtures are VASP 6.3.0. Until
       then, the per-parse self-check against VASP's own eps2 is the guard: a
       format change fails the parse instead of rescaling a spectrum. The
