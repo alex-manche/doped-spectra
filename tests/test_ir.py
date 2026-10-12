@@ -43,6 +43,7 @@ from doped_spectra.ir import (  # noqa: E402
 # separately, in test_born_from_metadata_records_donor_and_hashes).
 _BASE_METADATA_KEYS = {
     "technique",
+    "mode_source",
     "n_displacement_calcs",
     "epsilon_electronic",
     "born_charge_sum",
@@ -124,6 +125,177 @@ def test_ir_intensity_matches_phonopy_spectroscopy_for_nonsymmetric_born_charges
     spectrum = ir_spectrum_from_arrays(np.full(4, 100.0), modes, zstar)
     expected = [calculate_ir_intensity(mode, zstar) for mode in modes]
     assert spectrum.intensities == pytest.approx(expected, rel=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# VASP's own second derivatives (IBRION=7/8 DFPT, or 5/6) with LEPSILON
+# ---------------------------------------------------------------------------
+
+
+def _zinc_blende_eps_ion(real_phonon, born, freqs, eig) -> float:
+    """eps_ion of zinc-blende CdTe from its closed form, N (Z* e)^2 /
+    (eps0 V mu omega_TO^2): only the zone-centre TO carries a dipole.
+    Independent of ir.ionic_dielectric_tensor's sum over modes."""
+    from scipy.constants import atomic_mass, c, e, epsilon_0, pi
+
+    from doped_spectra.ir import ir_spectrum_from_arrays
+    from doped_spectra.phonons import phonopy_to_pmg
+
+    cell = phonopy_to_pmg(real_phonon.supercell)
+    symbols = list(real_phonon.supercell.symbols)
+    masses = real_phonon.supercell.masses
+    m_cd, m_te = masses[symbols.index("Cd")], masses[symbols.index("Te")]
+    mu = m_cd * m_te / (m_cd + m_te) * atomic_mass
+    zstar = born[symbols.index("Cd")][0, 0]
+    spectrum = ir_spectrum_from_arrays(freqs, eig, born)
+    omega_to = 2 * pi * c * 100 * spectrum.positions[np.argmax(spectrum.intensities)]
+    return len(cell) / 2 * (zstar * e) ** 2 / (epsilon_0 * cell.volume * 1e-30 * mu * omega_to**2)
+
+
+def _rows(matrix) -> str:
+    return "".join(f"   {r[0]:14.8f}{r[1]:14.8f}{r[2]:14.8f}\n" for r in matrix)
+
+
+def _dfpt_dir_from_real_fixture(tmp_path, *, eps_ion_scale=1.0, ionic=True, fmt="outcar"):
+    """A VASP IBRION=8 + LEPSILON run built from the real CdTe fixture:
+    its force constants, Born charges and eps_inf, written the way VASP
+    writes them (OUTCAR's SECOND DERIVATIVES, or vasprun.xml's mass-
+    weighted Hessian). The eps_ion "VASP printed" is the zinc-blende closed
+    form, times ``eps_ion_scale``."""
+    from phonopy.interface.vasp import write_vasp
+
+    from doped_spectra.phonons import gamma_eigendisplacements
+
+    real = parse_force_sets(_REAL_IR_DIR)
+    born, epsilon = parse_born_charges(_REAL_IR_DIR)
+    freqs, eig = gamma_eigendisplacements(real)
+    eps_ion = np.eye(3) * _zinc_blende_eps_ion(real, born, freqs, eig) * eps_ion_scale
+    fc = real.force_constants
+    natoms = fc.shape[0]
+
+    d = tmp_path / f"dfpt_{fmt}"
+    d.mkdir()
+    write_vasp(d / "POSCAR", real.supercell)
+
+    if fmt == "outcar":
+        labels = [f"{i + 1}{axis}" for i in range(natoms) for axis in "XYZ"]
+        lines = [" SECOND DERIVATIVES (NOT SYMMETRIZED)", " " + "-" * 36,
+                 "       " + " ".join(f"{label:>11s}" for label in labels)]
+        second = -fc.transpose(0, 2, 1, 3).reshape(3 * natoms, 3 * natoms)  # VASP prints -Phi
+        for label, row in zip(labels, second):
+            lines.append(f"{label:>5s} " + " ".join(f"{v:11.6f}" for v in row))
+        text = "\n".join(lines) + "\n\n"
+        text += (" MACROSCOPIC STATIC DIELECTRIC TENSOR (including local field effects in DFT)\n"
+                 " " + "-" * 54 + "\n" + _rows(epsilon) + " " + "-" * 54 + "\n\n")
+        text += (" BORN EFFECTIVE CHARGES (including local field effects) (in |e|, cummulative output)\n"
+                 " " + "-" * 49 + "\n")
+        for i, z in enumerate(born, start=1):
+            text += f" ion {i:4d}\n" + "".join(
+                f"    {k}  {r[0]:11.5f}{r[1]:11.5f}{r[2]:11.5f}\n" for k, r in enumerate(z, start=1)
+            )
+        text += " " + "-" * 49 + "\n\n"
+        if ionic:
+            text += (" MACROSCOPIC STATIC DIELECTRIC TENSOR IONIC CONTRIBUTION\n"
+                     " " + "-" * 37 + "\n" + _rows(eps_ion) + " " + "-" * 37 + "\n")
+        (d / "OUTCAR").write_text(text)
+        return d
+
+    # vasprun.xml: VASP 5's Hessian, -Phi / sqrt(m_i m_j) in eV/A^2/amu.
+    masses = real.supercell.masses
+    symbols = list(real.supercell.symbols)
+    hessian = -fc.transpose(0, 2, 1, 3).reshape(3 * natoms, 3 * natoms)
+    weights = np.repeat(np.sqrt(masses), 3)
+    hessian = hessian / np.outer(weights, weights)
+    types = list(dict.fromkeys(symbols))
+    lines = ['<?xml version="1.0" encoding="ISO-8859-1"?>', "<modeling>",
+             '<generator><i type="string" name="version">5.4.4</i></generator>',
+             '<atominfo><array name="atomtypes"><set>']
+    for t in types:
+        lines.append(f"<rc><c>{symbols.count(t)}</c><c>{t}</c><c>{masses[symbols.index(t)]:.8f}</c>"
+                     f"<c>0.0</c><c>PAW_PBE {t}</c></rc>")
+    lines += ["</set></array></atominfo>", "<calculation>", '<varray name="epsilon">']
+    lines += [f"<v> {r[0]:.8f} {r[1]:.8f} {r[2]:.8f} </v>" for r in epsilon]
+    lines += ["</varray>", '<array name="born_charges">']
+    for atom in born:
+        lines += ["<set>"] + [f"<v> {r[0]:.8f} {r[1]:.8f} {r[2]:.8f} </v>" for r in atom] + ["</set>"]
+    lines.append("</array>")
+    if ionic:
+        lines += ['<varray name="epsilon_ion">'] + [
+            f"<v> {r[0]:.8f} {r[1]:.8f} {r[2]:.8f} </v>" for r in eps_ion] + ["</varray>"]
+    lines += ["<dynmat>", '<varray name="hessian">']
+    lines += ["<v> " + " ".join(f"{v:.10e}" for v in row) + " </v>" for row in hessian]
+    lines += ["</varray>", "</dynmat>", "</calculation></modeling>"]
+    (d / "vasprun.xml").write_text("\n".join(lines))
+    return d
+
+
+def test_ionic_dielectric_tensor_matches_the_zinc_blende_closed_form():
+    """eps_ion summed over every mode of the real 64-atom CdTe cell equals
+    the closed form, where only the TO mode carries a dipole: 3.30, which
+    with eps_inf = 8.72 gives eps_0 = 12.0."""
+    from doped_spectra.ir import ionic_dielectric_tensor
+    from doped_spectra.phonons import gamma_eigendisplacements, phonopy_to_pmg
+
+    real = parse_force_sets(_REAL_IR_DIR)
+    born, _ = parse_born_charges(_REAL_IR_DIR)
+    freqs, eig = gamma_eigendisplacements(real)
+    eps_ion = ionic_dielectric_tensor(freqs, eig, born, phonopy_to_pmg(real.supercell).volume)
+    expected = _zinc_blende_eps_ion(real, born, freqs, eig)
+    assert np.diag(eps_ion) == pytest.approx([expected] * 3, rel=1e-6)
+    assert expected == pytest.approx(3.30, abs=0.01)
+    assert np.abs(eps_ion - np.diag(np.diag(eps_ion))).max() < 1e-8
+
+
+@pytest.mark.parametrize("fmt", ["outcar", "vasprun"])
+def test_a_dfpt_run_gives_the_finite_displacement_spectrum(tmp_path, fmt):
+    """The same force constants and Born charges, read from VASP's own
+    second derivatives instead of Phonopy displacements, give the same
+    spectrum -- and eps_ion rebuilt from them matches what VASP printed."""
+    from doped_spectra.ir import is_dfpt_directory
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path, fmt=fmt)
+    assert is_dfpt_directory(dfpt) and not is_dfpt_directory(_REAL_IR_DIR)
+
+    via_dfpt = gamma_point_ir_spectrum(dfpt)
+    via_displacements = gamma_point_ir_spectrum(_REAL_IR_DIR)
+    # The OUTCAR prints its second derivatives to six decimals, as VASP's
+    # own does: the frequencies then agree to ~1e-5, not exactly.
+    assert via_dfpt.positions == pytest.approx(via_displacements.positions, rel=2e-5)
+    assert via_dfpt.intensities == pytest.approx(via_displacements.intensities, rel=1e-3, abs=1e-8)
+
+    md = via_dfpt.metadata
+    assert md["mode_source"] == "dfpt"
+    assert md["second_derivatives_from"].endswith("OUTCAR" if fmt == "outcar" else "vasprun.xml")
+    assert md["eps_ion_check"]["status"] == "passed"
+    assert md["eps_ion_check"]["relative_deviation"] < 1e-3
+    assert "n_displacement_calcs" not in md
+
+
+def test_an_eps_ion_mismatch_is_refused_unless_overridden(tmp_path):
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path, eps_ion_scale=1.5)
+    with pytest.raises(ValueError, match="eps_ion rebuilt from the parsed modes"):
+        gamma_point_ir_spectrum(dfpt)
+    with pytest.warns(UserWarning, match="eps_ion rebuilt"):
+        spectrum = gamma_point_ir_spectrum(dfpt, check_eps_ion=False)
+    check = spectrum.metadata["eps_ion_check"]
+    assert check["status"].startswith("failed, overridden")
+    assert check["relative_deviation"] == pytest.approx(1 / 3, rel=1e-3)  # |1 - 1.5| / 1.5
+
+
+def test_eps_ion_check_without_an_ionic_tensor_is_recorded_not_refused(tmp_path):
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path, ionic=False)
+    spectrum = gamma_point_ir_spectrum(dfpt)
+    assert spectrum.metadata["eps_ion_check"]["status"].startswith("not available")
+
+
+def test_a_dfpt_run_can_lend_its_born_charges(tmp_path):
+    """born_from accepts a VASP second-derivative run as the donor."""
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path)
+    with pytest.warns(UserWarning):
+        spectrum = gamma_point_ir_spectrum(_REAL_IR_DIR, born_from=dfpt)
+    reference = gamma_point_ir_spectrum(_REAL_IR_DIR)
+    assert spectrum.intensities == pytest.approx(reference.intensities, rel=1e-6, abs=1e-8)
+    assert spectrum.metadata["born_from"] == str(dfpt.resolve())
 
 
 def test_generate_ir_calculation_layout(cdte, tmp_path):

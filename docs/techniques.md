@@ -169,6 +169,36 @@ Available for `nmr`, `xps`, `xas`/`xanes`/`exafs`, `optical` and
 displacement set `setup` generated, which a regenerated manifest cannot
 vouch for, so set those up with `setup`.
 
+## IR from one VASP run: DFPT (IBRION=7/8) with LEPSILON
+
+`spec ir parse --dir DIR` also reads a finished VASP IBRION=7/8 (DFPT)
+or 5/6 run with `LEPSILON`. The force constants, the Born charges and
+eps_inf then all come from that one directory:
+
+- the force constants from `vasprun.xml`'s Hessian, or failing that the
+  OUTCAR's `SECOND DERIVATIVES` block, through Phonopy's own readers;
+- the structure from the run's POSCAR;
+- the Born charges and eps_inf as for any LEPSILON run.
+
+Everything downstream is shared with the finite-displacement route.
+
+Such a run also prints the ionic dielectric tensor. The parse rebuilds it
+from the modes and Born charges it has just read, as
+eps_ion = e²/(ε₀ V u) Σₘ zₘ zₘᵀ/ωₘ² with zₘ = Σₐ Z*ₐ·Xₘ,ₐ, and refuses the
+parse if the two differ by more than 5% (Frobenius norm): the modes and the
+Born charges would then not be describing the same calculation.
+`--no-eps-ion-check` parses anyway, with a warning. The comparison is
+recorded in the spectrum's metadata as `eps_ion_check`. On real CdTe the
+sum over all 192 modes reproduces the zinc-blende closed form,
+N(Z*e)²/(ε₀Vμω_TO²) = 3.30, to 10⁻⁶. A hand check on NFPP (104 atoms,
+DFT+U) agreed with VASP to 0.6%: diag(5.21, 4.55, 4.66) against
+diag(5.23, 4.58, 4.69).
+
+The same directory is a mode source for Raman: `spec raman setup --ir-dir`
+takes either a `spec ir setup` directory or a DFPT run, and refuses modes
+for a cell with a different number of atoms. `--born-from` takes either
+kind of directory too.
+
 ## Sorting Raman-candidate modes by frequency is not enough
 
 You have to project onto the atomic motif you actually care about.

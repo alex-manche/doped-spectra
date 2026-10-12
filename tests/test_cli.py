@@ -255,6 +255,57 @@ def test_raman_setup_needs_a_completed_ir_dir_with_force_constants(cdte_contcar,
     _assert_dir_empty_or_absent(raman_out)
 
 
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_reads_a_dfpt_run(tmp_path, capsys):
+    """A VASP IBRION=8 + LEPSILON directory, parsed directly: the eps_ion
+    consistency check runs and is reported."""
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path)
+    out = tmp_path / "ir.json"
+    assert cli.main(["ir", "parse", "--dir", str(dfpt), "--output", str(out)]) == 0
+    assert "eps_ion check (passed)" in capsys.readouterr().out
+    assert json.loads(out.read_text())["metadata"]["mode_source"] == "dfpt"
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_refuses_an_inconsistent_dfpt_run_unless_told(tmp_path, capsys):
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path, eps_ion_scale=1.5)
+    args = ["ir", "parse", "--dir", str(dfpt), "--output", str(tmp_path / "ir.json")]
+    assert cli.main(args) == 1
+    assert "--no-eps-ion-check" in capsys.readouterr().err
+    assert not (tmp_path / "ir.json").exists()
+    assert cli.main([*args, "--no-eps-ion-check"]) == 0
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_raman_setup_takes_its_modes_from_a_dfpt_run(tmp_path, capsys):
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path)
+    out = tmp_path / "raman"
+    assert cli.main([
+        "raman", "setup", "--structure", str(dfpt / "POSCAR"), "--ir-dir", str(dfpt),
+        "--freq-min", "139", "--freq-max", "140", "--output-dir", str(out), "--dry-run", "--verbose",
+    ]) == 0
+    assert "Gamma-point modes available" in capsys.readouterr().out
+    _assert_dir_empty_or_absent(out)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_raman_setup_refuses_modes_from_another_cell(cdte_contcar, tmp_path, capsys):
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path)
+    assert cli.main([
+        "raman", "setup", "--structure", str(cdte_contcar), "--ir-dir", str(dfpt),
+        "--output-dir", str(tmp_path / "raman"), "--dry-run",
+    ]) == 2
+    assert "must be the same cell" in capsys.readouterr().err
+
+
 def test_nmr_setup_dry_run(cdte_contcar, tmp_path, capsys):
     output_dir = tmp_path / "nmr_out"
     rc = cli.main(["nmr", "setup", "--structure", str(cdte_contcar), "--output-dir", str(output_dir), "--dry-run"])

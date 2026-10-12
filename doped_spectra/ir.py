@@ -11,6 +11,18 @@ Workflow
    Phonopy-Spectroscopy implements, so when it is installed we delegate to
    it; a minimal NumPy fallback is provided here.
 
+Alternatively, one VASP run does steps 1 and 2 together: IBRION=7/8
+(DFPT, or 5/6 for VASP's own finite differences) with LEPSILON. Its
+force constants (vasprun.xml's Hessian or the OUTCAR's SECOND
+DERIVATIVES), Born charges and eps_inf are all read from that one
+directory (``parse_dfpt_force_constants``, ``is_dfpt_directory``), into
+the same Phonopy object the displacement route builds. Such a run also
+prints eps_ion, and ``gamma_point_ir_spectrum`` rebuilds it from the
+parsed modes and Born charges (``ionic_dielectric_tensor``) and refuses a
+mismatch beyond ``EPS_ION_TOLERANCE``: it is the check that the modes and
+the Born charges describe the same calculation. ``gamma_modes`` is the
+mode source for both layouts, and Raman setup uses it too.
+
 Phonopy I/O (steps 1-2 above) lives in this module too, split into a
 "setup" half (``generate_ir_calculation``, wrapped by ``examples/CdTe/
 setup_ir.py``) and a "parse" half (``parse_force_sets``,
@@ -89,6 +101,11 @@ __all__ = [
     "read_ir_manifest",
     "parse_force_sets",
     "parse_born_charges",
+    "is_dfpt_directory",
+    "parse_dfpt_force_constants",
+    "ionic_dielectric_tensor",
+    "gamma_modes",
+    "EPS_ION_TOLERANCE",
     "born_charge_sum",
     "gamma_point_ir_spectrum",
 ]
@@ -563,7 +580,20 @@ def parse_born_charges(
     non-analytic corrections), which keeps only symmetry-independent atoms.
     ``epsilon`` has shape ``(3, 3)`` (electronic/high-frequency part).
     """
-    born_dir = Path(output_dir) / "born_charges"
+    return _read_lepsilon(
+        Path(output_dir) / "born_charges", vasprun_name, outcar_name,
+        missing_hint="run generate_ir_calculation first, or check outcar_name/"
+                     "vasprun_name if the LEPSILON output was renamed",
+    )
+
+
+def _read_lepsilon(
+    born_dir: Path, vasprun_name: str = "vasprun.xml", outcar_name: str = "OUTCAR",
+    missing_hint: str = "is this a finished LEPSILON calculation?",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Born charges and eps_inf from a LEPSILON run's own directory:
+    ``born_charges/`` of a generate_ir_calculation root, or a VASP
+    second-derivative run, which carries them itself."""
     vasprun_path = born_dir / vasprun_name
 
     if vasprun_path.exists():
@@ -586,9 +616,7 @@ def parse_born_charges(
     outcar_path = born_dir / outcar_name
     if not outcar_path.exists():
         raise FileNotFoundError(
-            f"Neither {vasprun_path} nor {outcar_path} found — run "
-            "generate_ir_calculation first, or check outcar_name/"
-            "vasprun_name if the LEPSILON output was renamed"
+            f"Neither {vasprun_path} nor {outcar_path} found — {missing_hint}"
         )
 
     from ._outcar import load_outcar_for_reading
@@ -602,6 +630,269 @@ def parse_born_charges(
             "a LEPSILON=.TRUE. calculation?"
         )
     return born, np.asarray(outcar.dielectric_tensor)
+
+
+# ---------------------------------------------------------------------------
+# VASP's own second derivatives: IBRION=7/8 (DFPT) or 5/6 (finite
+# differences inside VASP), with LEPSILON in the same run
+# ---------------------------------------------------------------------------
+#
+# One VASP run then holds everything an IR spectrum needs: the force
+# constants (vasprun.xml's mass-weighted Hessian, or the OUTCAR's SECOND
+# DERIVATIVES block), the Born charges and eps_inf. Both force-constant
+# formats are read through Phonopy's own readers -- the ones behind
+# `phonopy --fc vasprun.xml` / `--fc OUTCAR` -- into the same Phonopy
+# object the finite-displacement route builds, so everything downstream
+# (eigendisplacements, intensities, Raman's mode source) is shared.
+
+#: How far eps_ion rebuilt from the parsed modes and Born charges may sit
+#: from the ionic dielectric tensor VASP printed for the same run, as
+#: ||difference|| / ||eps_ion VASP|| (Frobenius norms), before the parse is
+#: refused. A hand check on NFPP (104 atoms, DFT+U) agreed to 0.6%:
+#: diag(5.21, 4.55, 4.66) against VASP's diag(5.23, 4.58, 4.69). Anything
+#: near 5% means the modes and the Born charges are not describing the
+#: same calculation.
+EPS_ION_TOLERANCE = 0.05
+
+
+def _file_mentions(path: Path, needle: str) -> bool:
+    with open(path, errors="replace") as handle:
+        return any(needle in line for line in handle)
+
+
+def _second_derivative_source(directory: Path) -> Path | None:
+    """The file holding VASP's second derivatives in ``directory``:
+    vasprun.xml if it has a dynmat block, else an OUTCAR with SECOND
+    DERIVATIVES, else ``None``."""
+    vasprun = directory / "vasprun.xml"
+    if vasprun.exists() and _file_mentions(vasprun, "<dynmat"):
+        return vasprun
+    outcar = directory / "OUTCAR"
+    if outcar.exists() and _file_mentions(outcar, " SECOND DERIVATIVES"):
+        return outcar
+    return None
+
+
+def is_dfpt_directory(directory: str | Path) -> bool:
+    """True for a finished VASP second-derivative run (IBRION=5-8) in
+    ``directory`` itself, as opposed to a ``generate_ir_calculation`` root
+    (which has a ``phonopy_disp.yaml`` and no VASP output of its own)."""
+    directory = Path(directory)
+    if (directory / "phonopy_disp.yaml").exists():
+        return False
+    return _second_derivative_source(directory) is not None
+
+
+def _run_structure(directory: Path) -> Structure:
+    for name in ("POSCAR", "CONTCAR"):
+        if (directory / name).exists():
+            return Structure.from_file(directory / name)
+    raise FileNotFoundError(
+        f"{directory} has no POSCAR or CONTCAR: the cell the force constants "
+        "belong to is needed to build the modes"
+    )
+
+
+def _warn_if_imaginary(phonon: "Phonopy", directory: Path, what: str) -> None:
+    """A handful of modes a few cm^-1 imaginary is noise on the acoustic
+    branch; past -20 cm^-1 it is not."""
+    phonon.run_qpoints([[0.0, 0.0, 0.0]])
+    freqs = phonon.qpoints.frequencies[0] * THZ_TO_CM1
+    imaginary = sorted(freqs[freqs < -20.0].tolist())
+    if imaginary:
+        warnings.warn(
+            f"{len(imaginary)} Gamma-point mode(s) below -20 cm^-1 in "
+            f"{directory} ({what}): {imaginary} cm^-1 -- check the "
+            "calculation converged and that the starting structure was a "
+            "genuine minimum.",
+            stacklevel=3,
+        )
+
+
+def parse_dfpt_force_constants(directory: str | Path, symprec: float = 1e-5) -> "Phonopy":
+    """Force constants from a finished VASP IBRION=5-8 run in
+    ``directory``, as a Phonopy object of that cell (treated as its own
+    unit cell, like ``parse_force_sets``'s).
+
+    Read with Phonopy's own readers: vasprun.xml's Hessian, which VASP
+    writes mass-weighted (Phonopy multiplies the masses VASP used back
+    in, and converts VASP 6's THz^2 unit), or failing that the OUTCAR's
+    SECOND DERIVATIVES block. The structure is the run's POSCAR. The force
+    constants are symmetrised (acoustic sum rule and index permutation),
+    as the finite-displacement route's are.
+    """
+    _require_phonopy()
+    from phonopy import Phonopy
+    from phonopy.interface.vasp import get_force_constants_OUTCAR, parse_force_constants
+
+    directory = Path(directory)
+    source = _second_derivative_source(directory)
+    if source is None:
+        raise FileNotFoundError(
+            f"No VASP second derivatives in {directory}: neither a vasprun.xml "
+            "with a dynmat block nor an OUTCAR with SECOND DERIVATIVES. Is "
+            "this a finished IBRION=7/8 (or 5/6) calculation?"
+        )
+    structure = _run_structure(directory)
+    if source.name == "vasprun.xml":
+        fc, _ = parse_force_constants(source)
+    else:
+        fc = get_force_constants_OUTCAR(source)
+    fc = np.asarray(fc, dtype=float)
+    natoms = len(structure)
+    if fc.shape != (natoms, natoms, 3, 3):
+        raise ValueError(
+            f"{source} holds force constants for {fc.shape[0]} atoms, but the "
+            f"run's structure has {natoms}"
+        )
+
+    phonon = Phonopy(
+        pmg_to_phonopy(structure), supercell_matrix=_IDENTITY,
+        primitive_matrix="P", symprec=symprec,
+    )
+    phonon.force_constants = fc
+    phonon.symmetrize_force_constants()
+    _warn_if_imaginary(phonon, directory, f"force constants from {source.name}")
+    return phonon
+
+
+def ionic_dielectric_tensor(
+    frequencies_cm1: np.ndarray,
+    eigendisplacements: np.ndarray,
+    born_charges: np.ndarray,
+    volume_ang3: float,
+    n_acoustic: int = 3,
+) -> np.ndarray:
+    """The ionic contribution to the static dielectric tensor, from the
+    Gamma modes and the Born charges:
+
+        eps_ion_ij = e^2 / (eps_0 V u) Sum_m z_m,i z_m,j / omega_m^2,
+        z_m = Sum_a Z*_a . X_m,a
+
+    with ``X`` the mass-weighted eigendisplacements in amu^-1/2 (as
+    ``phonons.gamma_eigendisplacements`` returns them), ``V`` the cell
+    volume and ``u`` the atomic mass unit. The ``n_acoustic`` modes of
+    smallest |omega| are left out: rigid translations, which the sum rule
+    makes dipole-free. An imaginary mode enters with omega^2 < 0, as it
+    does in the inverse of the force constants VASP uses.
+    """
+    from scipy.constants import atomic_mass, c, e, epsilon_0, pi
+
+    freqs = np.asarray(frequencies_cm1, dtype=float)
+    disp = np.asarray(eigendisplacements, dtype=float)
+    zstar = np.asarray(born_charges, dtype=float)
+    keep = np.argsort(np.abs(freqs))[n_acoustic:]
+
+    z = np.einsum("aik,mak->mi", zstar, disp[keep])
+    omega = 2.0 * pi * c * 100.0 * freqs[keep]  # cm^-1 -> rad/s
+    omega_sq = np.sign(omega) * omega**2
+    prefactor = e**2 / (epsilon_0 * volume_ang3 * 1e-30 * atomic_mass)
+    return prefactor * np.einsum("mi,mj,m->ij", z, z, 1.0 / omega_sq)
+
+
+def _vasprun_varray(path: Path, name: str) -> np.ndarray | None:
+    import xml.etree.ElementTree as ET
+
+    for _, element in ET.iterparse(path):
+        if element.tag == "varray" and element.attrib.get("name") == name:
+            return np.array([[float(x) for x in v.text.split()] for v in element.findall("v")])
+    return None
+
+
+def _vasp_ionic_dielectric(directory: Path) -> tuple[np.ndarray | None, Path | None]:
+    """The eps_ion VASP printed for this run (OUTCAR first, then
+    vasprun.xml's epsilon_ion), or ``(None, None)``."""
+    outcar = directory / "OUTCAR"
+    if outcar.exists():
+        from ._outcar import load_outcar_for_reading
+
+        reader = load_outcar_for_reading(outcar)
+        try:
+            reader.read_lepsilon_ionic()
+        except Exception:  # noqa: BLE001 -- absent or truncated: try vasprun.xml
+            pass
+        else:
+            tensor = np.asarray(reader.dielectric_ionic_tensor, dtype=float)
+            if np.any(tensor):  # pymatgen leaves zeros when the block is absent
+                return tensor, outcar
+    vasprun = directory / "vasprun.xml"
+    if vasprun.exists():
+        tensor = _vasprun_varray(vasprun, "epsilon_ion")
+        if tensor is not None and tensor.shape == (3, 3):
+            return tensor, vasprun
+    return None, None
+
+
+def _eps_ion_check(
+    directory: Path,
+    recomputed: np.ndarray,
+    tolerance: float = EPS_ION_TOLERANCE,
+) -> dict:
+    """Compare eps_ion rebuilt from the parsed modes and Born charges with
+    the one VASP printed for the same run. Returns the record for the
+    Spectrum's metadata, ``status`` "passed", "failed" (with the refusal
+    text under ``message``) or "not available"."""
+    vasp, source = _vasp_ionic_dielectric(directory)
+    if vasp is None:
+        return {"status": "not available: VASP printed no ionic dielectric tensor"}
+    deviation = float(np.linalg.norm(recomputed - vasp) / np.linalg.norm(vasp))
+    record = {
+        "status": "passed" if deviation <= tolerance else "failed",
+        "vasp": np.round(vasp, 4).tolist(),
+        "recomputed": np.round(recomputed, 4).tolist(),
+        "relative_deviation": deviation,
+        "tolerance": tolerance,
+        "source": str(source),
+    }
+    if deviation > tolerance:
+        record["message"] = (
+            "eps_ion rebuilt from the parsed modes and Born charges, "
+            f"diag({', '.join(f'{v:.3g}' for v in np.diag(recomputed))}), differs "
+            f"from the ionic dielectric tensor VASP printed in {source}, "
+            f"diag({', '.join(f'{v:.3g}' for v in np.diag(vasp))}), by "
+            f"{deviation:.1%} (tolerance {tolerance:.0%}). The modes and the "
+            "Born charges are not describing the same calculation: check the "
+            "POSCAR is the cell VASP ran and that the Born charges come from "
+            "this run. eps_ion goes as 1/omega^2, so a soft or imaginary mode "
+            "can also move it. Pass check_eps_ion=False (CLI: "
+            "--no-eps-ion-check) to parse anyway."
+        )
+    return record
+
+
+def _born_and_epsilon(directory: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Born charges and eps_inf for either layout: a VASP second-derivative
+    run carries them itself, a generate_ir_calculation root in
+    born_charges/."""
+    if is_dfpt_directory(directory):
+        return _read_lepsilon(directory)
+    return parse_born_charges(directory)
+
+
+def gamma_modes(ir_dir: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
+    """``(frequencies_cm1, eigendisplacements, provenance)`` at Gamma, from
+    whichever kind of IR calculation ``ir_dir`` holds: a
+    ``generate_ir_calculation`` root (Phonopy finite displacements) or a
+    VASP IBRION=5-8 run. The mode source for both ``gamma_point_ir_
+    spectrum`` and Raman setup (``spec raman setup --ir-dir``)."""
+    phonon, provenance = _mode_phonon(Path(ir_dir))
+    freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
+    return freqs_cm1, eigendisplacements, provenance
+
+
+def _mode_phonon(ir_dir: Path) -> tuple["Phonopy", dict]:
+    """The Phonopy object with force constants for either layout, and
+    where its modes came from."""
+    if is_dfpt_directory(ir_dir):
+        return parse_dfpt_force_constants(ir_dir), {
+            "mode_source": "dfpt",
+            "second_derivatives_from": str(_second_derivative_source(ir_dir)),
+        }
+    phonon = parse_force_sets(ir_dir)
+    return phonon, {
+        "mode_source": "finite_displacement",
+        "n_displacement_calcs": len(phonon.dataset["first_atoms"]),
+    }
 
 
 def born_charge_sum(born: np.ndarray) -> float:
@@ -702,7 +993,7 @@ def _check_born_from_layout(born_from: Path) -> None:
             "directory as output_dir, containing a born_charges/ "
             "subdirectory."
         )
-    if (born_from / "born_charges").is_dir():
+    if (born_from / "born_charges").is_dir() or is_dfpt_directory(born_from):
         return
     for name in ("vasprun.xml", "OUTCAR"):
         if (born_from / name).exists():
@@ -732,6 +1023,12 @@ def _donor_cell(born_from: Path) -> tuple["PhonopyAtoms", Path]:
     no POSCAR at all, which is how a finished calculation often arrives.
     """
     _require_phonopy()
+    if is_dfpt_directory(born_from):
+        from phonopy.interface.vasp import read_vasp
+
+        for name in ("POSCAR", "CONTCAR"):
+            if (born_from / name).exists():
+                return read_vasp(born_from / name), born_from / name
     poscar = born_from / "born_charges" / "POSCAR"
     if poscar.exists():
         from phonopy.interface.vasp import read_vasp
@@ -1009,7 +1306,7 @@ def _local_born_sum(output_dir: Path) -> float | None:
     (the reason ``_outcar.load_outcar_for_reading`` exists at all).
     """
     try:
-        born_local, _ = parse_born_charges(output_dir)
+        born_local, _ = _born_and_epsilon(output_dir)
         return born_charge_sum(born_local)
     except Exception:  # noqa: BLE001 -- best-effort diagnostic, see docstring
         return None
@@ -1019,7 +1316,7 @@ def _local_lepsilon_output(output_dir: Path) -> Path | None:
     """A finished LEPSILON output in ``output_dir``'s own born_charges/,
     if there is one -- worth naming when born_from overrides it, since
     "I pointed at the wrong directory" looks exactly like this."""
-    born_dir = output_dir / "born_charges"
+    born_dir = output_dir if is_dfpt_directory(output_dir) else output_dir / "born_charges"
     for name in ("vasprun.xml", "OUTCAR"):
         if (born_dir / name).exists():
             return born_dir / name
@@ -1032,11 +1329,21 @@ def gamma_point_ir_spectrum(
     nac: bool = False,
     metadata: dict | None = None,
     born_from: str | Path | None = None,
+    check_eps_ion: bool = True,
 ) -> Spectrum:
     """End-to-end IR post-processing of a completed ``generate_ir_calculation``
     directory: parse forces -> force constants -> Gamma-point frequencies and
     mass-weighted eigendisplacements, parse Born charges, and combine via
     ``ir_spectrum_from_arrays``.
+
+    ``output_dir`` can also be a finished VASP IBRION=7/8 (DFPT) or 5/6
+    run with LEPSILON (``is_dfpt_directory``): the force constants, Born
+    charges and eps_inf then all come from that one run (see
+    ``parse_dfpt_force_constants``). VASP also prints eps_ion for such a
+    run, and it is rebuilt here from the parsed modes and Born charges
+    (``ionic_dielectric_tensor``) as a consistency check, refused beyond
+    ``EPS_ION_TOLERANCE``; ``check_eps_ion=False`` skips the refusal. The
+    comparison is recorded as ``metadata["eps_ion_check"]``.
 
     Parameters
     ----------
@@ -1143,7 +1450,7 @@ def gamma_point_ir_spectrum(
     keys appear when ``born_from`` is ``None``.
     """
     output_dir = Path(output_dir)
-    phonon = parse_force_sets(output_dir)
+    phonon, mode_metadata = _mode_phonon(output_dir)
 
     # A donor that *is* output_dir is not an approximation and must not be
     # described as one -- the warning below would be false, so this is
@@ -1154,13 +1461,13 @@ def gamma_point_ir_spectrum(
     donor_metadata: dict = {}
     local_lepsilon: Path | None = None  # only looked for on the donor path
     if born_from is None:
-        born, epsilon = parse_born_charges(output_dir)
+        born, epsilon = _born_and_epsilon(output_dir)
         born_source: Path = output_dir
     else:
         born_from = Path(born_from)
         _check_born_from_layout(born_from)
         try:
-            born, epsilon = parse_born_charges(born_from)
+            born, epsilon = _born_and_epsilon(born_from)
         except FileNotFoundError as exc:
             raise FileNotFoundError(
                 f"No LEPSILON output under born_from={born_from}: {exc}"
@@ -1272,8 +1579,26 @@ def gamma_point_ir_spectrum(
     # -- see there for why this isn't just inlined.
     freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
 
+    # A VASP second-derivative run also printed eps_ion: rebuilt from the
+    # modes and Born charges just parsed, it has to agree. Only with this
+    # run's own Born charges -- borrowed ones are a different calculation.
+    if mode_metadata["mode_source"] == "dfpt":
+        if born_from is not None:
+            mode_metadata["eps_ion_check"] = {"status": "skipped: Born charges borrowed (born_from)"}
+        else:
+            recomputed = ionic_dielectric_tensor(
+                freqs_cm1, eigendisplacements, born, phonopy_to_pmg(phonon.supercell).volume,
+            )
+            check = _eps_ion_check(output_dir, recomputed)
+            if check["status"] == "failed":
+                if check_eps_ion:
+                    raise ValueError(check["message"])
+                check["status"] = "failed, overridden (check_eps_ion=False)"
+                warnings.warn(check["message"], stacklevel=2)
+            mode_metadata["eps_ion_check"] = check
+
     md = {
-        "n_displacement_calcs": len(phonon.dataset["first_atoms"]),
+        **mode_metadata,
         "epsilon_electronic": epsilon.tolist(),
         "born_charge_sum": zstar_sum,
         "nac": nac,

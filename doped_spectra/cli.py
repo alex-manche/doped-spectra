@@ -1608,10 +1608,15 @@ def _cmd_ir_parse(args: argparse.Namespace) -> int:
 
     spectrum = ir.gamma_point_ir_spectrum(
         args.dir, drop_below_cm1=args.drop_below, nac=args.nac, born_from=args.born_from,
+        check_eps_ion=not args.no_eps_ion_check,
     )
     output = args.output or str(Path(args.dir) / "ir_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output} ({spectrum.positions.size} modes kept)")
+    check = spectrum.metadata.get("eps_ion_check") or {}
+    if "relative_deviation" in check:
+        print(f"  eps_ion check ({check['status']}): rebuilt from the modes and Born charges, "
+              f"{check['relative_deviation']:.2%} from VASP's")
     return 0
 
 
@@ -1628,10 +1633,15 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     setup.set_defaults(func=_cmd_ir_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
-    parse.add_argument("--dir", required=True, help="generate_ir_calculation output directory")
+    parse.add_argument("--dir", required=True, help="generate_ir_calculation output directory, or a finished VASP IBRION=7/8 (DFPT) or 5/6 run with LEPSILON, whose force constants, Born charges and eps_inf all come from that one run")
     parse.add_argument("--nac", action="store_true", help="Attach the non-analytic-term correction (see gamma_point_ir_spectrum's docstring)")
     parse.add_argument("--born-from", default=None, metavar="DIR", help="Take the Born charges and eps_inf from this IR calculation directory instead of --dir's own born_charges/ -- for a charged cell, whose modes are well defined but whose dielectric response is not (see gamma_point_ir_spectrum's docstring)")
     parse.add_argument("--drop-below", type=float, default=5.0, help="Discard modes below this frequency (cm^-1)")
+    parse.add_argument(
+        "--no-eps-ion-check", action="store_true",
+        help="For a VASP IBRION=5-8 run: parse even when eps_ion rebuilt from the modes "
+             "and Born charges disagrees with VASP's by more than 5%% (recorded, and warned about)",
+    )
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/ir_spectrum.json)")
     parse.add_argument(
         "--u-sweep", action="store_true",
@@ -1691,17 +1701,22 @@ def _build_mode_filter(args: argparse.Namespace, structure):
 
 
 def _cmd_raman_setup(args: argparse.Namespace) -> int:
-    from . import ir, phonons, raman
+    from . import ir, raman
 
     structure = _setup_structure(args, "raman")
     kpoints = _parse_kpoints(args.kpoints)
     raman_incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
-    phonon = ir.parse_force_sets(args.ir_dir)
-    freqs_cm1, eigendisplacements = phonons.gamma_eigendisplacements(phonon)
+    freqs_cm1, eigendisplacements, mode_source = ir.gamma_modes(args.ir_dir)
+    if eigendisplacements.shape[1] != len(structure):
+        raise CLIError(
+            f"--ir-dir {args.ir_dir} has modes for {eigendisplacements.shape[1]} atoms, "
+            f"but the structure being set up has {len(structure)}: they must be the same cell"
+        )
     args.__eigendisplacements__ = eigendisplacements  # threaded into the mode_filter closure
     mode_filter, mode_filter_description = _build_mode_filter(args, structure)
-    _vprint(args, f"({freqs_cm1.size} Gamma-point modes available from {args.ir_dir})")
+    _vprint(args, f"({freqs_cm1.size} Gamma-point modes available from {args.ir_dir}, "
+                  f"{mode_source['mode_source'].replace('_', ' ')})")
 
     def _setup(output_dir: Path) -> dict:
         return raman.generate_raman_calculation(
@@ -1730,7 +1745,7 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
 
     setup = stages.add_parser("setup", help="Write the +/-step LEPSILON VASP inputs for the selected modes")
     _add_common_setup_args(setup)
-    setup.add_argument("--ir-dir", required=True, help="A completed 'spec ir setup' directory (force constants come from here)")
+    setup.add_argument("--ir-dir", required=True, help="Where the modes come from: a completed 'spec ir setup' directory, or a finished VASP IBRION=7/8 (DFPT) or 5/6 run")
     setup.add_argument("--step", type=float, default=0.01, help="Normal-coordinate displacement step")
     setup.add_argument("--freq-min", type=float, default=None, help="Minimum mode frequency to include (cm^-1)")
     setup.add_argument("--freq-max", type=float, default=None, help="Maximum mode frequency to include (cm^-1)")
