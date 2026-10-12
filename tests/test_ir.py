@@ -132,6 +132,17 @@ def test_ir_intensity_matches_phonopy_spectroscopy_for_nonsymmetric_born_charges
 # ---------------------------------------------------------------------------
 
 
+def _real_ir(tmp_path) -> Path:
+    """A copy of the real CdTe IR fixture: parse_force_sets writes
+    FORCE_SETS beside the dataset, and the fixture itself must not change."""
+    import shutil
+
+    copy = tmp_path / "CdTe_bulk_IR"
+    if not copy.exists():
+        shutil.copytree(_REAL_IR_DIR, copy)
+    return copy
+
+
 def _zinc_blende_eps_ion(real_phonon, born, freqs, eig) -> float:
     """eps_ion of zinc-blende CdTe from its closed form, N (Z* e)^2 /
     (eps0 V mu omega_TO^2): only the zone-centre TO carries a dipole.
@@ -166,7 +177,7 @@ def _dfpt_dir_from_real_fixture(tmp_path, *, eps_ion_scale=1.0, ionic=True, fmt=
 
     from doped_spectra.phonons import gamma_eigendisplacements
 
-    real = parse_force_sets(_REAL_IR_DIR)
+    real = parse_force_sets(_real_ir(tmp_path))
     born, epsilon = parse_born_charges(_REAL_IR_DIR)
     freqs, eig = gamma_eigendisplacements(real)
     eps_ion = np.eye(3) * _zinc_blende_eps_ion(real, born, freqs, eig) * eps_ion_scale
@@ -229,14 +240,14 @@ def _dfpt_dir_from_real_fixture(tmp_path, *, eps_ion_scale=1.0, ionic=True, fmt=
     return d
 
 
-def test_ionic_dielectric_tensor_matches_the_zinc_blende_closed_form():
+def test_ionic_dielectric_tensor_matches_the_zinc_blende_closed_form(tmp_path):
     """eps_ion summed over every mode of the real 64-atom CdTe cell equals
     the closed form, where only the TO mode carries a dipole: 3.30, which
     with eps_inf = 8.72 gives eps_0 = 12.0."""
     from doped_spectra.ir import ionic_dielectric_tensor
     from doped_spectra.phonons import gamma_eigendisplacements, phonopy_to_pmg
 
-    real = parse_force_sets(_REAL_IR_DIR)
+    real = parse_force_sets(_real_ir(tmp_path))
     born, _ = parse_born_charges(_REAL_IR_DIR)
     freqs, eig = gamma_eigendisplacements(real)
     eps_ion = ionic_dielectric_tensor(freqs, eig, born, phonopy_to_pmg(real.supercell).volume)
@@ -257,7 +268,7 @@ def test_a_dfpt_run_gives_the_finite_displacement_spectrum(tmp_path, fmt):
     assert is_dfpt_directory(dfpt) and not is_dfpt_directory(_REAL_IR_DIR)
 
     via_dfpt = gamma_point_ir_spectrum(dfpt)
-    via_displacements = gamma_point_ir_spectrum(_REAL_IR_DIR)
+    via_displacements = gamma_point_ir_spectrum(_real_ir(tmp_path))
     # The OUTCAR prints its second derivatives to six decimals, as VASP's
     # own does: the frequencies then agree to ~1e-5, not exactly.
     assert via_dfpt.positions == pytest.approx(via_displacements.positions, rel=2e-5)
@@ -292,8 +303,8 @@ def test_a_dfpt_run_can_lend_its_born_charges(tmp_path):
     """born_from accepts a VASP second-derivative run as the donor."""
     dfpt = _dfpt_dir_from_real_fixture(tmp_path)
     with pytest.warns(UserWarning):
-        spectrum = gamma_point_ir_spectrum(_REAL_IR_DIR, born_from=dfpt)
-    reference = gamma_point_ir_spectrum(_REAL_IR_DIR)
+        spectrum = gamma_point_ir_spectrum(_real_ir(tmp_path), born_from=dfpt)
+    reference = gamma_point_ir_spectrum(_real_ir(tmp_path))
     assert spectrum.intensities == pytest.approx(reference.intensities, rel=1e-6, abs=1e-8)
     assert spectrum.metadata["born_from"] == str(dfpt.resolve())
 
@@ -312,7 +323,7 @@ def _partial_dir(tmp_path, radius, name="partial"):
 
     from doped_spectra.phonons import phonopy_to_pmg
 
-    real = parse_force_sets(_REAL_IR_DIR)
+    real = parse_force_sets(_real_ir(tmp_path))
     cell = phonopy_to_pmg(real.supercell)
     fc = real.force_constants
     out = tmp_path / name
@@ -383,7 +394,7 @@ def test_a_partial_hessian_over_the_whole_cell_is_the_full_spectrum(tmp_path):
     assert len(info["displaced_atoms"]) == 64
 
     partial = gamma_point_ir_spectrum(out)
-    full = gamma_point_ir_spectrum(_REAL_IR_DIR)
+    full = gamma_point_ir_spectrum(_real_ir(tmp_path))
     assert partial.positions == pytest.approx(full.positions, rel=1e-5)
     assert partial.intensities == pytest.approx(full.intensities, rel=1e-4, abs=1e-8)
 
