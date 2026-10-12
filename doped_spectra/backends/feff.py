@@ -106,7 +106,10 @@ tutorials:
 - ``SCF``'s first value is the self-consistency cluster radius
   (``rdinp.f90``: ``SCF rfms [lfms nscmt ca1 nmix ecv icoul]``), which is
   what ``scf_radius`` overrides; the remaining fields keep the Materials
-  Project defaults (``0 30 .2 1`` -- 30 iterations, 0.2 mixing).
+  Project defaults (``0 30 .2 1`` -- 30 iterations, 0.2 mixing), except
+  for a transition-metal absorber, which gets ``0 100 0.05 3`` (100
+  iterations, 0.05 mixing): the defaults failed for Ti and Mo K edges in
+  an Fe-rich phosphate with "bad counts" and "corval: reduce ca1".
 
 Absolute energies (and why alignment differs from the VASP backend)
 -------------------------------------------------------------------
@@ -202,9 +205,16 @@ def prepare_xas(structure, edge: str, options: XASOptions,
         )
         return {"n_cluster_atoms": int(info["n_cluster_atoms"])}
 
+    # Every calculated site is the same absorber species, so one card.
+    scf_card, scf_why = scf_settings(
+        structure, min(calculated_sites), options.scf_radius, options.feff_spectrum,
+    )
+    if options.feff_tags and "SCF" in options.feff_tags:
+        scf_card, scf_why = str(options.feff_tags["SCF"]), "set with feff_tags (--feff-tag SCF=...)"
     provenance = {
         "cluster_radius": radius, "corehole": corehole,
         "scf_radius": float(options.scf_radius) if options.scf_radius is not None else None,
+        "scf": scf_card, "scf_why": scf_why,
         "exchange": list(options.exchange) if options.exchange is not None else None,
         "feff_spectrum": str(options.feff_spectrum).strip().upper(),
         "feff_tags": dict(options.feff_tags) if options.feff_tags else None,
@@ -301,6 +311,61 @@ def normalise_corehole(corehole: str) -> str:
     return "NONE" if value == "NOHOLE" else value
 
 
+# SCF fields 3-5 (nscmt, ca1, nmix) for a transition-metal absorber: 100
+# iterations, mixing 0.05, 3 iterations of linear mixing before Broyden.
+# The input set's "30 .2 1" failed for Ti and Mo K edges in an Fe-rich
+# phosphate (NFPP) with "bad counts" and "corval: reduce ca1"; these
+# values converged. A gentler mixing only costs iterations when the
+# default would have converged anyway.
+TRANSITION_METAL_SCF_MIXING = ("100", "0.05", "3")
+
+
+def _input_set_scf(spectrum_key: str) -> str:
+    """The input set's own SCF card, as a whitespace-separated string.
+
+    It arrives as a *string* ("4.5 0 30 .2 1"), not a list: pymatgen
+    loads MPXANESSet.yaml with plain yaml.safe_load and its ``Tags`` dict
+    is populated via dict.update, which (for a dict subclass) bypasses
+    the ``__setitem__`` that would have run ``Tags.proc_val`` and
+    tokenised it. Splitting on whitespace is therefore mandatory --
+    ``list("4.5 0 30 .2 1")`` silently yields one entry per *character*,
+    which reached feff.inp as the unparseable "SCF 4.0 . 5   0   3 0   .
+    2   1" (found exactly that way, in a round-trip check, not in review).
+    """
+    from pymatgen.io.feff.sets import MPEXAFSSet, MPXANESSet
+
+    set_class = MPXANESSet if spectrum_key == "XANES" else MPEXAFSSet
+    default = set_class.CONFIG.get("SCF", "4.5 0 30 .2 1")
+    fields = default.split() if isinstance(default, str) else [str(v) for v in default]
+    return " ".join(fields)
+
+
+def scf_settings(structure, absorbing_site_index: int, scf_radius: float | None,
+                 spectrum: str = "XANES") -> tuple[str, str]:
+    """``(SCF card, why)`` for one absorber.
+
+    The input set's card, with the radius replaced when ``scf_radius`` is
+    given and, for a transition-metal absorber, the mixing fields
+    replaced by ``TRANSITION_METAL_SCF_MIXING``. Every other field keeps
+    the input set's value: convergence machinery, not a physical choice.
+    """
+    fields = _input_set_scf(str(spectrum).strip().upper()).split()
+    fields += ["0"] * (5 - len(fields))
+    specie = structure[absorbing_site_index].specie
+    transition_metal = bool(getattr(specie, "is_transition_metal", False))
+    if transition_metal:
+        fields[2:5] = TRANSITION_METAL_SCF_MIXING
+        why = (
+            f"{specie} is a transition metal: gentler mixing than the input "
+            "set's, which failed to converge for TM absorbers among TM hosts"
+        )
+    else:
+        why = "the input set's default"
+    if scf_radius is not None:
+        fields[0] = f"{float(scf_radius):g}"
+    return " ".join(fields), why
+
+
 def write_feff_input(
     structure,
     absorbing_site_index: int,
@@ -367,6 +432,8 @@ def write_feff_input(
         Overrides the first field of the ``SCF`` card (the
         self-consistency cluster radius, Angstrom; MP default 4.5),
         leaving its remaining fields alone. ``None`` keeps the default.
+        For a transition-metal absorber the mixing fields are gentler
+        than the input set's either way: see ``scf_settings``.
     spectrum
         ``"XANES"`` (default) or ``"EXAFS"``. Selects the input set, and
         with it which FEFF modules run: XANES uses full multiple
@@ -410,24 +477,9 @@ def write_feff_input(
     overrides: dict = {"COREHOLE": normalise_corehole(corehole)}
     if exchange is not None:
         overrides["EXCHANGE"] = list(exchange)
-    if scf_radius is not None:
-        # Keep every SCF field except the radius at the input set's own
-        # default rather than re-typing them here (they are convergence
-        # machinery, not a physical choice this backend exposes).
-        #
-        # The default arrives as a *string* ("4.5 0 30 .2 1"), not a list:
-        # pymatgen loads MPXANESSet.yaml with plain yaml.safe_load and its
-        # `Tags` dict is populated via dict.update, which (for a dict
-        # subclass) bypasses the `__setitem__` that would have run
-        # `Tags.proc_val` and tokenised it. Splitting on whitespace is
-        # therefore mandatory -- `list("4.5 0 30 .2 1")` silently yields
-        # one entry per *character*, which reaches feff.inp as the
-        # unparseable "SCF 4.0 . 5   0   3 0   . 2   1" (found exactly
-        # that way, in a round-trip check, not in review).
-        default_scf = set_class.CONFIG.get("SCF", "4.5 0 30 .2 1")
-        fields = default_scf.split() if isinstance(default_scf, str) else [str(v) for v in default_scf]
-        fields[0] = f"{float(scf_radius):g}"
-        overrides["SCF"] = " ".join(fields)
+    scf_card, _ = scf_settings(structure, absorbing_site_index, scf_radius, spectrum_key)
+    if scf_card != _input_set_scf(spectrum_key):
+        overrides["SCF"] = scf_card
     overrides.update(user_tags or {})
 
     input_set = set_class(
