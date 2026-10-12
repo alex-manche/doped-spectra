@@ -2513,6 +2513,49 @@ def _resolve_s_z_cell(result: NMRResult, s_z_cell: float | None) -> float:
     return float(total) / 2.0
 
 
+# A site counts as a magnetic centre, for the mixed-centre warning only,
+# above this local moment. nmr_validity's 0.1 muB also catches the moment
+# a ligand picks up from its neighbours (O in an Fe oxide carries 0.1-0.3
+# muB); a d1 dopant carries ~0.9.
+MAGNETIC_CENTRE_THRESHOLD_MU_B = 0.5
+
+
+def _magnetic_centres(result: NMRResult) -> list[dict]:
+    """The calculation's magnetic centres, grouped by species and sign of
+    the local moment: ``[{species, sign, n_sites, min/max |moment|}]``.
+    Empty when the OUTCAR's local moments were not read."""
+    sites = ((result.metadata or {}).get("nmr_validity") or {}).get("magnetic_sites") or []
+    groups: dict[tuple[str, int], list[float]] = {}
+    for site in sites:
+        moment = float(site.get("moment_mu_b") or 0.0)
+        if abs(moment) < MAGNETIC_CENTRE_THRESHOLD_MU_B:
+            continue
+        key = (str(site.get("species")), 1 if moment > 0 else -1)
+        groups.setdefault(key, []).append(abs(moment))
+    return [
+        {"species": species, "sign": "+" if sign > 0 else "-", "n_sites": len(moments),
+         "min_moment_mu_b": round(min(moments), 3), "max_moment_mu_b": round(max(moments), 3)}
+        for (species, sign), moments in sorted(groups.items(), key=lambda item: -len(item[1]))
+    ]
+
+
+def _mixed_centres(centres: list[dict]) -> str:
+    """A description of how the centres differ, or ``""`` if they do not:
+    more than one species or sign, or moments more than 0.5 muB apart."""
+    if not centres:
+        return ""
+    spread = max(c["max_moment_mu_b"] for c in centres) - min(c["min_moment_mu_b"] for c in centres)
+    if len(centres) == 1 and spread <= 0.5:
+        return ""
+    return "; ".join(
+        f"{c['species']}: {c['n_sites']} site{'s' if c['n_sites'] != 1 else ''} at "
+        f"{c['sign']}{c['min_moment_mu_b']:g}"
+        + (f" to {c['sign']}{c['max_moment_mu_b']:g}" if c["max_moment_mu_b"] != c["min_moment_mu_b"] else "")
+        + " muB"
+        for c in centres
+    )
+
+
 def _paramagnetic_site_shifts(
     result: NMRResult,
     *,
@@ -2594,8 +2637,34 @@ def _paramagnetic_site_shifts(
             "shift_ppm": total["shift_ppm"],
         }
 
+    centres = _magnetic_centres(result)
+    mixed = _mixed_centres(centres)
+    if mixed:
+        warnings.warn(
+            f"The magnetic centres are not all alike: {mixed} (local moments "
+            f"above {MAGNETIC_CENTRE_THRESHOLD_MU_B} muB in the OUTCAR). The "
+            f"contact-shift conversion treats every centre as spin S = {spin:g}, "
+            "aligned with the rest. A centre with another spin S' then "
+            "contributes with its weight off by (S'+1)/(S+1), and one "
+            "antiparallel to the rest in the calculation contributes with the "
+            "wrong sign as well, since in the paramagnetic regime every "
+            "centre's spin follows the field. Shifts at nuclei coupled mainly "
+            "to the majority centres are the least affected. A per-centre "
+            "treatment is not implemented (docs/paramagnetic.md).",
+            stacklevel=3,
+        )
+
     inputs = {
         "law": law, "spin": spin, "g_electron": g_electron,
+        # The model this conversion is: one S for every centre, all
+        # aligned. Recorded with the result, since nothing else says it.
+        "single_spin_model": (
+            f"every magnetic centre treated as S = {spin:g}, aligned; a centre with "
+            "another spin S' is weighted off by (S'+1)/(S+1), and one antiparallel "
+            "in the calculation enters with the wrong sign"
+        ),
+        "magnetic_centres": centres,
+        "mixed_magnetic_centres": mixed or None,
         "temperature_k": temperature_k, "s_z_cell": resolved_s_z,
         "s_z_cell_source": "given" if s_z_cell is not None else "converged total magnetisation / 2",
         "n_magnetic_centres": n_magnetic_centres,

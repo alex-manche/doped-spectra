@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -180,6 +181,45 @@ def test_a_wrong_centre_count_is_refused_not_rescaled(tmp_path):
     """<S_z>/S must equal the number of aligned centres for an FM cell."""
     with pytest.raises(ValueError, match="n_magnetic_centres"):
         paramagnetic_shifts(_parsed(tmp_path, 2), n_magnetic_centres=3, **_H_CONVERSION)
+
+
+def _with_centres(result, centres):
+    """Replace the local moments nmr_validity read with ``centres``:
+    ``[(species, moment_mu_b, n_sites), ...]``."""
+    sites, index = [], 0
+    for species, moment, count in centres:
+        for _ in range(count):
+            sites.append({"index": index, "species": species, "moment_mu_b": moment})
+            index += 1
+    result.metadata["nmr_validity"]["magnetic_sites"] = sites
+    return result
+
+
+def test_mixed_magnetic_centres_warn_and_are_recorded(tmp_path):
+    """NFPP with an antiparallel Ti dopant: one S cannot describe the cell.
+    The conversion still runs (it is right for the host centres) but says
+    how far off the dopant's share is, and records the centres it saw."""
+    result = _with_centres(_parsed(tmp_path, 2), [("Fe", 3.7, 23), ("Ti", -0.9, 1), ("O", 0.2, 40)])
+    with pytest.warns(UserWarning, match=r"not all alike: Fe: 23 sites at \+3.7 muB; Ti: 1 site at -0.9 muB") as caught:
+        spectrum = paramagnetic_stick_spectrum(result, n_magnetic_centres=2, **_H_CONVERSION)
+    message = str(next(w.message for w in caught if "not all alike" in str(w.message)))
+    assert "(S'+1)/(S+1)" in message and "wrong sign" in message
+
+    inputs = spectrum.metadata["paramagnetic"]
+    assert inputs["mixed_magnetic_centres"].startswith("Fe: 23 sites")
+    assert [c["species"] for c in inputs["magnetic_centres"]] == ["Fe", "Ti"]  # O is a ligand moment
+    assert "(S'+1)/(S+1)" in inputs["single_spin_model"]
+
+
+def test_uniform_centres_do_not_warn_but_record_the_model(tmp_path):
+    result = _with_centres(_parsed(tmp_path, 2), [("Fe", 3.7, 24), ("O", 0.25, 40)])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        spectrum = paramagnetic_stick_spectrum(result, n_magnetic_centres=2, **_H_CONVERSION)
+    assert not [w for w in caught if "not all alike" in str(w.message)]
+    inputs = spectrum.metadata["paramagnetic"]
+    assert inputs["mixed_magnetic_centres"] is None
+    assert inputs["single_spin_model"].startswith("every magnetic centre treated as S = 0.5")
 
 
 def test_sites_with_no_coupling_are_nan_not_zero(tmp_path):
