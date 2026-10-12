@@ -162,8 +162,13 @@ CLNT is a **1-based species-block index**, not an element symbol or atom
 index (a bug in an earlier version of this module, fixed here); CH_LSPEC/
 CH_SIGMA/CH_NEDOS are real tags with the defaults now used;
 POSCAR/POTCAR-splitting workflow (``write_absorber_poscar``/
-``write_absorber_potcar``); XCH (default, automatic NELECT) vs FCH
-(manual ``NELECT = neutral - CLZ``, uniform background) semantics; the
+``write_absorber_potcar``); XCH (default: VASP adds CLZ to its *default*
+NELECT; a charged cell, whose NELECT is written, gets ``ground + CLZ``) vs
+FCH (``NELECT = ground``, the count "as it was used without ICORELEVEL=2",
+uniform background) semantics -- an explicit NELECT replaces VASP's
+automatic increase rather than being increased, see
+``inputs.xas_sch_incar`` (earlier versions wrote ``neutral - CLZ`` for
+FCH, one CLZ too few); the
 dielectric-function OUTCAR block used by ``parse_xas_calculation``
 ("frequency dependent IMAGINARY DIELECTRIC FUNCTION (independent particle,
 no local field effects)", parsed via ``dielectric.
@@ -408,7 +413,11 @@ def generate_xas_calculation(
         error) fires if it looks too low.
     incar_settings, kpoints
         ``backend="vasp"`` only.
-        Forwarded to ``inputs.xas_sch_incar``/written verbatim -- default
+        Forwarded to ``inputs.xas_sch_incar``/written verbatim -- except
+        ``NELECT``, which is read as the cell's **ground-state** count (a
+        charged cell's neutral(POTCAR) - q, as the doped route supplies it)
+        and turned into the core-hole count: ``ground + cl_z`` for XCH,
+        ``ground`` for FCH (see ``inputs.xas_sch_incar``). Default
         Gamma-only KPOINTS, as ``ir.generate_ir_calculation``. **A single
         Gamma k-point limits the number of available transitions the same
         way an under-converged NBANDS does** -- unlike ``optical.

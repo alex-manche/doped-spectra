@@ -1,7 +1,8 @@
 # tests/data/ — real VASP output provenance
 
-Everything under this directory is **real VASP 6.6.0 output** (build `06Mar2026`,
-`vasp.6.6.0 06Mar2026 (build Mar 23 2026 15:18:43) complex`), not
+Everything under this directory is **real VASP output** — VASP 6.6.0 (build `06Mar2026`,
+`vasp.6.6.0 06Mar2026 (build Mar 23 2026 15:18:43) complex`) unless its row
+below says otherwise (`CdTe_vCd-2_dNELECT_head_OUTCAR` is VASP 5.4.4) — not
 hand-written/synthetic text — used to pin each module's parser against
 actual output rather than only against fixtures built to match a parser's
 own assumed format (see each module's docstring, "TODO(first real

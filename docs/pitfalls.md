@@ -169,8 +169,9 @@ Worse, the setup side had a hole of its own. `inputs._BASE` sets **no
 `ISPIN`, no `MAGMOM`, no `LDAU*` and no `ENCUT`** — it carries only what a
 *technique* needs plus a numerics base, because until `doped` integration
 nothing here could know anything about the system's electronic structure.
-So `spec nmr setup` on Na₄Fe₃(PO₄)₂(P₂O₇) — 24 high-spin Fe(III), 4 μB
-each — wrote an INCAR with no `ISPIN` line. **VASP defaults to `ISPIN=1`.**
+So `spec nmr setup` on Na₄Fe₃(PO₄)₂(P₂O₇) — 24 high-spin Fe(II), 4
+unpaired electrons each (96 μB per 208-atom cell; 3.76 μB projected per Fe
+in `tests/data/NFPP_bulk_LEFG_OUTCAR`) — wrote an INCAR with no `ISPIN` line. **VASP defaults to `ISPIN=1`.**
 The run completes without error and returns shieldings for a
 non-spin-polarised electronic structure that does not exist. That is a
 silent wrong answer, not a validity question, and no amount of parse-time
@@ -187,9 +188,10 @@ Both halves are now closed on the `doped` route
 - **Propagation.** `ISPIN`, `MAGMOM`, `NUPDOWN`, `ENCUT`, the `LDAU*`
   block and `LMAXMIX` are carried over from the source calculation,
   below any `--incar` override. Relaxation control, per-technique
-  numerics, smearing, output flags, parallelisation and `NELECT` are
-  deliberately not, each recorded with its reason in a
-  `doped_provenance.yaml` sidecar. Hybrid-functional tags **warn** rather
+  numerics, smearing, output flags and parallelisation are deliberately
+  not, each recorded with its reason in a `doped_provenance.yaml`
+  sidecar. `NELECT` is resolved from the charge state instead — see
+  [below](#electron-count-and-fixed-moment). Hybrid-functional tags **warn** rather
   than being carried or dropped: `LCHIMAG`'s GIPAW response is a
   semilocal implementation and `LEPSILON` refuses hybrids outright, so
   inheriting them silently would misrepresent the level of theory.
@@ -201,9 +203,12 @@ Both halves are now closed on the `doped` route
 
 **On the plain `--structure` route none of this is knowable**, and the
 guard degrades to a warning that names what it cannot determine. It will
-mention d/f-block elements present, but explicitly as *not* a
-determination — low-spin Fe(II) is diamagnetic, and only the calculation
-can say. Set `ISPIN`/`MAGMOM` deliberately there.
+mention d/f-block elements present (group 12 excepted: Zn/Cd/Hg's d10
+shell is closed), but explicitly as *not* a determination — low-spin
+Fe(II) is diamagnetic, and only the calculation can say. Set
+`ISPIN`/`MAGMOM` deliberately there; an explicit `ISPIN` silences it.
+(Before this change the warning existed on the `doped` route only, and
+the `--structure` route said nothing at all.)
 
 ## "The job finished" is not evidence that the job converged
 
@@ -556,6 +561,57 @@ source calculation's INCAR, which `doped` stores only for entries **parsed
 from finished output**. A generated entry carries no INCAR, and the
 `--structure` route has no entry at all — on either, a hybrid source is
 invisible and nothing fires.
+
+## Electron count and fixed moment
+
+**A charged cell is `NELECT`, nothing else.** VASP is told the charge
+state by the electron count alone; leave `NELECT` out and the run is the
+*neutral* defect, which converges without complaint. Before this change
+the `doped` route never wrote it — `NELECT` sat in the "not propagated"
+table and nothing else computed it — so every calculation set up from a
+charged entry ran neutral. It is now resolved per calculation
+([`doped_integration.md`](doped_integration.md) has the order); a charged
+entry with neither a source `NELECT` nor `--potcar` is **refused**, and a
+source `NELECT` that disagrees with neutral(POTCAR) − q is refused too:
+that source ran at another charge state than its entry claims, so its
+structure and energy belong to another defect.
+
+**`NUPDOWN` has to fit `NELECT`.** With a fixed moment VASP puts
+(NELECT ± NUPDOWN)/2 electrons in the two spin channels; with different
+parities those are half-integers and VASP runs anyway, half-filling a
+band in each channel. Such a combination is now refused, wherever it
+comes from — typically a `NUPDOWN` inherited from a calculation with
+another electron count. Separately, `doped`'s own INCARs set
+`NUPDOWN` = 0 or 1 from the electron-count parity. On a non-magnetic host
+that is harmless; on a ferromagnet it pins the total moment near zero and
+can quench the local moments, so the *source* calculation describes a
+collapsed magnetic state and every spectrum set up from it inherits that.
+An inherited `NUPDOWN` far from the inherited `MAGMOM` total now warns;
+check the source's converged moments (`magnetization (x)` in its OUTCAR).
+
+**Core holes change the count.** `ICORELEVEL=2` raises the absorber's
+`ZVAL` by `CLZ`, and VASP's *default* `NELECT` is the sum over those raised
+`ZVAL`s — visible in `tests/data/CdTe_bulk_XAS_TeK_OUTCAR` (VASP 6.6.0, no
+`NELECT` in its INCAR): `ZVAL = 12.00 6.00 7.00`, `NELECT = 577` for a
+576-electron cell. That is the XCH state (excited electron in the
+conduction band). Two consequences:
+
+- **An explicit `NELECT` replaces that default, `CLZ` included** — VASP
+  staff, on the VASP forum ("Core-level calculation in charged
+  supercell", 18 June 2026): "NELECT in the INCAR takes precedence over
+  this automatic adjustment […] VASP will not add the +1 on top of your
+  manual value". So a charged cell's XCH run is written as
+  `NELECT = ground + CLZ`, and FCH (excited electron removed, background
+  compensates) as `NELECT = ground`, "the value as it was used without
+  ICORELEVEL=2" (VASP wiki, *Supercell core-hole calculations*). On these
+  routes a `NELECT` you pass is read as the **ground-state** count and the
+  core-hole count is derived from it. Earlier versions wrote FCH as
+  `neutral − CLZ`: one electron short, a core hole *and* a valence hole.
+- **XCH flips the parity**, so a ground-state `NUPDOWN` cannot be met.
+  Which spin channel the excited electron enters is a physical choice
+  (the two final states differ), so it is asked for: `--incar
+  NUPDOWN=m+1` or `NUPDOWN=m-1`. FCH keeps the ground count, and the
+  ground `NUPDOWN` with it.
 
 ## Per-species and per-atom INCAR tags under a core-hole split
 

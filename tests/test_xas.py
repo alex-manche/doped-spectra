@@ -266,15 +266,48 @@ def test_xas_incar_defaults():
 
 
 def test_xas_incar_fch_requires_nelect():
+    """FCH runs at the ground count, "the value as it was used without
+    ICORELEVEL=2" (VASP wiki, Supercell core-hole calculations). It used
+    to be written as nelect - cl_z = 71: a core hole and a valence hole."""
     with pytest.raises(ValueError, match="nelect"):
         xas_sch_incar(clnt=1, method="fch")
     incar = xas_sch_incar(clnt=1, method="fch", nelect=72.0, cl_z=1.0)
-    assert incar["NELECT"] == 71.0
+    assert incar["NELECT"] == 72.0
 
 
-def test_xas_incar_nelect_only_for_fch():
-    with pytest.raises(ValueError, match="nelect"):
-        xas_sch_incar(clnt=1, method="xch", nelect=72.0)
+def test_xas_incar_xch_with_an_explicit_count_writes_the_excited_electron_in():
+    """An explicit NELECT replaces VASP's automatic +CLZ instead of being
+    increased by it, so a charged cell's XCH count is ground + CLZ --
+    writing the ground count alone would silently be the FCH state."""
+    incar = xas_sch_incar(clnt=1, method="xch", nelect=74.0, cl_z=1.0)
+    assert incar["NELECT"] == 75.0
+    assert incar["CLZ"] == 1.0
+
+
+def test_xas_incar_refuses_an_ambiguous_nelect_override():
+    """Ground or excited count? Asked for as nelect= instead of guessed."""
+    with pytest.raises(ValueError, match="ground-state count as nelect="):
+        xas_sch_incar(clnt=1, method="xch", user_incar_settings={"NELECT": 73})
+
+
+def test_vasps_default_core_hole_count_comes_from_the_raised_absorber_zval():
+    """The evidence behind the two counts above, pinned on the one real
+    ICORELEVEL=2 OUTCAR in tests/data (VASP 6.6.0, no NELECT in its INCAR):
+    VASP raises the absorber's ZVAL by CLZ and its default NELECT is the
+    sum over those raised ZVALs. The +CLZ is therefore part of the
+    *default* count, and a NELECT written in the INCAR replaces it."""
+    header = _REAL_XAS_OUTCAR.read_text().split("Iteration", 1)[0]
+    incar_echo = header.split(" INCAR:", 1)[1].split("POTCAR:", 1)[0]
+    assert "NELECT" not in incar_echo and "CLZ = 1.0" in incar_echo
+    ions = next(line for line in header.splitlines() if "ions per type" in line)
+    zval = next(line for line in header.splitlines() if line.strip().startswith("ZVAL   ="))
+    nelect = next(line for line in header.splitlines() if line.strip().startswith("NELECT ="))
+    counts = [int(x) for x in ions.split("=")[1].split()]
+    zvals = [float(x) for x in zval.split("=")[1].split()]
+    assert counts == [32, 31, 1]
+    assert zvals == [12.0, 6.0, 7.0]  # the absorber's Te: 6 + CLZ
+    assert float(nelect.split("=")[1].split()[0]) == 577.0
+    assert sum(c * z for c, z in zip(counts, zvals)) == 577.0  # = 576 neutral + CLZ
 
 
 def test_xas_incar_unknown_method():
@@ -521,7 +554,60 @@ def test_generate_xas_calculation_fch_sets_nelect(cdte, fake_potcar_path, tmp_pa
         cdte, fake_potcar_path, "Te", tmp_path / "xas", method="fch", cl_z=1.0
     )
     incar_text = (tmp_path / "xas" / info["entries"][0]["dir"] / "INCAR").read_text()
-    assert "NELECT = 71.0" in incar_text  # 4*12 + 4*6 - 1.0
+    assert "NELECT = 72.0" in incar_text  # 4*12 + 4*6: the ground count
+
+
+@pytest.mark.parametrize(("method", "expected"), [("xch", 75.0), ("fch", 74.0)])
+def test_a_charged_cells_nelect_is_read_as_its_ground_count(
+    cdte, fake_potcar_path, tmp_path, method, expected
+):
+    """A NELECT in incar_settings (what the doped route passes for a
+    charged entry) is the cell's ground count, 74 for charge -2 here. It
+    used to be written verbatim, which for XCH dropped the excited
+    electron (an explicit NELECT switches VASP's +CLZ off), and for FCH
+    overrode the core-hole count altogether."""
+    info = generate_xas_calculation(
+        cdte, fake_potcar_path, "Te", tmp_path / "xas", method=method, cl_z=1.0,
+        incar_settings={"NELECT": 74},
+    )
+    incar_text = (tmp_path / "xas" / info["entries"][0]["dir"] / "INCAR").read_text()
+    assert f"NELECT = {expected}" in incar_text
+    manifest = yaml.safe_load((tmp_path / "xas" / "xas_manifest.yaml").read_text())
+    assert manifest["provenance"]["nelect_neutral"] == 72.0
+    assert manifest["provenance"]["nelect_ground"] == 74.0
+    assert manifest["provenance"]["nelect_final_state"] == expected
+
+
+def test_a_neutral_xch_cell_still_leaves_nelect_to_vasp(cdte, fake_potcar_path, tmp_path):
+    """Unchanged: VASP's own default is the right XCH count for a neutral
+    cell, so nothing is written (and the manifest says what VASP will use)."""
+    info = generate_xas_calculation(cdte, fake_potcar_path, "Te", tmp_path / "xas")
+    incar_text = (tmp_path / "xas" / info["entries"][0]["dir"] / "INCAR").read_text()
+    assert "NELECT" not in incar_text
+    manifest = yaml.safe_load((tmp_path / "xas" / "xas_manifest.yaml").read_text())
+    assert manifest["provenance"]["nelect_final_state"] == 73.0
+
+
+@pytest.mark.parametrize(("method", "nupdown", "ok"), [
+    ("xch", 2, False), ("xch", 1, True), ("xch", 3, True),  # 72 + 1 = 73: odd
+    ("fch", 2, True), ("fch", 1, False),                     # 72: even
+])
+def test_a_fixed_moment_has_to_fit_the_core_hole_count(
+    cdte, fake_potcar_path, tmp_path, method, nupdown, ok
+):
+    """NUPDOWN set for the ground state (72 electrons, NUPDOWN 2) cannot be
+    met by XCH's 73: the excited electron's spin channel is a physical
+    choice, so it is asked for. FCH keeps 72, so the ground NUPDOWN fits."""
+    def run():
+        return generate_xas_calculation(
+            cdte, fake_potcar_path, "Te", tmp_path / f"{method}{nupdown}", method=method,
+            incar_settings={"ISPIN": 2, "NUPDOWN": nupdown},
+        )
+    if ok:
+        run()
+    else:
+        with pytest.raises(ValueError, match="NUPDOWN"):
+            run()
 
 
 # ---------------------------------------------------------------------------

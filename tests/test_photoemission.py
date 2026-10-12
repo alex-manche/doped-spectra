@@ -67,6 +67,27 @@ GALORE_AVAILABLE = pe.photoemission_available()
 requires_galore = pytest.mark.skipif(not GALORE_AVAILABLE, reason="galore not installed")
 
 
+def _version_tuple(distribution: str) -> tuple[int, ...] | None:
+    import re
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return tuple(int(part) for part in re.findall(r"\d+", version(distribution))[:3])
+    except PackageNotFoundError:
+        return None
+
+
+# Galore's arbitrary-keV (Scofield) path reads its fit coefficients with
+# numpy.fromstring in binary mode up to 0.9.2; NumPy 2.0 removed that, and
+# Galore 0.10.0 reads them with numpy.frombuffer instead (checked in the
+# installed 0.10.0 source, galore/cross_sections.py, not assumed). So the
+# failure is expected exactly for Galore < 0.10.0 on NumPy >= 2 -- and
+# anywhere else the test has to pass, which strict=True enforces.
+_SCOFIELD_BROKEN = (_version_tuple("galore") or (0,)) < (0, 10, 0) and (
+    _version_tuple("numpy") or (0,)
+) >= (2,)
+
+
 def _evict_galore_from_sys_modules(monkeypatch):
     """Force the next ``import galore`` to actually re-execute galore's
     module body (not just return the already-imported, cached module) --
@@ -421,10 +442,9 @@ def test_photoemission_spectrum_weightings(monkeypatch, cdte, weighting):
     """The three named regimes (UPS/XPS/HAXPES) and the unweighted case
     -- see the module docstring part 3 for what each represents. The
     fourth regime (an arbitrary-keV HAXPES energy, Scofield fit) is
-    covered separately by
-    test_arbitrary_kev_weighting_xfails_under_numpy2 below -- it is
-    currently broken by a confirmed Galore/NumPy>=2.0 incompatibility
-    unrelated to this module (see the module docstring's "Known
+    covered separately by test_arbitrary_keV_weighting below -- broken
+    by a Galore/NumPy>=2.0 incompatibility unrelated to this module on
+    Galore < 0.10.0, fixed in 0.10.0 (see the module docstring's "Known
     environment issues" box)."""
     dos = _synthetic_complete_dos(cdte)
     monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
@@ -436,12 +456,13 @@ def test_photoemission_spectrum_weightings(monkeypatch, cdte, weighting):
 
 @requires_galore
 @pytest.mark.xfail(
-    reason="Galore's get_cross_sections_scofield (the arbitrary-keV/"
+    condition=_SCOFIELD_BROKEN,
+    reason="Galore < 0.10.0's get_cross_sections_scofield (the arbitrary-keV/"
     "HAXPES weighting path) calls numpy.fromstring in binary mode, "
-    "removed in numpy>=2.0 -- a confirmed Galore/numpy incompatibility, "
-    "not a bug in this module; see photoemission.py's module docstring, "
-    "'Known environment issues'.",
-    strict=False,
+    "removed in numpy>=2.0 -- a Galore/numpy incompatibility fixed in "
+    "Galore 0.10.0, not a bug in this module; see photoemission.py's "
+    "module docstring, 'Known environment issues'.",
+    strict=True,
 )
 def test_arbitrary_keV_weighting(monkeypatch, cdte):
     dos = _synthetic_complete_dos(cdte)

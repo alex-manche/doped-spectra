@@ -2186,15 +2186,192 @@ def test_setup_from_json_allows_xps_on_a_hybrid_structure(hybrid_json, tmp_path)
 
 
 def test_setup_from_json_refuses_ir_on_a_charged_cell(doped_json, tmp_path):
-    """The guard the charge state unlocks, through the CLI."""
+    """The guard the charge state unlocks, through the CLI. Overriding it
+    still needs the electron count: this generated entry carries no INCAR,
+    so NELECT is given explicitly (Cd31Te32 is 564 electrons neutral)."""
     assert cli.main([
         "ir", "setup", "--from-json", str(doped_json),
         "--defect-entry", "v_Cd_-2", "--output-dir", str(tmp_path / "ir"),
     ]) == 2
     assert cli.main([
         "ir", "setup", "--from-json", str(doped_json), "--defect-entry", "v_Cd_-2",
-        "--output-dir", str(tmp_path / "ir2"), "--allow-charged",
+        "--output-dir", str(tmp_path / "ir2"), "--allow-charged", "--incar", "NELECT=566",
     ]) == 0
+    assert "NELECT = 566" in (tmp_path / "ir2" / "born_charges" / "INCAR").read_text()
+
+
+# Minimal POTCAR text: what neutral_nelect reads (one block per species,
+# the ZVAL line and the end-of-dataset marker), nothing else.
+_FAKE_CDTE_POTCAR = (
+    "  PAW_PBE Cd 06Sep2000\n   POMASS =  112.411; ZVAL   =   12.000    mass and valenz\n"
+    " End of Dataset\n"
+    "  PAW_PBE Te 08Apr2002\n   POMASS =  127.600; ZVAL   =    6.000    mass and valenz\n"
+    " End of Dataset\n"
+)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_charged_entry_never_reaches_vasp_without_its_electron_count(doped_json, tmp_path, capsys):
+    """Regression: NELECT was neither inherited nor computed, so every
+    calculation set up from a charged entry ran at the NEUTRAL electron
+    count. A charged entry with no source NELECT and no POTCAR is now
+    refused; with a POTCAR, NELECT = neutral - q is written."""
+    assert cli.main([
+        "xps", "setup", "--from-json", str(doped_json), "--defect-entry", "v_Cd_-2",
+        "--output-dir", str(tmp_path / "refused"),
+    ]) == 2
+    assert "runs the NEUTRAL cell" in capsys.readouterr().err
+
+    potcar = tmp_path / "POTCAR"
+    potcar.write_text(_FAKE_CDTE_POTCAR)
+    assert cli.main([
+        "xps", "setup", "--from-json", str(doped_json), "--defect-entry", "v_Cd_-2",
+        "--output-dir", str(tmp_path / "xps"), "--potcar", str(potcar),
+    ]) == 0
+    assert "NELECT = 566" in (tmp_path / "xps" / "INCAR").read_text()
+    provenance = yaml.safe_load((tmp_path / "xps" / "doped_provenance.yaml").read_text())
+    assert provenance["electron_count"]["value"] == 566
+    assert "minus charge state -2" in provenance["electron_count"]["source"]
+
+    # The neutral entry is untouched: VASP's own default count, no NELECT line.
+    assert cli.main([
+        "xps", "setup", "--from-json", str(doped_json), "--defect-entry", "v_Cd_0",
+        "--output-dir", str(tmp_path / "neutral"),
+    ]) == 0
+    assert "NELECT" not in (tmp_path / "neutral" / "INCAR").read_text()
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize(("method", "expected"), [("xch", 567), ("fch", 566)])
+def test_a_charged_core_hole_cell_gets_the_core_hole_count(doped_json, tmp_path, method, expected):
+    """v_Cd_-2 runs at 566 electrons in its ground state. With a core hole,
+    XCH adds the excited electron (567) and FCH keeps 566 -- and because
+    the count has to be written for a charged cell, VASP's own +CLZ (which
+    only applies to its default count) cannot be relied on."""
+    potcar = tmp_path / "POTCAR"
+    potcar.write_text(_FAKE_CDTE_POTCAR)
+    out = tmp_path / method
+    assert cli.main([
+        "xas", "setup", "--from-json", str(doped_json), "--defect-entry", "v_Cd_-2",
+        "--absorber-species", "Te", "--potcar", str(potcar), "--method", method,
+        "--max-radius", "3", "--output-dir", str(out),
+    ]) == 0
+    incars = sorted(out.glob("site-*/INCAR"))
+    assert incars
+    for incar in incars:
+        assert f"NELECT = {float(expected)}" in incar.read_text()
+
+
+@pytest.fixture
+def charged_hybrid_json(tmp_path):
+    """v_Cd_-2 parsed from a hybrid calculation: two independent reasons
+    to refuse IR, each with its own flag."""
+    pytest.importorskip("doped")
+    from doped.core import Defect, DefectEntry
+    from monty.serialization import dumpfn
+    from pymatgen.analysis.defects.core import Vacancy
+    from pymatgen.core.entries import ComputedStructureEntry
+
+    bulk = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    bulk.make_supercell([2, 2, 2])
+    defective = bulk.copy()
+    defective.remove_sites([0])
+    pmg_defect = Vacancy(structure=bulk, site=bulk[0])
+    entry = DefectEntry(
+        defect=(
+            Defect.from_pmg_defect(pmg_defect)
+            if hasattr(Defect, "from_pmg_defect")
+            else pmg_defect
+        ),
+        charge_state=-2,
+        sc_entry=ComputedStructureEntry(defective, energy=-1.0),
+        sc_defect_frac_coords=(0.0, 0.0, 0.0),
+        name="v_Cd_-2",
+    )
+    entry.defect_supercell = defective
+    entry.bulk_supercell = bulk
+    entry.calculation_metadata = {
+        "run_metadata": {"defect_incar": {"LHFCALC": True, "AEXX": 0.25, "NELECT": 566}}
+    }
+    path = tmp_path / "charged_hybrid.json"
+    dumpfn({"v_Cd_-2": entry}, str(path))
+    return path
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_each_refusal_needs_its_own_flag_through_the_cli(charged_hybrid_json, tmp_path, capsys):
+    """Regression: --allow-charged used to wave a charged *hybrid* entry
+    straight through, because the CLI asked which single flag answered the
+    first refusal raised. Both reasons now have to be waived by name."""
+    base = [
+        "ir", "setup", "--from-json", str(charged_hybrid_json), "--defect-entry", "v_Cd_-2",
+    ]
+    assert cli.main([*base, "--output-dir", str(tmp_path / "a"), "--allow-charged"]) == 2
+    assert "no hybrid route" in capsys.readouterr().err
+    assert cli.main([*base, "--output-dir", str(tmp_path / "b"), "--allow-mixed-theory"]) == 2
+    assert "charge state -2" in capsys.readouterr().err
+    _assert_dir_empty_or_absent(tmp_path / "a")
+    assert cli.main([
+        *base, "--output-dir", str(tmp_path / "c"), "--allow-charged", "--allow-mixed-theory",
+    ]) == 0
+    # The source's own NELECT reached both steps (same cell, same charge),
+    # and the sidecar records each step's count, not just the last one.
+    assert "NELECT = 566" in (tmp_path / "c" / "born_charges" / "INCAR").read_text()
+    provenance = yaml.safe_load((tmp_path / "c" / "doped_provenance.yaml").read_text())
+    counts = provenance["electron_count"]
+    assert set(counts) == {"phonon_displacements", "born_charges"}
+    assert all(step["value"] == 566 for step in counts.values())
+    assert "NOT checked against a POTCAR" in counts["born_charges"]["source"]
+
+
+def test_ir_incar_reaches_the_born_step_too(cdte_contcar, tmp_path):
+    """Regression: --incar/--encut/--ispin reached the displacements only,
+    so `--ispin 2` gave a spin-polarised force set and a non-spin-polarised
+    LEPSILON. --born-incar still overrides on top, for that step alone."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    out = tmp_path / "ir"
+    assert cli.main([
+        "ir", "setup", "--structure", str(cdte_contcar), "--output-dir", str(out),
+        "--ispin", "2", "--incar", "ENCUT=520", "--born-incar", "ENCUT=600",
+    ]) == 0
+    born = Incar.from_file(out / "born_charges" / "INCAR")
+    (first_disp,) = sorted(out.glob("phonon_displacements/disp-*/INCAR"))[:1]
+    disp = Incar.from_file(first_disp)
+    assert born["ISPIN"] == 2 and disp["ISPIN"] == 2
+    assert disp["ENCUT"] == 520 and born["ENCUT"] == 600
+
+
+def test_structure_route_nmr_shielding_warns_when_a_moment_is_possible(tmp_path, cdte_contcar):
+    """The --structure route has no source INCAR to read, so it cannot
+    refuse a magnetic cell; it now says when one is possible. Group 12 is
+    left out (Cd's d10 shell), or every CdTe setup would warn."""
+    fe = Structure(Lattice.cubic(4.0), ["Fe", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    fe_path = tmp_path / "FeO_CONTCAR"
+    fe.to(filename=str(fe_path))
+    with pytest.warns(UserWarning, match="containing Fe, which can carry a local moment"):
+        assert cli.main([
+            "nmr", "setup", "--structure", str(fe_path), "--output-dir", str(tmp_path / "fe"),
+        ]) == 0
+
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert cli.main([
+            "nmr", "setup", "--structure", str(cdte_contcar), "--output-dir", str(tmp_path / "cdte"),
+        ]) == 0
+    assert not [w for w in caught if "local moment" in str(w.message)]
+    # An explicit ISPIN is a decision, not an oversight: no warning either.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert cli.main([
+            "nmr", "setup", "--structure", str(fe_path), "--output-dir", str(tmp_path / "fe1"),
+            "--ispin", "1",
+        ]) == 0
+    assert not [w for w in caught if "local moment" in str(w.message)]
 
 
 def test_from_json_without_defect_entry_is_an_error(doped_json, tmp_path):

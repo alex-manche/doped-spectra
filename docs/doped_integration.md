@@ -71,7 +71,10 @@ A `DefectEntry` does, so `spec ir setup --from-json ... --defect-entry
 v_Cd_-2` now **refuses**, and so does `raman` (same LEPSILON/LPEAD
 response). It raises rather than warns: the affected quantities come
 back as plausible numbers, so a warning would be attached to a result
-that looks fine. `--allow-charged` overrides it.
+that looks fine. `--allow-charged` overrides it — that refusal and no
+other: an entry refused for two reasons (charged *and* parsed from a
+hybrid, say) lists both, and needs `--allow-charged --allow-mixed-theory`.
+Before this change `--allow-charged` alone waved such an entry through.
 
 Techniques that are unaffected are deliberately *not* guarded — an NMR
 shielding is a property of the converged density and is fine on a
@@ -178,8 +181,42 @@ calculation is not the relaxation that produced the structure:
   for several of these;
 - **output flags** (`LWAVE`, `LCHARG`, `LORBIT`, `NEDOS`);
 - **parallelisation** (`NCORE`, `NPAR`, `KPAR`) — machine-specific, and
-  `NCORE` is forced to 1 on the PEAD/LEPSILON routes;
-- **`NELECT`** — follows from the charge state and the cell.
+  `NCORE` is forced to 1 on the PEAD/LEPSILON routes.
+
+**`NELECT` is in neither list**: it is not a preference to carry or drop,
+it is the charge state, in the only form VASP reads. It used to be listed
+as "not propagated" — and nothing else wrote it, so every calculation set
+up from a charged entry ran at the **neutral** electron count, a different
+defect, with nothing in the output to say so. It is now resolved for every
+calculation of the entry's own cell, in this order:
+
+1. an explicit `--incar NELECT=...` wins (it is how the IR Born donor is
+   run at the neutral count on purpose); with `--potcar`, a value that
+   disagrees with neutral(POTCAR) − q warns;
+2. the source calculation's own `NELECT`, if the cell is the same one —
+   with `--potcar` it is checked against neutral(POTCAR) − q, and a
+   mismatch is **refused**: it means the source ran at another charge
+   state than its entry claims (e.g. a charged state run with the neutral
+   count), so its structure and energy describe another defect;
+3. neutral(POTCAR) − q, when `--potcar` is given;
+4. otherwise a neutral cell keeps VASP's default count and a **charged
+   one is refused** — pass `--potcar` or `--incar NELECT=...`.
+
+Where the number came from is recorded under `electron_count` in
+`doped_provenance.yaml`. For the core-hole routes (`spec xas`, `spec xps
+--method final_state`) this `NELECT` is the *ground-state* count: the
+core-hole count is derived from it (+CLZ for XCH, unchanged for FCH), see
+[`pitfalls.md`](pitfalls.md#electron-count-and-fixed-moment).
+
+**`NUPDOWN` is carried, and checked.** A fixed moment has to be reachable
+with whole electrons, so a `NUPDOWN` whose parity differs from the
+`NELECT` it ends up with is refused (VASP would leave half an electron in
+each spin channel and run). And because `doped` writes `NUPDOWN` = 0 or 1
+from the electron-count parity — right for a non-magnetic host, wrong for
+a ferromagnet, where it pins the total moment near zero and can quench the
+local moments — an inherited `NUPDOWN` far from the inherited `MAGMOM`
+total **warns**: the source calculation itself may describe a collapsed
+magnetic state.
 
 Two cases warn rather than guess. A **hybrid-functional** source
 (`LHFCALC`/`HFSCREEN`/`AEXX`) is neither carried nor silently dropped:

@@ -212,7 +212,8 @@ recalled:
   [`paramagnetic.py`](../doped_spectra/paramagnetic.py): Middlemiss, Ilott, Clément, Strobridge &
   Grey, *Chem. Mater.* **25**, 1723 (2013),
   [doi:10.1021/cm400201t](https://doi.org/10.1021/cm400201t); and, as
-  the closest published benchmark to a Fe(III) phosphate,
+  the closest published benchmark for an iron phosphate (that study is
+  on Fe(III) phosphates; NFPP's iron is high-spin Fe(II)),
   [doi:10.1021/ja102678r](https://doi.org/10.1021/ja102678r). **Note**
   that workflow does not consume VASP's `A_iso` output: it integrates
   the unpaired spin density at the nucleus in the ferromagnetic state

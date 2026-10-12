@@ -42,6 +42,31 @@ def _defect_supercell() -> Structure:
     return structure
 
 
+# Minimal POTCAR text: what vasp_electrons.neutral_nelect reads (one block
+# per species, its ZVAL and the end-of-dataset marker), nothing else. With
+# these ZVALs the v_Cd cell (Cd31Te32) holds 31*12 + 32*6 = 564 electrons
+# when neutral, so charge state -2 is NELECT = 566.
+_FAKE_CDTE_POTCAR = (
+    "  PAW_PBE Cd 06Sep2000\n   POMASS =  112.411; ZVAL   =   12.000    mass and valenz\n"
+    " End of Dataset\n"
+    "  PAW_PBE Te 08Apr2002\n   POMASS =  127.600; ZVAL   =    6.000    mass and valenz\n"
+    " End of Dataset\n"
+)
+
+
+@pytest.fixture
+def potcar(tmp_path):
+    path = tmp_path / "POTCAR"
+    path.write_text(_FAKE_CDTE_POTCAR)
+    return path
+
+
+def _nelect(incar_path):
+    from pymatgen.io.vasp.inputs import Incar
+
+    return Incar.from_file(incar_path).get("NELECT")
+
+
 @pytest.fixture
 def entry():
     """A minimal ``DefectEntry``, built directly rather than generated.
@@ -213,7 +238,7 @@ def test_explicit_kwargs_win_over_the_entry(entry, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_ir_is_refused_on_a_charged_supercell(entry, tmp_path):
+def test_ir_is_refused_on_a_charged_supercell(entry, tmp_path, potcar):
     """Documented as a caveat in ``inputs.born_charges_incar`` since the
     beginning and never enforceable, because nothing in this package
     knew the charge state. A DefectEntry does.
@@ -232,11 +257,18 @@ def test_ir_is_refused_on_a_charged_supercell(entry, tmp_path):
         from_doped.for_calculation(
             entry, generate_ir_calculation, technique="ir", output_dir=tmp_path
         )
-    # ...and it is an override, not a wall.
+    # ...and it is an override, not a wall -- but the override does not
+    # waive the electron count: the cell still has to run at charge -2,
+    # in the Born-charge step as much as in the displaced cells.
+    forced = tmp_path / "forced"
     from_doped.for_calculation(
         entry, generate_ir_calculation, technique="ir",
-        allow_charged=True, output_dir=tmp_path / "forced",
+        allow_charged=True, potcar_path=potcar, output_dir=forced,
     )
+    assert _nelect(forced / "born_charges" / "INCAR") == 566
+    displaced = sorted(forced.glob("phonon_displacements/disp-*/INCAR"))
+    assert displaced
+    assert {_nelect(path) for path in displaced} == {566}
 
 
 # ---------------------------------------------------------------------------
@@ -402,17 +434,208 @@ def test_the_raman_refusal_says_why_irs_way_out_does_not_transfer(entry):
     assert "--born-from" not in message
 
 
-def test_the_guard_only_covers_techniques_that_actually_break(entry, tmp_path):
+def test_the_guard_only_covers_techniques_that_actually_break(entry, tmp_path, potcar):
     """NMR on a charged cell is fine -- the shielding is a property of
     the converged density. Guarding everything would be as wrong as
-    guarding nothing."""
+    guarding nothing. (It still needs the electron count, which is a
+    different matter: see the NELECT tests below.)"""
     from doped_spectra.nmr import generate_nmr_calculation
 
     entry.charge_state = -2
     assert "nmr" not in from_doped.CHARGED_CELL_UNSUPPORTED
     from_doped.for_calculation(
-        entry, generate_nmr_calculation, technique="nmr", output_dir=tmp_path
+        entry, generate_nmr_calculation, technique="nmr",
+        potcar_path=potcar, output_dir=tmp_path / "nmr",
     )
+    assert _nelect(tmp_path / "nmr" / "INCAR") == 566
+
+
+# ---------------------------------------------------------------------------
+# The electron count: how VASP is told the charge state
+# ---------------------------------------------------------------------------
+#
+# The failure this closes: NELECT was listed as "not propagated" and
+# nothing else wrote it, so every calculation set up from a charged entry
+# ran at the NEUTRAL electron count -- a different defect, with no error
+# and nothing in the outputs to say so.
+
+
+def test_a_charged_entry_with_no_electron_count_is_refused(entry, tmp_path):
+    """A generated entry carries no INCAR, so with no POTCAR either there
+    is nothing to compute NELECT from. Refused, for every technique --
+    including those the charge guard is happy with."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    entry.charge_state = -2
+    with pytest.raises(ValueError, match="runs the NEUTRAL cell"):
+        from_doped.for_calculation(
+            entry, generate_nmr_calculation, technique="nmr", output_dir=tmp_path / "nmr"
+        )
+    assert not (tmp_path / "nmr" / "INCAR").exists()
+
+
+def test_a_neutral_entry_keeps_vasps_default_count(entry, tmp_path, potcar):
+    """Neutral is VASP's default, so nothing is written -- with or without
+    a POTCAR -- and byte-identity with the file route is kept."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    assert entry.charge_state == 0
+    from_doped.for_calculation(
+        entry, generate_nmr_calculation, technique="nmr", output_dir=tmp_path / "a"
+    )
+    from_doped.for_calculation(
+        entry, generate_nmr_calculation, technique="nmr",
+        potcar_path=potcar, output_dir=tmp_path / "b",
+    )
+    assert _nelect(tmp_path / "a" / "INCAR") is None
+    assert _nelect(tmp_path / "b" / "INCAR") is None
+
+
+def test_the_source_nelect_is_reused_for_the_same_cell(entry, tmp_path):
+    """A parsed entry's own NELECT is the count its structure was relaxed
+    with; reusing it needs no POTCAR, and the provenance says it was not
+    checked against one."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    entry.charge_state = -2
+    _with_source_incar(entry, ISPIN=1, NELECT=566)
+    context = from_doped.defect_context(entry)
+    settings, provenance = context.resolve_electron_count()
+    assert settings == {"NELECT": 566.0}
+    assert "NOT checked" in provenance["source"]
+
+    from_doped.for_calculation(
+        entry, generate_nmr_calculation, technique="nmr", output_dir=tmp_path / "nmr"
+    )
+    assert _nelect(tmp_path / "nmr" / "INCAR") == 566
+
+
+def test_a_source_run_at_the_wrong_charge_state_is_refused(entry, tmp_path, potcar):
+    """The failure seen on NFPP's first series: a charged state run with
+    the neutral electron count. Its structure and energy describe another
+    defect, and reproducing its NELECT would carry that into every
+    spectrum -- so with a POTCAR to check against, it is refused."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    entry.charge_state = -2
+    _with_source_incar(entry, ISPIN=1, NELECT=564)  # the neutral count
+    with pytest.raises(ValueError, match="not run at the charge state its entry claims"):
+        from_doped.for_calculation(
+            entry, generate_nmr_calculation, technique="nmr",
+            potcar_path=potcar, output_dir=tmp_path / "nmr",
+        )
+    # An explicit NELECT is a deliberate choice: it wins, with a warning.
+    with pytest.warns(UserWarning, match="was given explicitly"):
+        from_doped.for_calculation(
+            entry, generate_nmr_calculation, technique="nmr", potcar_path=potcar,
+            incar_settings={"NELECT": 564}, output_dir=tmp_path / "explicit",
+        )
+    assert _nelect(tmp_path / "explicit" / "INCAR") == 564
+
+
+def test_the_source_nelect_is_not_reused_for_another_cell(entry, tmp_path, potcar):
+    """``structure=`` may substitute a different cell (here, one more Te
+    removed). The source count belongs to the source cell, so it is
+    recomputed from the POTCAR -- and refused without one."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    entry.charge_state = -2
+    _with_source_incar(entry, ISPIN=1, NELECT=566)
+    other = _defect_supercell()
+    other.remove_sites([len(other) - 1])  # Cd31Te31: 558 neutral, 560 at -2
+
+    with pytest.raises(ValueError, match="not the cell the source calculation ran on"):
+        from_doped.for_calculation(
+            entry, generate_nmr_calculation, technique="nmr", structure=other,
+            output_dir=tmp_path / "refused",
+        )
+    from_doped.for_calculation(
+        entry, generate_nmr_calculation, technique="nmr", structure=other,
+        potcar_path=potcar, output_dir=tmp_path / "nmr",
+    )
+    assert _nelect(tmp_path / "nmr" / "INCAR") == 560
+
+
+def test_inherit_incar_false_still_writes_the_electron_count(entry, tmp_path, potcar):
+    """Turning off inheritance drops the source's physics preferences, not
+    the charge state: NELECT is what makes the cell the defect it is."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    entry.charge_state = -2
+    _with_source_incar(entry, ISPIN=1, ENCUT=520.0)
+    from_doped.for_calculation(
+        entry, generate_nmr_calculation, technique="nmr", inherit_incar=False,
+        potcar_path=potcar, output_dir=tmp_path / "nmr",
+    )
+    from pymatgen.io.vasp.inputs import Incar
+
+    incar = Incar.from_file(tmp_path / "nmr" / "INCAR")
+    assert incar["NELECT"] == 566
+    assert "ENCUT" not in incar
+
+
+# ---------------------------------------------------------------------------
+# NUPDOWN: a fixed moment has to be reachable with whole electrons
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("nelect", "nupdown", "ok"),
+    [
+        (564, 0, True), (565, 1, True), (566, 4, True),
+        (565, 0, False), (566, 3, False),  # different parities
+        (4, 6, False),                     # more moment than electrons
+        (565.5, 0, True),                  # fractional: deliberate, not checked
+        (None, 1, True), (566, None, True),
+    ],
+)
+def test_check_spin_constraint(nelect, nupdown, ok):
+    if ok:
+        from_doped.check_spin_constraint(nelect, nupdown)
+    else:
+        with pytest.raises(ValueError, match="parities|exceeds"):
+            from_doped.check_spin_constraint(nelect, nupdown)
+
+
+def test_an_inherited_nupdown_of_the_wrong_parity_is_refused(entry, tmp_path, potcar):
+    """NUPDOWN carried from a calculation with another electron count
+    leaves half an electron in each spin channel. VASP runs it."""
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    entry.charge_state = -1  # 565 electrons with this POTCAR
+    _with_source_incar(entry, ISPIN=2, NUPDOWN=0)
+    with pytest.raises(ValueError, match="different parities"):
+        from_doped.for_calculation(
+            entry, generate_nmr_calculation, technique="nmr", calc_type="efg",
+            potcar_path=potcar, output_dir=tmp_path / "refused",
+        )
+    # Setting it explicitly for this count is the way out.
+    from_doped.for_calculation(
+        entry, generate_nmr_calculation, technique="nmr", calc_type="efg",
+        potcar_path=potcar, incar_settings={"NUPDOWN": 1}, output_dir=tmp_path / "efg",
+    )
+
+
+def test_a_parity_nupdown_on_a_magnetic_source_warns(entry):
+    """doped writes NUPDOWN = 0 or 1 from the electron-count parity. On a
+    ferromagnet that pins the total moment near zero and can quench the
+    local moments -- inherited silently, it would be reproduced in every
+    spectrum. A warning, not a refusal: a low-spin state can be meant."""
+    n = len(entry.defect_supercell)
+    magmom = [4.0] * 24 + [0.0] * (n - 24)
+    _with_source_incar(entry, ISPIN=2, MAGMOM=magmom, NUPDOWN=0)
+    with pytest.warns(UserWarning, match="NUPDOWN=0"):
+        settings, _ = from_doped.inherited_incar_settings(entry, entry.defect_supercell)
+    assert settings["NUPDOWN"] == 0  # still inherited: warned, not changed
+
+    # A NUPDOWN that matches the MAGMOM total stays quiet.
+    _with_source_incar(entry, ISPIN=2, MAGMOM=magmom, NUPDOWN=96)
+    import warnings as _warnings
+
+    with _warnings.catch_warnings(record=True) as caught:
+        _warnings.simplefilter("always")
+        from_doped.inherited_incar_settings(entry, entry.defect_supercell)
+    assert not [w for w in caught if "NUPDOWN" in str(w.message)]
 
 
 # ---------------------------------------------------------------------------
@@ -468,7 +691,7 @@ def test_summary_does_not_call_a_generated_entry_parsed(entry):
 # ---------------------------------------------------------------------------
 #
 # The failure this closes, observed on NFPP (Na4Fe3(PO4)2(P2O7) with 24
-# high-spin Fe(III)): `spec nmr setup` wrote an INCAR with NO ISPIN at
+# high-spin Fe(II)): `spec nmr setup` wrote an INCAR with NO ISPIN at
 # all, because inputs._BASE sets none. VASP defaults to ISPIN=1, the run
 # finishes without error, and the shieldings describe a non-magnetic
 # electronic structure that does not exist. Silent, not loud.

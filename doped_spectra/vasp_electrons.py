@@ -103,7 +103,9 @@ def potcar_zvals(blocks: list[tuple[str, str]]) -> dict[str, float]:
 
 def neutral_nelect(structure: Structure, potcar_path: str | Path) -> float:
     """Neutral-cell valence electron count (sum of ZVAL * natoms per
-    species), for ``inputs.xas_sch_incar(method="fch", nelect=...)``.
+    species) -- the ground-state count of a neutral cell, as
+    ``inputs.xas_sch_incar(nelect=...)`` takes it, and the base that a
+    charge state is subtracted from (``from_doped``'s NELECT resolution).
 
     Independent of any absorber-block splitting (``xas.write_absorber_
     potcar``): splitting one species into two POTCAR blocks with identical

@@ -18,7 +18,7 @@ not a Python package**, so `pip` cannot fix a missing one — see
 [section 4](#4-xas-the-feff-backend-and-why-its-worth-installing).
 
 ```
-doped-spectra 0.0.1
+doped-spectra <installed version>
 
 [OK]      phonopy 2.34.1
 [MISSING] galore (not installed) -- Galore is required for valence-band photoemission simulation but was not found. Install it with:
@@ -400,6 +400,11 @@ amplitude relation — so a Te absorber that has lost one of its four Cd
 neighbours to the vacancy shows a directly reduced first-shell peak.
 **That is the vacancy, read straight off the observable**, with no
 alignment step and no supercell-size extrapolation in between.
+
+(Provenance: these FEFF numbers come from runs made outside the test
+suite. `tests/data/` ships no FEFF output, and the FEFF tests run on
+synthetic `xmu.dat`/`chi.dat` files, so the values above are not
+regression-checked the way the VASP fixtures are.)
 
 ```bash
 # XANES, defect and bulk, then the comparison

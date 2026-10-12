@@ -32,7 +32,20 @@ def prepare_xas(structure: Structure, edge: str, options: XASOptions,
             "backend='vasp' requires potcar_path (needed to split the "
             "absorber into its own POTCAR block and to estimate NBANDS)"
         )
-    nelect = neutral_nelect(structure, options.potcar_path) if options.method == "fch" else None
+    user_settings = {str(key).upper(): value for key, value in (options.incar_settings or {}).items()}
+    neutral = float(neutral_nelect(structure, options.potcar_path))
+    # A NELECT handed in here (a charged cell's, from the doped route or
+    # --incar) is the cell's GROUND-state count, like everywhere else in
+    # this package. The core-hole count is derived from it in
+    # inputs.xas_sch_incar -- written verbatim it would replace that count,
+    # because an explicit NELECT switches off VASP's automatic +CLZ.
+    explicit = user_settings.pop("NELECT", None)
+    ground_nelect = float(explicit) if explicit is not None else neutral
+    # FCH always needs NELECT written; XCH only when the count is not the
+    # neutral one VASP's default (+CLZ) starts from.
+    nelect = ground_nelect if (options.method == "fch" or explicit is not None) else None
+    final_state_nelect = _core_hole_valence_count(ground_nelect, options.cl_z, options.method)
+    _check_core_hole_spin_constraint(user_settings, ground_nelect, options.cl_z, options.method)
     nbands, recommended = resolve_nbands(
         structure, options.potcar_path, options.nbands,
         technique="an ICORELEVEL=2 XAS/XPS-final-state calculation",
@@ -60,7 +73,7 @@ def prepare_xas(structure: Structure, edge: str, options: XASOptions,
             clnt=info["clnt"], edge=edge, cl_z=options.cl_z,
             method=options.method, nelect=nelect, nbands=nbands,
             user_incar_settings=remap_incar_for_absorber_split(
-                options.incar_settings, structure, idx, info["blocks"], info["site_order"],
+                user_settings or None, structure, idx, info["blocks"], info["site_order"],
             ),
         )
         incar.write_file(directory / "INCAR")
@@ -69,9 +82,61 @@ def prepare_xas(structure: Structure, edge: str, options: XASOptions,
 
     return XASSetup(
         write_site=write_site,
-        provenance={"cl_z": options.cl_z, "method": options.method, "nelect_neutral": nelect,
+        # The three counts, so the manifest says which state was set up:
+        # neutral (POTCAR), ground (this cell's charge state) and the
+        # valence count VASP runs the core-hole calculation with.
+        provenance={"cl_z": options.cl_z, "method": options.method, "nelect_neutral": neutral,
+                    "nelect_ground": ground_nelect, "nelect_final_state": final_state_nelect,
                     "nbands": nbands, "nbands_recommended": recommended, "vasp_binary": binary},
         result_metadata={"nbands": nbands, "vasp_binary": binary},
+    )
+
+
+def _core_hole_valence_count(ground_nelect: float, cl_z, method: str) -> float:
+    """The valence count an ICORELEVEL=2 run has: the ground count plus the
+    CLZ excited electrons for XCH (they sit in the conduction band), the
+    ground count for FCH (they left the cell). Sources: inputs.xas_sch_incar."""
+    return float(ground_nelect) + float(cl_z) if method == "xch" else float(ground_nelect)
+
+
+def _check_core_hole_spin_constraint(settings: dict, ground_nelect: float,
+                                     cl_z: float, method: str) -> None:
+    """Refuse a fixed NUPDOWN that the core-hole count makes unsatisfiable.
+
+    XCH puts the CLZ excited electrons into the conduction band, so with
+    an integer CLZ the valence count changes parity: a NUPDOWN chosen for
+    the ground state -- e.g. the one a magnetic defect was converged with
+    -- then leaves half an electron in each spin channel. Which channel
+    the excited electron goes into is a physical choice this package
+    cannot make, so it is asked for rather than guessed. FCH keeps the
+    ground count, so there NUPDOWN only has to match the ground state.
+    """
+    nupdown = settings.get("NUPDOWN")
+    if nupdown is None:
+        return
+    cl_z = float(cl_z)
+    if abs(cl_z - round(cl_z)) > 1e-6:
+        return  # fractional CLZ (e.g. Slater's 0.5): fractional occupations are the intent
+    valence = _core_hole_valence_count(ground_nelect, cl_z, method)
+    m = float(nupdown)
+    if abs(valence - round(valence)) > 1e-6 or abs(m - round(m)) > 1e-6:
+        return
+    if (round(valence) - round(m)) % 2 == 0:
+        return
+    if method == "xch":
+        raise ValueError(
+            f"ICORELEVEL=2 with XCH puts {cl_z:g} excited electron(s) into the conduction "
+            f"band: the valence count is {valence:g} (ground {ground_nelect:g} + CLZ), and "
+            f"NUPDOWN={m:g} (set for the ground state, e.g. inherited from the source "
+            "calculation) can no longer be met with whole electrons in each spin channel. "
+            "Say which spin channel the excited electron goes into: pass --incar "
+            f"NUPDOWN={m + 1:g} or NUPDOWN={m - 1:g} explicitly (for a spin-polarised "
+            "core-level spectrum, both are physically distinct final states)."
+        )
+    raise ValueError(
+        f"FCH keeps the ground-state valence count, {valence:g}, and NUPDOWN={m:g} has the "
+        "other parity, which leaves half an electron in each spin channel. Set NUPDOWN for "
+        "this count explicitly with --incar NUPDOWN=..."
     )
 
 

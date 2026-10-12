@@ -159,7 +159,8 @@ VALIDITY_FORCED = "forced"
 # Per-site magnetic moment (in Bohr magnetons) above which a site counts
 # as carrying a real moment. Named, documented and overridable
 # everywhere it is used rather than a magic constant: 0.1 muB is well
-# below any real transition-metal moment (high-spin Fe(III) is ~4.2 muB)
+# below any real transition-metal moment (high-spin Fe(II) in NFPP's bulk
+# PBE+U run projects 3.76 muB per Fe, tests/data/NFPP_bulk_LEFG_OUTCAR)
 # and comfortably above the residual few-hundredths a converged
 # non-magnetic ISPIN=2 calculation leaves behind, but the right value is
 # system-dependent -- a weakly spin-polarised defect state is exactly the
