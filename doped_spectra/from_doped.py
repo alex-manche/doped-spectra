@@ -337,7 +337,9 @@ _MIXED_THEORY_ADVICE: dict[str, str] = {
     ),
     "raman": (
         "LCALCEPS would have to run on all 6N displaced cells rather than "
-        "one, which is usually prohibitive. Re-relax semilocally, or "
+        "one, which is usually prohibitive -- though `spec raman setup "
+        "--epsilon-method lcalceps` does it for a filtered set of modes. "
+        "Re-relax semilocally, or "
         "report the Raman spectrum as a semilocal calculation on a hybrid "
         "geometry and treat the mode frequencies with corresponding "
         "caution."

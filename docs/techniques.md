@@ -199,6 +199,26 @@ takes either a `spec ir setup` directory or a DFPT run, and refuses modes
 for a cell with a different number of atoms. `--born-from` takes either
 kind of directory too.
 
+## Raman: LEPSILON or LCALCEPS at each displaced geometry
+
+Raman intensities come from d(ε)/dQ, a difference between dielectric tensors
+at displaced geometries. `spec raman setup --epsilon-method` chooses how
+each ε is computed:
+
+| | `lepsilon` (default) | `lcalceps` |
+|---|---|---|
+| Method | DFPT: one linear-response step | ε as the derivative of the polarisation in small finite fields (Berry phase) |
+| Cost per geometry | One SCF plus the response; very slow on large magnetic DFT+U cells (several days per structure on 104-atom NFPP) | Several SCF runs in a field, often the cheaper trade on a large cell |
+| Accuracy | No finite-difference error in ε | A finite-difference error set by the field size (`EFIELD_PEAD`, VASP's default unless set with `--incar`); the field must not close the gap |
+| Hybrid functionals | Not supported by VASP | Supported |
+
+Both go through VASP's PEAD routines, so `NCORE = 1` is forced either way.
+Every displaced geometry of one calculation uses the same method, since a
+difference between two methods' tensors would be meaningless. The manifest
+records the method and the parsed spectrum reports it as `epsilon_method`.
+An LCALCEPS `vasprun.xml` stores ε as `epsilon_scf`, which the parse reads
+as it reads LEPSILON's `epsilon`.
+
 ## Sorting Raman-candidate modes by frequency is not enough
 
 You have to project onto the atomic motif you actually care about.

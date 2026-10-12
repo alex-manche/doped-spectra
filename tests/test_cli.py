@@ -295,6 +295,20 @@ def test_raman_setup_takes_its_modes_from_a_dfpt_run(tmp_path, capsys):
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
+def test_raman_setup_epsilon_method_lcalceps(tmp_path, capsys):
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path)
+    assert cli.main([
+        "raman", "setup", "--structure", str(dfpt / "POSCAR"), "--ir-dir", str(dfpt),
+        "--freq-min", "139", "--freq-max", "140", "--epsilon-method", "lcalceps",
+        "--output-dir", str(tmp_path / "raman"), "--dry-run",
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "LCALCEPS = True" in out and "LEPSILON" not in out
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
 def test_raman_setup_refuses_modes_from_another_cell(cdte_contcar, tmp_path, capsys):
     from test_ir import _dfpt_dir_from_real_fixture
 

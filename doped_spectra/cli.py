@@ -1723,6 +1723,7 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
             structure, freqs_cm1, eigendisplacements, output_dir,
             step=args.step, mode_filter=mode_filter, mode_filter_description=mode_filter_description,
             raman_incar_settings=raman_incar_settings or None, kpoints=kpoints, potcar_path=args.potcar,
+            epsilon_method=args.epsilon_method,
         )
 
     return _run_setup(args, _setup, structure)
@@ -1747,6 +1748,14 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
     _add_common_setup_args(setup)
     setup.add_argument("--ir-dir", required=True, help="Where the modes come from: a completed 'spec ir setup' directory, or a finished VASP IBRION=7/8 (DFPT) or 5/6 run")
     setup.add_argument("--step", type=float, default=0.01, help="Normal-coordinate displacement step")
+    setup.add_argument(
+        "--epsilon-method", choices=("lepsilon", "lcalceps"), default="lepsilon",
+        help="How eps is computed at each displaced geometry. 'lepsilon' (default): DFPT, one "
+             "linear-response step, no finite-difference error, not for hybrids, and slow on large "
+             "magnetic DFT+U cells. 'lcalceps': finite electric fields, several SCF runs in a field "
+             "instead, often cheaper on a large cell and fine with hybrids, at the cost of a "
+             "finite-difference error set by EFIELD_PEAD (see inputs.raman_dielectric_incar)",
+    )
     setup.add_argument("--freq-min", type=float, default=None, help="Minimum mode frequency to include (cm^-1)")
     setup.add_argument("--freq-max", type=float, default=None, help="Maximum mode frequency to include (cm^-1)")
     setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Defect site (fractional) for the localisation cut")
