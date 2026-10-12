@@ -97,6 +97,35 @@ def cdte():
     )
 
 
+def test_ir_intensity_contracts_the_displacement_index_of_born_charges():
+    """Z*_ik: i is the field (polarisation) direction, k the displacement.
+    A Z* whose only entry is Z*_xz makes a z displacement carry an x
+    dipole, so a mode moving along z is IR-active. Contracting the wrong
+    index uses the transpose, and the same mode came out dark."""
+    from doped_spectra.ir import ir_spectrum_from_arrays
+
+    zstar = np.zeros((1, 3, 3))
+    zstar[0, 0, 2] = 2.0
+    along_z = np.array([[[0.0, 0.0, 1.0]]])
+    along_x = np.array([[[1.0, 0.0, 0.0]]])
+    assert ir_spectrum_from_arrays(np.array([100.0]), along_z, zstar).intensities[0] == pytest.approx(4.0)
+    assert ir_spectrum_from_arrays(np.array([100.0]), along_x, zstar).intensities[0] == pytest.approx(0.0)
+
+
+def test_ir_intensity_matches_phonopy_spectroscopy_for_nonsymmetric_born_charges():
+    """A low-symmetry defect's Z* is not symmetric. The intensity has to be
+    the one Phonopy-Spectroscopy's own routine gives, mode by mode."""
+    from doped_spectra._vendored.spectroscopy.ir import calculate_ir_intensity
+    from doped_spectra.ir import ir_spectrum_from_arrays
+
+    rng = np.random.default_rng(7)
+    zstar = rng.normal(size=(5, 3, 3))
+    modes = rng.normal(size=(4, 5, 3))
+    spectrum = ir_spectrum_from_arrays(np.full(4, 100.0), modes, zstar)
+    expected = [calculate_ir_intensity(mode, zstar) for mode in modes]
+    assert spectrum.intensities == pytest.approx(expected, rel=1e-12)
+
+
 def test_generate_ir_calculation_layout(cdte, tmp_path):
     info = generate_ir_calculation(cdte, tmp_path / "ir", distance=0.01)
 

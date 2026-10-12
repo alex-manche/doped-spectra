@@ -228,8 +228,14 @@ def ir_spectrum_from_arrays(
 
     intensities = np.empty(nmodes)
     for j in range(nmodes):
-        # dipole derivative dμ/dQ_j = Σ_a Z*_a^T · X_(j,a)
-        dmu = np.einsum("aij,ai->j", zstar, disp[j])
+        # Dipole derivative dmu_i/dQ_j = Sum_a Sum_k Z*_a,ik X_(j,a),k. The
+        # first index of Z* is the field (polarisation) direction and the
+        # second the displacement, as VASP prints it (Z*_ik = dF_k/dE_i)
+        # and as Phonopy-Spectroscopy's calculate_ir_intensity sums it.
+        # Contracting the first index instead uses the transpose, which is
+        # the same only for a symmetric Z* (cubic bulk) and wrong for a
+        # low-symmetry defect cell.
+        dmu = np.einsum("aik,ak->i", zstar, disp[j])
         intensities[j] = float(dmu @ dmu)
 
     mask = freqs > drop_below_cm1
