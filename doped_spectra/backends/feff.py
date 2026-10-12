@@ -148,6 +148,7 @@ current directory and writes ``xmu.dat`` beside it).
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Sequence
 
@@ -191,6 +192,7 @@ def prepare_xas(structure, edge: str, options: XASOptions,
     })
     radius = 10.0 if options.cluster_radius is None else float(options.cluster_radius)
     corehole = normalise_corehole(options.corehole)
+    structure, dropped_charge = _without_net_charge(structure)
 
     def write_site(idx: int, directory: Path) -> dict:
         info = write_feff_input(
@@ -200,13 +202,48 @@ def prepare_xas(structure, edge: str, options: XASOptions,
         )
         return {"n_cluster_atoms": int(info["n_cluster_atoms"])}
 
-    return XASSetup(write_site=write_site, provenance={
+    provenance = {
         "cluster_radius": radius, "corehole": corehole,
         "scf_radius": float(options.scf_radius) if options.scf_radius is not None else None,
         "exchange": list(options.exchange) if options.exchange is not None else None,
         "feff_spectrum": str(options.feff_spectrum).strip().upper(),
         "feff_tags": dict(options.feff_tags) if options.feff_tags else None,
-    })
+    }
+    if dropped_charge:
+        provenance["net_charge_dropped"] = dropped_charge
+    return XASSetup(write_site=write_site, provenance=provenance)
+
+
+def _without_net_charge(structure) -> tuple:
+    """``(structure, 0.0)``, or a neutral copy and the charge it dropped.
+
+    pymatgen's FEFF writer refuses a Structure with a net charge, and a
+    doped entry for a charged defect carries one. A FEFF cluster has no
+    counterpart for it: the cluster is cut from the supercell's geometry
+    and built from neutral-atom potentials, while the supercell's charge
+    lived in a periodic calculation with a compensating background.
+    """
+    with warnings.catch_warnings():
+        # pymatgen remarks, on every read, that the charge differs from the
+        # sum of oxidation states -- which is the situation, not news.
+        warnings.simplefilter("ignore", UserWarning)
+        charge = float(structure.charge)
+    if not charge:
+        return structure, 0.0
+    neutral = structure.copy()
+    neutral.remove_oxidation_states()
+    neutral.unset_charge()
+    warnings.warn(
+        f"The structure has a net charge of {charge:+g} (a charged defect "
+        "supercell), which a FEFF cluster does not represent: FEFF cuts a "
+        "cluster of neutral-atom potentials from the supercell's geometry, and "
+        "the periodic cell's charge, compensated by a uniform background there, "
+        "has no counterpart in it. The FEFF inputs are written for the same "
+        "geometry with the charge removed; the charge state enters only through "
+        "that relaxed geometry.",
+        stacklevel=4,
+    )
+    return neutral, charge
 
 
 def xas_parser(root: Path, manifest: dict, outcar_name: str) -> XASParser:

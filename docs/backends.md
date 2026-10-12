@@ -29,6 +29,15 @@ spec xanes plot --input vCd0.json --bulk bulk.json --output cmp.png \
     --label 'v$_{Cd}^0$' --bulk-label 'CdTe bulk'   # both optional
 ```
 
+With `--from-json`/`--defect-entry` the defect position comes from the
+entry. `--max-radius` is filled in when the absorber is the dopant on the
+defect site and the only atom of its species in the cell (the radius then
+holds just that atom); otherwise it is a choice about how far the defect's
+perturbation reaches, and the setup asks for it. A charged entry's net
+charge is dropped from the FEFF input, with a warning, because a cluster
+of neutral-atom potentials has no counterpart for it; the manifest
+records it as `net_charge_dropped`.
+
 `spec xanes` is the near-edge region's own subcommand: it defaults to
 `--backend feff` (the route this page recommends) and fixes the region, so
 the `--backend feff --feff-spectrum XANES` pair above is implied rather

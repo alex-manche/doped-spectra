@@ -317,6 +317,40 @@ def test_feff_reuses_the_shared_distance_truncation(vcd, tmp_path):
     assert set(result["sites"]) == {e["site_index"] for e in entries}
 
 
+def test_feff_writes_a_charged_supercell_as_a_neutral_cluster(vcd, tmp_path):
+    """pymatgen's FEFF writer refuses a Structure with a net charge, which
+    a charged defect supercell carries. The cluster has no counterpart for
+    it, so the inputs are written without it, with a warning, and the
+    manifest records the charge that was dropped."""
+    charged = vcd.copy()
+    charged.set_charge(-2)
+    out = tmp_path / "xas"
+    with pytest.warns(UserWarning, match="net charge of -2"):
+        generate_xas_calculation(
+            charged, None, "Te", out, backend="feff", cluster_radius=5.0,
+            defect_frac_coords=[0.0, 0.0, 0.0], max_radius=3.0,
+        )
+    manifest = yaml.safe_load((out / "xas_manifest.yaml").read_text())
+    assert manifest["provenance"]["net_charge_dropped"] == -2.0
+    assert all((out / e["dir"] / "feff.inp").exists() for e in manifest["entries"])
+    assert charged.charge == -2  # the caller's structure is untouched
+
+
+def test_feff_manifest_of_a_neutral_structure_records_no_dropped_charge(vcd, tmp_path):
+    out = tmp_path / "xas"
+    generate_xas_calculation(vcd, None, "Te", out, backend="feff", cluster_radius=5.0)
+    manifest = yaml.safe_load((out / "xas_manifest.yaml").read_text())
+    assert "net_charge_dropped" not in manifest["provenance"]
+
+
+def test_defect_coords_without_a_radius_says_what_to_add(vcd, tmp_path):
+    with pytest.raises(ValueError, match=r"Add max_radius \(CLI: --max-radius\)"):
+        generate_xas_calculation(
+            vcd, None, "Te", tmp_path / "xas", backend="feff",
+            defect_frac_coords=[0.0, 0.0, 0.0],
+        )
+
+
 def test_multiplicity_weighting_is_shared_with_the_vasp_backend(vcd, tmp_path):
     """Item 3: the weighted total uses the same code path as VASP -- with
     one identical spectrum per site, the multiplicity-weighted mean is

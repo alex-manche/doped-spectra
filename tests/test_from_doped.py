@@ -866,6 +866,61 @@ def test_inherited_settings_sit_below_an_explicit_override(entry, tmp_path):
     assert incar["ISPIN"] == 1  # the source calculation's
 
 
+def test_ldauprint_is_set_to_zero_unless_given(entry):
+    _with_source_incar(entry, LDAU=True, LDAUPRINT=2)
+    context = from_doped.defect_context(entry)
+    assert "LDAUPRINT" not in context.inherited_incar
+
+    settings, record = from_doped.defect_incar_settings(context, context.inherited_incar)
+    assert settings["LDAUPRINT"] == 0
+    assert record["LDAUPRINT"]["replaced"] == 2
+
+    settings, record = from_doped.defect_incar_settings(
+        context, {**context.inherited_incar, "LDAUPRINT": 2}, {"LDAUPRINT"}
+    )
+    assert settings["LDAUPRINT"] == 2
+    assert record["LDAUPRINT"]["set_explicitly"]
+
+    # No +U and no LDAUPRINT: nothing to write (VASP's default is 0).
+    settings, record = from_doped.defect_incar_settings(context, {"ISPIN": 2})
+    assert "LDAUPRINT" not in settings and not record
+
+
+def test_for_calculation_writes_ldauprint_zero(entry, tmp_path):
+    from pymatgen.io.vasp.inputs import Incar
+
+    from doped_spectra.xps import generate_xps_calculation
+
+    _with_source_incar(entry, LDAU=True, LDAUPRINT=2)
+    from_doped.for_calculation(entry, generate_xps_calculation, output_dir=tmp_path / "a")
+    assert Incar.from_file(tmp_path / "a" / "INCAR")["LDAUPRINT"] == 0
+
+    from_doped.for_calculation(
+        entry, generate_xps_calculation, output_dir=tmp_path / "b",
+        incar_settings={"LDAUPRINT": 1},
+    )
+    assert Incar.from_file(tmp_path / "b" / "INCAR")["LDAUPRINT"] == 1
+
+
+def test_for_calculation_feff_takes_no_incar_and_drops_the_net_charge(entry, tmp_path):
+    """FEFF refuses incar_settings, so the source INCAR is not passed; and
+    the charged supercell is written as a neutral cluster."""
+    from doped_spectra.xas import generate_xas_calculation
+
+    _with_source_incar(entry, ISPIN=2, LDAU=True, LDAUPRINT=2)
+    entry.charge_state = -2
+    charged = entry.defect_supercell.copy()
+    charged.set_charge(-2)
+    entry.defect_supercell = charged
+    with pytest.warns(UserWarning, match="net charge of -2"):
+        info = from_doped.for_calculation(
+            entry, generate_xas_calculation, technique="xas",
+            potcar_path=None, absorber_species="Te", backend="feff",
+            max_radius=3.0, cluster_radius=4.0, output_dir=tmp_path / "feff",
+        )
+    assert info["entries"]
+
+
 def test_a_generated_entry_inherits_nothing_and_says_so(entry):
     """The common case, and it must not pretend: an entry that was never
     parsed from output carries no INCAR, so every setting is a default
