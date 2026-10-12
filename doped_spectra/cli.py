@@ -1591,14 +1591,28 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
     )
     born_incar_settings = _inherited_incar_settings(args, born_overrides, step="born_charges")
 
+    if args.displace_within is not None and args.defect_frac_coords is None:
+        raise CLIError(
+            "--displace-within measures its radius from the defect: give "
+            "--defect-frac-coords, or --from-json, which supplies it"
+        )
+
     def _setup(output_dir: Path) -> dict:
-        return ir.generate_ir_calculation(
+        info = ir.generate_ir_calculation(
             structure, output_dir,
             distance=args.distance, is_diagonal=not args.no_diagonal, symprec=args.symprec,
             phonon_incar_settings=phonon_incar_settings or None,
             born_incar_settings=born_incar_settings or None,
             kpoints=kpoints, potcar_path=args.potcar,
+            displace_within=args.displace_within, defect_frac_coords=args.defect_frac_coords,
         )
+        if args.displace_within is not None:
+            n = len(info["displaced_atoms"])
+            print(f"Partial Hessian: displacing the {n} atoms within {args.displace_within:g} A of "
+                  f"the defect ({len(info['displacement_dirs'])} statics); the other "
+                  f"{len(structure) - n} stay fixed, so the frequencies will be those of a "
+                  "partial Hessian.")
+        return info
 
     return _run_setup(args, _setup, structure)
 
@@ -1608,10 +1622,19 @@ def _cmd_ir_parse(args: argparse.Namespace) -> int:
 
     spectrum = ir.gamma_point_ir_spectrum(
         args.dir, drop_below_cm1=args.drop_below, nac=args.nac, born_from=args.born_from,
+        check_eps_ion=not args.no_eps_ion_check,
     )
     output = args.output or str(Path(args.dir) / "ir_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output} ({spectrum.positions.size} modes kept)")
+    partial = spectrum.metadata.get("partial_hessian")
+    if partial:
+        print(f"  Partial Hessian ({len(partial['displaced_atoms'])} atoms within "
+              f"{partial['displace_within_ang']:g} A displaced): {partial['note']}")
+    check = spectrum.metadata.get("eps_ion_check") or {}
+    if "relative_deviation" in check:
+        print(f"  eps_ion check ({check['status']}): rebuilt from the modes and Born charges, "
+              f"{check['relative_deviation']:.2%} from VASP's")
     return 0
 
 
@@ -1625,13 +1648,29 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--no-diagonal", action="store_true", help="Disable diagonal displacements")
     setup.add_argument("--symprec", type=float, default=1e-5, help="Symmetry tolerance for displacement reduction")
     setup.add_argument("--born-incar", action="append", metavar="KEY=VALUE", help="INCAR override for the born_charges/ LEPSILON calculation only, repeatable -- applied on top of --incar/--encut/--ispin, which reach both steps")
+    setup.add_argument(
+        "--displace-within", type=float, default=None, metavar="R",
+        help="Displace only the atoms within R Angstrom of the defect (+/- x, y, z: six statics "
+             "per atom) and keep the rest fixed. The frequencies are then those of a partial "
+             "Hessian: the defect's local modes against a clamped crystal. Needs "
+             "--defect-frac-coords or --from-json",
+    )
+    setup.add_argument(
+        "--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None,
+        help="Defect position, for --displace-within (supplied by --from-json)",
+    )
     setup.set_defaults(func=_cmd_ir_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
-    parse.add_argument("--dir", required=True, help="generate_ir_calculation output directory")
+    parse.add_argument("--dir", required=True, help="generate_ir_calculation output directory, or a finished VASP IBRION=7/8 (DFPT) or 5/6 run with LEPSILON, whose force constants, Born charges and eps_inf all come from that one run")
     parse.add_argument("--nac", action="store_true", help="Attach the non-analytic-term correction (see gamma_point_ir_spectrum's docstring)")
     parse.add_argument("--born-from", default=None, metavar="DIR", help="Take the Born charges and eps_inf from this IR calculation directory instead of --dir's own born_charges/ -- for a charged cell, whose modes are well defined but whose dielectric response is not (see gamma_point_ir_spectrum's docstring)")
     parse.add_argument("--drop-below", type=float, default=5.0, help="Discard modes below this frequency (cm^-1)")
+    parse.add_argument(
+        "--no-eps-ion-check", action="store_true",
+        help="For a VASP IBRION=5-8 run: parse even when eps_ion rebuilt from the modes "
+             "and Born charges disagrees with VASP's by more than 5%% (recorded, and warned about)",
+    )
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/ir_spectrum.json)")
     parse.add_argument(
         "--u-sweep", action="store_true",
@@ -1691,23 +1730,32 @@ def _build_mode_filter(args: argparse.Namespace, structure):
 
 
 def _cmd_raman_setup(args: argparse.Namespace) -> int:
-    from . import ir, phonons, raman
+    from . import ir, raman
 
     structure = _setup_structure(args, "raman")
     kpoints = _parse_kpoints(args.kpoints)
     raman_incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
-    phonon = ir.parse_force_sets(args.ir_dir)
-    freqs_cm1, eigendisplacements = phonons.gamma_eigendisplacements(phonon)
+    freqs_cm1, eigendisplacements, mode_source = ir.gamma_modes(args.ir_dir)
+    if eigendisplacements.shape[1] != len(structure):
+        raise CLIError(
+            f"--ir-dir {args.ir_dir} has modes for {eigendisplacements.shape[1]} atoms, "
+            f"but the structure being set up has {len(structure)}: they must be the same cell"
+        )
     args.__eigendisplacements__ = eigendisplacements  # threaded into the mode_filter closure
     mode_filter, mode_filter_description = _build_mode_filter(args, structure)
-    _vprint(args, f"({freqs_cm1.size} Gamma-point modes available from {args.ir_dir})")
+    _vprint(args, f"({freqs_cm1.size} Gamma-point modes available from {args.ir_dir}, "
+                  f"{mode_source['mode_source'].replace('_', ' ')})")
+    if mode_source["mode_source"] == "partial_hessian":
+        print(f"Modes from a partial Hessian ({args.ir_dir}): "
+              f"{mode_source['partial_hessian']['note']}")
 
     def _setup(output_dir: Path) -> dict:
         return raman.generate_raman_calculation(
             structure, freqs_cm1, eigendisplacements, output_dir,
             step=args.step, mode_filter=mode_filter, mode_filter_description=mode_filter_description,
             raman_incar_settings=raman_incar_settings or None, kpoints=kpoints, potcar_path=args.potcar,
+            epsilon_method=args.epsilon_method, mode_source=mode_source,
         )
 
     return _run_setup(args, _setup, structure)
@@ -1730,8 +1778,16 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
 
     setup = stages.add_parser("setup", help="Write the +/-step LEPSILON VASP inputs for the selected modes")
     _add_common_setup_args(setup)
-    setup.add_argument("--ir-dir", required=True, help="A completed 'spec ir setup' directory (force constants come from here)")
+    setup.add_argument("--ir-dir", required=True, help="Where the modes come from: a completed 'spec ir setup' directory, or a finished VASP IBRION=7/8 (DFPT) or 5/6 run")
     setup.add_argument("--step", type=float, default=0.01, help="Normal-coordinate displacement step")
+    setup.add_argument(
+        "--epsilon-method", choices=("lepsilon", "lcalceps"), default="lepsilon",
+        help="How eps is computed at each displaced geometry. 'lepsilon' (default): DFPT, one "
+             "linear-response step, no finite-difference error, not for hybrids, and slow on large "
+             "magnetic DFT+U cells. 'lcalceps': finite electric fields, several SCF runs in a field "
+             "instead, often cheaper on a large cell and fine with hybrids, at the cost of a "
+             "finite-difference error set by EFIELD_PEAD (see inputs.raman_dielectric_incar)",
+    )
     setup.add_argument("--freq-min", type=float, default=None, help="Minimum mode frequency to include (cm^-1)")
     setup.add_argument("--freq-max", type=float, default=None, help="Maximum mode frequency to include (cm^-1)")
     setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Defect site (fractional) for the localisation cut")

@@ -530,7 +530,7 @@ def test_cli_feff_round_trip_autodetects_the_backend_on_parse(vcd, tmp_path):
     from doped_spectra import cli
 
     contcar = tmp_path / "CONTCAR"
-    vcd.to(filename=str(contcar))
+    vcd.to(filename=str(contcar), fmt="poscar")
     out = tmp_path / "xas"
 
     rc = cli.main(

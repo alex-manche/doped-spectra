@@ -107,8 +107,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pymatgen.io.vasp.outputs import Outcar
 
-__all__ = ["load_outcar_for_reading", "read_final_density", "FinalDensity",
-           "NELECT_HEADER_RE"]
+__all__ = ["load_outcar_for_reading", "read_optional_table", "read_final_density",
+           "FinalDensity", "NELECT_HEADER_RE"]
 
 
 def load_outcar_for_reading(outcar_path: str | Path) -> "Outcar":
@@ -127,6 +127,22 @@ def load_outcar_for_reading(outcar_path: str | Path) -> "Outcar":
     outcar.filename = str(outcar_path)
     outcar.data = {}
     return outcar
+
+
+def read_optional_table(outcar: "Outcar", reader: str, data_key: str, empty) -> None:
+    """``outcar.<reader>()`` for a section the OUTCAR may not contain,
+    leaving ``outcar.data[data_key] = empty`` when it does not.
+
+    Recent pymatgen returns an empty table for an absent section, but
+    2025.10.7 (the oldest this package supports) indexes its empty list
+    of matches and raises IndexError -- for VASP's quadrupolar table
+    without QUAD_EFG, or a hyperfine table cut off by a truncated run.
+    Both mean the section is not there, which the caller then handles.
+    """
+    try:
+        getattr(outcar, reader)()
+    except IndexError:
+        outcar.data[data_key] = empty
 
 
 # " number of electron     576.0000000 magnetization "      (ISPIN=1: the

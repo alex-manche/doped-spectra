@@ -38,7 +38,7 @@ def cdte_contcar(tmp_path):
         "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
     )
     path = tmp_path / "CONTCAR"
-    structure.to(filename=str(path))
+    structure.to(filename=str(path), fmt="poscar")
     return path
 
 
@@ -54,7 +54,7 @@ def vcd_contcar(tmp_path):
     structure.make_supercell([2, 2, 2])
     structure.remove_sites([0])
     path = tmp_path / "vCd_CONTCAR"
-    structure.to(filename=str(path))
+    structure.to(filename=str(path), fmt="poscar")
     return path
 
 
@@ -68,7 +68,7 @@ def cdte_supercell_contcar(tmp_path):
     )
     structure.make_supercell([2, 2, 2])
     path = tmp_path / "bulk_CONTCAR"
-    structure.to(filename=str(path))
+    structure.to(filename=str(path), fmt="poscar")
     return path
 
 
@@ -253,6 +253,112 @@ def test_raman_setup_needs_a_completed_ir_dir_with_force_constants(cdte_contcar,
     )
     assert rc == 1
     _assert_dir_empty_or_absent(raman_out)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_reads_a_dfpt_run(tmp_path, capsys):
+    """A VASP IBRION=8 + LEPSILON directory, parsed directly: the eps_ion
+    consistency check runs and is reported."""
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path)
+    out = tmp_path / "ir.json"
+    assert cli.main(["ir", "parse", "--dir", str(dfpt), "--output", str(out)]) == 0
+    assert "eps_ion check (passed)" in capsys.readouterr().out
+    assert json.loads(out.read_text())["metadata"]["mode_source"] == "dfpt"
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_refuses_an_inconsistent_dfpt_run_unless_told(tmp_path, capsys):
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path, eps_ion_scale=1.5)
+    args = ["ir", "parse", "--dir", str(dfpt), "--output", str(tmp_path / "ir.json")]
+    assert cli.main(args) == 1
+    assert "--no-eps-ion-check" in capsys.readouterr().err
+    assert not (tmp_path / "ir.json").exists()
+    assert cli.main([*args, "--no-eps-ion-check"]) == 0
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_raman_setup_takes_its_modes_from_a_dfpt_run(tmp_path, capsys):
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path)
+    out = tmp_path / "raman"
+    assert cli.main([
+        "raman", "setup", "--structure", str(dfpt / "POSCAR"), "--ir-dir", str(dfpt),
+        "--freq-min", "139", "--freq-max", "140", "--output-dir", str(out), "--dry-run", "--verbose",
+    ]) == 0
+    assert "Gamma-point modes available" in capsys.readouterr().out
+    _assert_dir_empty_or_absent(out)
+
+
+def test_ir_setup_displace_within_says_it_is_a_partial_hessian(cdte_supercell_contcar, tmp_path, capsys):
+    out = tmp_path / "ir"
+    assert cli.main([
+        "ir", "setup", "--structure", str(cdte_supercell_contcar), "--displace-within", "3",
+        "--defect-frac-coords", "0", "0", "0", "--output-dir", str(out),
+    ]) == 0
+    printed = capsys.readouterr().out
+    assert "Partial Hessian: displacing the 5 atoms within 3 A" in printed
+    assert "the other 59 stay fixed" in printed
+    assert len(list((out / "phonon_displacements").iterdir())) == 30
+    assert (out / "partial_hessian.yaml").exists()
+
+    assert cli.main([
+        "ir", "setup", "--structure", str(cdte_supercell_contcar), "--displace-within", "3",
+        "--output-dir", str(tmp_path / "no_defect"),
+    ]) == 2
+    assert "--defect-frac-coords" in capsys.readouterr().err
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_and_raman_setup_from_a_partial_hessian(tmp_path, capsys):
+    """Both say the frequencies are those of a partial Hessian, and the
+    Raman manifest keeps where its modes came from."""
+    from test_ir import _partial_dir
+
+    out, _, _, real = _partial_dir(tmp_path, radius=3.0)
+    spectrum_json = tmp_path / "ir.json"
+    assert cli.main(["ir", "parse", "--dir", str(out), "--output", str(spectrum_json)]) == 0
+    assert "Partial Hessian (5 atoms within 3 A displaced)" in capsys.readouterr().out
+    assert json.loads(spectrum_json.read_text())["metadata"]["mode_source"] == "partial_hessian"
+
+    raman = tmp_path / "raman"
+    assert cli.main([
+        "raman", "setup", "--structure", str(out / "born_charges" / "POSCAR"), "--ir-dir", str(out),
+        "--freq-min", "50", "--output-dir", str(raman),
+    ]) == 0
+    assert "Modes from a partial Hessian" in capsys.readouterr().out
+    manifest = yaml.safe_load((raman / "raman_manifest.yaml").read_text())
+    assert manifest["provenance"]["mode_source"]["mode_source"] == "partial_hessian"
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_raman_setup_epsilon_method_lcalceps(tmp_path, capsys):
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path)
+    assert cli.main([
+        "raman", "setup", "--structure", str(dfpt / "POSCAR"), "--ir-dir", str(dfpt),
+        "--freq-min", "139", "--freq-max", "140", "--epsilon-method", "lcalceps",
+        "--output-dir", str(tmp_path / "raman"), "--dry-run",
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "LCALCEPS = True" in out and "LEPSILON" not in out
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_raman_setup_refuses_modes_from_another_cell(cdte_contcar, tmp_path, capsys):
+    from test_ir import _dfpt_dir_from_real_fixture
+
+    dfpt = _dfpt_dir_from_real_fixture(tmp_path)
+    assert cli.main([
+        "raman", "setup", "--structure", str(cdte_contcar), "--ir-dir", str(dfpt),
+        "--output-dir", str(tmp_path / "raman"), "--dry-run",
+    ]) == 2
+    assert "must be the same cell" in capsys.readouterr().err
 
 
 def test_nmr_setup_dry_run(cdte_contcar, tmp_path, capsys):
@@ -676,7 +782,7 @@ def test_xps_parse_skips_a_dopant_the_reference_lacks(cdte_supercell_contcar, tm
     doped = bulk.copy()
     doped.replace(0, "Zn")
     doped_contcar = tmp_path / "Zn_Cd_CONTCAR"
-    doped.to(filename=str(doped_contcar))
+    doped.to(filename=str(doped_contcar), fmt="poscar")
 
     for contcar, d in ((doped_contcar, tmp_path / "doped"), (cdte_supercell_contcar, tmp_path / "bulk")):
         assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
@@ -699,7 +805,7 @@ def _hand_built_xps_dir(contcar, d):
     POSCAR and OUTCAR, no manifest."""
     structure = Structure.from_file(str(contcar))
     d.mkdir()
-    structure.to(filename=str(d / "POSCAR"))
+    structure.to(filename=str(d / "POSCAR"), fmt="poscar")
     (d / "INCAR").write_text("ICORELEVEL = 1\n")
     _write_fake_xps_outcar(d / "OUTCAR", len(structure))
     return d
@@ -726,7 +832,7 @@ def test_manifest_stage_records_setup_only_flags(cdte_contcar, tmp_path):
     manifest records."""
     d = tmp_path / "nmr_by_hand"
     d.mkdir()
-    Structure.from_file(str(cdte_contcar)).to(filename=str(d / "POSCAR"))
+    Structure.from_file(str(cdte_contcar)).to(filename=str(d / "POSCAR"), fmt="poscar")
     assert cli.main([
         "nmr", "manifest", "--dir", str(d), "--calc-type", "hyperfine", "--magnetic-order", "FM",
     ]) == 0
@@ -753,7 +859,7 @@ def test_manifest_stage_refusals(vcd_contcar, cdte_supercell_contcar, tmp_path, 
     # Per-site layouts must exist under the names setup would use.
     feff = tmp_path / "feff_by_hand"
     feff.mkdir()
-    Structure.from_file(str(vcd_contcar)).to(filename=str(feff / "POSCAR"))
+    Structure.from_file(str(vcd_contcar)).to(filename=str(feff / "POSCAR"), fmt="poscar")
     assert cli.main([
         "xanes", "manifest", "--dir", str(feff), "--absorber-species", "Te",
         "--defect-frac-coords", "0", "0", "0", "--max-radius", "6",
@@ -776,6 +882,48 @@ def test_setup_is_unchanged_by_the_manifest_stage():
     assert args.dry_run is True and args.func is cli._cmd_xps_setup
 
 
+def _write_fake_levels_outcar(path, species: list[str], levels: dict[str, list[str]]) -> None:
+    """A fake ICORELEVEL=1 OUTCAR whose atoms report different levels by
+    species, one line per atom as VASP prints them."""
+    header = (
+        " vasp.6.4.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
+        " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
+        " IBRION =     -1\n\n"
+        f"   number of dos      NEDOS =    301   number of ions     NIONS =      {len(species)}\n"
+    )
+    lines = [" the core state eigenenergies are"]
+    for i, sp in enumerate(species, start=1):
+        lines.append(f"      {i}- " + "  ".join(f"{level}  -11.9000" for level in levels[sp]))
+    lines.append(" E-fermi :   0.1302     XC(G=0):  -7.9677    alpha+bet : -5.0607")
+    path.write_text(header + "\n".join(lines) + "\n")
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_xps_parse_drops_a_level_only_the_dopant_has(cdte_supercell_contcar, tmp_path):
+    """Nb_Cd with a 3d level no host atom reports: the parse used to stop
+    with "No reference sites with level '3d' available"."""
+    bulk = Structure.from_file(str(cdte_supercell_contcar))
+    doped = bulk.copy()
+    doped.replace(0, "Nb")
+    doped_contcar = tmp_path / "Nb_Cd_CONTCAR"
+    doped.to(filename=str(doped_contcar), fmt="poscar")
+    levels = {"Cd": ["4d"], "Te": ["4d"], "Nb": ["3d"]}
+
+    for contcar, d in ((doped_contcar, tmp_path / "doped"), (cdte_supercell_contcar, tmp_path / "bulk")):
+        assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
+        written = Structure.from_file(str(d / "POSCAR"))
+        _write_fake_levels_outcar(d / "OUTCAR", [s.specie.symbol for s in written], levels)
+
+    out = tmp_path / "xps.json"
+    assert cli.main([
+        "xps", "parse", "--dir", str(tmp_path / "doped"), "--reference", str(tmp_path / "bulk"),
+        "--alignment", "0", "--output", str(out),
+    ]) == 0
+    data = json.loads(out.read_text())
+    assert data["metadata"]["unreferenced_species"] == {"3d": ["Nb"]}
+    assert sum(data["intensities"]) == len(bulk) - 1
+
+
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_xps_parse_refuses_a_reference_with_none_of_the_species(cdte_supercell_contcar, tmp_path, capsys):
     """Skipping a dopant is fine; a reference sharing no species at all is
@@ -784,7 +932,7 @@ def test_xps_parse_refuses_a_reference_with_none_of_the_species(cdte_supercell_c
     znse = cdte.copy()
     znse.replace_species({"Cd": "Zn", "Te": "Se"})
     znse_contcar = tmp_path / "ZnSe_CONTCAR"
-    znse.to(filename=str(znse_contcar))
+    znse.to(filename=str(znse_contcar), fmt="poscar")
     for contcar, d in ((cdte_supercell_contcar, tmp_path / "cdte"), (znse_contcar, tmp_path / "znse")):
         assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
         _write_fake_xps_outcar(d / "OUTCAR", len(cdte))
@@ -2144,7 +2292,7 @@ def test_setup_from_json_matches_the_file_route_exactly(doped_json, tmp_path):
 
     contcar = tmp_path / "CONTCAR"
     entry = load_defect_entries(doped_json)["v_Cd_0"]
-    defect_context(entry).structure.to(filename=str(contcar))
+    defect_context(entry).structure.to(filename=str(contcar), fmt="poscar")
     via_files = tmp_path / "b"
     assert cli.main([
         "nmr", "setup", "--structure", str(contcar), "--output-dir", str(via_files),
@@ -2488,7 +2636,7 @@ def test_structure_route_nmr_shielding_warns_when_a_moment_is_possible(tmp_path,
     left out (Cd's d10 shell), or every CdTe setup would warn."""
     fe = Structure(Lattice.cubic(4.0), ["Fe", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
     fe_path = tmp_path / "FeO_CONTCAR"
-    fe.to(filename=str(fe_path))
+    fe.to(filename=str(fe_path), fmt="poscar")
     with pytest.warns(UserWarning, match="containing Fe, which can carry a local moment"):
         assert cli.main([
             "nmr", "setup", "--structure", str(fe_path), "--output-dir", str(tmp_path / "fe"),
@@ -2543,7 +2691,7 @@ def test_relaxed_structure_overrides_the_entrys_generated_supercell(doped_json, 
     relaxed = defect_context(entry).structure.copy()
     relaxed.translate_sites([5], [0.02, 0.0, 0.0], frac_coords=True)
     contcar = tmp_path / "CONTCAR"
-    relaxed.to(filename=str(contcar))
+    relaxed.to(filename=str(contcar), fmt="poscar")
 
     out = tmp_path / "nmr"
     assert cli.main([
@@ -2865,7 +3013,7 @@ def nio_contcar(tmp_path):
     structure = Structure(lattice, ["O", "Ni"], [[0.5, 0.5, 0.5], [0, 0, 0]])
     structure.make_supercell([2, 2, 2])
     path = tmp_path / "NiO_CONTCAR"
-    structure.to(filename=str(path))
+    structure.to(filename=str(path), fmt="poscar")
     return path
 
 

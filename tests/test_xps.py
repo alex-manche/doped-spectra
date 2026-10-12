@@ -687,6 +687,59 @@ def test_a_dopant_is_skipped_when_self_referencing_too():
     assert 0 not in shifts and len(shifts) == len(structure) - 1
 
 
+def _dopant_only_level(structure, index: int = 0) -> list:
+    """Host Cd/Te sites reporting only 4d, and an Nb dopant at ``index``
+    reporting only 3d: a level no host atom has."""
+    sites = []
+    for i, site in enumerate(structure):
+        if i == index:
+            sites.append(XPSSiteResult(index=i, species="Nb", level="3d", binding_energy_eV=205.0, multiplicity=1))
+        else:
+            sites.append(XPSSiteResult(index=i, species=site.specie.symbol, level="4d", binding_energy_eV=10.0, multiplicity=1))
+    return sites
+
+
+def test_a_level_only_the_dopant_has_is_dropped_not_refused():
+    """Nb's 3d has no host counterpart at all, so the bulk reference has no
+    site at that level. That used to refuse ("No reference sites with
+    level '3d' available"); it is now the same skip as any dopant."""
+    structure = _cdte_supercell()
+    bulk_sites = [
+        XPSSiteResult(index=i, species=s.specie.symbol, level="4d", binding_energy_eV=10.0, multiplicity=1)
+        for i, s in enumerate(structure)
+    ]
+    bulk = XPSResult(method="initial_state", sites=bulk_sites, structure=structure)
+    defect = XPSResult(method="initial_state", sites=_dopant_only_level(structure), structure=structure)
+
+    with pytest.warns(UserWarning, match=r"level '3d' for Nb, so its shifts are not reported"):
+        assert core_level_shifts(defect, bulk, level="3d", alignment_shift=1e-12) == {}
+    # The host's own level is referenced as usual.
+    shifts = core_level_shifts(defect, bulk, level="4d", alignment_shift=1e-12)
+    assert len(shifts) == len(structure) - 1
+
+
+def test_a_level_only_the_dopant_has_is_dropped_when_self_referencing():
+    structure = _cdte_supercell()
+    defect = XPSResult(method="initial_state", sites=_dopant_only_level(structure), structure=structure)
+    with pytest.warns(UserWarning, match="for Nb"):
+        shifts = core_level_shifts(
+            defect, defect, level="3d", reference_radius=3.0,
+            defect_frac_coords=structure[0].frac_coords,
+        )
+    assert shifts == {}
+
+
+def test_a_self_referencing_radius_covering_the_cell_is_refused():
+    """That is the radius, not a dopant: no level has any reference."""
+    structure = _cdte_supercell()
+    defect = XPSResult(method="initial_state", sites=_dopant_only_level(structure), structure=structure)
+    with pytest.raises(ValueError, match="reaches every site"):
+        core_level_shifts(
+            defect, defect, level="4d", reference_radius=50.0,
+            defect_frac_coords=structure[0].frac_coords,
+        )
+
+
 def test_shifts_vs_distance_never_mixes_species_real_data():
     """Same check as above, through the public shifts_vs_distance
     deliverable (self-referencing): every row's shift must stay within a

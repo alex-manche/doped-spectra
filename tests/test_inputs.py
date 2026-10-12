@@ -45,6 +45,30 @@ def test_raman_dielectric_incar_inherits_ncore_1_constraint():
     assert incar["NCORE"] == 1
 
 
+def test_raman_dielectric_incar_lcalceps_uses_finite_fields():
+    """LCALCEPS instead of LEPSILON/LPEAD, still through the PEAD routines
+    (NCORE = 1), and fine with a hybrid functional."""
+    incar = raman_dielectric_incar(method="lcalceps")
+    assert incar["LCALCEPS"] is True
+    assert "LEPSILON" not in incar and "LPEAD" not in incar
+    assert incar["IBRION"] == -1 and incar["NCORE"] == 1
+
+    hybrid = raman_dielectric_incar({"LHFCALC": True, "HFSCREEN": 0.2}, method="lcalceps")
+    assert hybrid["LHFCALC"] is True
+    with pytest.raises(ValueError, match="LEPSILON does not support hybrid"):
+        raman_dielectric_incar({"LHFCALC": True})  # the default is still LEPSILON
+
+    with pytest.warns(UserWarning, match="LCALCEPS"):
+        assert raman_dielectric_incar({"NCORE": 4}, method="lcalceps")["NCORE"] == 1
+
+
+def test_raman_dielectric_incar_refuses_a_mixed_or_unknown_method():
+    with pytest.raises(ValueError, match="Drop LEPSILON"):
+        raman_dielectric_incar({"LEPSILON": True}, method="lcalceps")
+    with pytest.raises(ValueError, match="method must be one of"):
+        raman_dielectric_incar(method="loptics")
+
+
 # ---------------------------------------------------------------------------
 # force_ispin2: the workaround for the VASP 6.6.0 build whose ISPIN=1 total
 # energies are wrong (docs/pitfalls.md, "Known issues")

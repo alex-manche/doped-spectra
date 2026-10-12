@@ -155,6 +155,53 @@ def test_round_trip_setup_fake_vasprun_parse(cdte, small_modes, tmp_path):
         assert spectrum.intensities[i] == pytest.approx(expected_scalar, rel=1e-6)
 
 
+def test_round_trip_with_lcalceps(cdte, small_modes, tmp_path):
+    """--epsilon-method lcalceps: every displaced geometry gets an LCALCEPS
+    INCAR, the manifest says so, and the epsilon_scf VASP writes for it is
+    read back into the same Raman tensors."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    freqs, eigendisplacements = small_modes
+    info = generate_raman_calculation(
+        cdte, freqs, eigendisplacements, tmp_path / "raman",
+        step=0.05, mode_filter=lambda j, f: j == 1, epsilon_method="lcalceps",
+    )
+    manifest = yaml.safe_load((tmp_path / "raman" / "raman_manifest.yaml").read_text())
+    assert manifest["provenance"]["epsilon_method"] == "lcalceps"
+
+    derivative = np.diag([1.0, 2.0, 3.0])
+    for entry in info["entries"]:
+        d_dir = tmp_path / "raman" / entry["dir"]
+        incar = Incar.from_file(d_dir / "INCAR")
+        assert incar["LCALCEPS"] is True and "LEPSILON" not in incar
+        eps = np.eye(3) * 7.0 + entry["step"] * derivative
+        (d_dir / "vasprun.xml").write_text(
+            _fake_lepsilon_vasprun(eps).replace('name="epsilon"', 'name="epsilon_scf"')
+        )
+
+    spectrum = parse_raman_calculation(tmp_path / "raman", structure=cdte)
+    assert spectrum.metadata["epsilon_method"] == "lcalceps"
+    np.testing.assert_allclose(
+        spectrum.metadata["raman_tensors"][1], cdte.volume / (4.0 * np.pi) * derivative, rtol=1e-6
+    )
+
+
+def test_a_manifest_without_epsilon_method_was_lepsilon(cdte, small_modes, tmp_path):
+    freqs, eigendisplacements = small_modes
+    info = generate_raman_calculation(
+        cdte, freqs, eigendisplacements, tmp_path / "raman", step=0.05,
+        mode_filter=lambda j, f: j == 1,
+    )
+    path = tmp_path / "raman" / "raman_manifest.yaml"
+    manifest = yaml.safe_load(path.read_text())
+    assert manifest["provenance"].pop("epsilon_method") == "lepsilon"
+    path.write_text(yaml.safe_dump(manifest, sort_keys=False))
+    for entry in info["entries"]:
+        eps = np.eye(3) * 7.0 + entry["step"] * np.eye(3)
+        (tmp_path / "raman" / entry["dir"] / "vasprun.xml").write_text(_fake_lepsilon_vasprun(eps))
+    assert parse_raman_calculation(tmp_path / "raman").metadata["epsilon_method"] == "lepsilon"
+
+
 def test_round_trip_matches_manual_dirs(cdte, small_modes, tmp_path):
     # parse_raman_calculation must reproduce exactly what a caller driving
     # collect_dielectric_tensors/raman_spectrum by hand (tests/test_raman.py)

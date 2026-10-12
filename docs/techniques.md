@@ -169,6 +169,86 @@ Available for `nmr`, `xps`, `xas`/`xanes`/`exafs`, `optical` and
 displacement set `setup` generated, which a regenerated manifest cannot
 vouch for, so set those up with `setup`.
 
+## IR from one VASP run: DFPT (IBRION=7/8) with LEPSILON
+
+`spec ir parse --dir DIR` also reads a finished VASP IBRION=7/8 (DFPT)
+or 5/6 run with `LEPSILON`. The force constants, the Born charges and
+eps_inf then all come from that one directory:
+
+- the force constants from `vasprun.xml`'s Hessian, or failing that the
+  OUTCAR's `SECOND DERIVATIVES` block, through Phonopy's own readers;
+- the structure from the run's POSCAR;
+- the Born charges and eps_inf as for any LEPSILON run.
+
+Everything downstream is shared with the finite-displacement route.
+
+Such a run also prints the ionic dielectric tensor. The parse rebuilds it
+from the modes and Born charges it has just read, as
+eps_ion = e²/(ε₀ V u) Σₘ zₘ zₘᵀ/ωₘ² with zₘ = Σₐ Z*ₐ·Xₘ,ₐ, and refuses the
+parse if the two differ by more than 5% (Frobenius norm): the modes and the
+Born charges would then not be describing the same calculation.
+`--no-eps-ion-check` parses anyway, with a warning. The comparison is
+recorded in the spectrum's metadata as `eps_ion_check`. On real CdTe the
+sum over all 192 modes reproduces the zinc-blende closed form,
+N(Z*e)²/(ε₀Vμω_TO²) = 3.30, to 10⁻⁶. A hand check on NFPP (104 atoms,
+DFT+U) agreed with VASP to 0.6%: diag(5.21, 4.55, 4.66) against
+diag(5.23, 4.58, 4.69).
+
+The same directory is a mode source for Raman: `spec raman setup --ir-dir`
+takes either a `spec ir setup` directory or a DFPT run, and refuses modes
+for a cell with a different number of atoms. `--born-from` takes either
+kind of directory too.
+
+## Local modes of a defect: `spec ir setup --displace-within R`
+
+A full finite-displacement set for a 208-atom P1 defect cell is over 1200
+statics (± x, y, z for every atom). The modes that identify the defect sit
+mostly on the dopant and its first shell, and those need about 40.
+`--displace-within R` displaces only the atoms within R Å of the defect
+(from `--defect-frac-coords` or `--from-json`), ± along x, y and z, and
+keeps every other atom fixed. `born_charges/` is unchanged.
+
+The parse builds the partial Hessian of the displaced atoms,
+Φ₍ₐα₎,₍bβ₎ = −(F_bβ(+) − F_bβ(−))/2d, from the forces on those atoms
+alone, mass-weights it and diagonalises it. This gives 3 modes per
+displaced atom, with zero motion on the fixed ones.
+
+These are **the frequencies of a partial Hessian**: the defect's local
+modes against a clamped crystal, not the modes of the whole cell. A mode
+that couples strongly to the region outside R comes out stiffer than it
+is, and the acoustic sum rule does not apply. Grow R until the lines you
+care about stop moving. This is stated wherever the frequencies go:
+- the setup and parse output say so;
+- the IR spectrum's metadata carries `mode_source: partial_hessian` and a
+  `partial_hessian` record with the radius, the atoms and the note;
+- `spec raman setup --ir-dir` on such a directory prints the note and
+  records the mode source in its manifest and spectrum.
+
+With every atom inside R the partial Hessian is the full one, and the
+spectrum matches the finite-displacement route (checked on CdTe).
+`--nac` is refused on this route, because it needs force constants for
+the atoms held fixed.
+
+## Raman: LEPSILON or LCALCEPS at each displaced geometry
+
+Raman intensities come from d(ε)/dQ, a difference between dielectric tensors
+at displaced geometries. `spec raman setup --epsilon-method` chooses how
+each ε is computed:
+
+| | `lepsilon` (default) | `lcalceps` |
+|---|---|---|
+| Method | DFPT: one linear-response step | ε as the derivative of the polarisation in small finite fields (Berry phase) |
+| Cost per geometry | One SCF plus the response; very slow on large magnetic DFT+U cells (several days per structure on 104-atom NFPP) | Several SCF runs in a field, often the cheaper trade on a large cell |
+| Accuracy | No finite-difference error in ε | A finite-difference error set by the field size (`EFIELD_PEAD`, VASP's default unless set with `--incar`); the field must not close the gap |
+| Hybrid functionals | Not supported by VASP | Supported |
+
+Both go through VASP's PEAD routines, so `NCORE = 1` is forced either way.
+Every displaced geometry of one calculation uses the same method, since a
+difference between two methods' tensors would be meaningless. The manifest
+records the method and the parsed spectrum reports it as `epsilon_method`.
+An LCALCEPS `vasprun.xml` stores ε as `epsilon_scf`, which the parse reads
+as it reads LEPSILON's `epsilon`.
+
 ## Sorting Raman-candidate modes by frequency is not enough
 
 You have to project onto the atomic motif you actually care about.
@@ -234,8 +314,10 @@ Each species is referenced against its own sites at the same level, so a
 **dopant** has no reference: a bulk cell does not contain it, and in a
 self-referenced cell its only site is the defect. Its shift is left out,
 with a warning, and listed under `unreferenced_species` in the spectrum's
-metadata; the host species are referenced as usual. A reference that
-shares no species with the defect cell at all is refused.
+metadata; the host species are referenced as usual. A level only the
+dopant has (Nb's or Mo's 3d, in a host with no 3d) is dropped the same
+way. A reference that shares no species with the defect cell at all is
+refused, and so is a self-referencing radius that reaches every site.
 
 ## UV-Vis/EELS needs a real k-mesh and a lot of empty bands
 

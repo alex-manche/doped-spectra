@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 from pymatgen.io.vasp.outputs import Outcar
 
-from doped_spectra._outcar import load_outcar_for_reading
+from doped_spectra._outcar import load_outcar_for_reading, read_optional_table
 
 # No "total plane-waves NPLWV=" line anywhere below -- see the module
 # docstring for why that's the point, not an oversight.
@@ -112,11 +112,22 @@ def test_read_nmr_efg_tensor(tmp_path):
     import numpy as np
 
     np.testing.assert_allclose(tensors[0], [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, -3.0]])
-    # No "NMR quadrupolar parameters" table in this fixture -- read_nmr_efg
-    # must not raise/warn, just report nothing found (see nmr.py's own
-    # unconditional call to both, since __init__ no longer gates this).
-    outcar.read_nmr_efg()
+    # No "NMR quadrupolar parameters" table in this fixture: reading it
+    # must report nothing found rather than fail. pymatgen 2025.10.7's own
+    # read_nmr_efg raises IndexError here, which is what
+    # read_optional_table exists for (nmr.py reads it the same way).
+    read_optional_table(outcar, "read_nmr_efg", "efg", [])
     assert outcar.data.get("efg") in (None, [])
+
+
+def test_read_optional_table_treats_a_missing_section_as_empty(tmp_path):
+    """Whatever the pymatgen version: no hyperfine table means an empty
+    one, for nmr.py to refuse with its own reason."""
+    path = tmp_path / "OUTCAR"
+    path.write_text(_HEADER)
+    outcar = load_outcar_for_reading(path)
+    read_optional_table(outcar, "read_fermi_contact_shift", "fermi_contact_shift", {})
+    assert not (outcar.data.get("fermi_contact_shift") or {}).get("fch")
 
 
 def test_read_lepsilon(tmp_path):

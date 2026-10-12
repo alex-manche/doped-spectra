@@ -403,7 +403,7 @@ def generate_raman_displacements(
 
 
 def _read_epsilon(vasprun_path: str | Path) -> np.ndarray:
-    """Parse the electronic dielectric tensor from a LEPSILON
+    """Parse the electronic dielectric tensor from a LEPSILON or LCALCEPS
     ``vasprun.xml``.
 
     Deliberately reuses the same parser as ``doped_spectra.ir.
@@ -411,8 +411,9 @@ def _read_epsilon(vasprun_path: str | Path) -> np.ndarray:
     reading the ``epsilon`` varray) rather than a vendored/pymatgen OUTCAR
     parser -- see ``_vendored/README.md`` ("Why not interfaces/
     vasp_interface.py") for why. As a consequence, only calculations that
-    write the standard ``epsilon`` varray to ``vasprun.xml`` (i.e.
-    ``LEPSILON=.TRUE.``) are supported -- not the "REAL DIELECTRIC
+    write the standard ``epsilon`` varray to ``vasprun.xml`` (LEPSILON) or
+    ``epsilon_scf`` (LCALCEPS; Phonopy's parser reads either) are
+    supported -- not the "REAL DIELECTRIC
     FUNCTION"/density-density (``LOPTICS``) fallback that upstream
     Phonopy-Spectroscopy's OUTCAR parser also handled.
     """
@@ -432,7 +433,7 @@ def _read_epsilon(vasprun_path: str | Path) -> np.ndarray:
     if epsilon.size == 0:
         raise ValueError(
             f"No dielectric tensor found in {vasprun_path} -- was this a "
-            "LEPSILON=.TRUE. calculation?"
+            "LEPSILON=.TRUE. or LCALCEPS=.TRUE. calculation?"
         )
     return epsilon
 
@@ -578,8 +579,10 @@ def generate_raman_calculation(
     kpoints: Kpoints | None = None,
     potcar_path: str | Path | None = None,
     phonopy_disp_yaml: str | Path | None = None,
+    epsilon_method: str = "lepsilon",
+    mode_source: dict | None = None,
 ) -> dict:
-    """Write the +/-step LEPSILON VASP inputs for every mode passing
+    """Write the +/-step dielectric-tensor VASP inputs for every mode passing
     ``mode_filter``, plus ``raman_manifest.yaml`` -- a self-describing
     record of exactly which modes were included/excluded (and, via
     ``mode_filter_description``, why), the mode/step -> directory mapping,
@@ -615,6 +618,16 @@ def generate_raman_calculation(
         is not ``None``.
     raman_incar_settings
         Overrides forwarded to ``inputs.raman_dielectric_incar``.
+    epsilon_method
+        ``"lepsilon"`` (DFPT, default) or ``"lcalceps"`` (finite fields):
+        how eps is computed at each displaced geometry -- see
+        ``inputs.raman_dielectric_incar`` for the trade-off. Recorded in
+        the manifest; every displaced geometry uses the same one.
+    mode_source
+        Where ``freqs_cm1``/``eigendisplacements`` came from, as
+        ``ir.gamma_modes`` reports it -- recorded in the manifest and
+        carried into the parsed spectrum's metadata, so a spectrum whose
+        modes came from a partial Hessian says so.
     kpoints
         Shared across all directories; defaults to Gamma-only (as
         ``ir.generate_ir_calculation``).
@@ -651,7 +664,7 @@ def generate_raman_calculation(
         )
 
     kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
-    incar = raman_dielectric_incar(raman_incar_settings)
+    incar = raman_dielectric_incar(raman_incar_settings, method=epsilon_method)
 
     nmodes = len(freqs_cm1)
     width = max(3, len(str(max(nmodes - 1, 0))))
@@ -693,6 +706,8 @@ def generate_raman_calculation(
             "step_type": step_type,
             "normal_coordinate_convention": _NORMAL_COORDINATE_CONVENTION,
             "mode_filter_description": mode_filter_description,
+            "epsilon_method": str(epsilon_method).strip().lower(),
+            "mode_source": mode_source,
             "vasp_binary": vasp_binary_for(kpts, incar),
         },
         "mode_selection": mode_selection,
@@ -784,6 +799,9 @@ def parse_raman_calculation(
         "raman_manifest_path": str(manifest_path),
         "phonopy_disp_yaml": provenance.get("phonopy_disp_yaml"),
         "mode_filter_description": provenance.get("mode_filter_description"),
+        # Manifests written before the choice existed were all LEPSILON.
+        "epsilon_method": provenance.get("epsilon_method", "lepsilon"),
+        "mode_source": provenance.get("mode_source"),
         "mode_selection": manifest.get("mode_selection"),
         **(metadata or {}),
     }

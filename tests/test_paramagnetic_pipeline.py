@@ -40,6 +40,16 @@ from doped_spectra.nmr import (
 _DATA = Path(__file__).parent / "data"
 _REAL_H = _DATA / "H_one_atom_LHYPERFINE_OUTCAR"
 
+
+def _ngyromag(incar) -> list[float]:
+    """NGYROMAG read back from a written INCAR, as floats. pymatgen
+    2025.10.7 does not know it is a list tag: it returns the raw string,
+    or a single float for one species."""
+    value = incar["NGYROMAG"]
+    if isinstance(value, str):
+        return [float(v) for v in value.split()]
+    return [float(v) for v in value] if isinstance(value, (list, tuple)) else [float(value)]
+
 pytestmark = pytest.mark.skipif(
     not _REAL_H.exists(),
     reason="needs the two real hydrogen OUTCARs from the <S_z> experiment",
@@ -390,9 +400,9 @@ def test_cli_setup_takes_ngyromag_from_the_species(tmp_path, order):
     expected = [nmr_module.GYROMAGNETIC_RATIOS_MHZ_PER_T[s] for s in order]
     assert incar["LHYPERFINE"] is True
     assert incar["ISPIN"] == 2
-    assert incar["NGYROMAG"] == pytest.approx(expected, rel=1e-8)
+    assert _ngyromag(incar) == pytest.approx(expected, rel=1e-8)
     # Iron's ratio is small and oxygen's negative: the sign survives too.
-    assert incar["NGYROMAG"][list(order).index("O")] < 0
+    assert _ngyromag(incar)[list(order).index("O")] < 0
     manifest = yaml.safe_load((out / "nmr_manifest.yaml").read_text())
     assert manifest["provenance"]["ngyromag"] == pytest.approx(expected, rel=1e-8)
 
@@ -445,7 +455,7 @@ def test_cli_setup_then_parse_without_paramagnetic(tmp_path):
         "nmr", "setup", "--structure", str(structure), "--calc-type", "hyperfine",
         "--magnetic-order", "FM", "--output-dir", str(directory),
     ]) == 0
-    assert Incar.from_file(directory / "INCAR")["NGYROMAG"] == [42.577478461]
+    assert _ngyromag(Incar.from_file(directory / "INCAR")) == [42.577478461]
     shutil.copy(_REAL_H, directory / "OUTCAR")  # stands in for running VASP
 
     implicit = tmp_path / "implicit.json"

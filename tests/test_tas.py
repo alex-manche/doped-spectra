@@ -463,7 +463,7 @@ def cdte_poscar(tmp_path):
     structure = Structure.from_spacegroup("F-43m", Lattice.cubic(6.48), ["Cd", "Te"],
                                           [[0, 0, 0], [0.25, 0.25, 0.25]])
     path = tmp_path / "POSCAR"
-    structure.to(filename=str(path))
+    structure.to(filename=str(path), fmt="poscar")
     return path
 
 

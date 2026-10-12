@@ -472,7 +472,7 @@ def test_cli_exafs_k_and_r_modes(exafs_run, vcd_supercell, tmp_path):
     assert k_png.exists()
 
     contcar = tmp_path / "CONTCAR"
-    vcd_supercell.to(filename=str(contcar))
+    vcd_supercell.to(filename=str(contcar), fmt="poscar")
     r_png = tmp_path / "r.png"
     assert cli.main([
         "xas", "plot", "--mode", "exafs-r", "--input", str(chi_json), "--output", str(r_png),
@@ -504,7 +504,7 @@ def test_cli_shells_structure_needs_a_site(exafs_run, vcd_supercell, tmp_path):
     chi_json = tmp_path / "chi.json"
     cli.main(["xas", "parse", "--dir", str(exafs_run), "--output", str(chi_json)])
     contcar = tmp_path / "CONTCAR"
-    vcd_supercell.to(filename=str(contcar))
+    vcd_supercell.to(filename=str(contcar), fmt="poscar")
 
     rc = cli.main([
         "xas", "plot", "--mode", "exafs-r", "--input", str(chi_json),

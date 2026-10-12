@@ -842,6 +842,14 @@ def core_level_shifts(
                     "when reference_radius is given (self-referencing mode)"
                 )
             near = set(sites_within(result.structure, defect_frac_coords, reference_radius))
+            # A radius that reaches every site leaves no reference at any
+            # level. That is the radius, not a dopant, so it is refused.
+            if {s.index for s in result.sites} <= near:
+                raise ValueError(
+                    f"reference_radius = {reference_radius} A reaches every site in "
+                    "the cell, so no site is far enough from the defect to serve as "
+                    "the reference. Use a smaller radius."
+                )
             ref_candidates = [
                 (site_species[idx], v) for idx, v in site_values.items() if idx not in near
             ]
@@ -849,8 +857,6 @@ def core_level_shifts(
             ref_candidates = [
                 (s.species, s.binding_energy_eV) for s in reference.sites if s.level == level
             ]
-        if not ref_candidates:
-            raise ValueError(f"No reference sites with level {level!r} available")
 
         be_ref_by_species: dict[str | None, float] = {}
         for sp in {sp for sp, _ in ref_candidates}:
@@ -860,6 +866,8 @@ def core_level_shifts(
         # a dopant has no counterpart in a bulk reference, and in a
         # self-referenced cell its only site is the defect itself. Its
         # shift is undefined; every other species' shift is unaffected.
+        # That includes a level no reference site has at all (Nb's or Mo's
+        # 3d, in a host with no 3d): the whole level is dropped this way.
         missing = sorted(
             {str(site_species[idx]) for idx in site_values if site_species[idx] not in be_ref_by_species}
         )

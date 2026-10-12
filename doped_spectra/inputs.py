@@ -30,6 +30,7 @@ __all__ = [
     "phonon_incar",
     "born_charges_incar",
     "raman_dielectric_incar",
+    "DIELECTRIC_METHODS",
     "nmr_shielding_incar",
     "nmr_efg_incar",
     "nmr_hyperfine_incar",
@@ -256,35 +257,81 @@ def born_charges_incar(user_incar_settings: dict | None = None) -> Incar:
             "use a semi-local (PBE(+U)) functional for the dielectric "
             "response."
         )
-    ncore = user.get("NCORE")
-    if ncore is not None and ncore != 1:
-        warnings.warn(
-            f"Forcing NCORE=1 (was {ncore!r}): this calculation uses "
-            "LPEAD=True (needed for LEPSILON), and VASP's own runtime "
-            "message states 'The PEAD routines do not work for NCORE "
-            "/= 1' -- drop NCORE from user_incar_settings or set it to 1 "
-            "explicitly to silence this warning.",
-            stacklevel=2,
-        )
-    user["NCORE"] = 1
+    user = _pead_ncore(user, "LPEAD=True (needed for LEPSILON)", stacklevel=2)
 
     extra = {"IBRION": -1, "NSW": 0, "LEPSILON": True, "LPEAD": True}
     return _merge(_BASE, extra, user)
 
 
-def raman_dielectric_incar(user_incar_settings: dict | None = None) -> Incar:
+def _pead_ncore(user: dict, uses: str, stacklevel: int = 2) -> dict:
+    """``user`` with NCORE = 1, warning if it asked for something else:
+    VASP's own runtime message is that "The PEAD routines do not work for
+    NCORE /= 1", and both LEPSILON (LPEAD) and LCALCEPS (finite fields,
+    EFIELD_PEAD) go through them."""
+    ncore = user.get("NCORE")
+    if ncore is not None and ncore != 1:
+        warnings.warn(
+            f"Forcing NCORE=1 (was {ncore!r}): this calculation uses "
+            f"{uses}, and VASP's own runtime message states 'The PEAD "
+            "routines do not work for NCORE /= 1' -- drop NCORE from "
+            "user_incar_settings or set it to 1 explicitly to silence this "
+            "warning.",
+            stacklevel=stacklevel + 1,
+        )
+    return {**user, "NCORE": 1}
+
+
+#: How a dielectric tensor is computed at each Raman-displaced geometry.
+DIELECTRIC_METHODS = ("lepsilon", "lcalceps")
+
+
+def raman_dielectric_incar(
+    user_incar_settings: dict | None = None, method: str = "lepsilon"
+) -> Incar:
     """Dielectric-tensor calculation at a mode-displaced geometry, for the
     finite-difference Raman workflow (d(eps)/dQ along each eigendisplacement).
 
     Displaced POSCARs should be generated with the Phonopy-Spectroscopy
     ``raman_disp`` machinery (see ``doped_spectra.raman``).
 
-    Inherits ``born_charges_incar``'s ``NCORE=1`` PEAD constraint (see its
-    docstring) since this just calls that function.
+    ``method``:
+
+    - ``"lepsilon"`` (default): density-functional perturbation theory,
+      exactly ``born_charges_incar`` (and its NCORE=1 PEAD constraint).
+      One linear-response calculation per geometry, with no finite-
+      difference error in eps; not available for hybrid functionals. On a
+      large magnetic DFT+U cell it can be very slow: several days per
+      structure on 104-atom NFPP.
+    - ``"lcalceps"``: LCALCEPS, eps as the derivative of the polarisation
+      in small finite electric fields (Berry phase). Several self-
+      consistent calculations in a field per geometry instead of one
+      linear-response step, which is often the cheaper trade on a large
+      cell; it also works with hybrid functionals, so ``LHFCALC`` is
+      accepted here. eps then carries a finite-difference error from the
+      field size (VASP's EFIELD_PEAD, left at VASP's default unless set in
+      ``user_incar_settings``), and the field must not be strong enough to
+      close the gap. It still goes through the PEAD routines, so NCORE=1
+      is forced as for LEPSILON.
+
+    Every displaced geometry of one Raman calculation must use the same
+    method: d(eps)/dQ is a difference between them.
     """
-    # Same physics as born_charges_incar; kept separate so defaults can
-    # diverge later (e.g. LCALCEPS for hybrids only here).
-    return born_charges_incar(user_incar_settings)
+    method = str(method).strip().lower()
+    if method not in DIELECTRIC_METHODS:
+        raise ValueError(f"method must be one of {list(DIELECTRIC_METHODS)}, got {method!r}")
+    if method == "lepsilon":
+        return born_charges_incar(user_incar_settings)
+
+    user = dict(user_incar_settings or {})
+    if user.get("LEPSILON"):
+        raise ValueError(
+            "method='lcalceps' computes eps from finite fields, but LEPSILON is "
+            "also set in the INCAR overrides, which asks VASP for DFPT as well. "
+            "Drop LEPSILON, or use method='lepsilon'."
+        )
+    user = _pead_ncore(user, "LCALCEPS (finite fields, EFIELD_PEAD)", stacklevel=2)
+    extra = {"IBRION": -1, "NSW": 0, "LCALCEPS": True}
+    return _merge(_BASE, extra, user)
 
 
 def nmr_shielding_incar(

@@ -58,7 +58,17 @@ dependencies = [
     # newer than whatever the pin allowed would be locked out for
     # unrelated reasons. Revisit only if a *different* pymatgen change
     # breaks something _outcar.py's bypass can't route around.
-    "pymatgen>=2024.1.1",
+    #
+    # The floor is 2025.10.7, the oldest version this package actually
+    # works with, checked rather than assumed. doped 3.2.1 (below) already
+    # requires it, so the old ">=2024.1.1" could never be installed. And
+    # the full suite was run against it: it passes on 2025.10.7 and on
+    # 2026.5.4 (the lock file's pin). Two 2025.10.7 differences are handled
+    # in code, not pinned away: Structure.to() only infers the POSCAR
+    # format from a name containing "POSCAR" (so every POSCAR/CONTCAR write
+    # passes fmt="poscar"), and its OUTCAR readers raise IndexError for an
+    # absent optional table (_outcar.read_optional_table).
+    "pymatgen>=2025.10.7",
     # >=3.2.1, not just >=3.0: photoluminescence.py relies on
     # doped.utils.configurations (get_dQ/orient_s2_like_s1/
     # get_path_structures/write_path_structures), added to doped in that
