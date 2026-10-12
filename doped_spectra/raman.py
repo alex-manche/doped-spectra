@@ -580,6 +580,7 @@ def generate_raman_calculation(
     potcar_path: str | Path | None = None,
     phonopy_disp_yaml: str | Path | None = None,
     epsilon_method: str = "lepsilon",
+    mode_source: dict | None = None,
 ) -> dict:
     """Write the +/-step dielectric-tensor VASP inputs for every mode passing
     ``mode_filter``, plus ``raman_manifest.yaml`` -- a self-describing
@@ -622,6 +623,11 @@ def generate_raman_calculation(
         how eps is computed at each displaced geometry -- see
         ``inputs.raman_dielectric_incar`` for the trade-off. Recorded in
         the manifest; every displaced geometry uses the same one.
+    mode_source
+        Where ``freqs_cm1``/``eigendisplacements`` came from, as
+        ``ir.gamma_modes`` reports it -- recorded in the manifest and
+        carried into the parsed spectrum's metadata, so a spectrum whose
+        modes came from a partial Hessian says so.
     kpoints
         Shared across all directories; defaults to Gamma-only (as
         ``ir.generate_ir_calculation``).
@@ -701,6 +707,7 @@ def generate_raman_calculation(
             "normal_coordinate_convention": _NORMAL_COORDINATE_CONVENTION,
             "mode_filter_description": mode_filter_description,
             "epsilon_method": str(epsilon_method).strip().lower(),
+            "mode_source": mode_source,
             "vasp_binary": vasp_binary_for(kpts, incar),
         },
         "mode_selection": mode_selection,
@@ -794,6 +801,7 @@ def parse_raman_calculation(
         "mode_filter_description": provenance.get("mode_filter_description"),
         # Manifests written before the choice existed were all LEPSILON.
         "epsilon_method": provenance.get("epsilon_method", "lepsilon"),
+        "mode_source": provenance.get("mode_source"),
         "mode_selection": manifest.get("mode_selection"),
         **(metadata or {}),
     }

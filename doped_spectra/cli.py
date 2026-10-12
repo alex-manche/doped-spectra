@@ -1591,14 +1591,28 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
     )
     born_incar_settings = _inherited_incar_settings(args, born_overrides, step="born_charges")
 
+    if args.displace_within is not None and args.defect_frac_coords is None:
+        raise CLIError(
+            "--displace-within measures its radius from the defect: give "
+            "--defect-frac-coords, or --from-json, which supplies it"
+        )
+
     def _setup(output_dir: Path) -> dict:
-        return ir.generate_ir_calculation(
+        info = ir.generate_ir_calculation(
             structure, output_dir,
             distance=args.distance, is_diagonal=not args.no_diagonal, symprec=args.symprec,
             phonon_incar_settings=phonon_incar_settings or None,
             born_incar_settings=born_incar_settings or None,
             kpoints=kpoints, potcar_path=args.potcar,
+            displace_within=args.displace_within, defect_frac_coords=args.defect_frac_coords,
         )
+        if args.displace_within is not None:
+            n = len(info["displaced_atoms"])
+            print(f"Partial Hessian: displacing the {n} atoms within {args.displace_within:g} A of "
+                  f"the defect ({len(info['displacement_dirs'])} statics); the other "
+                  f"{len(structure) - n} stay fixed, so the frequencies will be those of a "
+                  "partial Hessian.")
+        return info
 
     return _run_setup(args, _setup, structure)
 
@@ -1613,6 +1627,10 @@ def _cmd_ir_parse(args: argparse.Namespace) -> int:
     output = args.output or str(Path(args.dir) / "ir_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output} ({spectrum.positions.size} modes kept)")
+    partial = spectrum.metadata.get("partial_hessian")
+    if partial:
+        print(f"  Partial Hessian ({len(partial['displaced_atoms'])} atoms within "
+              f"{partial['displace_within_ang']:g} A displaced): {partial['note']}")
     check = spectrum.metadata.get("eps_ion_check") or {}
     if "relative_deviation" in check:
         print(f"  eps_ion check ({check['status']}): rebuilt from the modes and Born charges, "
@@ -1630,6 +1648,17 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--no-diagonal", action="store_true", help="Disable diagonal displacements")
     setup.add_argument("--symprec", type=float, default=1e-5, help="Symmetry tolerance for displacement reduction")
     setup.add_argument("--born-incar", action="append", metavar="KEY=VALUE", help="INCAR override for the born_charges/ LEPSILON calculation only, repeatable -- applied on top of --incar/--encut/--ispin, which reach both steps")
+    setup.add_argument(
+        "--displace-within", type=float, default=None, metavar="R",
+        help="Displace only the atoms within R Angstrom of the defect (+/- x, y, z: six statics "
+             "per atom) and keep the rest fixed. The frequencies are then those of a partial "
+             "Hessian: the defect's local modes against a clamped crystal. Needs "
+             "--defect-frac-coords or --from-json",
+    )
+    setup.add_argument(
+        "--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None,
+        help="Defect position, for --displace-within (supplied by --from-json)",
+    )
     setup.set_defaults(func=_cmd_ir_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
@@ -1717,13 +1746,16 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
     mode_filter, mode_filter_description = _build_mode_filter(args, structure)
     _vprint(args, f"({freqs_cm1.size} Gamma-point modes available from {args.ir_dir}, "
                   f"{mode_source['mode_source'].replace('_', ' ')})")
+    if mode_source["mode_source"] == "partial_hessian":
+        print(f"Modes from a partial Hessian ({args.ir_dir}): "
+              f"{mode_source['partial_hessian']['note']}")
 
     def _setup(output_dir: Path) -> dict:
         return raman.generate_raman_calculation(
             structure, freqs_cm1, eigendisplacements, output_dir,
             step=args.step, mode_filter=mode_filter, mode_filter_description=mode_filter_description,
             raman_incar_settings=raman_incar_settings or None, kpoints=kpoints, potcar_path=args.potcar,
-            epsilon_method=args.epsilon_method,
+            epsilon_method=args.epsilon_method, mode_source=mode_source,
         )
 
     return _run_setup(args, _setup, structure)

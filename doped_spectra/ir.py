@@ -65,11 +65,16 @@ Defect-specific notes
   and runs at setup.
 - Low symmetry means little to no displacement reduction: expect close to
   6*natoms displacement calculations (+/- x/y/z per atom) for a genuinely
-  defective cell — budget accordingly.
+  defective cell — budget accordingly, or displace only the atoms near the
+  defect (``generate_ir_calculation(displace_within=...)``): a few dozen
+  statics instead of over a thousand for a 208-atom cell, at the price of
+  a partial Hessian whose frequencies are the defect's local modes against
+  a clamped crystal (``partial_hessian_modes``, ``PARTIAL_HESSIAN_NOTE``).
 """
 
 from __future__ import annotations
 
+import json
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -106,6 +111,9 @@ __all__ = [
     "ionic_dielectric_tensor",
     "gamma_modes",
     "EPS_ION_TOLERANCE",
+    "is_partial_hessian_directory",
+    "partial_hessian_modes",
+    "PARTIAL_HESSIAN_NOTE",
     "born_charge_sum",
     "gamma_point_ir_spectrum",
 ]
@@ -308,9 +316,22 @@ def generate_ir_calculation(
     born_incar_settings: dict | None = None,
     kpoints: Kpoints | None = None,
     potcar_path: str | Path | None = None,
+    displace_within: float | None = None,
+    defect_frac_coords=None,
 ) -> dict:
     """Write Phonopy finite-displacement + LEPSILON VASP inputs for the IR
     workflow, starting from a relaxed (defect) supercell.
+
+    ``displace_within`` (Angstrom, with ``defect_frac_coords``): displace
+    only the atoms within that distance of the defect, +/- along x, y and
+    z (six statics per atom), and keep every other atom fixed. The parse
+    then diagonalises the partial Hessian of the displaced atoms alone
+    (``partial_hessian_modes``), so the frequencies are those of a
+    partial Hessian: the local modes of the defect and its neighbours,
+    with the rest of the crystal clamped. A 208-atom P1 defect cell needs
+    over 1200 statics for the full set and about 40 for a dopant and its
+    first shell. The dataset is ``partial_hessian.yaml`` instead of
+    ``phonopy_disp.yaml``; ``born_charges/`` is unchanged.
 
     Layout written under ``output_dir``::
 
@@ -370,13 +391,19 @@ def generate_ir_calculation(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    phonon = _build_displacement_phonon(
-        structure, distance, is_diagonal, is_plusminus, symprec
-    )
-
     kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
     incar = phonon_incar(phonon_incar_settings)
     born_incar = born_charges_incar(born_incar_settings)
+
+    if displace_within is not None:
+        return _generate_partial_ir_calculation(
+            structure, output_dir, distance, displace_within, defect_frac_coords,
+            incar, born_incar, kpts, potcar_path,
+        )
+
+    phonon = _build_displacement_phonon(
+        structure, distance, is_diagonal, is_plusminus, symprec
+    )
 
     disp_root = output_dir / "phonon_displacements"
     disp_root.mkdir(exist_ok=True)
@@ -429,6 +456,217 @@ def generate_ir_calculation(
         "manifest_path": manifest_path,
         "displacement_dirs": disp_dirs,
         "born_charges_dir": born_dir,
+    }
+
+
+_PARTIAL_HESSIAN_YAML = "partial_hessian.yaml"
+_PARTIAL_SCHEMA_VERSION = 1
+
+#: What the frequencies from a partial Hessian are, said wherever they go.
+PARTIAL_HESSIAN_NOTE = (
+    "frequencies of a partial Hessian: only the atoms within the radius were "
+    "displaced, and every other atom is held fixed, so these are the local "
+    "modes of the defect and its neighbours against a clamped crystal, not "
+    "the modes of the whole cell"
+)
+
+
+def _generate_partial_ir_calculation(
+    structure: Structure,
+    output_dir: Path,
+    distance: float,
+    radius: float,
+    defect_frac_coords,
+    incar,
+    born_incar,
+    kpts: Kpoints,
+    potcar_path,
+) -> dict:
+    """``generate_ir_calculation(displace_within=...)``: +/- x, y, z for
+    each atom within ``radius`` of the defect, and nothing else."""
+    import yaml
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from .geometry import sites_within
+
+    if defect_frac_coords is None:
+        raise ValueError(
+            "displace_within needs defect_frac_coords: the radius is measured "
+            "from the defect (CLI: --defect-frac-coords, or --from-json)"
+        )
+    if radius <= 0:
+        raise ValueError(f"displace_within must be positive, got {radius}")
+    atoms = sites_within(structure, defect_frac_coords, radius)
+    if not atoms:
+        raise ValueError(
+            f"No atom lies within {radius} A of the defect at {list(defect_frac_coords)}: "
+            "nothing to displace. Use a larger radius."
+        )
+
+    disp_root = output_dir / "phonon_displacements"
+    disp_root.mkdir(exist_ok=True)
+    width = max(3, len(str(6 * len(atoms))))
+    displacements, disp_dirs = [], []
+    for atom in atoms:
+        for axis, vector in zip("xyz", np.eye(3)):
+            for sign in (1, -1):
+                displaced = structure.copy()
+                displaced.translate_sites([atom], sign * distance * vector, frac_coords=False)
+                d = disp_root / f"disp-{len(disp_dirs) + 1:0{width}d}"
+                d.mkdir(exist_ok=True)
+                Poscar(displaced).write_file(d / "POSCAR")
+                incar.write_file(d / "INCAR")
+                kpts.write_file(d / "KPOINTS")
+                if potcar_path is not None:
+                    copy_potcar_if_needed(potcar_path, d / "POTCAR")
+                disp_dirs.append(d)
+                displacements.append({
+                    "dir": str(d.relative_to(output_dir)), "atom": int(atom),
+                    "axis": axis, "sign": sign,
+                })
+
+    born_dir = output_dir / "born_charges"
+    born_dir.mkdir(exist_ok=True)
+    Poscar(structure).write_file(born_dir / "POSCAR")
+    born_incar.write_file(born_dir / "INCAR")
+    kpts.write_file(born_dir / "KPOINTS")
+    if potcar_path is not None:
+        copy_potcar_if_needed(potcar_path, born_dir / "POTCAR")
+
+    partial_path = output_dir / _PARTIAL_HESSIAN_YAML
+    partial = {
+        "schema_version": _PARTIAL_SCHEMA_VERSION,
+        "provenance": {
+            "generated_by": "doped_spectra.ir.generate_ir_calculation(displace_within=...)",
+            "displace_within_ang": float(radius),
+            "defect_frac_coords": [float(c) for c in defect_frac_coords],
+            "distance_ang": float(distance),
+            "displaced_atoms": [int(a) for a in atoms],
+            "note": PARTIAL_HESSIAN_NOTE,
+            "poscar_sha256": poscar_sha256(structure),
+            # Through JSON: plain types only, whatever numpy site properties
+            # the structure arrived with.
+            "structure": json.loads(structure.to_json()),
+        },
+        "displacements": displacements,
+    }
+    with open(partial_path, "w") as f:
+        yaml.safe_dump(partial, f, sort_keys=False)
+
+    manifest_path = output_dir / "ir_manifest.yaml"
+    with open(manifest_path, "w") as f:
+        yaml.safe_dump({
+            "schema_version": _MANIFEST_SCHEMA_VERSION,
+            "provenance": {
+                "generated_by": "doped_spectra.ir.generate_ir_calculation",
+                "displacements_vasp_binary": vasp_binary_for(kpts, incar),
+                "born_charges_vasp_binary": vasp_binary_for(kpts, born_incar),
+                "partial_hessian": True,
+            },
+        }, f, sort_keys=False)
+
+    return {
+        "phonon": None,
+        "phonopy_yaml": None,
+        "partial_hessian_yaml": partial_path,
+        "displaced_atoms": list(atoms),
+        "manifest_path": manifest_path,
+        "displacement_dirs": disp_dirs,
+        "born_charges_dir": born_dir,
+    }
+
+
+def is_partial_hessian_directory(directory: str | Path) -> bool:
+    """True for a ``generate_ir_calculation(displace_within=...)`` root."""
+    return (Path(directory) / _PARTIAL_HESSIAN_YAML).exists()
+
+
+def partial_hessian_modes(
+    output_dir: str | Path, vasprun_name: str = "vasprun.xml"
+) -> tuple[np.ndarray, np.ndarray, Structure, dict]:
+    """``(frequencies_cm1, eigendisplacements, structure, provenance)``
+    from a ``displace_within`` calculation: the modes of the partial
+    Hessian of the displaced atoms.
+
+    Phi_(a,alpha),(b,beta) = -(F_b,beta(+) - F_b,beta(-)) / (2 d), from
+    the central difference of the forces on the displaced atoms b when atom
+    a is moved by +/- d along alpha. The block is symmetrised, mass-
+    weighted with Phonopy's masses (as the full route's modes are) and
+    diagonalised. The eigendisplacements are mass-weighted, with zero
+    motion on every fixed atom, in the shape every downstream consumer
+    takes; there are 3 x (displaced atoms) modes. No acoustic sum rule
+    applies: with the rest of the crystal clamped there are no rigid
+    translations.
+    """
+    import yaml
+    from scipy.constants import atomic_mass, c, e, pi
+
+    _require_phonopy()
+    from phonopy.interface.vasp import parse_set_of_forces
+
+    output_dir = Path(output_dir)
+    data = read_manifest(
+        output_dir / _PARTIAL_HESSIAN_YAML, _PARTIAL_SCHEMA_VERSION,
+        not_found_hint="run generate_ir_calculation(displace_within=...) first",
+    )
+    provenance = data["provenance"]
+    structure = Structure.from_dict(provenance["structure"])
+    atoms = [int(a) for a in provenance["displaced_atoms"]]
+    distance = float(provenance["distance_ang"])
+
+    vaspruns = [output_dir / entry["dir"] / vasprun_name for entry in data["displacements"]]
+    missing = [str(v) for v in vaspruns if not v.exists()]
+    if missing:
+        raise FileNotFoundError(f"Missing force output(s): {missing}")
+    parsed = parse_set_of_forces(len(structure), vaspruns, verbose=False)
+    if not parsed:
+        raise ValueError(f"Failed to parse forces from one or more of {vaspruns}")
+    forces = np.asarray(parsed["forces"], dtype=float)
+
+    position = {atom: k for k, atom in enumerate(atoms)}
+    n = len(atoms)
+    hessian = np.zeros((3 * n, 3 * n))
+    plus: dict[tuple[int, int], np.ndarray] = {}
+    minus: dict[tuple[int, int], np.ndarray] = {}
+    for entry, f in zip(data["displacements"], forces):
+        key = (int(entry["atom"]), "xyz".index(entry["axis"]))
+        (plus if entry["sign"] > 0 else minus)[key] = f
+    for (atom, axis), f_plus in plus.items():
+        if (atom, axis) not in minus:
+            raise ValueError(f"No minus displacement recorded for atom {atom}, axis {'xyz'[axis]}")
+        row = 3 * position[atom] + axis
+        delta = (f_plus - minus[(atom, axis)])[atoms].reshape(-1)
+        hessian[row] = -delta / (2.0 * distance)
+    hessian = 0.5 * (hessian + hessian.T)
+
+    masses = np.asarray(pmg_to_phonopy(structure).masses)[atoms]
+    weights = np.repeat(np.sqrt(masses), 3)
+    eigenvalues, eigenvectors = np.linalg.eigh(hessian / np.outer(weights, weights))
+    # eV / (A^2 amu) -> (rad/s)^2 -> cm^-1, imaginary as negative.
+    omega = np.sqrt(np.abs(eigenvalues) * e / (1e-20 * atomic_mass))
+    freqs_cm1 = np.sign(eigenvalues) * omega / (2.0 * pi * c * 100.0)
+
+    eigendisplacements = np.zeros((3 * n, len(structure), 3))
+    for m in range(3 * n):
+        eigendisplacements[m, atoms] = (eigenvectors[:, m] / weights).reshape(n, 3)
+
+    imaginary = sorted(freqs_cm1[freqs_cm1 < -20.0].tolist())
+    if imaginary:
+        warnings.warn(
+            f"{len(imaginary)} partial-Hessian mode(s) below -20 cm^-1 in {output_dir}: "
+            f"{imaginary} cm^-1 -- check the displacement calculations converged and "
+            "that the structure was a genuine minimum.",
+            stacklevel=2,
+        )
+    return freqs_cm1, eigendisplacements, structure, {
+        "mode_source": "partial_hessian",
+        "partial_hessian": {
+            "displace_within_ang": provenance["displace_within_ang"],
+            "displaced_atoms": atoms,
+            "defect_frac_coords": provenance["defect_frac_coords"],
+            "note": PARTIAL_HESSIAN_NOTE,
+        },
+        "n_displacement_calcs": len(data["displacements"]),
     }
 
 
@@ -872,10 +1110,15 @@ def _born_and_epsilon(directory: Path) -> tuple[np.ndarray, np.ndarray]:
 def gamma_modes(ir_dir: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
     """``(frequencies_cm1, eigendisplacements, provenance)`` at Gamma, from
     whichever kind of IR calculation ``ir_dir`` holds: a
-    ``generate_ir_calculation`` root (Phonopy finite displacements) or a
-    VASP IBRION=5-8 run. The mode source for both ``gamma_point_ir_
-    spectrum`` and Raman setup (``spec raman setup --ir-dir``)."""
-    phonon, provenance = _mode_phonon(Path(ir_dir))
+    ``generate_ir_calculation`` root (Phonopy finite displacements, or a
+    ``displace_within`` partial Hessian) or a VASP IBRION=5-8 run. The mode
+    source for both ``gamma_point_ir_spectrum`` and Raman setup (``spec
+    raman setup --ir-dir``)."""
+    ir_dir = Path(ir_dir)
+    if is_partial_hessian_directory(ir_dir):
+        freqs_cm1, eigendisplacements, _, provenance = partial_hessian_modes(ir_dir)
+        return freqs_cm1, eigendisplacements, provenance
+    phonon, provenance = _mode_phonon(ir_dir)
     freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
     return freqs_cm1, eigendisplacements, provenance
 
@@ -1450,7 +1693,19 @@ def gamma_point_ir_spectrum(
     keys appear when ``born_from`` is ``None``.
     """
     output_dir = Path(output_dir)
-    phonon, mode_metadata = _mode_phonon(output_dir)
+    partial_modes = None
+    if is_partial_hessian_directory(output_dir):
+        if nac:
+            raise ValueError(
+                "nac=True needs the full force constants, and a displace_within "
+                "calculation has none for the atoms it held fixed."
+            )
+        *partial_modes, partial_structure, mode_metadata = partial_hessian_modes(output_dir)
+        phonon = None
+        cell = pmg_to_phonopy(partial_structure)
+    else:
+        phonon, mode_metadata = _mode_phonon(output_dir)
+        cell = phonon.supercell
 
     # A donor that *is* output_dir is not an approximation and must not be
     # described as one -- the warning below would be false, so this is
@@ -1474,7 +1729,7 @@ def gamma_point_ir_spectrum(
             ) from exc
         donor, donor_cell_path = _donor_cell(born_from)
         _check_born_donor(
-            phonon.supercell, donor, born, output_dir, born_from, donor_cell_path
+            cell, donor, born, output_dir, born_from, donor_cell_path
         )
         local_lepsilon = _local_lepsilon_output(output_dir)
         approximation = _born_approximation_text(
@@ -1491,7 +1746,7 @@ def gamma_point_ir_spectrum(
             # checks above (see _check_born_donor).
             "born_from_poscar_sha256": poscar_sha256(phonopy_to_pmg(donor)),
             "supercell_poscar_sha256": poscar_sha256(
-                phonopy_to_pmg(phonon.supercell)
+                phonopy_to_pmg(cell)
             ),
             "epsilon_electronic_from": str(born_from.resolve()),
             "born_approximation": approximation,
@@ -1577,7 +1832,10 @@ def gamma_point_ir_spectrum(
     # ir_spectrum_from_arrays call below, raman.py's whole Raman
     # workflow, phonons.mode_character/rank_modes_by_character) expects
     # -- see there for why this isn't just inlined.
-    freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
+    if partial_modes is not None:
+        freqs_cm1, eigendisplacements = partial_modes
+    else:
+        freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
 
     # A VASP second-derivative run also printed eps_ion: rebuilt from the
     # modes and Born charges just parsed, it has to agree. Only with this
@@ -1587,7 +1845,7 @@ def gamma_point_ir_spectrum(
             mode_metadata["eps_ion_check"] = {"status": "skipped: Born charges borrowed (born_from)"}
         else:
             recomputed = ionic_dielectric_tensor(
-                freqs_cm1, eigendisplacements, born, phonopy_to_pmg(phonon.supercell).volume,
+                freqs_cm1, eigendisplacements, born, phonopy_to_pmg(cell).volume,
             )
             check = _eps_ion_check(output_dir, recomputed)
             if check["status"] == "failed":

@@ -298,6 +298,111 @@ def test_a_dfpt_run_can_lend_its_born_charges(tmp_path):
     assert spectrum.metadata["born_from"] == str(dfpt.resolve())
 
 
+# ---------------------------------------------------------------------------
+# --displace-within: a partial Hessian of the atoms near the defect
+# ---------------------------------------------------------------------------
+
+
+def _partial_dir(tmp_path, radius, name="partial"):
+    """generate_ir_calculation(displace_within=radius) on the real CdTe
+    cell, with every displaced run's forces written from the real force
+    constants as an exact harmonic model, F = -Phi u, and the real Born
+    charges. Returns (directory, info, full force constants, cell)."""
+    import shutil
+
+    from doped_spectra.phonons import phonopy_to_pmg
+
+    real = parse_force_sets(_REAL_IR_DIR)
+    cell = phonopy_to_pmg(real.supercell)
+    fc = real.force_constants
+    out = tmp_path / name
+    info = generate_ir_calculation(
+        cell, out, distance=0.01, displace_within=radius, defect_frac_coords=cell[0].frac_coords,
+    )
+    data = yaml.safe_load((out / "partial_hessian.yaml").read_text())
+    for entry in data["displacements"]:
+        u = np.zeros((len(cell), 3))
+        u[entry["atom"], "xyz".index(entry["axis"])] = entry["sign"] * 0.01
+        forces = -np.einsum("ijab,jb->ia", fc, u)
+        (out / entry["dir"] / "vasprun.xml").write_text(_fake_forces_vasprun(forces, cell.frac_coords))
+    shutil.copy(_REAL_IR_DIR / "born_charges" / "OUTCAR", out / "born_charges" / "OUTCAR")
+    return out, info, fc, real
+
+
+def test_displace_within_writes_only_the_atoms_near_the_defect(tmp_path):
+    """Atom 0 (Cd) and its four Te neighbours at 2.8 A: 5 atoms, 30 statics,
+    each moving one atom by 0.01 A along one axis."""
+    from pymatgen.core import Structure as PmgStructure
+
+    out, info, _, real = _partial_dir(tmp_path, radius=3.0)
+    assert len(info["displaced_atoms"]) == 5 and info["displaced_atoms"][0] == 0
+    assert len(info["displacement_dirs"]) == 30
+    assert not (out / "phonopy_disp.yaml").exists()
+    assert (out / "born_charges" / "POSCAR").exists()
+
+    data = yaml.safe_load((out / "partial_hessian.yaml").read_text())
+    assert "partial Hessian" in data["provenance"]["note"]
+    cell = PmgStructure.from_dict(data["provenance"]["structure"])
+    first = data["displacements"][0]
+    moved = PmgStructure.from_file(out / first["dir"] / "POSCAR")
+    delta = moved.cart_coords - cell.cart_coords
+    assert np.abs(delta[first["atom"]]).max() == pytest.approx(0.01, abs=1e-6)
+    assert np.abs(np.delete(delta, first["atom"], axis=0)).max() < 1e-6
+
+
+def test_partial_hessian_modes_are_the_mass_weighted_block(tmp_path):
+    """The partial-Hessian frequencies are the eigenvalues of the mass-
+    weighted Phi block of the displaced atoms, computed here directly."""
+    from scipy.constants import atomic_mass, c, e, pi
+
+    from doped_spectra.ir import partial_hessian_modes
+
+    out, info, fc, real = _partial_dir(tmp_path, radius=3.0)
+    freqs, eig, _, provenance = partial_hessian_modes(out)
+
+    atoms = info["displaced_atoms"]
+    block = fc[np.ix_(atoms, atoms)].transpose(0, 2, 1, 3).reshape(3 * len(atoms), 3 * len(atoms))
+    weights = np.repeat(np.sqrt(real.supercell.masses[atoms]), 3)
+    eigenvalues = np.linalg.eigvalsh(block / np.outer(weights, weights))
+    expected = np.sign(eigenvalues) * np.sqrt(np.abs(eigenvalues) * e / (1e-20 * atomic_mass)) / (2 * pi * c * 100)
+    assert np.sort(freqs) == pytest.approx(np.sort(expected), rel=1e-6, abs=1e-3)
+
+    # Fixed atoms do not move in any mode, and there are 3 x 5 modes.
+    assert eig.shape == (15, 64, 3)
+    fixed = [i for i in range(64) if i not in atoms]
+    assert np.abs(eig[:, fixed]).max() == 0.0
+    assert provenance["mode_source"] == "partial_hessian"
+    assert provenance["partial_hessian"]["displaced_atoms"] == atoms
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_partial_hessian_over_the_whole_cell_is_the_full_spectrum(tmp_path):
+    """With every atom inside the radius the partial Hessian is the full
+    one, so the spectrum is the finite-displacement route's."""
+    out, info, _, _ = _partial_dir(tmp_path, radius=30.0)
+    assert len(info["displaced_atoms"]) == 64
+
+    partial = gamma_point_ir_spectrum(out)
+    full = gamma_point_ir_spectrum(_REAL_IR_DIR)
+    assert partial.positions == pytest.approx(full.positions, rel=1e-5)
+    assert partial.intensities == pytest.approx(full.intensities, rel=1e-4, abs=1e-8)
+
+    md = partial.metadata
+    assert md["mode_source"] == "partial_hessian"
+    assert "partial Hessian" in md["partial_hessian"]["note"]
+    assert md["n_displacement_calcs"] == 384
+
+
+def test_a_partial_hessian_refuses_nac_and_a_missing_defect(tmp_path):
+    out, _, _, _ = _partial_dir(tmp_path, radius=3.0)
+    with pytest.raises(ValueError, match="nac=True needs the full force constants"):
+        gamma_point_ir_spectrum(out, nac=True)
+    with pytest.raises(ValueError, match="needs defect_frac_coords"):
+        generate_ir_calculation(
+            Structure.from_file(out / "born_charges" / "POSCAR"), tmp_path / "x", displace_within=3.0,
+        )
+
+
 def test_generate_ir_calculation_layout(cdte, tmp_path):
     info = generate_ir_calculation(cdte, tmp_path / "ir", distance=0.01)
 

@@ -294,6 +294,47 @@ def test_raman_setup_takes_its_modes_from_a_dfpt_run(tmp_path, capsys):
     _assert_dir_empty_or_absent(out)
 
 
+def test_ir_setup_displace_within_says_it_is_a_partial_hessian(cdte_supercell_contcar, tmp_path, capsys):
+    out = tmp_path / "ir"
+    assert cli.main([
+        "ir", "setup", "--structure", str(cdte_supercell_contcar), "--displace-within", "3",
+        "--defect-frac-coords", "0", "0", "0", "--output-dir", str(out),
+    ]) == 0
+    printed = capsys.readouterr().out
+    assert "Partial Hessian: displacing the 5 atoms within 3 A" in printed
+    assert "the other 59 stay fixed" in printed
+    assert len(list((out / "phonon_displacements").iterdir())) == 30
+    assert (out / "partial_hessian.yaml").exists()
+
+    assert cli.main([
+        "ir", "setup", "--structure", str(cdte_supercell_contcar), "--displace-within", "3",
+        "--output-dir", str(tmp_path / "no_defect"),
+    ]) == 2
+    assert "--defect-frac-coords" in capsys.readouterr().err
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_and_raman_setup_from_a_partial_hessian(tmp_path, capsys):
+    """Both say the frequencies are those of a partial Hessian, and the
+    Raman manifest keeps where its modes came from."""
+    from test_ir import _partial_dir
+
+    out, _, _, real = _partial_dir(tmp_path, radius=3.0)
+    spectrum_json = tmp_path / "ir.json"
+    assert cli.main(["ir", "parse", "--dir", str(out), "--output", str(spectrum_json)]) == 0
+    assert "Partial Hessian (5 atoms within 3 A displaced)" in capsys.readouterr().out
+    assert json.loads(spectrum_json.read_text())["metadata"]["mode_source"] == "partial_hessian"
+
+    raman = tmp_path / "raman"
+    assert cli.main([
+        "raman", "setup", "--structure", str(out / "born_charges" / "POSCAR"), "--ir-dir", str(out),
+        "--freq-min", "50", "--output-dir", str(raman),
+    ]) == 0
+    assert "Modes from a partial Hessian" in capsys.readouterr().out
+    manifest = yaml.safe_load((raman / "raman_manifest.yaml").read_text())
+    assert manifest["provenance"]["mode_source"]["mode_source"] == "partial_hessian"
+
+
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_raman_setup_epsilon_method_lcalceps(tmp_path, capsys):
     from test_ir import _dfpt_dir_from_real_fixture

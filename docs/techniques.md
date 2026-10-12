@@ -199,6 +199,36 @@ takes either a `spec ir setup` directory or a DFPT run, and refuses modes
 for a cell with a different number of atoms. `--born-from` takes either
 kind of directory too.
 
+## Local modes of a defect: `spec ir setup --displace-within R`
+
+A full finite-displacement set for a 208-atom P1 defect cell is over 1200
+statics (± x, y, z for every atom). The modes that identify the defect sit
+mostly on the dopant and its first shell, and those need about 40.
+`--displace-within R` displaces only the atoms within R Å of the defect
+(from `--defect-frac-coords` or `--from-json`), ± along x, y and z, and
+keeps every other atom fixed. `born_charges/` is unchanged.
+
+The parse builds the partial Hessian of the displaced atoms,
+Φ₍ₐα₎,₍bβ₎ = −(F_bβ(+) − F_bβ(−))/2d, from the forces on those atoms
+alone, mass-weights it and diagonalises it. This gives 3 modes per
+displaced atom, with zero motion on the fixed ones.
+
+These are **the frequencies of a partial Hessian**: the defect's local
+modes against a clamped crystal, not the modes of the whole cell. A mode
+that couples strongly to the region outside R comes out stiffer than it
+is, and the acoustic sum rule does not apply. Grow R until the lines you
+care about stop moving. This is stated wherever the frequencies go:
+- the setup and parse output say so;
+- the IR spectrum's metadata carries `mode_source: partial_hessian` and a
+  `partial_hessian` record with the radius, the atoms and the note;
+- `spec raman setup --ir-dir` on such a directory prints the note and
+  records the mode source in its manifest and spectrum.
+
+With every atom inside R the partial Hessian is the full one, and the
+spectrum matches the finite-displacement route (checked on CdTe).
+`--nac` is refused on this route, because it needs force constants for
+the atoms held fixed.
+
 ## Raman: LEPSILON or LCALCEPS at each displaced geometry
 
 Raman intensities come from d(ε)/dQ, a difference between dielectric tensors
