@@ -34,8 +34,9 @@ primitive cell, Γ-centred 4x4x4 mesh), which ship here under
   ``parse_tas_calculation`` repeats that comparison on every calculation
   it reads, and refuses one that disagrees by more than 1%. A WAVEDER
   format change in a newer VASP would therefore fail loudly rather than
-  rescale every spectrum. That matters because VASP 6.6.1, the version
-  this package targets, has not been checked.
+  rescale every spectrum. That matters because these fixtures are VASP
+  6.3.0: no WAVEDER from VASP 6.6.0, the version the rest of this package
+  was written and tested against, has been checked.
 - **ISYM=0 is not needed** for the isotropic (powder) response computed
   here. The trace |d_x|^2 + |d_y|^2 + |d_z|^2 is invariant under the
   point-group rotations that map a k-point onto its star, so
@@ -52,7 +53,7 @@ primitive cell, Γ-centred 4x4x4 mesh), which ship here under
   bands. Parsing checks this for each calculation, and asks for LVEL
   when a pump-induced change reaches beyond the block.
   ``inputs.tas_incar`` still sets LVEL, which removes the limit.
-- Not checked: VASP 6.6.x's WAVEDER (TODO(first real 6.6.1 output));
+- Not checked: VASP 6.6.x's WAVEDER (TODO(first real 6.6.0 output));
   a spin-polarised calculation. LNONCOLLINEAR/LSORBIT are refused: a
   spinor band holds one electron, not two, and the model assumes the
   collinear spin factor.
