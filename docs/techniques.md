@@ -86,6 +86,16 @@ none, quietly; a species with no known moment gets a warning. An OUTCAR
 carrying both a CSA block and an EFG table is still read as a shielding
 calculation, and its EFG is not parsed.
 
+**Fe sites also get the ⁵⁷Fe Mössbauer quadrupole splitting**,
+`quadrupole_splitting_mm_s`, in mm/s:
+ΔE_Q = ½ eQV_zz √(1 + η²/3) for the 14.4 keV I = 3/2 state (Q = 160 mb),
+as a Doppler velocity at E_γ = 14.4129 keV. It is computed from V_zz,
+whether or not `QUAD_EFG` was set, and is signed like V_zz; a zero-field
+powder spectrum measures |ΔE_Q|. It is a Mössbauer observable, kept apart
+from C_Q: ⁵⁷Fe's I = ½ ground state has no NMR C_Q, which is why
+`QUAD_EFG_MOMENTS["Fe"]` stays `None`. On the NFPP fixture the 24
+high-spin Fe(II) sites give 2.93–3.29 mm/s.
+
 ## XAS: version scope and NBANDS/k-mesh
 
 XAS's `ICORELEVEL=2` tags (`CLNT`/`CLN`/`CLL`/`CLZ`, `CH_LSPEC`/`CH_SIGMA`/

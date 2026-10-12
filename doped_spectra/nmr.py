@@ -257,6 +257,8 @@ from .vasp_binary import vasp_binary_with_reason
 
 __all__ = [
     "QUAD_EFG_MOMENTS",
+    "MOSSBAUER_57FE_Q_MB",
+    "mossbauer_quadrupole_splitting_mm_s",
     "NUCLEAR_MOMENTS",
     "GYROMAGNETIC_RATIOS_MHZ_PER_T",
     "proton_gyromagnetic_ratio_mhz_per_t",
@@ -414,11 +416,12 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
     #             14.41 keV I = 3/2 Moessbauer state Q is 160 mb", and
     #             Table 2 marks Moessbauer states by underlining them.
     #             So a C_Q computed with it is a Moessbauer quadrupole
-    #             splitting, not an NMR C_Q -- a real observable, but
-    #             not one this package computes. Copying 160 from a
-    #             table (or from a working INCAR) is the easy mistake
-    #             here; this is not an omission to be helpfully filled
-    #             in.
+    #             splitting, not an NMR C_Q. That splitting is reported
+    #             on its own, in mm/s, as quadrupole_splitting_mm_s
+    #             (mossbauer_quadrupole_splitting_mm_s); copying 160
+    #             into this NMR table from a working INCAR is still the
+    #             easy mistake, and this is not an omission to be
+    #             helpfully filled in.
     "O": -25.58,  # 17O, I=5/2. Pyykkoe 2018 Table 2: -25.58(22), from
     #               atomic data. NOTE the abundance: 0.038%
     #             (16O and 18O are both I=0), so a real 17O measurement
@@ -437,6 +440,31 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
     #             stable isotope at all
     "F": None,  # 19F, I=1/2, 100%
 }
+
+
+# 57Fe Moessbauer: the 14.4 keV I=3/2 state's quadrupole moment (Pyykkoe
+# 2018, section "Iron": "The '2001' value of the 57Fe 14.41 keV I = 3/2
+# Moessbauer state Q is 160 mb") and the transition energy (NNDC NuDat,
+# 57Fe first excited level, 14.4129 keV). The I=1/2 ground state does not
+# split, so the doublet is the excited state's splitting alone.
+MOSSBAUER_57FE_Q_MB = 160.0
+MOSSBAUER_57FE_E_GAMMA_EV = 14412.9
+_SPEED_OF_LIGHT_MM_S = 2.99792458e11
+
+
+def mossbauer_quadrupole_splitting_mm_s(v_zz: float, eta: float) -> float:
+    """The 57Fe quadrupole splitting, in mm/s, from the EFG at the site.
+
+    ``Delta E_Q = (e Q V_zz / 2) sqrt(1 + eta^2 / 3)`` for the I=3/2
+    state, converted to the Doppler velocity Moessbauer spectra are
+    plotted in: ``v = Delta E_Q / E_gamma * c``. ``v_zz`` in V/A^2 (VASP's
+    unit). Signed like V_zz, since Q > 0; a zero-field powder spectrum
+    measures only |Delta E_Q|. A Moessbauer observable, deliberately kept
+    apart from the NMR C_Q (see QUAD_EFG_MOMENTS["Fe"]).
+    """
+    q_m2 = MOSSBAUER_57FE_Q_MB * 1e-31
+    splitting_ev = 0.5 * q_m2 * float(v_zz) * 1e20 * np.sqrt(1.0 + float(eta) ** 2 / 3.0)
+    return float(splitting_ev / MOSSBAUER_57FE_E_GAMMA_EV * _SPEED_OF_LIGHT_MM_S)
 
 
 # scipy's key for the *free* proton gyromagnetic ratio, in MHz/T. Tried
@@ -773,6 +801,9 @@ class NMRSiteResult:
     efg_tensor: np.ndarray | None = None
     quadrupole_moment_mb: float | None = None
     c_q_mhz: float | None = None
+    # 57Fe Moessbauer quadrupole splitting, mm/s, on Fe sites only: see
+    # mossbauer_quadrupole_splitting_mm_s.
+    quadrupole_splitting_mm_s: float | None = None
 
     # Hyperfine (LHYPERFINE), all in MHz -- i.e. A/h, since VASP scales
     # by the nuclear gyromagnetic ratio NGYROMAG gives it (MHz/T).
@@ -1343,6 +1374,9 @@ def _parse_efg_sites(
                 efg_tensor=t_sym,
                 quadrupole_moment_mb=q_mb,
                 c_q_mhz=cq_mhz,
+                quadrupole_splitting_mm_s=(
+                    mossbauer_quadrupole_splitting_mm_s(float(v_zz), eta) if sp == "Fe" else None
+                ),
             )
         )
 

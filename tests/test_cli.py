@@ -1060,7 +1060,16 @@ def test_nmr_parse_efg_only_needs_no_referencing(real_efg_dir):
 
     sites = payload["sites"]
     assert len(sites) == 208
-    assert set(sites[0]) == {"index", "species", "v_zz", "eta_efg", "c_q_mhz", "quadrupole_moment_mb"}
+    assert set(sites[0]) == {
+        "index", "species", "v_zz", "eta_efg", "c_q_mhz", "quadrupole_moment_mb",
+        "quadrupole_splitting_mm_s",
+    }
+    assert payload["units"]["quadrupole_splitting_mm_s"] == "mm/s"
+    # The 57Fe Moessbauer splitting, Fe sites only: high-spin Fe(II) in NFPP.
+    assert sites[0]["quadrupole_splitting_mm_s"] is None
+    fe_splitting = payload["species"]["Fe"]["quadrupole_splitting_mm_s"]
+    assert 2.9 < fe_splitting["min"] and fe_splitting["max"] < 3.3
+    assert payload["species"]["Na"]["quadrupole_splitting_mm_s"] is None
     # Ion 1, as pinned in tests/test_nmr.py: Na, Cq = -2.800 MHz at Q = 104.1 mb.
     assert sites[0]["species"] == "Na"
     assert sites[0]["c_q_mhz"] == pytest.approx(-2.8)

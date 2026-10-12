@@ -585,12 +585,17 @@ def _read_rows_json(path: str | Path) -> list[dict]:
 
 # NMRSiteResult's own field names, so a key in the file is a field in the
 # Python result rather than a third spelling of the same quantity.
-_QUADRUPOLAR_SITE_KEYS = ("index", "species", "v_zz", "eta_efg", "c_q_mhz", "quadrupole_moment_mb")
+_QUADRUPOLAR_SITE_KEYS = (
+    "index", "species", "v_zz", "eta_efg", "c_q_mhz", "quadrupole_moment_mb",
+    "quadrupole_splitting_mm_s",
+)
 _QUADRUPOLAR_UNITS = {
     "v_zz": "V/Angstrom^2",
     "eta_efg": "dimensionless",
     "c_q_mhz": "MHz",
     "quadrupole_moment_mb": "mb",
+    # 57Fe Moessbauer, Fe sites only (nmr.mossbauer_quadrupole_splitting_mm_s)
+    "quadrupole_splitting_mm_s": "mm/s",
 }
 
 
@@ -614,10 +619,13 @@ def _quadrupolar_payload(result) -> dict:
 
     - ``sites``: one row per atom, keyed by ``NMRSiteResult``'s own field
       names; ``c_q_mhz`` and ``quadrupole_moment_mb`` are ``null`` where
-      no moment is known (see ``nmr._parse_efg_sites``);
+      no moment is known (see ``nmr._parse_efg_sites``), and
+      ``quadrupole_splitting_mm_s`` (the 57Fe Moessbauer splitting) is
+      ``null`` on every site that is not Fe;
     - ``species``: per species, in POTCAR order, the site count, the
-      moment C_Q was computed with, and the min/max/mean of V_zz, eta and
-      C_Q over its sites (``c_q_mhz`` ``null`` when it has none);
+      moment C_Q was computed with, and the min/max/mean of V_zz, eta,
+      C_Q and the Moessbauer splitting over its sites (``null`` where a
+      species has none);
     - ``units``, ``calc_type`` and the parse's ``metadata``, as in the
       Spectrum JSON.
 
@@ -639,6 +647,10 @@ def _quadrupolar_payload(result) -> dict:
             "v_zz": _spread([m.v_zz for m in members], signed=True),
             "eta_efg": _spread([m.eta_efg for m in members], signed=False),
             "c_q_mhz": _spread([m.c_q_mhz for m in members if m.c_q_mhz is not None], signed=True),
+            "quadrupole_splitting_mm_s": _spread(
+                [m.quadrupole_splitting_mm_s for m in members if m.quadrupole_splitting_mm_s is not None],
+                signed=True,
+            ),
         }
     return {
         "calc_type": result.calc_type,
