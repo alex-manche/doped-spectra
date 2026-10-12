@@ -131,6 +131,34 @@ calculation, which is most of them in this package. Only the binary
 *name* is returned — no install path is assumed, since that varies by HPC
 site.
 
+## Calculations prepared by hand: `spec <technique> manifest`
+
+`parse` reads what `setup` recorded in its manifest: the sites and their
+multiplicities for XPS and XAS, the magnetic order for paramagnetic NMR,
+the structure's hash for every technique. A directory prepared outside
+`setup`, such as a bulk reference from an earlier project, has no manifest,
+so `parse` refuses it or cannot do the paramagnetic step.
+
+`spec <technique> manifest --dir DIR` writes the manifest `setup` would
+have written for `DIR`, and nothing else. It takes the same flags as
+`setup` and runs `setup` into a throwaway directory, so the two cannot
+disagree. The structure defaults to `DIR/POSCAR`, which is what `parse`
+checks the manifest against. It refuses a different `--structure`, a
+manifest that names per-site directories `DIR` does not have, and an
+existing manifest unless `--force` is given. Pass the `--kpoints` and
+`--incar` tags the calculation actually used: the manifest records the
+VASP binary they imply.
+
+```bash
+spec xps manifest --dir bulk_by_hand/
+spec nmr manifest --dir nfpp_bulk/ --calc-type hyperfine --magnetic-order FM
+```
+
+Available for `nmr`, `xps`, `xas`/`xanes`/`exafs`, `optical` and
+`photoemission`. IR, Raman and PL are left out: their `parse` reads the
+displacement set `setup` generated, which a regenerated manifest cannot
+vouch for, so set those up with `setup`.
+
 ## Sorting Raman-candidate modes by frequency is not enough
 
 You have to project onto the atomic motif you actually care about.

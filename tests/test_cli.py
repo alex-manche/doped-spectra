@@ -694,6 +694,88 @@ def test_xps_parse_skips_a_dopant_the_reference_lacks(cdte_supercell_contcar, tm
     assert sum(data["intensities"]) == len(bulk) - 1
 
 
+def _hand_built_xps_dir(contcar, d):
+    """A calculation directory prepared outside 'spec xps setup': its own
+    POSCAR and OUTCAR, no manifest."""
+    structure = Structure.from_file(str(contcar))
+    d.mkdir()
+    structure.to(filename=str(d / "POSCAR"))
+    (d / "INCAR").write_text("ICORELEVEL = 1\n")
+    _write_fake_xps_outcar(d / "OUTCAR", len(structure))
+    return d
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_manifest_stage_makes_a_hand_built_directory_parseable(vcd_contcar, tmp_path, capsys):
+    d = _hand_built_xps_dir(vcd_contcar, tmp_path / "bulk_by_hand")
+    args = ["xps", "parse", "--dir", str(d), "--defect-frac-coords", "0", "0", "0",
+            "--output", str(tmp_path / "x.json")]
+    assert cli.main(args) == 1
+    assert "xps_manifest.yaml" in capsys.readouterr().err
+
+    before = sorted(p.name for p in d.iterdir())
+    assert cli.main(["xps", "manifest", "--dir", str(d)]) == 0
+    # Only the manifest is added: the INCAR and the rest stay the user's.
+    assert sorted(p.name for p in d.iterdir()) == sorted(before + ["xps_manifest.yaml"])
+    assert (d / "INCAR").read_text() == "ICORELEVEL = 1\n"
+    assert cli.main(args) == 0
+
+
+def test_manifest_stage_records_setup_only_flags(cdte_contcar, tmp_path):
+    """The paramagnetic parse needs the magnetic order, which only setup's
+    manifest records."""
+    d = tmp_path / "nmr_by_hand"
+    d.mkdir()
+    Structure.from_file(str(cdte_contcar)).to(filename=str(d / "POSCAR"))
+    assert cli.main([
+        "nmr", "manifest", "--dir", str(d), "--calc-type", "hyperfine", "--magnetic-order", "FM",
+    ]) == 0
+    provenance = yaml.safe_load((d / "nmr_manifest.yaml").read_text())["provenance"]
+    assert provenance["calc_type"] == "hyperfine"
+    assert provenance["magnetic_order"] == "FM"
+    assert not (d / "INCAR").exists()
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_manifest_stage_refusals(vcd_contcar, cdte_supercell_contcar, tmp_path, capsys):
+    d = _hand_built_xps_dir(vcd_contcar, tmp_path / "by_hand")
+
+    # A structure other than the POSCAR parse will check against.
+    assert cli.main(["xps", "manifest", "--dir", str(d), "--structure", str(cdte_supercell_contcar)]) == 2
+    assert "not the one in" in capsys.readouterr().err
+
+    # An existing manifest is only replaced on request.
+    assert cli.main(["xps", "manifest", "--dir", str(d)]) == 0
+    assert cli.main(["xps", "manifest", "--dir", str(d)]) == 2
+    assert "--force" in capsys.readouterr().err
+    assert cli.main(["xps", "manifest", "--dir", str(d), "--force"]) == 0
+
+    # Per-site layouts must exist under the names setup would use.
+    feff = tmp_path / "feff_by_hand"
+    feff.mkdir()
+    Structure.from_file(str(vcd_contcar)).to(filename=str(feff / "POSCAR"))
+    assert cli.main([
+        "xanes", "manifest", "--dir", str(feff), "--absorber-species", "Te",
+        "--defect-frac-coords", "0", "0", "0", "--max-radius", "6",
+    ]) == 2
+    assert "site-" in capsys.readouterr().err
+    assert not (feff / "xas_manifest.yaml").exists()
+
+
+def test_manifest_stage_dry_run_writes_nothing(vcd_contcar, tmp_path, capsys):
+    d = _hand_built_xps_dir(vcd_contcar, tmp_path / "by_hand")
+    assert cli.main(["xps", "manifest", "--dir", str(d), "--dry-run"]) == 0
+    assert "poscar_sha256" in capsys.readouterr().out
+    assert not (d / "xps_manifest.yaml").exists()
+
+
+def test_setup_is_unchanged_by_the_manifest_stage():
+    """The manifest parser is built from a copy of setup's: its changed
+    --dry-run must not reach setup's."""
+    args = cli.build_parser().parse_args(["xps", "setup", "--structure", "x", "--dry-run"])
+    assert args.dry_run is True and args.func is cli._cmd_xps_setup
+
+
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_xps_parse_refuses_a_reference_with_none_of_the_species(cdte_supercell_contcar, tmp_path, capsys):
     """Skipping a dopant is fine; a reference sharing no species at all is

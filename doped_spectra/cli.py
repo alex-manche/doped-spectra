@@ -930,6 +930,11 @@ def _dispatch(args: argparse.Namespace) -> int:
     sweep = getattr(args, "u_sweep", None)
     if not sweep:
         return args.func(args)
+    if getattr(args, "stage", None) == "manifest":
+        raise CLIError(
+            "--u-sweep does not apply to 'manifest': write the manifest for each "
+            "U point's directory separately, with that point's --incar LDAUU=..."
+        )
     if getattr(args, "stage", None) == "setup":
         if getattr(args, "backend", None) == "gpaw" and args.command == "optical":
             raise CLIError("GPAW optical response does not support the VASP --u-sweep workflow")
@@ -1017,6 +1022,139 @@ def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict],
     if "nbands" in info:
         _vprint(args, f"(nbands used: {info['nbands']}, recommended: {info.get('recommended_nbands')})")
     return 0
+
+
+# Techniques whose manifest describes calculation directories a person can
+# lay out by hand. IR, Raman and PL are left out: their parse reads the
+# displacement set setup generated, which a regenerated manifest cannot
+# vouch for.
+_MANIFEST_TECHNIQUES = ("nmr", "xps", "xas", "xanes", "exafs", "optical", "photoemission")
+
+
+def _cmd_manifest(args: argparse.Namespace) -> int:
+    """``spec <technique> manifest --dir DIR``: the manifest ``setup``
+    would have written for ``DIR``, for a calculation prepared by hand.
+
+    Runs the technique's own setup, with the same flags, into a throwaway
+    directory and keeps only its ``*_manifest.yaml`` -- so the manifest is
+    exactly setup's, with no second implementation to drift from it.
+    Nothing else is written to ``DIR``: its INCAR, KPOINTS and POTCAR are
+    the user's.
+    """
+    import contextlib
+    import io
+    import shutil
+
+    import yaml
+
+    from ._files import poscar_sha256
+
+    target = Path(args.dir)
+    if not target.is_dir():
+        raise CLIError(f"--dir {target} is not a directory")
+
+    # The structure the calculation ran on is the one parse checks the
+    # manifest against, so it is the default -- also on the doped route,
+    # where it stands in for the entry's unrelaxed supercell.
+    poscar = target / "POSCAR"
+    if not getattr(args, "structure", None):
+        if not poscar.exists():
+            raise CLIError(
+                f"{target} has no POSCAR to take the structure from; pass "
+                "--structure (the structure the calculation ran on)"
+            )
+        args.structure = str(poscar)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        args.output_dir = tmp
+        args.dry_run = False
+        # The throwaway setup's own output and warnings are about inputs
+        # that are discarded, not about the calculation in DIR.
+        with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            status = args._setup_func(args)
+        if status:
+            return status
+        written = sorted(Path(tmp).glob("*_manifest.yaml"))
+        if not written:
+            raise CLIError(f"'spec {args.command} setup' writes no manifest with these flags")
+
+        for path in written:
+            manifest = yaml.safe_load(path.read_text())
+            missing = sorted({
+                entry["dir"] for entry in manifest.get("entries") or []
+                if entry.get("dir") not in (None, ".") and not (target / entry["dir"]).is_dir()
+            })
+            if missing:
+                shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+                raise CLIError(
+                    f"{path.name} for these flags names calculation directories that "
+                    f"{target} does not have: {shown}. Name them as setup does, or "
+                    "run setup instead."
+                )
+            recorded = (manifest.get("provenance") or {}).get("poscar_sha256")
+            if recorded and poscar.exists():
+                from pymatgen.core import Structure
+
+                if poscar_sha256(Structure.from_file(poscar)) != recorded:
+                    raise CLIError(
+                        f"The structure given is not the one in {poscar}, which is "
+                        "what parse checks the manifest against. Leave out "
+                        "--structure to use that POSCAR."
+                    )
+
+        clashes = [target / path.name for path in written if (target / path.name).exists()]
+        if clashes and not args.force:
+            raise CLIError(
+                f"{clashes[0]} already exists; pass --force to replace it"
+            )
+        if args.write_dry_run:
+            for path in written:
+                print(f"DRY RUN -- nothing written. Would write {target / path.name}:")
+                for line in path.read_text().splitlines():
+                    print(f"  {line}")
+            return 0
+        for path in written:
+            shutil.copyfile(path, target / path.name)
+            print(f"Wrote {target / path.name}")
+    return 0
+
+
+def _add_manifest_stages(techniques: argparse._SubParsersAction) -> None:
+    """A ``manifest`` stage beside each ``setup`` in ``_MANIFEST_TECHNIQUES``,
+    taking exactly setup's flags (``parents=``), so the two cannot drift.
+
+    The parent is a deep copy: ``parents=`` shares action objects, and the
+    edits below (``--dry-run``'s dest, hidden help) must not reach setup.
+    """
+    import copy
+
+    for name in _MANIFEST_TECHNIQUES:
+        technique = techniques.choices[name]
+        stages = next(a for a in technique._actions if isinstance(a, argparse._SubParsersAction))
+        setup = stages.choices["setup"]
+        description = (
+            "Write the manifest 'setup' would have written, into a calculation "
+            "directory prepared by hand, so that 'parse' can read it. Takes the "
+            "same flags as setup; only the manifest is written."
+        )
+        manifest = stages.add_parser(
+            "manifest", parents=[copy.deepcopy(setup)], conflict_handler="resolve",
+            help="Write setup's manifest into an existing, hand-built calculation directory",
+            description=description,
+        )
+        for action in manifest._actions:
+            if "--output-dir" in action.option_strings or "--u-sweep" in action.option_strings:
+                action.help = argparse.SUPPRESS
+            if "--dry-run" in action.option_strings:
+                action.dest = "write_dry_run"
+                action.help = "Show the manifest without writing it"
+        manifest.add_argument(
+            "--dir", required=True,
+            help="The existing calculation directory (default structure: its POSCAR)",
+        )
+        manifest.add_argument("--force", action="store_true", help="Replace a manifest already in --dir")
+        manifest.set_defaults(func=_cmd_manifest, _setup_func=setup.get_default("func"), write_dry_run=False)
 
 
 _FORCE_ISPIN2_HELP = (
@@ -4514,6 +4652,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     for builder in _TECHNIQUE_BUILDERS:
         builder(subparsers)
+    _add_manifest_stages(subparsers)
 
     _add_report_parser(subparsers)
     _add_info_parser(subparsers)
