@@ -38,7 +38,7 @@ def cdte_contcar(tmp_path):
         "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
     )
     path = tmp_path / "CONTCAR"
-    structure.to(filename=str(path))
+    structure.to(filename=str(path), fmt="poscar")
     return path
 
 
@@ -54,7 +54,7 @@ def vcd_contcar(tmp_path):
     structure.make_supercell([2, 2, 2])
     structure.remove_sites([0])
     path = tmp_path / "vCd_CONTCAR"
-    structure.to(filename=str(path))
+    structure.to(filename=str(path), fmt="poscar")
     return path
 
 
@@ -68,7 +68,7 @@ def cdte_supercell_contcar(tmp_path):
     )
     structure.make_supercell([2, 2, 2])
     path = tmp_path / "bulk_CONTCAR"
-    structure.to(filename=str(path))
+    structure.to(filename=str(path), fmt="poscar")
     return path
 
 
@@ -676,7 +676,7 @@ def test_xps_parse_skips_a_dopant_the_reference_lacks(cdte_supercell_contcar, tm
     doped = bulk.copy()
     doped.replace(0, "Zn")
     doped_contcar = tmp_path / "Zn_Cd_CONTCAR"
-    doped.to(filename=str(doped_contcar))
+    doped.to(filename=str(doped_contcar), fmt="poscar")
 
     for contcar, d in ((doped_contcar, tmp_path / "doped"), (cdte_supercell_contcar, tmp_path / "bulk")):
         assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
@@ -699,7 +699,7 @@ def _hand_built_xps_dir(contcar, d):
     POSCAR and OUTCAR, no manifest."""
     structure = Structure.from_file(str(contcar))
     d.mkdir()
-    structure.to(filename=str(d / "POSCAR"))
+    structure.to(filename=str(d / "POSCAR"), fmt="poscar")
     (d / "INCAR").write_text("ICORELEVEL = 1\n")
     _write_fake_xps_outcar(d / "OUTCAR", len(structure))
     return d
@@ -726,7 +726,7 @@ def test_manifest_stage_records_setup_only_flags(cdte_contcar, tmp_path):
     manifest records."""
     d = tmp_path / "nmr_by_hand"
     d.mkdir()
-    Structure.from_file(str(cdte_contcar)).to(filename=str(d / "POSCAR"))
+    Structure.from_file(str(cdte_contcar)).to(filename=str(d / "POSCAR"), fmt="poscar")
     assert cli.main([
         "nmr", "manifest", "--dir", str(d), "--calc-type", "hyperfine", "--magnetic-order", "FM",
     ]) == 0
@@ -753,7 +753,7 @@ def test_manifest_stage_refusals(vcd_contcar, cdte_supercell_contcar, tmp_path, 
     # Per-site layouts must exist under the names setup would use.
     feff = tmp_path / "feff_by_hand"
     feff.mkdir()
-    Structure.from_file(str(vcd_contcar)).to(filename=str(feff / "POSCAR"))
+    Structure.from_file(str(vcd_contcar)).to(filename=str(feff / "POSCAR"), fmt="poscar")
     assert cli.main([
         "xanes", "manifest", "--dir", str(feff), "--absorber-species", "Te",
         "--defect-frac-coords", "0", "0", "0", "--max-radius", "6",
@@ -800,7 +800,7 @@ def test_xps_parse_drops_a_level_only_the_dopant_has(cdte_supercell_contcar, tmp
     doped = bulk.copy()
     doped.replace(0, "Nb")
     doped_contcar = tmp_path / "Nb_Cd_CONTCAR"
-    doped.to(filename=str(doped_contcar))
+    doped.to(filename=str(doped_contcar), fmt="poscar")
     levels = {"Cd": ["4d"], "Te": ["4d"], "Nb": ["3d"]}
 
     for contcar, d in ((doped_contcar, tmp_path / "doped"), (cdte_supercell_contcar, tmp_path / "bulk")):
@@ -826,7 +826,7 @@ def test_xps_parse_refuses_a_reference_with_none_of_the_species(cdte_supercell_c
     znse = cdte.copy()
     znse.replace_species({"Cd": "Zn", "Te": "Se"})
     znse_contcar = tmp_path / "ZnSe_CONTCAR"
-    znse.to(filename=str(znse_contcar))
+    znse.to(filename=str(znse_contcar), fmt="poscar")
     for contcar, d in ((cdte_supercell_contcar, tmp_path / "cdte"), (znse_contcar, tmp_path / "znse")):
         assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
         _write_fake_xps_outcar(d / "OUTCAR", len(cdte))
@@ -2186,7 +2186,7 @@ def test_setup_from_json_matches_the_file_route_exactly(doped_json, tmp_path):
 
     contcar = tmp_path / "CONTCAR"
     entry = load_defect_entries(doped_json)["v_Cd_0"]
-    defect_context(entry).structure.to(filename=str(contcar))
+    defect_context(entry).structure.to(filename=str(contcar), fmt="poscar")
     via_files = tmp_path / "b"
     assert cli.main([
         "nmr", "setup", "--structure", str(contcar), "--output-dir", str(via_files),
@@ -2530,7 +2530,7 @@ def test_structure_route_nmr_shielding_warns_when_a_moment_is_possible(tmp_path,
     left out (Cd's d10 shell), or every CdTe setup would warn."""
     fe = Structure(Lattice.cubic(4.0), ["Fe", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
     fe_path = tmp_path / "FeO_CONTCAR"
-    fe.to(filename=str(fe_path))
+    fe.to(filename=str(fe_path), fmt="poscar")
     with pytest.warns(UserWarning, match="containing Fe, which can carry a local moment"):
         assert cli.main([
             "nmr", "setup", "--structure", str(fe_path), "--output-dir", str(tmp_path / "fe"),
@@ -2585,7 +2585,7 @@ def test_relaxed_structure_overrides_the_entrys_generated_supercell(doped_json, 
     relaxed = defect_context(entry).structure.copy()
     relaxed.translate_sites([5], [0.02, 0.0, 0.0], frac_coords=True)
     contcar = tmp_path / "CONTCAR"
-    relaxed.to(filename=str(contcar))
+    relaxed.to(filename=str(contcar), fmt="poscar")
 
     out = tmp_path / "nmr"
     assert cli.main([
@@ -2907,7 +2907,7 @@ def nio_contcar(tmp_path):
     structure = Structure(lattice, ["O", "Ni"], [[0.5, 0.5, 0.5], [0, 0, 0]])
     structure.make_supercell([2, 2, 2])
     path = tmp_path / "NiO_CONTCAR"
-    structure.to(filename=str(path))
+    structure.to(filename=str(path), fmt="poscar")
     return path
 
 

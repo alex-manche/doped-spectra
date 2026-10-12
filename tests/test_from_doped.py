@@ -173,7 +173,7 @@ def test_doped_route_writes_byte_identical_inputs_to_the_file_route(entry, tmp_p
     from_doped.for_calculation(entry, generate_nmr_calculation, output_dir=via_doped)
 
     contcar = tmp_path / "CONTCAR"
-    from_doped.defect_context(entry).structure.to(filename=str(contcar))
+    from_doped.defect_context(entry).structure.to(filename=str(contcar), fmt="poscar")
     generate_nmr_calculation(Structure.from_file(contcar), output_dir=via_files)
 
     written = sorted(p.name for p in via_doped.iterdir())

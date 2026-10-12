@@ -1285,7 +1285,9 @@ def _parse_efg_sites(
     if "unsym_efg_tensor" not in outcar.data:
         outcar.read_nmr_efg_tensor()
     if "efg" not in outcar.data:
-        outcar.read_nmr_efg()
+        from ._outcar import read_optional_table
+
+        read_optional_table(outcar, "read_nmr_efg", "efg", [])
 
     raw_tensors = outcar.data.get("unsym_efg_tensor")
     if not raw_tensors:
@@ -1600,7 +1602,10 @@ def _parse_hyperfine_sites(
     ratios = _require_ngyromag(outcar_text, outcar_path, species)
 
     outcar = load_outcar_for_reading(outcar_path)
-    outcar.read_fermi_contact_shift()
+    from ._outcar import read_optional_table
+
+    # Absent or cut off: refused just below, with the reason.
+    read_optional_table(outcar, "read_fermi_contact_shift", "fermi_contact_shift", {})
     tables = outcar.data.get("fermi_contact_shift") or {}
     contact = tables.get("fch") or []
     dipolar = tables.get("dh") or []
@@ -2204,12 +2209,13 @@ def parse_nmr_calculation(
         #   module docstring) -- VASP prints this unconditionally for any
         #   LEFG=.TRUE. run, so this one never depended on QUAD_EFG anyway.
         # - read_nmr_efg: VASP's own directly-computed Cq/eta/Q table --
-        #   only present with QUAD_EFG set; safe to call unconditionally
-        #   otherwise (read_table_pattern returns an empty table, no
-        #   warning/error, when the header pattern isn't found at all --
-        #   checked directly against its source).
+        #   only present with QUAD_EFG set. Recent pymatgen returns an
+        #   empty table without it; 2025.10.7 raises IndexError, so it goes
+        #   through _outcar.read_optional_table.
+        from ._outcar import read_optional_table
+
         outcar.read_nmr_efg_tensor()
-        outcar.read_nmr_efg()
+        read_optional_table(outcar, "read_nmr_efg", "efg", [])
         sites = _parse_efg_sites(outcar, species, quad_efg_moments)
         g0_convention = None
         g0_tensor = None

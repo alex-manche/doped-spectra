@@ -44,6 +44,16 @@ _TOTAL_ROWS = [
 ]
 
 
+def _ngyromag(incar) -> list[float]:
+    """NGYROMAG read back from a written INCAR, as floats. pymatgen
+    2025.10.7 does not know it is a list tag: it returns the raw string,
+    or a single float for one species."""
+    value = incar["NGYROMAG"]
+    if isinstance(value, str):
+        return [float(v) for v in value.split()]
+    return [float(v) for v in value] if isinstance(value, (list, tuple)) else [float(value)]
+
+
 def _hyperfine_outcar(
     *,
     ngyromag: str | None = "11.262 17.235",
@@ -341,7 +351,7 @@ def test_sign_survives_the_incar_round_trip(cdte_structure, tmp_path):
     path = tmp_path / "INCAR"
     incar.write_file(path)
     assert "-9.478" in path.read_text()
-    assert Incar.from_file(path)["NGYROMAG"] == pytest.approx([-9.478, -13.545])
+    assert _ngyromag(Incar.from_file(path)) == pytest.approx([-9.478, -13.545])
 
 
 def test_sign_survives_the_parse_back_to_per_site_ratios(tmp_path, fe2p_structure):

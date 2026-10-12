@@ -257,7 +257,7 @@ def _write_calculation(path, eps, volume):
               for e, v in zip(ENERGIES, eps.real)]
     lines.append(rule)
     (path / "OUTCAR").write_text(_OUTCAR_HEADER + "\n".join(lines) + "\n")
-    _structure(volume).to(filename=str(path / "POSCAR"))
+    _structure(volume).to(filename=str(path / "POSCAR"), fmt="poscar")
     return path
 
 
