@@ -234,8 +234,10 @@ Each species is referenced against its own sites at the same level, so a
 **dopant** has no reference: a bulk cell does not contain it, and in a
 self-referenced cell its only site is the defect. Its shift is left out,
 with a warning, and listed under `unreferenced_species` in the spectrum's
-metadata; the host species are referenced as usual. A reference that
-shares no species with the defect cell at all is refused.
+metadata; the host species are referenced as usual. A level only the
+dopant has (Nb's or Mo's 3d, in a host with no 3d) is dropped the same
+way. A reference that shares no species with the defect cell at all is
+refused, and so is a self-referencing radius that reaches every site.
 
 ## UV-Vis/EELS needs a real k-mesh and a lot of empty bands
 

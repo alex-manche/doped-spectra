@@ -776,6 +776,48 @@ def test_setup_is_unchanged_by_the_manifest_stage():
     assert args.dry_run is True and args.func is cli._cmd_xps_setup
 
 
+def _write_fake_levels_outcar(path, species: list[str], levels: dict[str, list[str]]) -> None:
+    """A fake ICORELEVEL=1 OUTCAR whose atoms report different levels by
+    species, one line per atom as VASP prints them."""
+    header = (
+        " vasp.6.4.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
+        " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
+        " IBRION =     -1\n\n"
+        f"   number of dos      NEDOS =    301   number of ions     NIONS =      {len(species)}\n"
+    )
+    lines = [" the core state eigenenergies are"]
+    for i, sp in enumerate(species, start=1):
+        lines.append(f"      {i}- " + "  ".join(f"{level}  -11.9000" for level in levels[sp]))
+    lines.append(" E-fermi :   0.1302     XC(G=0):  -7.9677    alpha+bet : -5.0607")
+    path.write_text(header + "\n".join(lines) + "\n")
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_xps_parse_drops_a_level_only_the_dopant_has(cdte_supercell_contcar, tmp_path):
+    """Nb_Cd with a 3d level no host atom reports: the parse used to stop
+    with "No reference sites with level '3d' available"."""
+    bulk = Structure.from_file(str(cdte_supercell_contcar))
+    doped = bulk.copy()
+    doped.replace(0, "Nb")
+    doped_contcar = tmp_path / "Nb_Cd_CONTCAR"
+    doped.to(filename=str(doped_contcar))
+    levels = {"Cd": ["4d"], "Te": ["4d"], "Nb": ["3d"]}
+
+    for contcar, d in ((doped_contcar, tmp_path / "doped"), (cdte_supercell_contcar, tmp_path / "bulk")):
+        assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
+        written = Structure.from_file(str(d / "POSCAR"))
+        _write_fake_levels_outcar(d / "OUTCAR", [s.specie.symbol for s in written], levels)
+
+    out = tmp_path / "xps.json"
+    assert cli.main([
+        "xps", "parse", "--dir", str(tmp_path / "doped"), "--reference", str(tmp_path / "bulk"),
+        "--alignment", "0", "--output", str(out),
+    ]) == 0
+    data = json.loads(out.read_text())
+    assert data["metadata"]["unreferenced_species"] == {"3d": ["Nb"]}
+    assert sum(data["intensities"]) == len(bulk) - 1
+
+
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_xps_parse_refuses_a_reference_with_none_of_the_species(cdte_supercell_contcar, tmp_path, capsys):
     """Skipping a dopant is fine; a reference sharing no species at all is
