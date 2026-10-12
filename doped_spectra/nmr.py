@@ -257,6 +257,8 @@ from .vasp_binary import vasp_binary_with_reason
 
 __all__ = [
     "QUAD_EFG_MOMENTS",
+    "MOSSBAUER_57FE_Q_MB",
+    "mossbauer_quadrupole_splitting_mm_s",
     "NUCLEAR_MOMENTS",
     "GYROMAGNETIC_RATIOS_MHZ_PER_T",
     "proton_gyromagnetic_ratio_mhz_per_t",
@@ -414,11 +416,12 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
     #             14.41 keV I = 3/2 Moessbauer state Q is 160 mb", and
     #             Table 2 marks Moessbauer states by underlining them.
     #             So a C_Q computed with it is a Moessbauer quadrupole
-    #             splitting, not an NMR C_Q -- a real observable, but
-    #             not one this package computes. Copying 160 from a
-    #             table (or from a working INCAR) is the easy mistake
-    #             here; this is not an omission to be helpfully filled
-    #             in.
+    #             splitting, not an NMR C_Q. That splitting is reported
+    #             on its own, in mm/s, as quadrupole_splitting_mm_s
+    #             (mossbauer_quadrupole_splitting_mm_s); copying 160
+    #             into this NMR table from a working INCAR is still the
+    #             easy mistake, and this is not an omission to be
+    #             helpfully filled in.
     "O": -25.58,  # 17O, I=5/2. Pyykkoe 2018 Table 2: -25.58(22), from
     #               atomic data. NOTE the abundance: 0.038%
     #             (16O and 18O are both I=0), so a real 17O measurement
@@ -437,6 +440,31 @@ QUAD_EFG_MOMENTS: dict[str, float | None] = {
     #             stable isotope at all
     "F": None,  # 19F, I=1/2, 100%
 }
+
+
+# 57Fe Moessbauer: the 14.4 keV I=3/2 state's quadrupole moment (Pyykkoe
+# 2018, section "Iron": "The '2001' value of the 57Fe 14.41 keV I = 3/2
+# Moessbauer state Q is 160 mb") and the transition energy (NNDC NuDat,
+# 57Fe first excited level, 14.4129 keV). The I=1/2 ground state does not
+# split, so the doublet is the excited state's splitting alone.
+MOSSBAUER_57FE_Q_MB = 160.0
+MOSSBAUER_57FE_E_GAMMA_EV = 14412.9
+_SPEED_OF_LIGHT_MM_S = 2.99792458e11
+
+
+def mossbauer_quadrupole_splitting_mm_s(v_zz: float, eta: float) -> float:
+    """The 57Fe quadrupole splitting, in mm/s, from the EFG at the site.
+
+    ``Delta E_Q = (e Q V_zz / 2) sqrt(1 + eta^2 / 3)`` for the I=3/2
+    state, converted to the Doppler velocity Moessbauer spectra are
+    plotted in: ``v = Delta E_Q / E_gamma * c``. ``v_zz`` in V/A^2 (VASP's
+    unit). Signed like V_zz, since Q > 0; a zero-field powder spectrum
+    measures only |Delta E_Q|. A Moessbauer observable, deliberately kept
+    apart from the NMR C_Q (see QUAD_EFG_MOMENTS["Fe"]).
+    """
+    q_m2 = MOSSBAUER_57FE_Q_MB * 1e-31
+    splitting_ev = 0.5 * q_m2 * float(v_zz) * 1e20 * np.sqrt(1.0 + float(eta) ** 2 / 3.0)
+    return float(splitting_ev / MOSSBAUER_57FE_E_GAMMA_EV * _SPEED_OF_LIGHT_MM_S)
 
 
 # scipy's key for the *free* proton gyromagnetic ratio, in MHz/T. Tried
@@ -773,6 +801,9 @@ class NMRSiteResult:
     efg_tensor: np.ndarray | None = None
     quadrupole_moment_mb: float | None = None
     c_q_mhz: float | None = None
+    # 57Fe Moessbauer quadrupole splitting, mm/s, on Fe sites only: see
+    # mossbauer_quadrupole_splitting_mm_s.
+    quadrupole_splitting_mm_s: float | None = None
 
     # Hyperfine (LHYPERFINE), all in MHz -- i.e. A/h, since VASP scales
     # by the nuclear gyromagnetic ratio NGYROMAG gives it (MHz/T).
@@ -1343,6 +1374,9 @@ def _parse_efg_sites(
                 efg_tensor=t_sym,
                 quadrupole_moment_mb=q_mb,
                 c_q_mhz=cq_mhz,
+                quadrupole_splitting_mm_s=(
+                    mossbauer_quadrupole_splitting_mm_s(float(v_zz), eta) if sp == "Fe" else None
+                ),
             )
         )
 
@@ -2513,6 +2547,49 @@ def _resolve_s_z_cell(result: NMRResult, s_z_cell: float | None) -> float:
     return float(total) / 2.0
 
 
+# A site counts as a magnetic centre, for the mixed-centre warning only,
+# above this local moment. nmr_validity's 0.1 muB also catches the moment
+# a ligand picks up from its neighbours (O in an Fe oxide carries 0.1-0.3
+# muB); a d1 dopant carries ~0.9.
+MAGNETIC_CENTRE_THRESHOLD_MU_B = 0.5
+
+
+def _magnetic_centres(result: NMRResult) -> list[dict]:
+    """The calculation's magnetic centres, grouped by species and sign of
+    the local moment: ``[{species, sign, n_sites, min/max |moment|}]``.
+    Empty when the OUTCAR's local moments were not read."""
+    sites = ((result.metadata or {}).get("nmr_validity") or {}).get("magnetic_sites") or []
+    groups: dict[tuple[str, int], list[float]] = {}
+    for site in sites:
+        moment = float(site.get("moment_mu_b") or 0.0)
+        if abs(moment) < MAGNETIC_CENTRE_THRESHOLD_MU_B:
+            continue
+        key = (str(site.get("species")), 1 if moment > 0 else -1)
+        groups.setdefault(key, []).append(abs(moment))
+    return [
+        {"species": species, "sign": "+" if sign > 0 else "-", "n_sites": len(moments),
+         "min_moment_mu_b": round(min(moments), 3), "max_moment_mu_b": round(max(moments), 3)}
+        for (species, sign), moments in sorted(groups.items(), key=lambda item: -len(item[1]))
+    ]
+
+
+def _mixed_centres(centres: list[dict]) -> str:
+    """A description of how the centres differ, or ``""`` if they do not:
+    more than one species or sign, or moments more than 0.5 muB apart."""
+    if not centres:
+        return ""
+    spread = max(c["max_moment_mu_b"] for c in centres) - min(c["min_moment_mu_b"] for c in centres)
+    if len(centres) == 1 and spread <= 0.5:
+        return ""
+    return "; ".join(
+        f"{c['species']}: {c['n_sites']} site{'s' if c['n_sites'] != 1 else ''} at "
+        f"{c['sign']}{c['min_moment_mu_b']:g}"
+        + (f" to {c['sign']}{c['max_moment_mu_b']:g}" if c["max_moment_mu_b"] != c["min_moment_mu_b"] else "")
+        + " muB"
+        for c in centres
+    )
+
+
 def _paramagnetic_site_shifts(
     result: NMRResult,
     *,
@@ -2594,8 +2671,34 @@ def _paramagnetic_site_shifts(
             "shift_ppm": total["shift_ppm"],
         }
 
+    centres = _magnetic_centres(result)
+    mixed = _mixed_centres(centres)
+    if mixed:
+        warnings.warn(
+            f"The magnetic centres are not all alike: {mixed} (local moments "
+            f"above {MAGNETIC_CENTRE_THRESHOLD_MU_B} muB in the OUTCAR). The "
+            f"contact-shift conversion treats every centre as spin S = {spin:g}, "
+            "aligned with the rest. A centre with another spin S' then "
+            "contributes with its weight off by (S'+1)/(S+1), and one "
+            "antiparallel to the rest in the calculation contributes with the "
+            "wrong sign as well, since in the paramagnetic regime every "
+            "centre's spin follows the field. Shifts at nuclei coupled mainly "
+            "to the majority centres are the least affected. A per-centre "
+            "treatment is not implemented (docs/paramagnetic.md).",
+            stacklevel=3,
+        )
+
     inputs = {
         "law": law, "spin": spin, "g_electron": g_electron,
+        # The model this conversion is: one S for every centre, all
+        # aligned. Recorded with the result, since nothing else says it.
+        "single_spin_model": (
+            f"every magnetic centre treated as S = {spin:g}, aligned; a centre with "
+            "another spin S' is weighted off by (S'+1)/(S+1), and one antiparallel "
+            "in the calculation enters with the wrong sign"
+        ),
+        "magnetic_centres": centres,
+        "mixed_magnetic_centres": mixed or None,
         "temperature_k": temperature_k, "s_z_cell": resolved_s_z,
         "s_z_cell_source": "given" if s_z_cell is not None else "converged total magnetisation / 2",
         "n_magnetic_centres": n_magnetic_centres,

@@ -668,6 +668,135 @@ def test_xps_parse_alignment_is_applied_and_recorded(vcd_contcar, tmp_path):
         assert after == pytest.approx(before - 0.25)
 
 
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_xps_parse_skips_a_dopant_the_reference_lacks(cdte_supercell_contcar, tmp_path):
+    """Zn_Cd against bulk CdTe: Zn has no reference, so it is left out and
+    recorded, and the Cd and Te sites are referenced as usual."""
+    bulk = Structure.from_file(str(cdte_supercell_contcar))
+    doped = bulk.copy()
+    doped.replace(0, "Zn")
+    doped_contcar = tmp_path / "Zn_Cd_CONTCAR"
+    doped.to(filename=str(doped_contcar))
+
+    for contcar, d in ((doped_contcar, tmp_path / "doped"), (cdte_supercell_contcar, tmp_path / "bulk")):
+        assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
+        _write_fake_xps_outcar(d / "OUTCAR", len(bulk))
+
+    out = tmp_path / "xps.json"
+    assert cli.main([
+        "xps", "parse", "--dir", str(tmp_path / "doped"), "--reference", str(tmp_path / "bulk"),
+        "--alignment", "0", "--output", str(out),
+    ]) == 0
+    data = json.loads(out.read_text())
+    assert data["metadata"]["unreferenced_species"] == {"3d": ["Zn"]}
+    # One entry per inequivalent site, weighted by multiplicity: every
+    # atom but the Zn.
+    assert sum(data["intensities"]) == len(bulk) - 1
+
+
+def _hand_built_xps_dir(contcar, d):
+    """A calculation directory prepared outside 'spec xps setup': its own
+    POSCAR and OUTCAR, no manifest."""
+    structure = Structure.from_file(str(contcar))
+    d.mkdir()
+    structure.to(filename=str(d / "POSCAR"))
+    (d / "INCAR").write_text("ICORELEVEL = 1\n")
+    _write_fake_xps_outcar(d / "OUTCAR", len(structure))
+    return d
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_manifest_stage_makes_a_hand_built_directory_parseable(vcd_contcar, tmp_path, capsys):
+    d = _hand_built_xps_dir(vcd_contcar, tmp_path / "bulk_by_hand")
+    args = ["xps", "parse", "--dir", str(d), "--defect-frac-coords", "0", "0", "0",
+            "--output", str(tmp_path / "x.json")]
+    assert cli.main(args) == 1
+    assert "xps_manifest.yaml" in capsys.readouterr().err
+
+    before = sorted(p.name for p in d.iterdir())
+    assert cli.main(["xps", "manifest", "--dir", str(d)]) == 0
+    # Only the manifest is added: the INCAR and the rest stay the user's.
+    assert sorted(p.name for p in d.iterdir()) == sorted(before + ["xps_manifest.yaml"])
+    assert (d / "INCAR").read_text() == "ICORELEVEL = 1\n"
+    assert cli.main(args) == 0
+
+
+def test_manifest_stage_records_setup_only_flags(cdte_contcar, tmp_path):
+    """The paramagnetic parse needs the magnetic order, which only setup's
+    manifest records."""
+    d = tmp_path / "nmr_by_hand"
+    d.mkdir()
+    Structure.from_file(str(cdte_contcar)).to(filename=str(d / "POSCAR"))
+    assert cli.main([
+        "nmr", "manifest", "--dir", str(d), "--calc-type", "hyperfine", "--magnetic-order", "FM",
+    ]) == 0
+    provenance = yaml.safe_load((d / "nmr_manifest.yaml").read_text())["provenance"]
+    assert provenance["calc_type"] == "hyperfine"
+    assert provenance["magnetic_order"] == "FM"
+    assert not (d / "INCAR").exists()
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_manifest_stage_refusals(vcd_contcar, cdte_supercell_contcar, tmp_path, capsys):
+    d = _hand_built_xps_dir(vcd_contcar, tmp_path / "by_hand")
+
+    # A structure other than the POSCAR parse will check against.
+    assert cli.main(["xps", "manifest", "--dir", str(d), "--structure", str(cdte_supercell_contcar)]) == 2
+    assert "not the one in" in capsys.readouterr().err
+
+    # An existing manifest is only replaced on request.
+    assert cli.main(["xps", "manifest", "--dir", str(d)]) == 0
+    assert cli.main(["xps", "manifest", "--dir", str(d)]) == 2
+    assert "--force" in capsys.readouterr().err
+    assert cli.main(["xps", "manifest", "--dir", str(d), "--force"]) == 0
+
+    # Per-site layouts must exist under the names setup would use.
+    feff = tmp_path / "feff_by_hand"
+    feff.mkdir()
+    Structure.from_file(str(vcd_contcar)).to(filename=str(feff / "POSCAR"))
+    assert cli.main([
+        "xanes", "manifest", "--dir", str(feff), "--absorber-species", "Te",
+        "--defect-frac-coords", "0", "0", "0", "--max-radius", "6",
+    ]) == 2
+    assert "site-" in capsys.readouterr().err
+    assert not (feff / "xas_manifest.yaml").exists()
+
+
+def test_manifest_stage_dry_run_writes_nothing(vcd_contcar, tmp_path, capsys):
+    d = _hand_built_xps_dir(vcd_contcar, tmp_path / "by_hand")
+    assert cli.main(["xps", "manifest", "--dir", str(d), "--dry-run"]) == 0
+    assert "poscar_sha256" in capsys.readouterr().out
+    assert not (d / "xps_manifest.yaml").exists()
+
+
+def test_setup_is_unchanged_by_the_manifest_stage():
+    """The manifest parser is built from a copy of setup's: its changed
+    --dry-run must not reach setup's."""
+    args = cli.build_parser().parse_args(["xps", "setup", "--structure", "x", "--dry-run"])
+    assert args.dry_run is True and args.func is cli._cmd_xps_setup
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_xps_parse_refuses_a_reference_with_none_of_the_species(cdte_supercell_contcar, tmp_path, capsys):
+    """Skipping a dopant is fine; a reference sharing no species at all is
+    the wrong reference, and an empty spectrum would hide that."""
+    cdte = Structure.from_file(str(cdte_supercell_contcar))
+    znse = cdte.copy()
+    znse.replace_species({"Cd": "Zn", "Te": "Se"})
+    znse_contcar = tmp_path / "ZnSe_CONTCAR"
+    znse.to(filename=str(znse_contcar))
+    for contcar, d in ((cdte_supercell_contcar, tmp_path / "cdte"), (znse_contcar, tmp_path / "znse")):
+        assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
+        _write_fake_xps_outcar(d / "OUTCAR", len(cdte))
+
+    assert cli.main([
+        "xps", "parse", "--dir", str(tmp_path / "cdte"), "--reference", str(tmp_path / "znse"),
+        "--alignment", "0", "--output", str(tmp_path / "x.json"),
+    ]) == 2
+    assert "No site could be referenced" in capsys.readouterr().err
+    assert not (tmp_path / "x.json").exists()
+
+
 def test_xps_parse_refuses_a_charged_cell_without_an_alignment(vcd_contcar, tmp_path):
     """The refusal the charge unlocks at parse time: --reference compares
     two supercells, and on a charged one the offset is of order a volt."""
@@ -931,7 +1060,16 @@ def test_nmr_parse_efg_only_needs_no_referencing(real_efg_dir):
 
     sites = payload["sites"]
     assert len(sites) == 208
-    assert set(sites[0]) == {"index", "species", "v_zz", "eta_efg", "c_q_mhz", "quadrupole_moment_mb"}
+    assert set(sites[0]) == {
+        "index", "species", "v_zz", "eta_efg", "c_q_mhz", "quadrupole_moment_mb",
+        "quadrupole_splitting_mm_s",
+    }
+    assert payload["units"]["quadrupole_splitting_mm_s"] == "mm/s"
+    # The 57Fe Moessbauer splitting, Fe sites only: high-spin Fe(II) in NFPP.
+    assert sites[0]["quadrupole_splitting_mm_s"] is None
+    fe_splitting = payload["species"]["Fe"]["quadrupole_splitting_mm_s"]
+    assert 2.9 < fe_splitting["min"] and fe_splitting["max"] < 3.3
+    assert payload["species"]["Na"]["quadrupole_splitting_mm_s"] is None
     # Ion 1, as pinned in tests/test_nmr.py: Na, Cq = -2.800 MHz at Q = 104.1 mb.
     assert sites[0]["species"] == "Na"
     assert sites[0]["c_q_mhz"] == pytest.approx(-2.8)

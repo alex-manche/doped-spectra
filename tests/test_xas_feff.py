@@ -149,6 +149,52 @@ def test_physical_choices_reach_the_feff_input_file(cdte, tmp_path):
     assert scf_line.split() == ["SCF", "4", "0", "30", ".2", "1"]
 
 
+def _scf_line(site_dir) -> list[str]:
+    params = (site_dir / "PARAMETERS").read_text()
+    return next(line for line in params.splitlines() if line.startswith("SCF ")).split()
+
+
+@pytest.fixture
+def ti_in_feo():
+    """Ti on an Fe site of rock-salt FeO: a transition-metal absorber
+    among transition metals, the case that failed to converge."""
+    structure = Structure.from_spacegroup("Fm-3m", Lattice.cubic(4.33), ["Fe", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    structure.make_supercell([2, 2, 2])
+    structure.replace(0, "Ti")
+    return structure
+
+
+def test_a_transition_metal_absorber_gets_gentler_scf_mixing(ti_in_feo, tmp_path):
+    write_feff_input(ti_in_feo, 0, tmp_path / "ti", cluster_radius=5.0)
+    assert _scf_line(tmp_path / "ti") == ["SCF", "4.5", "0", "100", "0.05", "3"]
+
+    # The radius override still only touches the first field.
+    write_feff_input(ti_in_feo, 0, tmp_path / "ti4", cluster_radius=5.0, scf_radius=4.0)
+    assert _scf_line(tmp_path / "ti4") == ["SCF", "4", "0", "100", "0.05", "3"]
+
+    # An explicit SCF card wins outright.
+    write_feff_input(ti_in_feo, 0, tmp_path / "own", cluster_radius=5.0,
+                     user_tags={"SCF": "5.0 0 60 0.1 2"})
+    assert _scf_line(tmp_path / "own") == ["SCF", "5.0", "0", "60", "0.1", "2"]
+
+
+def test_a_main_group_absorber_keeps_the_input_set_scf(ti_in_feo, tmp_path):
+    oxygen = next(i for i, site in enumerate(ti_in_feo) if site.specie.symbol == "O")
+    write_feff_input(ti_in_feo, oxygen, tmp_path / "o", cluster_radius=5.0)
+    assert _scf_line(tmp_path / "o") == ["SCF", "4.5", "0", "30", ".2", "1"]
+
+
+def test_the_manifest_records_the_scf_card(ti_in_feo, tmp_path):
+    out = tmp_path / "xas"
+    generate_xas_calculation(
+        ti_in_feo, None, "Ti", out, backend="feff", cluster_radius=5.0,
+        defect_frac_coords=ti_in_feo[0].frac_coords, max_radius=1.0,
+    )
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["scf"] == "4.5 0 100 0.05 3"
+    assert "transition metal" in provenance["scf_why"]
+
+
 def test_write_feff_input_rejects_a_bad_site_index(cdte, tmp_path):
     with pytest.raises(IndexError):
         write_feff_input(cdte, len(cdte), tmp_path / "site")

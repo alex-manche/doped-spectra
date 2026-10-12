@@ -86,6 +86,16 @@ none, quietly; a species with no known moment gets a warning. An OUTCAR
 carrying both a CSA block and an EFG table is still read as a shielding
 calculation, and its EFG is not parsed.
 
+**Fe sites also get the ⁵⁷Fe Mössbauer quadrupole splitting**,
+`quadrupole_splitting_mm_s`, in mm/s:
+ΔE_Q = ½ eQV_zz √(1 + η²/3) for the 14.4 keV I = 3/2 state (Q = 160 mb),
+as a Doppler velocity at E_γ = 14.4129 keV. It is computed from V_zz,
+whether or not `QUAD_EFG` was set, and is signed like V_zz; a zero-field
+powder spectrum measures |ΔE_Q|. It is a Mössbauer observable, kept apart
+from C_Q: ⁵⁷Fe's I = ½ ground state has no NMR C_Q, which is why
+`QUAD_EFG_MOMENTS["Fe"]` stays `None`. On the NFPP fixture the 24
+high-spin Fe(II) sites give 2.93–3.29 mm/s.
+
 ## XAS: version scope and NBANDS/k-mesh
 
 XAS's `ICORELEVEL=2` tags (`CLNT`/`CLN`/`CLL`/`CLZ`, `CH_LSPEC`/`CH_SIGMA`/
@@ -130,6 +140,34 @@ everywhere and paying the `vasp_gam` penalty on every Gamma-only
 calculation, which is most of them in this package. Only the binary
 *name* is returned — no install path is assumed, since that varies by HPC
 site.
+
+## Calculations prepared by hand: `spec <technique> manifest`
+
+`parse` reads what `setup` recorded in its manifest: the sites and their
+multiplicities for XPS and XAS, the magnetic order for paramagnetic NMR,
+the structure's hash for every technique. A directory prepared outside
+`setup`, such as a bulk reference from an earlier project, has no manifest,
+so `parse` refuses it or cannot do the paramagnetic step.
+
+`spec <technique> manifest --dir DIR` writes the manifest `setup` would
+have written for `DIR`, and nothing else. It takes the same flags as
+`setup` and runs `setup` into a throwaway directory, so the two cannot
+disagree. The structure defaults to `DIR/POSCAR`, which is what `parse`
+checks the manifest against. It refuses a different `--structure`, a
+manifest that names per-site directories `DIR` does not have, and an
+existing manifest unless `--force` is given. Pass the `--kpoints` and
+`--incar` tags the calculation actually used: the manifest records the
+VASP binary they imply.
+
+```bash
+spec xps manifest --dir bulk_by_hand/
+spec nmr manifest --dir nfpp_bulk/ --calc-type hyperfine --magnetic-order FM
+```
+
+Available for `nmr`, `xps`, `xas`/`xanes`/`exafs`, `optical` and
+`photoemission`. IR, Raman and PL are left out: their `parse` reads the
+displacement set `setup` generated, which a regenerated manifest cannot
+vouch for, so set those up with `setup`.
 
 ## Sorting Raman-candidate modes by frequency is not enough
 
@@ -191,6 +229,13 @@ built around that: `core_level_shifts`/`shifts_vs_distance` +
 for what this module explicitly does *not* attempt to reproduce
 (photoionisation cross-sections, Shirley background, spin-orbit
 splitting — no simulated XPS lineshape is claimed).
+
+Each species is referenced against its own sites at the same level, so a
+**dopant** has no reference: a bulk cell does not contain it, and in a
+self-referenced cell its only site is the defect. Its shift is left out,
+with a warning, and listed under `unreferenced_species` in the spectrum's
+metadata; the host species are referenced as usual. A reference that
+shares no species with the defect cell at all is refused.
 
 ## UV-Vis/EELS needs a real k-mesh and a lot of empty bands
 

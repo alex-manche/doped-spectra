@@ -644,6 +644,49 @@ def test_core_level_shifts_never_mixes_species_real_data():
     assert shifts[33] == pytest.approx(0.0)  # unperturbed Te site
 
 
+def _with_dopant(structure, index: int, species: str = "Zn") -> list:
+    """Sites of ``structure`` with ``index`` relabelled as a dopant that
+    the bulk reference does not contain."""
+    def _be(i: int) -> float:
+        return _REAL_CD_3D_BE if structure[i].specie.symbol == "Cd" else _REAL_TE_3D_BE
+
+    return [
+        XPSSiteResult(
+            index=i, species=species if i == index else structure[i].specie.symbol,
+            level="3d", binding_energy_eV=1000.0 if i == index else _be(i), multiplicity=1,
+        )
+        for i in range(len(structure))
+    ]
+
+
+def test_a_dopant_absent_from_the_reference_is_skipped_with_a_warning():
+    """A dopant has no counterpart in a bulk reference. Its shift is
+    undefined and left out, with a warning; the host species are
+    referenced as usual rather than the whole parse being refused."""
+    structure = _cdte_supercell()
+    bulk = XPSResult(method="initial_state", sites=_with_dopant(structure, -1)[:-1], structure=structure)
+    defect = XPSResult(method="initial_state", sites=_with_dopant(structure, 0), structure=structure)
+
+    with pytest.warns(UserWarning, match=r"level '3d' for Zn, so its shifts are not reported"):
+        shifts = core_level_shifts(defect, bulk, level="3d", alignment_shift=1e-12)
+    assert 0 not in shifts
+    assert len(shifts) == len(structure) - 1
+    assert all(abs(v) < 1e-9 for v in shifts.values())
+
+
+def test_a_dopant_is_skipped_when_self_referencing_too():
+    """Self-referenced, the dopant's only site is the defect, inside the
+    reference radius, so it has no reference either."""
+    structure = _cdte_supercell()
+    defect = XPSResult(method="initial_state", sites=_with_dopant(structure, 0), structure=structure)
+    with pytest.warns(UserWarning, match="for Zn"):
+        shifts = core_level_shifts(
+            defect, defect, level="3d", reference_radius=3.0,
+            defect_frac_coords=structure[0].frac_coords,
+        )
+    assert 0 not in shifts and len(shifts) == len(structure) - 1
+
+
 def test_shifts_vs_distance_never_mixes_species_real_data():
     """Same check as above, through the public shifts_vs_distance
     deliverable (self-referencing): every row's shift must stay within a

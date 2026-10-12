@@ -101,6 +101,7 @@ writes the inputs and reads the outputs), then where that lives in the code:
 ```
 relaxed bulk + defect supercells (doped, ShakeNBreak, or your own relaxation)
   └─▶ spec <technique> setup  ─▶  VASP / FEFF inputs or GPAW scripts + manifest
+        │     (built the inputs by hand? spec <technique> manifest --dir DIR)
         └─▶ [ you run VASP / FEFF / GPAW on your own cluster ]
               └─▶ spec <technique> parse  ─▶  core.Spectrum (JSON)
                     ├─▶ spec <technique> plot   one figure, house style

@@ -173,6 +173,13 @@ RPATH: 10                     # 10 Angstrom scattering-path cutoff
 EXAFS: 20                     # k_max=20 for the EXAFS oscillation fit
 ```
 
+One departure from these defaults: a **transition-metal absorber** gets
+`SCF 4.5 0 100 0.05 3` (100 iterations, 0.05 mixing). With `0 30 .2 1`,
+Ti and Mo K edges in an Fe-rich phosphate (NFPP) failed to converge,
+with "bad counts" and "corval: reduce ca1"; the gentler mixing converged.
+`--scf-radius` still sets the first field, `--feff-tag SCF=...` replaces
+the whole card, and the manifest records the card used as `scf`.
+
 None of these are FEFF-internal implementation details -- they are
 exactly the kind of physical choice `xas_sch_incar`'s own docstring
 already treats `method`/`cl_z`/`nbands` as (real trade-offs, not

@@ -1076,6 +1076,36 @@ def test_this_packages_moments_disagree_with_the_incars_for_iron(real_lefg_resul
     assert 160.0 in incar_moments  # ...and we still decline to adopt it
 
 
+def test_iron_sites_carry_the_57fe_mossbauer_splitting(real_lefg_result):
+    """What the Fe rows' 160 mb C_Q *is* for: the 57Fe Moessbauer
+    quadrupole splitting, reported on its own in mm/s.
+
+    Two independent routes have to agree: this package's, from V_zz and
+    the sourced 160 mb, and the one through the C_Q VASP itself printed
+    with QUAD_EFG = 160 for Fe. The values are what high-spin Fe(II) in
+    NFPP gives, 2.9-3.3 mm/s.
+    """
+    from scipy.constants import c, e, h
+
+    from doped_spectra.nmr import MOSSBAUER_57FE_E_GAMMA_EV
+
+    iron = [site for site in real_lefg_result.sites if site.species == "Fe"]
+    assert len(iron) == 24
+    for site in iron:
+        assert site.quadrupole_moment_mb == 160.0  # the INCAR's, so VASP's C_Q used it
+        via_vasp_cq = (
+            (h / e) * site.c_q_mhz * 1e6 / 2 * (1 + site.eta_efg**2 / 3) ** 0.5
+            / MOSSBAUER_57FE_E_GAMMA_EV * c * 1e3
+        )
+        assert site.quadrupole_splitting_mm_s == pytest.approx(via_vasp_cq, rel=1e-3)
+        assert 2.9 < abs(site.quadrupole_splitting_mm_s) < 3.3
+
+    assert all(
+        site.quadrupole_splitting_mm_s is None
+        for site in real_lefg_result.sites if site.species != "Fe"
+    )
+
+
 def test_quadrupole_moments_match_their_cited_source():
     """The four NFPP moments at the precision of the compilation cited
     beside them (Pyykkoe, Mol. Phys. 116, 1328 (2018), Table 2), read

@@ -86,6 +86,34 @@ orbital shielding for a magnetic system, so `--orbital-shift 0
 `complete: false` means a later reader can never mistake the curve for a
 total shift that included one.
 
+### One S for every centre: mixed centres are not described
+
+The conversion has one `--spin` and treats every magnetic centre as that
+spin, aligned with the rest. That is right for a host of identical
+centres, and wrong for a cell with a dopant whose spin differs from
+theirs, or that sits antiparallel to them, such as a Ti or Mo dopant
+among the Fe(II) centres of NFPP. Each centre *i* enters as
+`a_i × m_i × (S + 1)`, where `m_i` is its spin in the calculation,
+instead of `a_i × S_i(S_i + 1)`. So a centre with spin `S'`:
+
+- contributes with its weight off by `(S' + 1)/(S + 1)`;
+- if it was antiparallel in the calculation, also contributes with the
+  wrong sign, since in the paramagnetic regime every centre's spin
+  follows the field.
+
+Working around the refusal with, say, `--n-magnetic-centres 23
+--s-z-cell 46` for 23 Fe(II) centres runs the conversion, but carries
+both errors for the dopant's share of each shift. Shifts at nuclei
+coupled mainly to the host centres are the least affected.
+
+`spec nmr parse` warns when the OUTCAR's local moments show more than
+one kind of centre: more than one species or sign among sites above
+0.5 μB, or moments more than 0.5 μB apart. The spectrum records the
+centres it saw (`magnetic_centres`, `mixed_magnetic_centres`) and the
+single-S model itself (`single_spin_model`) in `metadata["paramagnetic"]`.
+A per-centre treatment, with an S and a coupling for each centre, is
+future work.
+
 ---
 
 ## 2. Several calculations to pathway constants
