@@ -432,10 +432,12 @@ def ir_excess(
     linewidth apart). ``refractive_index``: the host's at these wavenumbers,
     by default sqrt(eps_inf) from the bulk's Born-charge run. ``fill``:
     for a ``--displace-within`` defect calculation, its filler (``hessian.py``)."""
-    from .ir import gamma_point_ir_spectrum, mode_cell, parse_born_charges
+    from .ir import gamma_point_ir_spectrum, is_partial_hessian_directory, mode_cell, parse_born_charges
 
     if linewidth_cm1 <= 0:
         raise ValueError(f"linewidth_cm1 must be positive, got {linewidth_cm1}")
+    if fill is None and is_partial_hessian_directory(defect_dir):
+        raise ValueError(_CLAMPED_REFUSAL.format(directory=defect_dir))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         bulk = gamma_point_ir_spectrum(bulk_dir, drop_below_cm1=drop_below_cm1)
@@ -517,6 +519,13 @@ def optical_excess(
 LINE_MERGE_CM1 = 0.1
 
 
+_CLAMPED_REFUSAL = (
+    "{directory} is a --displace-within calculation, and with no filler its modes are those of a clamped "
+    "crystal: a few local modes, not the cell's. The excess is the whole defect cell less the bulk, so it needs "
+    "the cell's modes: give a filler (fill=, CLI --fill bulk --bulk-fc DIR or --fill mlip --model M)."
+)
+
+
 def _stick_grid(position_sets, linewidth: float, lowest: float | None = None) -> np.ndarray:
     """A grid for broadened lines: their range and 20 linewidths beyond,
     a tenth of a linewidth apart (at least 2000 and at most 200000
@@ -577,6 +586,9 @@ def _raman_source(source, *, fill=None, bulk_tensors=None):
     if (source / "partial_hessian.yaml").exists() or (source / "phonopy_disp.yaml").exists():
         from .atomic_raman import atomic_raman_spectrum
         from .ir import mode_cell
+
+        if fill is None and (source / "partial_hessian.yaml").exists():
+            raise ValueError(_CLAMPED_REFUSAL.format(directory=source))
 
         cell = mode_cell(source)
         with warnings.catch_warnings():

@@ -2085,3 +2085,94 @@ def plot_tas_kinetics(
     ax.set_ylabel(r"$\Delta\alpha$ (normalised)" if normalise else r"$\Delta\alpha$ (cm$^{-1}$)")
     _legend(ax, n_entries=len(energies))
     return ax
+
+
+@styled_plot(family="spectrum")
+def plot_sample_spectrum(
+    result,
+    xlim: tuple[float, float] | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """A spectrum at real defect concentrations (``sample.SampleSpectrum``):
+    above, the sample against the bulk at their absolute size; below, each
+    defect and charge state's contribution, which at real concentrations
+    is too small to see on the first scale. Nothing is normalised.
+
+    Parameters
+    ----------
+    result
+        ``sample.sample_spectrum`` or ``sample.sample_from_file``.
+    xlim, colormap, ax, style_file, filename
+        As ``plot_comparison``; with ``ax`` given, only the upper panel is
+        drawn, on it.
+    """
+    bulk, sample = result.bulk, result.sample
+    units = (bulk.metadata or {}).get("intensity_units")
+    if units:
+        for plain, tex in (("^-1", "$^{-1}$"), ("^-3", "$^{-3}$"), ("^3", "$^{3}$"), ("^2", "$^{2}$")):
+            units = units.replace(plain, tex)
+    ylabel = "Intensity" + (f" ({units})" if units else "")
+    if ax is None:
+        figure, (ax, below) = plt.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": (2, 1)})
+    else:
+        below = None
+    _, colors = bulk_defect_colors(max(len(result.contributions), 1) + 1, colormap)
+    ax.plot(bulk.positions, bulk.intensities, color=MUTED_COLOR, lw=1.2, zorder=2, label="bulk")
+    ax.plot(sample.positions, sample.intensities, color=colors[0], lw=1.5, zorder=3, label="sample")
+    ax.set_ylabel(ylabel)
+    _legend(ax, n_entries=2)
+    if below is not None:
+        below.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
+        for (label, part), color in zip(result.contributions.items(), colors[1:]):
+            below.plot(part.positions, part.intensities, color=color, lw=1.2, zorder=3, label=_label(label))
+        below.set_ylabel("Defects" + (f" ({units})" if units else ""))
+        below.set_xlabel(_XLABELS[sample.kind])
+        _legend(below, n_entries=len(result.contributions))
+    else:
+        ax.set_xlabel(_XLABELS[sample.kind])
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_sample_scan(
+    points,
+    parameter: str,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """The defect signal against a condition (``sample.scan``): for each
+    point, the largest change the defects make anywhere in the spectrum,
+    relative to the bulk's largest value, on a log scale. Chemical-
+    potential limits are categories, in the order given.
+
+    Parameters
+    ----------
+    points
+        ``[(value, SampleSpectrum), ...]`` from ``sample.scan``.
+    parameter
+        ``annealing_temperature``, ``chempot_limit`` or ``dark_fermi_level``.
+    """
+    labels = {"annealing_temperature": "Annealing temperature (K)", "chempot_limit": "Chemical-potential limit",
+              "dark_fermi_level": "Fermi level (eV above the VBM)"}
+    if not points:
+        raise ValueError("No scan points given")
+    if ax is None:
+        _, ax = plt.subplots()
+    categorical = parameter == "chempot_limit"
+    x = np.arange(len(points)) if categorical else np.array([float(v) for v, _ in points])
+    signal = [float(np.abs(r.defect_signal).max() / max(np.abs(r.bulk.intensities).max(), 1e-300)) for _, r in points]
+    _, colors = bulk_defect_colors(1, colormap)
+    ax.plot(x, signal, marker="o", color=colors[0], lw=1.5, zorder=3)
+    ax.set_yscale("log")
+    if categorical:
+        ax.set_xticks(x, [str(v) for v, _ in points])
+    ax.set_xlabel(labels.get(parameter, parameter))
+    ax.set_ylabel("Defect signal / bulk maximum")
+    return ax

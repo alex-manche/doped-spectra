@@ -351,3 +351,79 @@ def test_an_unaligned_charged_xps_cell_is_refused(tmp_path):
     with pytest.raises(ValueError, match="charged supercell"):
         sample.site_shift_excess("xps", tmp_path, tmp_path, np.linspace(-5, 5, 11), species="Te", linewidth=0.1,
                                  radius=5.0, level="3d", charge=-1)
+
+
+# ---------------------------------------------------------------------------
+# spec sample, end to end
+# ---------------------------------------------------------------------------
+
+
+def _network_ir(tmp_path):
+    """IR calculations of a 4x4x4 spring network with Born charges of +-1
+    alternating over the lattice: the bulk, finite displacements in full,
+    and a defect whose bond along +x from atom 0 is three times stiffer,
+    displaced within 3.1 A."""
+    pytest.importorskip("phonopy")
+    from _harmonic import finish_runs, write_harmonic_displacements
+    from test_hessian import _cubic, _neighbour, _springs
+    from test_ir import _fake_lepsilon_vasprun
+
+    from doped_spectra.ir import generate_ir_calculation
+
+    structure = _cubic(4)
+    signs = np.array([(-1) ** int(round(sum(site.frac_coords * 4))) for site in structure])
+    born = _fake_lepsilon_vasprun(signs[:, None, None] * np.eye(3), 7.0 * np.eye(3))
+    bulk = tmp_path / "bulk"
+    info = generate_ir_calculation(structure, bulk)
+    finish_runs(info["displacement_dirs"], structure, _springs(structure))
+    defect = tmp_path / "defect"
+    stiff = (0, _neighbour(structure, 0, [1, 0, 0]))
+    write_harmonic_displacements(structure, _springs(structure, stiff), defect, 3.1, structure[0].frac_coords)
+    for root in (bulk, defect):
+        (root / "born_charges" / "vasprun.xml").write_text(born)
+    return bulk, defect
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_spec_sample_ir_end_to_end(tmp_path):
+    from doped_spectra import cli
+
+    bulk, defect = _network_ir(tmp_path)
+    path = tmp_path / "defects.yaml"
+    path.write_text(json.dumps({"defects": {"X": {"concentration": 1e19, "dark_charge": 0, "dirs": {0: "defect"}}}}))
+    out = tmp_path / "out"
+    run = ["sample", "--technique", "ir", "--bulk", str(bulk), "--defects", str(path), "--output-dir", str(out)]
+    assert cli.main([*run, "--linewidth", "5", "--fill", "bulk", "--bulk-fc", str(bulk),
+                     "--detection-limit", "0.01"]) == 0
+    for name in ("sample_ir.json", "bulk_ir.json", "visibility_ir.md", "sample_ir.png", "contributions_ir/X_q0.json"):
+        assert (out / name).exists(), name
+    data = json.loads((out / "sample_ir.json").read_text())
+    x, y = np.array(data["positions"]), np.array(data["intensities"])
+    alpha_bulk = np.array(json.loads((out / "bulk_ir.json").read_text())["intensities"])
+    # The total oscillator strength is sum_a |Z*_a|^2 / M_a, whatever the
+    # force constants: the stiff bond only moves intensity between modes.
+    moved = np.trapezoid(np.abs(y - alpha_bulk), x)
+    assert moved > 0 and abs(np.trapezoid(y - alpha_bulk, x)) < 0.02 * np.trapezoid(alpha_bulk, x) * 1e19 * 1728e-24
+    md = data["metadata"]
+    assert md["checks"]["defects"]["X"]["supercell_defect_concentration_cm-3"] == pytest.approx(1e24 / 1728.0)
+    assert md["refractive_index"] == pytest.approx(np.sqrt(7.0)) and md["visibility"]["detection_limit"] == 0.01
+
+    # A scan over the Fermi level, with transition levels instead of a dark charge.
+    path.write_text(json.dumps({"dark_fermi_level": 0.5, "defects": {"X": {
+        "concentration": 1e19, "transition_levels": {0: 0.5}, "dirs": {0: "defect", -1: "defect"}}}}))
+    assert cli.main([*run, "--linewidth", "5", "--fill", "bulk", "--bulk-fc", str(bulk),
+                     "--scan", "dark_fermi_level", "0.3", "0.5", "0.7"]) == 0
+    scan = json.loads((out / "scan_ir_dark_fermi_level.json").read_text())
+    assert [p["value"] for p in scan["points"]] == [0.3, 0.5, 0.7]
+    assert scan["points"][1]["defects"]["X"]["fractions"] == pytest.approx({"0": 0.5, "-1": 0.5})
+    assert (out / "scan_ir_dark_fermi_level.png").exists()
+
+    # Refused: a technique that is not a sum, flags of another technique,
+    # a missing linewidth, and a clamped partial Hessian.
+    assert cli.main([*run, "--technique", "pl"]) == 2
+    assert cli.main([*run, "--linewidth", "5", "--species", "Cd"]) == 2
+    assert cli.main(run) == 2
+    with pytest.raises(ValueError, match="clamped crystal"):
+        from doped_spectra import sample as s
+
+        s.ir_excess(defect, bulk, linewidth_cm1=5.0)
