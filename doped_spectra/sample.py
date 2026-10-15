@@ -113,6 +113,15 @@ __all__ = [
     "ir_integrated_absorption",
     "ir_excess",
     "optical_excess",
+    "raman_excess",
+    "raman_excess_from_spectra",
+    "photoemission_excess",
+    "pdos_excess_from_spectra",
+    "site_shift_excess",
+    "site_excess_from_rows",
+    "xas_excess",
+    "xas_excess_from_sites",
+    "NOT_A_SAMPLE_SUM",
 ]
 
 #: The probability of a neighbour within a defect's perturbed region above
@@ -491,3 +500,400 @@ def optical_excess(
                              metadata={"quantity": "bulk_absorption_coefficient", "intensity_units": "cm^-1",
                                        "bulk_dir": str(bulk_dir), "component": component})
     return excess, bulk_spectrum
+
+
+# The bulk's lines closer than this are one line (degenerate members): the
+# "strongest line" Raman intensities are relative to.
+LINE_MERGE_CM1 = 0.1
+
+
+def _broadened(positions, intensities, grid, linewidth) -> np.ndarray:
+    out = np.zeros_like(np.asarray(grid, dtype=float))
+    for position, intensity in zip(positions, intensities):
+        out += float(intensity) * lorentzian(grid, float(position), linewidth)
+    return out
+
+
+def _structure_of(directory: Path):
+    """The cell of a calculation directory: POSCAR or CONTCAR, else the
+    vasprun.xml's structure."""
+    from pymatgen.core import Structure
+
+    for name in ("POSCAR", "CONTCAR"):
+        if (directory / name).exists():
+            return Structure.from_file(directory / name)
+    run = _vasprun_path(directory)
+    from pymatgen.io.vasp.outputs import Vasprun
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return Vasprun(str(run), parse_dos=False, parse_eigen=False, parse_potcar_file=False).final_structure
+
+
+def _vasprun_path(directory: Path) -> Path:
+    for name in ("vasprun.xml", "vasprun.xml.gz"):
+        if (Path(directory) / name).exists():
+            return Path(directory) / name
+    raise FileNotFoundError(f"no vasprun.xml in {directory}")
+
+
+def _raman_source(source, *, fill=None, bulk_tensors=None):
+    """``(activity sticks, cell volume A^3, cell or None, route)`` of a Raman
+    calculation (``raman_manifest.yaml``) or of an IR ``--with-epsilon``
+    one (atomic Raman tensors)."""
+    import yaml
+
+    source = Path(source)
+    if (source / "raman_manifest.yaml").exists():
+        from .raman import parse_raman_calculation
+
+        provenance = yaml.safe_load((source / "raman_manifest.yaml").read_text())["provenance"]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            spectrum = parse_raman_calculation(source)
+        return spectrum, float(provenance["cell_volume_ang3"]), None, "per-mode d(eps)/dQ"
+    if (source / "partial_hessian.yaml").exists() or (source / "phonopy_disp.yaml").exists():
+        from .atomic_raman import atomic_raman_spectrum
+        from .ir import mode_cell
+
+        cell = mode_cell(source)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            spectrum = atomic_raman_spectrum(source, fill=fill, bulk_tensors=bulk_tensors)
+        return spectrum, float(cell.volume), cell, "atomic Raman tensors"
+    raise ValueError(f"{source} is neither a 'spec raman setup' calculation (raman_manifest.yaml) nor an "
+                     "'spec ir setup --with-epsilon' one")
+
+
+def raman_excess(
+    defect_source,
+    bulk_source,
+    grid_cm1: np.ndarray,
+    *,
+    linewidth_cm1: float,
+    perturbed_radius: float | None = None,
+    fill=None,
+    bulk_tensors=None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for Raman from two calculations (``_raman_source``):
+    see ``raman_excess_from_spectra``."""
+    defect, v_def, cell, defect_route = _raman_source(defect_source, fill=fill, bulk_tensors=bulk_tensors)
+    bulk, v_bulk, _, bulk_route = _raman_source(bulk_source)
+    radius = perturbed_radius or (_half_width(cell) if cell is not None else v_def ** (1 / 3) / 2)
+    record = {"defect_source": str(defect_source), "bulk_source": str(bulk_source), "defect_route": defect_route,
+              "bulk_route": bulk_route, "perturbed_radius_from": "given" if perturbed_radius else
+              ("half the defect cell's smallest width" if cell is not None else "half the cube root of the cell volume")}
+    return raman_excess_from_spectra(defect, v_def, bulk, v_bulk, grid_cm1, linewidth_cm1=linewidth_cm1,
+                                     perturbed_radius=radius, record=record)
+
+
+def raman_excess_from_spectra(
+    defect: Spectrum,
+    defect_volume_a3: float,
+    bulk: Spectrum,
+    bulk_volume_a3: float,
+    grid_cm1: np.ndarray,
+    *,
+    linewidth_cm1: float,
+    perturbed_radius: float,
+    record: dict | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for Raman, relative: the bulk's spectrum per volume
+    with its strongest line (degenerate members summed) of area one, and
+    what one defect adds to it, from the two cells' activity sticks. Only
+    relative intensities: an absolute cross-section needs the laser
+    frequency and resonance."""
+    if linewidth_cm1 <= 0:
+        raise ValueError(f"linewidth_cm1 must be positive, got {linewidth_cm1}")
+    grid = np.asarray(grid_cm1, dtype=float)
+    order = np.argsort(bulk.positions)
+    positions, activities = np.asarray(bulk.positions)[order], np.asarray(bulk.intensities)[order]
+    lines, current = [], [positions[0], activities[0]]
+    for position, activity in zip(positions[1:], activities[1:]):
+        if position - current[0] <= LINE_MERGE_CM1:
+            current[1] += activity
+        else:
+            lines.append(tuple(current))
+            current = [position, activity]
+    lines.append(tuple(current))
+    strongest_at, strongest = max(lines, key=lambda line: line[1])
+    if strongest <= 0:
+        raise ValueError("the bulk has no Raman-active line to be relative to")
+    bulk_cell = _broadened(bulk.positions, bulk.intensities, grid, linewidth_cm1)
+    defect_cell = _broadened(defect.positions, defect.intensities, grid, linewidth_cm1)
+    per_volume = strongest / (bulk_volume_a3 * 1e-24)
+    record = {
+        "technique": "Raman", "linewidth_cm1": linewidth_cm1, **(record or {}),
+        "relative_to": f"the bulk's strongest line, at {strongest_at:.2f} cm^-1, area one per volume",
+        "limits": "relative intensities only: no absolute Raman cross-section (laser frequency, resonance)",
+    }
+    excess = _excess(grid, (defect_cell - defect_volume_a3 / bulk_volume_a3 * bulk_cell) / per_volume, "raman",
+                     "cm-1", volume_a3=defect_volume_a3, perturbed_radius=perturbed_radius,
+                     intensity_units="cm^3, relative", record=record)
+    bulk_spectrum = Spectrum(positions=grid, intensities=bulk_cell / strongest, kind="raman", units="cm-1",
+                             is_stick=False, metadata={"quantity": "bulk_raman_relative",
+                                                       "intensity_units": "relative (strongest bulk line area 1)",
+                                                       **record})
+    return excess, bulk_spectrum
+
+
+def photoemission_excess(
+    defect_dir,
+    bulk_dir,
+    grid_eV: np.ndarray | None = None,
+    *,
+    perturbed_radius: float | None = None,
+    **options,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for photoemission: the excess cross-section-
+    weighted PDOS per defect, through ``compare_bulk_defect_pdos`` with
+    its own occupied-only and energy rules (``options`` go to it), and the
+    bulk's per volume. Each calculation's energy zero is its own E_F, as
+    that module takes it."""
+    from .photoemission import compare_bulk_defect_pdos
+
+    defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
+    result = compare_bulk_defect_pdos(str(_vasprun_path(bulk_dir)), str(_vasprun_path(defect_dir)), **options)
+    bulk, defect = result["bulk"], result["defect"]
+    defect_cell, bulk_cell = _structure_of(defect_dir), _structure_of(bulk_dir)
+    record = {"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir), "options": options}
+    return pdos_excess_from_spectra(defect, defect_cell.volume, bulk, bulk_cell.volume, grid_eV,
+                                    perturbed_radius=perturbed_radius or _half_width(defect_cell), record=record)
+
+
+def pdos_excess_from_spectra(
+    defect: Spectrum,
+    defect_volume_a3: float,
+    bulk: Spectrum,
+    bulk_volume_a3: float,
+    grid_eV: np.ndarray | None = None,
+    *,
+    perturbed_radius: float,
+    record: dict | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for photoemission from the two cells' weighted PDOS
+    (``compare_bulk_defect_pdos``): the defect cell's minus the bulk's for
+    the same volume, per defect, and the bulk's per volume."""
+    grid = np.asarray(bulk.positions if grid_eV is None else grid_eV, dtype=float)
+    lo, hi = float(np.min(defect.positions)), float(np.max(defect.positions))
+    grid = grid[(grid >= lo) & (grid <= hi)]
+    if grid.size < 2:
+        raise ValueError(f"the defect's PDOS ({lo:.3g}-{hi:.3g} eV) does not overlap the bulk's grid")
+    order_b, order_d = np.argsort(bulk.positions), np.argsort(defect.positions)
+    on_bulk = np.interp(grid, np.asarray(bulk.positions)[order_b], np.asarray(bulk.intensities)[order_b])
+    on_defect = np.interp(grid, np.asarray(defect.positions)[order_d], np.asarray(defect.intensities)[order_d])
+    ratio = defect_volume_a3 / bulk_volume_a3
+    record = {"technique": "photoemission", "energy_zero": "each calculation's own E_F (photoemission.py)",
+              **(record or {})}
+    excess = _excess(grid, on_defect - ratio * on_bulk, "photoemission", "eV", volume_a3=defect_volume_a3,
+                     perturbed_radius=perturbed_radius, intensity_units="weighted states/eV", record=record)
+    bulk_spectrum = Spectrum(positions=grid, intensities=on_bulk / (bulk_volume_a3 * 1e-24), kind="photoemission",
+                             units="eV", is_stick=False,
+                             metadata={"quantity": "bulk_pdos_per_volume", "intensity_units": "weighted states/eV/cm^3",
+                                       **record})
+    return excess, bulk_spectrum
+
+
+def site_shift_excess(
+    technique: str,
+    defect_dir,
+    bulk_dir,
+    grid: np.ndarray,
+    *,
+    species: str,
+    linewidth: float,
+    radius: float,
+    defect_frac_coords=None,
+    level: str | None = None,
+    charge: int = 0,
+    alignment_eV: float | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for NMR or XPS of ``species``, site-resolved: the
+    bulk's line at shift zero holds every such nucleus (area one), and one
+    defect moves the n_R of them within ``radius`` to their own shifts,
+    each against the bulk (``shifts_vs_distance`` with the bulk as the
+    reference). N times the recorded ``affected_per_defect_cm3`` is the
+    fraction of nuclei affected, N n_R / n_species. A charged XPS cell
+    needs ``alignment_eV``, as ``spec xps parse`` refuses one without."""
+    defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
+    if technique == "nmr":
+        from .nmr import parse_nmr_calculation, shifts_vs_distance
+
+        defect, bulk = parse_nmr_calculation(defect_dir), parse_nmr_calculation(bulk_dir)
+        structure = defect.structure or _structure_of(defect_dir)
+        frac = defect_frac_coords if defect_frac_coords is not None else defect.metadata.get("defect_frac_coords")
+        if frac is None:
+            raise ValueError(f"{defect_dir}: where is the defect? Give defect_frac_coords in the defects file")
+        rows = shifts_vs_distance(defect, structure, frac, reference=bulk)
+        key, kind, units = "shift_ppm", "nmr", "ppm"
+    elif technique == "xps":
+        from .xps import parse_xps_calculation, shifts_vs_distance
+
+        if level is None:
+            raise ValueError("XPS needs the core level (level=, CLI --level)")
+        if charge != 0 and alignment_eV is None:
+            raise ValueError(
+                f"{defect_dir} is a charged supercell (q = {charge:+d}), and its core levels sit on an energy zero "
+                "displaced from the bulk's by of order a volt. Give its alignment in the defects file "
+                "(alignment: {q: eV}), as 'spec xps parse' needs --alignment for it."
+            )
+        defect = parse_xps_calculation(defect_dir, levels=[level])
+        bulk = parse_xps_calculation(bulk_dir, levels=[level])
+        structure = defect.structure or _structure_of(defect_dir)
+        frac = defect_frac_coords if defect_frac_coords is not None else defect.metadata.get("defect_frac_coords")
+        if frac is None:
+            raise ValueError(f"{defect_dir}: where is the defect? Give defect_frac_coords in the defects file")
+        rows = shifts_vs_distance(defect, structure, frac, level, reference=bulk, alignment_shift=alignment_eV or 0.0)
+        key, kind, units = "shift_eV", "xps", "eV"
+    else:
+        raise ValueError(f"site_shift_excess is for nmr and xps, not {technique!r}")
+    bulk_structure = bulk.structure or _structure_of(bulk_dir)
+    count = sum(1 for site in bulk_structure if site.specie.symbol == species)
+    if count == 0:
+        raise ValueError(f"the bulk has no {species}")
+    record = {"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir), "level": level,
+              "alignment_eV": alignment_eV, "charge": charge}
+    return site_excess_from_rows(rows, value_key=key, species=species, grid=grid, linewidth=linewidth,
+                                 radius=radius, species_density_cm3=count / (bulk_structure.volume * 1e-24),
+                                 kind=kind, units=units, volume_a3=structure.volume, record=record)
+
+
+def site_excess_from_rows(
+    rows: list[dict],
+    *,
+    value_key: str,
+    species: str,
+    grid: np.ndarray,
+    linewidth: float,
+    radius: float,
+    species_density_cm3: float,
+    kind: str,
+    units: str,
+    volume_a3: float,
+    record: dict | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` from a ``shifts_vs_distance`` table referenced to
+    the bulk: the bulk's line at zero, area one, holds every nucleus of
+    ``species``; one defect moves each of its n_R within ``radius`` to its
+    own shift. dS is per defect, in cm^3: N dS added to the bulk line moves
+    the fraction N n_R / n_species of its area."""
+    near = [row for row in rows if row["species"] == species and row["distance_ang"] <= radius]
+    far = [row for row in rows if row["species"] == species and row["distance_ang"] > radius]
+    if not near:
+        raise ValueError(f"no {species} within {radius:g} A of the defect")
+    grid = np.asarray(grid, dtype=float)
+    line = lorentzian(grid, 0.0, linewidth)
+    moved = sum(lorentzian(grid, float(row[value_key]), linewidth) - line for row in near)
+    beyond = max((abs(float(row[value_key])) for row in far), default=0.0)
+    if beyond > linewidth / 2:
+        warnings.warn(f"a {species} site beyond R = {radius:g} A is shifted by {beyond:.3g} {units}, more than half "
+                      "the linewidth: R leaves part of the defect out.", stacklevel=2)
+    record = {
+        "technique": kind.upper(), "species": species, "radius_ang": radius, "linewidth": linewidth,
+        "sites_within_radius": len(near), "affected_per_defect_cm3": len(near) / species_density_cm3,
+        "species_density_cm-3": species_density_cm3, "largest_shift_beyond_radius": beyond,
+        "sites": [{"site_index": int(r["site_index"]), "distance_ang": float(r["distance_ang"]),
+                   "shift": float(r[value_key])} for r in near],
+        **(record or {}),
+    }
+    excess = _excess(grid, moved / species_density_cm3, kind, units, volume_a3=volume_a3, perturbed_radius=radius,
+                     intensity_units="cm^3 (of the bulk line's area one)", record=record)
+    bulk_spectrum = Spectrum(positions=grid, intensities=line, kind=kind, units=units, is_stick=False,
+                             metadata={"quantity": "bulk_line", "intensity_units": f"per {units}, area one",
+                                       **record})
+    return excess, bulk_spectrum
+
+
+def xas_excess(
+    defect_dir,
+    bulk_dir,
+    grid_eV: np.ndarray | None = None,
+    *,
+    radius: float,
+    alignment_eV: float | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for XAS from two ``spec xas setup`` calculations:
+    see ``xas_excess_from_sites``. The host's absorber density comes from
+    the bulk's POSCAR, the defect's volume from its own."""
+    from .xas import parse_xas_calculation
+
+    defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        defect, bulk = parse_xas_calculation(defect_dir), parse_xas_calculation(bulk_dir)
+    bulk_structure, defect_structure = _structure_of(bulk_dir), _structure_of(defect_dir)
+    species = next(iter(bulk["sites"].values())).metadata.get("species")
+    count = sum(1 for site in bulk_structure if site.specie.symbol == species)
+    return xas_excess_from_sites(
+        defect["sites"], bulk["sites"], grid_eV, radius=radius, alignment_eV=alignment_eV,
+        absorber_density_cm3=count / (bulk_structure.volume * 1e-24), defect_volume_a3=defect_structure.volume,
+        record={"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir)},
+    )
+
+
+def xas_excess_from_sites(
+    sites: dict[int, Spectrum],
+    bulk_sites: dict[int, Spectrum],
+    grid_eV: np.ndarray | None = None,
+    *,
+    radius: float,
+    absorber_density_cm3: float,
+    defect_volume_a3: float,
+    alignment_eV: float | None = None,
+    record: dict | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for XAS, site-resolved: the bulk's spectrum per
+    absorber (its sites' multiplicity-weighted mean), and one defect's
+    absorbers within ``radius`` (``distance_to_defect``) each moved from
+    it to their own, multiplicities counted, per host absorber. Spectra
+    of a charged cell must be aligned: ``alignment_eV`` shifts them, and
+    ``xas.require_aligned`` refuses them otherwise."""
+    from .charge import manual_alignment
+    from .xas import require_aligned
+
+    sites = dict(sites)
+    if alignment_eV is not None:
+        alignment = manual_alignment(float(alignment_eV), source="defects file")
+        for index, spectrum in sites.items():
+            shifted = spectrum.shifted(alignment.delta_v_eV)
+            shifted.metadata.update(alignment.as_metadata())
+            sites[index] = shifted
+    require_aligned({f"site {i}": s for i, s in sites.items()}, caller="sample.xas_excess")
+    references = list(bulk_sites.values())
+    weights = np.array([float(s.metadata.get("multiplicity", 1)) for s in references])
+    grid = np.asarray(references[0].positions if grid_eV is None else grid_eV, dtype=float)
+    mean_bulk = sum(w * np.interp(grid, s.positions, s.intensities) for w, s in zip(weights, references)) / weights.sum()
+    moved, distances, affected = np.zeros_like(grid), [], 0.0
+    for index, spectrum in sites.items():
+        distance = spectrum.metadata.get("distance_to_defect")
+        if distance is None:
+            raise ValueError(f"site {index} has no distance_to_defect: set the calculation up with --defect-frac-coords")
+        if float(distance) > radius:
+            continue
+        lo, hi = float(np.min(spectrum.positions)), float(np.max(spectrum.positions))
+        if grid.min() < lo - 1e-9 or grid.max() > hi + 1e-9:
+            raise ValueError(f"site {index} covers {lo:.4g}-{hi:.4g} eV, not the bulk's grid")
+        multiplicity = float(spectrum.metadata.get("multiplicity", 1))
+        moved += multiplicity * (np.interp(grid, spectrum.positions, spectrum.intensities) - mean_bulk)
+        distances.append(float(distance))
+        affected += multiplicity
+    if not distances:
+        raise ValueError(f"no absorber within {radius:g} A of the defect")
+    record = {"technique": "XAS", "species": references[0].metadata.get("species"), "radius_ang": radius,
+              "absorbers_within_radius": affected, "distances_ang": distances,
+              "affected_per_defect_cm3": affected / absorber_density_cm3,
+              "absorber_density_cm-3": absorber_density_cm3, "alignment_eV": alignment_eV, **(record or {})}
+    excess = _excess(grid, moved / absorber_density_cm3, "xas", "eV", volume_a3=defect_volume_a3,
+                     perturbed_radius=radius, intensity_units="cm^3 (per host absorber)", record=record)
+    bulk_spectrum = Spectrum(positions=grid, intensities=mean_bulk, kind="xas", units="eV", is_stick=False,
+                             metadata={"quantity": "bulk_xas_per_absorber", "intensity_units": "per absorber",
+                                       "aligned": True, **record})
+    return excess, bulk_spectrum
+
+
+#: What ``spec sample`` refuses, and why (module docstring, part 2).
+NOT_A_SAMPLE_SUM = {
+    "pl": "PL is not a sum over defects: concentration scales the intensity, not the shape.",
+    "tas": "TAS at real concentrations is 'spec tas defect --defects FILE' (the same file): it needs the host "
+           "and the pump, and it already adds every defect and charge state, with the carriers they share.",
+}

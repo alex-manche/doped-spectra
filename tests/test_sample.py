@@ -260,3 +260,94 @@ def test_a_configuration_within_a_few_kt_must_be_named():
     # Far apart, nothing needs naming.
     far = _Thermo([_Entry("X_0", 0, 1.0), _Entry("X_0_meta", 0, 1.0 + 10 * kt)])
     assert sample.configuration_check(far, "X", {0}, 300.0)["0"]["configuration"] == "X_0"
+
+
+# ---------------------------------------------------------------------------
+# Builders (part 2)
+# ---------------------------------------------------------------------------
+
+
+def _area(spectrum_x, y, lo, hi):
+    inside = (spectrum_x >= lo) & (spectrum_x <= hi)
+    return float(np.trapezoid(y[inside], spectrum_x[inside]))
+
+
+def test_the_site_fraction_on_a_synthetic_cell_with_known_shifts():
+    """Four first-shell nuclei moved by +10 ppm, twelve second-shell by
+    +1 ppm, the rest by 0.01: at N, a fraction N 16 / n_species of the
+    bulk line moves, 4/16 of it to +10 ppm."""
+    rows = ([{"site_index": i, "species": "Cd", "distance_ang": 2.8, "shift_ppm": 10.0} for i in range(4)]
+            + [{"site_index": 4 + i, "species": "Cd", "distance_ang": 4.6, "shift_ppm": 1.0} for i in range(12)]
+            + [{"site_index": 16 + i, "species": "Cd", "distance_ang": 7.0, "shift_ppm": 0.01} for i in range(20)]
+            + [{"site_index": 40 + i, "species": "Te", "distance_ang": 2.8, "shift_ppm": 50.0} for i in range(4)])
+    grid = np.linspace(-20.0, 30.0, 25001)
+    density = 1.47e22  # Cd in CdTe, cm^-3
+    excess, bulk = sample.site_excess_from_rows(rows, value_key="shift_ppm", species="Cd", grid=grid, linewidth=0.02,
+                                                radius=5.0, species_density_cm3=density, kind="nmr", units="ppm",
+                                                volume_a3=2000.0)
+    assert excess.metadata["sites_within_radius"] == 16
+    result = sample.sample_spectrum(bulk, {"v_Cd": {0: excess}}, {"v_Cd": _state("v_Cd", 1e19, 0)})
+    fraction = 1e19 * excess.metadata["affected_per_defect_cm3"]
+    assert fraction == pytest.approx(1e19 * 16 / density)
+    # Lines 0.02 ppm wide: the windows below hold all but ~0.2% of each.
+    signal = result.defect_signal
+    assert _area(grid, signal, 5.0, 15.0) == pytest.approx(fraction * 4 / 16, rel=1e-2)
+    # +-0.5 ppm about a line 0.02 ppm wide holds (2/pi) atan(0.5/0.01) = 98.7% of it.
+    assert _area(grid, signal, 0.5, 1.5) == pytest.approx(fraction * 12 / 16 * 2 / np.pi * np.arctan(50), rel=1e-2)
+    assert _area(grid, signal, -0.5, 0.5) == pytest.approx(-fraction * 2 / np.pi * np.arctan(50), rel=1e-2)
+    assert _area(grid, signal, -20, 30) == pytest.approx(0.0, abs=1e-3 * fraction)
+
+
+def test_raman_is_relative_to_the_bulks_strongest_line():
+    from doped_spectra.core import Spectrum as S
+
+    bulk = S(positions=np.array([120.0, 140.0, 140.0, 140.0]), intensities=np.array([1.0, 2.0, 2.0, 2.0]),
+             kind="raman", units="cm-1", is_stick=True)
+    defect = S(positions=np.array([120.0, 140.0, 140.0, 140.0, 160.0]),
+               intensities=np.array([1.0, 2.0, 2.0, 2.0, 0.6]), kind="raman", units="cm-1", is_stick=True)
+    grid = np.linspace(50.0, 250.0, 40001)
+    excess, relative = sample.raman_excess_from_spectra(defect, 2000.0, bulk, 2000.0, grid, linewidth_cm1=0.1,
+                                                        perturbed_radius=3.0)
+    assert _area(grid, relative.intensities, 130, 150) == pytest.approx(1.0, rel=1e-2)  # the T2 triplet, area one
+    result = sample.sample_spectrum(relative, {"X": {0: excess}}, {"X": _state("X", 1e20, 0)})
+    # 0.6 of 6 units of activity, per 2000 A^3, at 1e20 cm^-3: 0.02 of the T2 line.
+    assert _area(grid, result.defect_signal, 150, 170) == pytest.approx(0.6 / 6.0 * 2000e-24 * 1e20, rel=1e-2)
+    assert "relative" in excess.metadata["limits"]
+
+
+def test_the_pdos_excess_scales_the_bulk_to_the_defect_cells_volume():
+    from doped_spectra.core import Spectrum as S
+
+    grid = np.linspace(-5.0, 5.0, 1001)
+    bulk = S(positions=grid, intensities=np.exp(-grid**2), kind="photoemission", units="eV", is_stick=False)
+    doubled = S(positions=grid, intensities=2 * np.exp(-grid**2), kind="photoemission", units="eV", is_stick=False)
+    excess, per_volume = sample.pdos_excess_from_spectra(doubled, 2000.0, bulk, 1000.0, perturbed_radius=5.0)
+    assert np.abs(excess.intensities).max() < 1e-12
+    assert per_volume.intensities.max() == pytest.approx(1.0 / 1000e-24)
+
+
+def _xas_site(distance, charge=None, aligned=False, shift=0.0, multiplicity=1):
+    from doped_spectra.core import Spectrum as S
+
+    energies = np.linspace(-10.0, 30.0, 401)
+    return S(positions=energies, intensities=np.tanh(energies - shift) + 1, kind="xas", units="eV", is_stick=False,
+             metadata={"distance_to_defect": distance, "cell_charge": charge, "aligned": aligned,
+                       "multiplicity": multiplicity, "species": "Te"})
+
+
+def test_an_unaligned_charged_xas_cell_is_refused_and_an_aligned_one_counted():
+    bulk = {0: _xas_site(None, aligned=True)}
+    sites = {3: _xas_site(2.8, charge=-2, shift=0.5, multiplicity=4), 9: _xas_site(9.0, charge=-2)}
+    with pytest.raises(ValueError, match="refusing to compare spectra from a charged"):
+        sample.xas_excess_from_sites(sites, bulk, radius=5.0, absorber_density_cm3=1.47e22, defect_volume_a3=2000.0)
+    excess, per_absorber = sample.xas_excess_from_sites(sites, bulk, radius=5.0, alignment_eV=0.0,
+                                                        absorber_density_cm3=1.47e22, defect_volume_a3=2000.0)
+    assert excess.metadata["absorbers_within_radius"] == 4 and excess.metadata["distances_ang"] == [2.8]
+    expected = 4 * ((np.tanh(per_absorber.positions - 0.5) + 1) - per_absorber.intensities) / 1.47e22
+    assert excess.intensities == pytest.approx(expected, abs=1e-30)
+
+
+def test_an_unaligned_charged_xps_cell_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="charged supercell"):
+        sample.site_shift_excess("xps", tmp_path, tmp_path, np.linspace(-5, 5, 11), species="Te", linewidth=0.1,
+                                 radius=5.0, level="3d", charge=-1)
