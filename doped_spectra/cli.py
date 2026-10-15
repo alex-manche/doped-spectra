@@ -1883,9 +1883,13 @@ def _raman_parse_from_ir(args: argparse.Namespace) -> int:
     or by projection (atomic_raman.py)."""
     from . import atomic_raman
 
-    args.dir = args.ir_dir  # _filler_from_args reads the calculation's directory there
+    # --fill completes the calculation the modes come from; _filler_from_args
+    # reads that directory from args.dir.
+    args.dir = args.modes_from or args.ir_dir
     fill = _filler_from_args(args)
     if args.projection:
+        if args.modes_from:
+            raise CLIError("--modes-from goes with the atomic route; --projection takes the modes of --ir-dir")
         if not args.bulk_tensors:
             raise CLIError(
                 "--projection needs --bulk-tensors DIR: the bulk 'spec ir setup --with-epsilon' "
@@ -1896,7 +1900,7 @@ def _raman_parse_from_ir(args: argparse.Namespace) -> int:
         )
     else:
         spectrum = atomic_raman.atomic_raman_spectrum(
-            args.ir_dir, fill=fill, bulk_tensors=args.bulk_tensors,
+            args.ir_dir, fill=fill, bulk_tensors=args.bulk_tensors, modes_from=args.modes_from,
         )
     output = args.output or str(Path(args.ir_dir) / "raman_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -1962,6 +1966,11 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
         help="With --ir-dir and --bulk-tensors: project each mode onto the bulk's Gamma modes "
              "(Hashemi et al. 2019) instead, which needs no eps from --ir-dir. Modes it cannot "
              "describe are listed and left out",
+    )
+    parse.add_argument(
+        "--modes-from", default=None, metavar="DIR",
+        help="With --ir-dir: take the modes from this IR calculation of the same cell (a full "
+             "finite-displacement or DFPT run), and the Raman tensors from --ir-dir's eps runs",
     )
     parse.add_argument(
         "--projection-threshold", type=float, default=0.8,

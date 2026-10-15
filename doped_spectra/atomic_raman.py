@@ -423,21 +423,31 @@ def atomic_raman_spectrum(
     drop_below_cm1: float = 5.0,
     match_tolerance: float | None = None,
     metadata: dict | None = None,
+    modes_from: str | Path | None = None,
 ) -> Spectrum:
     """Raman of every mode of ``ir_dir``, a ``spec ir setup --with-epsilon``
     calculation: its modes (``ir.gamma_modes(ir_dir, fill)``), the atomic
     Raman tensors of its own displacement statics, and, for the atoms
     outside R that a hybrid Hessian's modes move, ``bulk_tensors`` (a bulk
     ``--with-epsilon`` directory, or ``AtomicRamanTensors``). Parts 0-3 of
-    the module docstring."""
-    from .hessian import DefectRegion
-    from .ir import gamma_modes
+    the module docstring.
 
-    freqs, eigendisplacements, mode_source = gamma_modes(ir_dir, fill=fill)
+    ``modes_from``: take the modes from this IR calculation of the same
+    cell instead (a full finite-displacement or DFPT run, say), with
+    ``fill`` applying to it. Refused for another cell: the atoms must match
+    one to one."""
+    from .hessian import DefectRegion
+    from .ir import gamma_modes, mode_cell
+
+    source = ir_dir if modes_from is None else modes_from
+    freqs, eigendisplacements, mode_source = gamma_modes(source, fill=fill)
     local = atomic_raman_tensors(ir_dir)
     structure = local.structure
+    if modes_from is not None:
+        _check_same_cell(mode_cell(modes_from), structure, modes_from, ir_dir)
+        mode_source = {**mode_source, "modes_from": str(Path(modes_from).resolve())}
     if eigendisplacements.shape[1] != len(structure):
-        raise ValueError(f"the modes of {ir_dir} are for another cell than its eps runs")
+        raise ValueError(f"the modes of {source} are for another cell than the eps runs of {ir_dir}")
     tensors = local.tensors.copy()
 
     moving = np.abs(eigendisplacements).max(axis=(0, 2)) > 1e-12
@@ -494,6 +504,27 @@ def atomic_raman_spectrum(
         positions=np.asarray(freqs)[keep], intensities=intensities[keep], kind="raman",
         units="cm-1", is_stick=True, metadata=md,
     )
+
+
+def _check_same_cell(modes: Structure, eps: Structure, modes_from, ir_dir) -> None:
+    """The modes and the eps runs must describe the same atoms, in the same
+    order, in the same cell; small relaxation differences only warn."""
+    if [site.specie.symbol for site in modes] != [site.specie.symbol for site in eps]:
+        raise ValueError(
+            f"modes_from={modes_from} and {ir_dir} do not have the same atoms in the same order: "
+            "atomic Raman tensors are applied to the modes atom by atom"
+        )
+    if not np.allclose(modes.lattice.matrix, eps.lattice.matrix, rtol=5e-3, atol=1e-2):
+        raise ValueError(f"modes_from={modes_from} and {ir_dir} do not have the same lattice")
+    frac = np.asarray(modes.frac_coords) - np.asarray(eps.frac_coords)
+    frac -= np.rint(frac)
+    moved = float(np.linalg.norm(frac @ np.asarray(eps.lattice.matrix), axis=1).max())
+    if moved > 0.05:
+        warnings.warn(
+            f"modes_from={modes_from}: its atoms sit up to {moved:.3g} A from those of {ir_dir}, so "
+            "the modes and the eps runs were computed at different geometries",
+            stacklevel=3,
+        )
 
 
 # ---------------------------------------------------------------------------

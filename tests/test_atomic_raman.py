@@ -341,3 +341,26 @@ def test_lcalceps_runs_are_read_as_lepsilon_ones(tmp_path):
         results[method] = atomic_raman_tensors(out)
     assert results["lcalceps"].record["epsilon_method"] == "lcalceps"
     assert np.allclose(results["lcalceps"].tensors, results["lepsilon"].tensors)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_modes_can_come_from_another_calculation_of_the_same_cell(primitive_run, tmp_path):
+    """The Raman tensors of the eps runs within R, with the modes of a full
+    calculation of the same cell: the validation pairing (the per-mode
+    reference's own modes). A different cell is refused."""
+    out_prim, _ = primitive_run
+    structure, dimer = _vacancy_dimer()
+    out, model = _defect_run(tmp_path, structure, dimer, 5.0)
+    full = tmp_path / "full"
+    info = ir.generate_ir_calculation(structure, full)
+    finish_runs(info["displacement_dirs"], structure, _springs(structure, dimer))
+
+    spectrum = atomic_raman_spectrum(out, bulk_tensors=out_prim, modes_from=full)
+    freqs, eig, _ = ir.gamma_modes(full)
+    exact = _intensities(mode_raman_tensors(structure.volume / (4 * np.pi) * model.atomic_tensors(), eig))
+    assert np.abs(spectrum.intensities - exact[freqs > 5]).max() < 1e-3 * exact.max()
+    assert spectrum.metadata["mode_source"] == "finite_displacement"
+    assert spectrum.metadata["modes_from"] == str(full.resolve())
+
+    with pytest.raises(ValueError, match="same atoms in the same order"):
+        atomic_raman_spectrum(out, bulk_tensors=out_prim, modes_from=out_prim)
