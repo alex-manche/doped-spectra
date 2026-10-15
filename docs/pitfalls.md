@@ -465,7 +465,7 @@ What it cannot see:
   defects (CdTe's `Te_i_Td_Te2.83_a` and `_b`) are not caught, and each
   needs its own entry.
 - **The host absorbing everything.** Inside the reststrahlen band bulk
-  CdTe absorbs 4.6×10⁴ cm⁻¹ at the TO line; a defect's 10⁻² cm⁻¹ there is
+  CdTe absorbs 4.6×10⁴ cm⁻¹ at the TO line; a dilute defect's change there is
   not a transmission measurement at all. The visibility table reports the
   ratio; whether it can be measured is the detection limit's to say, and
   none is assumed.
