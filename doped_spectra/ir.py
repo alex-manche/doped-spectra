@@ -108,6 +108,7 @@ __all__ = [
     "ir_spectrum_from_arrays",
     "phonopy_available",
     "generate_ir_calculation",
+    "write_rattled_statics",
     "read_ir_manifest",
     "parse_force_sets",
     "parse_born_charges",
@@ -435,7 +436,7 @@ def generate_ir_calculation(
             incar, born_incar, kpts, potcar_path, epsilon_record,
         )
         return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
-                            phonon_incar(phonon_incar_settings), kpts, potcar_path)
+                            phonon_incar_settings, kpts, potcar_path)
 
     phonon = _build_displacement_phonon(
         structure, distance, is_diagonal, is_plusminus, symprec
@@ -496,23 +497,38 @@ def generate_ir_calculation(
         "born_charges_dir": born_dir,
     }
     return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
-                        phonon_incar(phonon_incar_settings), kpts, potcar_path)
+                        phonon_incar_settings, kpts, potcar_path)
 
 
-def _add_rattled(info: dict, structure: Structure, output_dir: Path, count: int, amplitude: float,
-                 seed: int, incar, kpts: Kpoints, potcar_path) -> dict:
-    """``rattled_statics/rattle-NNN``: plain force statics of the cell with
-    every atom moved within ``amplitude`` A, recorded in ir_manifest.yaml."""
-    if count <= 0:
-        return info
-    import yaml
+def write_rattled_statics(
+    structure: Structure,
+    output_dir: str | Path,
+    count: int,
+    amplitude: float = 0.04,
+    seed: int = 0,
+    incar_settings: dict | None = None,
+    kpoints: Kpoints | None = None,
+    potcar_path: str | Path | None = None,
+) -> tuple[list[Path], dict]:
+    """``output_dir/rattle-NNN``: ``count`` plain force statics of
+    ``structure`` with every atom moved uniformly within ``amplitude`` A
+    (Zhou et al.'s recipe for training an interatomic potential,
+    arXiv:2509.00498), with ``inputs.phonon_incar(incar_settings)`` and
+    Gamma-only k-points by default, as the displacement statics. Returns
+    the directories and the record ``ir_manifest.yaml`` keeps. ``spec ir
+    setup --rattled N`` writes them next to an IR calculation; this writes
+    them alone, for a potential whose validation runs exist already."""
     from pymatgen.io.vasp.inputs import Poscar
 
     from .backends.mlip import rattled_structures
 
+    if count <= 0:
+        raise ValueError(f"count must be positive, got {count}")
     if amplitude <= 0:
         raise ValueError(f"rattle_amplitude must be positive, got {amplitude}")
-    root = output_dir / "rattled_statics"
+    root = Path(output_dir)
+    incar = phonon_incar(incar_settings)
+    kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
     dirs = []
     for k, moved in enumerate(rattled_structures(structure, count, amplitude, seed), start=1):
         d = root / f"rattle-{k:03d}"
@@ -523,12 +539,26 @@ def _add_rattled(info: dict, structure: Structure, output_dir: Path, count: int,
         if potcar_path is not None:
             copy_potcar_if_needed(potcar_path, d / "POTCAR")
         dirs.append(d)
-    manifest = yaml.safe_load(info["manifest_path"].read_text())
-    manifest["provenance"]["rattled_statics"] = {
+    record = {
         "count": count, "amplitude_ang": float(amplitude), "seed": seed,
         "recipe": "every atom moved uniformly within the amplitude (Zhou et al., arXiv:2509.00498)",
         "vasp_binary": vasp_binary_for(kpts, incar),
     }
+    return dirs, record
+
+
+def _add_rattled(info: dict, structure: Structure, output_dir: Path, count: int, amplitude: float,
+                 seed: int, incar_settings, kpts: Kpoints, potcar_path) -> dict:
+    """``rattled_statics/`` next to an IR calculation, recorded in its
+    ir_manifest.yaml."""
+    if count <= 0:
+        return info
+    import yaml
+
+    dirs, record = write_rattled_statics(structure, output_dir / "rattled_statics", count, amplitude,
+                                         seed, incar_settings, kpts, potcar_path)
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    manifest["provenance"]["rattled_statics"] = record
     info["manifest_path"].write_text(yaml.safe_dump(manifest, sort_keys=False))
     return {**info, "rattled_dirs": dirs}
 
