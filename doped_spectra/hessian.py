@@ -424,11 +424,17 @@ def perpendicular_widths(lattice: Lattice) -> np.ndarray:
     ])
 
 
-def supercell_matrix(defect_lattice: Lattice, bulk_lattice: Lattice) -> np.ndarray:
+_FORCE_CONSTANT_REASON = (
+    "Force constants are Cartesian tensors mapped site by site, so the bulk calculation must be the cell "
+    "doped built the defect from, or a cell that tiles it without rotation."
+)
+
+
+def supercell_matrix(defect_lattice: Lattice, bulk_lattice: Lattice, reason: str = _FORCE_CONSTANT_REASON) -> np.ndarray:
     """The integer matrix M with defect lattice = M @ bulk lattice (rows
     are lattice vectors), or a refusal: a defect cell that is not an
     integer supercell of the bulk cell in the same orientation cannot take
-    its force constants."""
+    its force constants (or, with ``reason``, whatever else needs M)."""
     defect = np.asarray(defect_lattice.matrix, dtype=float)
     bulk = np.asarray(bulk_lattice.matrix, dtype=float)
     matrix = defect @ np.linalg.inv(bulk)
@@ -437,9 +443,7 @@ def supercell_matrix(defect_lattice: Lattice, bulk_lattice: Lattice) -> np.ndarr
         raise ValueError(
             "The defect cell is not an integer supercell of the bulk cell in the same "
             f"orientation: defect lattice = M @ bulk lattice gives M = "
-            f"{np.round(matrix, 3).tolist()}. Force constants are Cartesian tensors "
-            "mapped site by site, so the bulk calculation must be the cell doped built "
-            "the defect from, or a cell that tiles it without rotation. A bulk cell "
+            f"{np.round(matrix, 3).tolist()}. {reason} A bulk cell "
             "larger than the defect cell is not supported either."
         )
     determinant = float(np.linalg.det(rounded))
