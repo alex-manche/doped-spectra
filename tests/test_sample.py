@@ -514,3 +514,50 @@ def test_quenched_concentrations_are_dopeds_own(tmp_path):
     fractions = state.fractions()
     for label, value in concentrations.items():
         assert fractions[int(label)] == pytest.approx(value / concentrations.sum(), rel=1e-6)
+
+
+def test_real_vcd0_nmr_site_excess(tmp_path):
+    """The NMR route on real VASP 6.6.0 shieldings: bulk CdTe (64 atoms)
+    and relaxed v_Cd(0) (63 atoms), 125Te, R = 5.1 A: the four Te next to
+    the vacancy. In this cell Te 5.4 A away is shifted by 10^4 ppm too, so
+    the warning that R leaves part of the defect out fires; and the two
+    cells' G=0 terms differ, a constant in every shift, recorded."""
+    import shutil
+
+    from pymatgen.core import Lattice, Structure
+
+    from test_nmr import _REAL_LCHIMAG_OUTCAR
+
+    from doped_spectra.nmr import parse_nmr_calculation
+
+    def outcar_cell(path, natoms):
+        # The last positions block is the cell's (the first can be the
+        # POSCAR's primitive header), and the lattice the one before it.
+        lines = Path(path).read_text(errors="replace").splitlines()
+        j = max(k for k, line in enumerate(lines) if "position of ions in fractional coordinates" in line)
+        i = max(k for k, line in enumerate(lines[:j]) if "direct lattice vectors" in line)
+        lattice = np.array([[float(x) for x in lines[i + 1 + r].split()[:3]] for r in range(3)])
+        frac = np.array([[float(x) for x in lines[j + 1 + r].split()[:3]] for r in range(natoms)])
+        return Structure(Lattice(lattice), ["Cd"] * (natoms - 32) + ["Te"] * 32, frac)
+
+    dirs = {}
+    for label, source, natoms in (("bulk", _REAL_LCHIMAG_OUTCAR, 64),
+                                  ("defect", DATA / "CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR", 63)):
+        dirs[label] = tmp_path / label
+        dirs[label].mkdir()
+        shutil.copy(source, dirs[label] / "OUTCAR")
+        outcar_cell(source, natoms).to(filename=str(dirs[label] / "POSCAR"))
+
+    with pytest.warns(UserWarning, match="R leaves part of the defect out"):
+        excess, line = sample.site_shift_excess("nmr", dirs["defect"], dirs["bulk"], species="Te", linewidth=5.0,
+                                                radius=5.1, defect_frac_coords=[0.5, 0.5, 0.5])
+    md = excess.metadata
+    assert md["sites_within_radius"] == 4 and all(site["distance_ang"] < 3.0 for site in md["sites"])
+    assert md["largest_shift_beyond_radius"] > 1e3 and md["validity"] == {"defect": "validated", "bulk": "validated"}
+    constant = {k: np.mean([s.sigma_iso_ppm - s.sigma_iso_ppm_excl_g0 for s in parse_nmr_calculation(d).sites])
+                for k, d in dirs.items()}
+    assert md["g0_offset_in_shifts_ppm"] == pytest.approx(constant["bulk"] - constant["defect"], rel=1e-9)
+    density = md["species_density_cm-3"]
+    assert density == pytest.approx(32 / (outcar_cell(_REAL_LCHIMAG_OUTCAR, 64).volume * 1e-24))
+    sample.sample_spectrum(line, {"v_Cd": {0: excess}}, {"v_Cd": _state("v_Cd", 1e17, 0)})
+    assert 1e17 * md["affected_per_defect_cm3"] == pytest.approx(1e17 * 4 / density)

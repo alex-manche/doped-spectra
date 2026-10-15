@@ -471,6 +471,10 @@ What it cannot see:
   none is assumed.
 - **A concentration given twice.** A `concentration` in the file beats
   doped's for that defect; both are recorded.
+- **NMR shifts between two cells.** Each cell adds its own G=0 constant to
+  every shielding. Against a separate bulk the two need not agree: 369 ppm
+  apart for bulk CdTe and v_Cd(0) here. The sample records the offset;
+  shifts within one cell (internal referencing) do not carry it.
 
 ## Potential alignment on a charged supercell
 

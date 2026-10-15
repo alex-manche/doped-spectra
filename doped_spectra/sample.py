@@ -752,16 +752,23 @@ def site_shift_excess(
     fraction of nuclei affected, N n_R / n_species. A charged XPS cell
     needs ``alignment_eV``, as ``spec xps parse`` refuses one without."""
     defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
+    cells = {d: _structure_of(d) if any((d / n).exists() for n in ("POSCAR", "CONTCAR")) else None
+             for d in (defect_dir, bulk_dir)}
     if technique == "nmr":
         from .nmr import parse_nmr_calculation, shifts_vs_distance
 
-        defect, bulk = parse_nmr_calculation(defect_dir), parse_nmr_calculation(bulk_dir)
+        defect = parse_nmr_calculation(defect_dir, structure=cells[defect_dir])
+        bulk = parse_nmr_calculation(bulk_dir, structure=cells[bulk_dir])
         structure = defect.structure or _structure_of(defect_dir)
         frac = defect_frac_coords if defect_frac_coords is not None else defect.metadata.get("defect_frac_coords")
         if frac is None:
             raise ValueError(f"{defect_dir}: where is the defect? Give defect_frac_coords in the defects file")
         rows = shifts_vs_distance(defect, structure, frac, reference=bulk)
         key, kind, units = "shift_ppm", "nmr", "ppm"
+        # Each cell adds its own G=0 term to every shielding (nmr.py, "G=0
+        # handling"); against an external bulk they differ, and the
+        # difference sits in every shift as a constant. Recorded.
+        g0_offset = _g0_constant(bulk) - _g0_constant(defect)
     elif technique == "xps":
         from .xps import parse_xps_calculation, shifts_vs_distance
 
@@ -773,8 +780,8 @@ def site_shift_excess(
                 "displaced from the bulk's by of order a volt. Give its alignment in the defects file "
                 "(alignment: {q: eV}), as 'spec xps parse' needs --alignment for it."
             )
-        defect = parse_xps_calculation(defect_dir, levels=[level])
-        bulk = parse_xps_calculation(bulk_dir, levels=[level])
+        defect = parse_xps_calculation(defect_dir, levels=[level], structure=cells[defect_dir])
+        bulk = parse_xps_calculation(bulk_dir, levels=[level], structure=cells[bulk_dir])
         structure = defect.structure or _structure_of(defect_dir)
         frac = defect_frac_coords if defect_frac_coords is not None else defect.metadata.get("defect_frac_coords")
         if frac is None:
@@ -789,9 +796,20 @@ def site_shift_excess(
         raise ValueError(f"the bulk has no {species}")
     record = {"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir), "level": level,
               "alignment_eV": alignment_eV, "charge": charge}
+    if technique == "nmr":
+        record["g0_offset_in_shifts_ppm"] = g0_offset
+        record["validity"] = {"defect": defect.validity, "bulk": bulk.validity}
     return site_excess_from_rows(rows, value_key=key, species=species, grid=grid, linewidth=linewidth,
                                  radius=radius, species_density_cm3=count / (bulk_structure.volume * 1e-24),
                                  kind=kind, units=units, volume_a3=structure.volume, record=record)
+
+
+def _g0_constant(result) -> float:
+    """sigma_iso including G=0 less excluding it, the cell's one constant
+    (nan where the result carries no G=0 split)."""
+    pairs = [(site.sigma_iso_ppm, site.sigma_iso_ppm_excl_g0) for site in result.sites
+             if site.sigma_iso_ppm is not None and getattr(site, "sigma_iso_ppm_excl_g0", None) is not None]
+    return float(np.mean([a - b for a, b in pairs])) if pairs else float("nan")
 
 
 def site_excess_from_rows(

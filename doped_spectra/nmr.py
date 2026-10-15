@@ -122,11 +122,16 @@ this G=0 term is the macroscopic (long-wavelength-limit) demagnetising
 field response, which depends on the **shape of the macroscopic sample**
 (a modelling choice/convention, not a property of any individual atom) --
 that's why it's one global additive tensor, not per-ion. Consequence for
-defect work: in an internal (defect-vs-bulk, or defect-vs-far-site)
-referencing scheme (``nmr_shifts``), this shape-dependent constant
-**cancels exactly**, *provided both sides used the same convention* --
-mixing "including" one one side with "excluding" on the other silently
-reintroduces a spurious, shape-dependent offset into every reported shift.
+defect work: within one calculation (defect vs its own far sites,
+``nmr_shifts``' internal referencing) this constant **cancels exactly**,
+*provided both sides used the same convention* -- mixing "including" on
+one side with "excluding" on the other silently reintroduces a spurious,
+shape-dependent offset into every reported shift. Between two
+calculations (defect cell vs a separate bulk) it cancels only as far as
+their G=0 terms agree, and they need not: each is the cell's own
+susceptibility. The CdTe pair in ``tests/data`` differs by 369.2 ppm
+(821.8 in the bulk, 452.7 in the v_Cd(0) cell), which then sits in every
+cross-cell shift (``sample.site_shift_excess`` records it).
 So both conventions are captured explicitly, never silently collapsed into
 one:
 

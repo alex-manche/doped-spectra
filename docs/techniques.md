@@ -1021,6 +1021,12 @@ defects:
   taken as the bulk's; one shifted by more than half a linewidth is
   warned about. A charged XPS or XAS cell needs its alignment, as the
   parses refuse one without.
+- **NMR across two cells** carries the difference of their G=0 terms in
+  every shift. On the real CdTe pair in `tests/data` it is 369.2 ppm
+  (821.8 in the bulk, 452.7 in v_Cd(0)), recorded as
+  `g0_offset_in_shifts_ppm`. In that v_Cd(0) cell, Te 5.4 Å from the
+  vacancy is shifted by 10⁴ ppm too, so R = 5.1 Å (the four nearest Te)
+  leaves part of the cell's response out, and the warning says so.
 - **TAS** at real concentrations already is `spec tas defect --defects`,
   with the same file: it needs the host and the pump. **PL** is not a sum
   over defects: concentration scales its intensity, not its shape. `spec
@@ -1097,7 +1103,8 @@ spring network, a stiffened bond only moves IR intensity between modes,
 as the sum rule says it must; the NMR site fraction on synthetic shifts;
 Raman against the bulk's strongest line; concentrations and fractions
 against doped's own `get_fermi_level_and_concentrations` on
-`tests/data/CdTe_doped_thermo`, to 10⁻⁶; and each refusal.
+`tests/data/CdTe_doped_thermo`, to 10⁻⁶; the NMR route on the real bulk
+and v_Cd(0) shieldings; and each refusal.
 
 **Not done:** EXAFS (the site-resolved pattern of XAS, on χ(k)); a
 visibility table or scan for TAS; Raman absolute cross-sections; the local
