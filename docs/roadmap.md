@@ -333,3 +333,21 @@ Moved here from the README so the README itself stays a one-page overview.
         BlueBEAR's A100s).
     - **ML dielectric response** (MACE-Field, arXiv:2508.17870): a spike,
       `docs/notes/ml_dielectric_spike.md`.
+15. **Spectra at real defect concentrations.** *Done*: `sample.py`,
+    `defects_file.py` (the `--defects` loader `spec tas` now shares),
+    `spec sample` and `spec report --defects`. S_sample = S_bulk +
+    Σ N_X f_X,q ΔS_X,q, with concentrations and charge-state fractions from
+    doped (equilibrium or quenched, at a chemical-potential limit, at a
+    given or solved Fermi level) or from the file. Per-defect excesses for
+    UV-Vis (routed), IR in absolute units, Raman (relative), photoemission,
+    NMR and XPS site-resolved, and XAS. Checks: N V_cell > 1 refused,
+    overlapping perturbed regions warned, configurations within 3 kT named,
+    two supercell sizes compared. A visibility table only against detection
+    limits the user gives, and scans over the conditions.
+    - Checked on known answers: the IR formula against the Lorentz
+      oscillator model and `ionic_dielectric_tensor`; the sum's linearity,
+      halves and negligible species; doped's own concentrations.
+    - **Not done**: EXAFS; TAS's visibility table and scans (TAS at real
+      concentrations is `spec tas defect --defects`); Raman absolute
+      cross-sections; the local-field factor; any real defect data.
+

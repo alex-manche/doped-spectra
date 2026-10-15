@@ -338,6 +338,40 @@ want to reproduce a specific figure). Any subset of techniques works —
 --structure vCd0_CONTCAR --output-dir out` on XPS alone is exactly as
 valid as running all seven at once.
 
+### 3.5 What a real sample would show
+
+A 63-atom cell holds one vacancy in 2,241 Å³: 4.5×10²⁰ cm⁻³. A grown crystal has far
+fewer. `spec sample` takes each defect's calculations, one per charge
+state, and its concentration, and adds them to the bulk:
+
+```yaml
+# defects.yaml: paths are relative to this file
+doped:
+  thermodynamics: CdTe_thermo.json.gz
+  chempot_limit: CdTe-Te
+  annealing_temperature: 873
+defects:
+  v_Cd:
+    dirs: {0: vCd0/ir, -1: vCd-1/ir, -2: vCd-2/ir}
+```
+
+```bash
+spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
+    --detection-limit 0.01 --output-dir vCd/sample
+spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
+    --scan annealing_temperature 600 700 800 900 --output-dir vCd/sample
+```
+
+It prints each defect's concentration and charge-state fractions, the
+chance that two defects' perturbed regions overlap, and, for each window
+where the defects change the spectrum, how much relative to the bulk.
+Whether that is visible is your measurement's to say: give its detection
+limit, or nothing is called visible. `spec report --defects defects.yaml`
+adds the same to the report, with `dirs: {ir: {0: ...}, xps: {0: ...}}`
+naming each technique.
+[`techniques.md`](techniques.md#spectra-at-real-defect-concentrations)
+has what each technique's excess is, the IR formula and its limits.
+
 ## 4. XAS: the FEFF backend, and why it's worth installing
 
 XAS is the one technique here with **two backends**, and they are not two

@@ -945,4 +945,162 @@ With a `doped:` block (`thermodynamics`, `chempot_limit`,
 `dark_fermi_level`, every defect's dark state and concentration come from
 doped, at one Fermi level. Every defect has capture coefficients (their
 shared SRH steady state) or none does (`light_populations`, for `tas
-defect` only).
+defect` only). The file is read by `defects_file.py`, which `spec sample`
+shares (next section). It refuses a key it would not use: `transition_levels`
+with neither `dark_fermi_level` nor a `doped:` block, and `doped_name`
+without a `doped:` block.
+
+## Spectra at real defect concentrations
+
+A defect supercell holds one defect: 63-atom CdTe holds 4.5×10²⁰ cm⁻³.
+Quenched from 873 K at the Te-rich limit, doped puts v_Cd at 2.9×10¹⁵
+cm⁻³ (`tests/data/CdTe_doped_thermo`). `spec sample` turns per-defect
+results into what such a sample shows (`sample.py`):
+
+  S_sample = S_bulk + Σ_X Σ_q N_X f_{X,q} ΔS_{X,q}
+
+- N_X is the concentration of defect X (cm⁻³), f_{X,q} the fraction of it
+  in charge state q.
+- ΔS_{X,q} is the **per-defect excess**: the defect supercell's spectrum
+  minus the bulk's for the same volume, per defect, in physical units. It
+  is the dilute-limit slope, as `optical.absorption_cross_section` is for
+  UV-Vis (previous sections).
+
+```bash
+spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
+    --fill bulk --bulk-fc bulk/ir --detection-limit 0.01
+spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
+    --fill bulk --bulk-fc bulk/ir --scan annealing_temperature 600 700 800 900
+```
+
+**The defects file** is `spec tas defect`'s, with a directory per charge
+state:
+
+```yaml
+doped:
+  thermodynamics: CdTe_thermo.json.gz
+  chempot_limit: CdTe-Te
+  annealing_temperature: 873        # quenched; leave out for equilibrium
+defects:
+  v_Cd:
+    dirs: {0: vCd0/ir, -1: vCd-1/ir, -2: vCd-2/ir}
+  Te_Cd:
+    concentration: 1.0e16           # overrides doped's, recorded
+    dirs: {2: TeCd+2/ir, 1: TeCd+1/ir, 0: TeCd0/ir}
+```
+
+- Concentrations and fractions come from `from_doped.dark_defect_state`:
+  in equilibrium, or quenched from `annealing_temperature`, at a
+  chemical-potential limit, at a given (`dark_fermi_level`) or solved
+  Fermi level. doped's documentation calls the quenched ("frozen defect")
+  approach the more valid default when an annealing temperature is known.
+- Without doped, `concentration` with `dark_charge`, or `dark_fermi_level`
+  with `transition_levels`, as for TAS.
+- A charge state with no directory is dropped if it holds no more than
+  `--max-dropped` of the defect (default 10⁻³), and refused otherwise.
+- Other keys: `configurations: {q: doped entry}`, `defect_frac_coords`,
+  `alignment: {q: eV}` (XPS, XAS), and `larger_dirs` with a top-level
+  `larger_bulk` for a second supercell size. Over several techniques
+  (`spec report`), `dirs: {ir: {0: DIR}, xps: {0: DIR}}`.
+
+**What ΔS is, technique by technique:**
+
+| technique | ΔS per defect | S_bulk |
+|---|---|---|
+| UV-Vis | `absorption_cross_section`, cm² | α, cm⁻¹ |
+| IR | each mode's integrated absorption on a Lorentzian, defect cell less bulk, cm² | α, cm⁻¹ |
+| Raman | activity relative to the bulk's strongest line, per volume | relative |
+| photoemission | weighted PDOS from `compare_bulk_defect_pdos`, defect cell less bulk | per cm³ |
+| NMR, XPS | the sites within R moved from the bulk's line to their own shifts | the bulk line, area one |
+| XAS | the absorbers within R, their spectra less the bulk's | per absorber |
+
+- **Raman** gives relative intensities only. An absolute cross-section
+  needs the laser frequency and resonance.
+- **NMR, XPS, XAS** are site-resolved: the fraction of nuclei or absorbers
+  a defect affects is N n_R / n_species, recorded. Sites beyond R are
+  taken as the bulk's; one shifted by more than half a linewidth is
+  warned about. A charged XPS or XAS cell needs its alignment, as the
+  parses refuse one without.
+- **TAS** at real concentrations already is `spec tas defect --defects`,
+  with the same file: it needs the host and the pump. **PL** is not a sum
+  over defects: concentration scales its intensity, not its shape. `spec
+  sample` refuses both, and says so.
+- **IR or Raman from a `--displace-within` run** needs a filler: with the
+  clamped partial Hessian's few modes, "the cell less the bulk" means
+  nothing, and it is refused.
+
+**IR in absolute units.** One damped oscillator per mode, in a medium of
+index n (SI):
+
+  ∫ α dν̃ = N |z_m|² e² / (12 n c² ε₀ u)
+
+with z_m = Σ_a Z*_a·X_m,a in e/√amu, as `ionic_dielectric_tensor` takes
+it, for a randomly oriented or cubic sample. It follows from the
+oscillator sum rule, ∫ ω ε″ dω = πA/2 whatever the damping, with
+A = N|z_m|²e²/(3ε₀u) and α = ωε″/(nc). Two tests hold it: its static
+limit, Σ A_m/ω_m², is the orientation average of `ionic_dielectric_tensor`
+to 10⁻¹²; and integrating α of the full oscillator model, κ from √ε, gives
+it to 0.2%. n is the host's at those wavenumbers, by default √ε∞ of the
+bulk's Born-charge run, recorded. Two limits:
+
+- inside the host's reststrahlen band the bulk itself absorbs
+  10⁴–10⁵ cm⁻¹ (CdTe's TO line: 4.6×10⁴ cm⁻¹ at its peak with a 3 cm⁻¹
+  linewidth, in the tests), so a dilute-perturbation transmission picture
+  does not apply there;
+- the Lorentz local-field factor is not included.
+
+**Checks, in the metadata:**
+
+- N_X V_cell > 1 is refused: the sample would be more concentrated than
+  the supercell, and its result extrapolated.
+- The defects are independent only while their perturbed regions do not
+  overlap. The probability that a defect has another within its region,
+  P = 1 − exp(−Σ_X N_X V_R,X), is recorded and warned about above 0.05: the
+  sum leaves out what the defects do to each other, a term of that order.
+  V_R is the sphere of `--perturbed-radius`, by default half the defect
+  supercell's smallest width, since the calculation says nothing past it
+  (the site radius R for NMR, XPS, XAS).
+- A charge state with several configurations in doped within 3 kT of the
+  lowest (each holding at least e⁻³, 5%, of it) is refused unless
+  `configurations` names the one its spectrum is. At the annealing
+  temperature for a quenched sample. doped also lists some configurations
+  as defects of their own (CdTe's `Te_i_Td_Te2.83_a` and `_b`); those are
+  not detected, and each is a defect in the file.
+- Two supercell sizes: the larger's excess is built too and the largest
+  difference recorded, relative to it. For IR at Γ the two are different
+  samplings of the dispersion, so expect them to differ.
+
+**Outputs:** the sample spectrum, the bulk, each defect and charge state's
+contribution, a figure, and a visibility table. Its windows are
+`windows.interesting_windows` of the sample against the bulk; at real
+concentrations none may pass the 5% threshold, and the windows are then
+the supercell's own, which the table says. In each: the defect signal, the
+bulk, their ratio. "Visible" only against `--detection-limit` (relative to
+the bulk) or `--absolute-detection-limit`, which the user gives: none is
+built in. `--scan` repeats the sum over annealing temperatures,
+chemical-potential limits or Fermi levels, with the excesses built once,
+and draws the defect signal against the condition.
+
+**In the report:** `spec report --defects FILE` adds, for each technique
+the file has directories for, its sample figure and table to
+`summary.md`. The linewidth defaults to the report's own broadening and
+R to `--reference-radius`, both recorded; `--sample-option
+TECHNIQUE.KEY=VALUE` sets either, and the species and level of NMR and
+XPS. The report's IR sample cannot take a filler: give it full
+finite-displacement or DFPT runs.
+
+**Checked on known answers** (`tests/test_sample.py`): N → 0 gives the
+bulk; the excess is linear in N; a defect split into two identical halves
+gives the same spectrum, and a negligible species changes nothing; the IR
+formula against the oscillator model and `ionic_dielectric_tensor`; on a
+spring network, a stiffened bond only moves IR intensity between modes,
+as the sum rule says it must; the NMR site fraction on synthetic shifts;
+Raman against the bulk's strongest line; concentrations and fractions
+against doped's own `get_fermi_level_and_concentrations` on
+`tests/data/CdTe_doped_thermo`, to 10⁻⁶; and each refusal.
+
+**Not done:** EXAFS (the site-resolved pattern of XAS, on χ(k)); a
+visibility table or scan for TAS; Raman absolute cross-sections; the local
+field; and any check on real defect data, which waits for the prepared
+runs of package A.
+

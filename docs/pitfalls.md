@@ -444,6 +444,34 @@ Most of what goes wrong gives a spectrum that looks normal.
   License, not MIT ([`licence.md`](licence.md)). The model record keeps
   the licence; a file it does not know is `unknown`.
 
+## A sample spectrum is a sum of independent defects
+
+`spec sample` adds each defect's excess at its concentration
+([`techniques.md`](techniques.md#spectra-at-real-defect-concentrations)).
+What it cannot see:
+
+- **A supercell result past its own concentration.** Above one defect per
+  supercell volume the sample is denser than the calculation; that is
+  refused. Below it, the excess is the dilute-limit slope only if the
+  supercell is in the linear regime, which two supercell sizes
+  (`larger_dirs`) test. IR at Γ is the hard case: two cells sample the
+  host's dispersion at different wavevectors.
+- **Defects that meet.** The sum treats each defect as alone. When the
+  perturbed regions overlap (probability above 0.05) it warns; pairs and
+  complexes are other defects, with calculations of their own.
+- **The wrong configuration.** doped may hold a metastable configuration
+  of a charge state within a few kT of the ground state. The file must say
+  which one each spectrum is; doped's configurations listed as separate
+  defects (CdTe's `Te_i_Td_Te2.83_a` and `_b`) are not caught, and each
+  needs its own entry.
+- **The host absorbing everything.** Inside the reststrahlen band bulk
+  CdTe absorbs 4.6×10⁴ cm⁻¹ at the TO line; a defect's 10⁻² cm⁻¹ there is
+  not a transmission measurement at all. The visibility table reports the
+  ratio; whether it can be measured is the detection limit's to say, and
+  none is assumed.
+- **A concentration given twice.** A `concentration` in the file beats
+  doped's for that defect; both are recorded.
+
 ## Potential alignment on a charged supercell
 
 Every VASP calculation fixes its own electrostatic zero. Two supercells
