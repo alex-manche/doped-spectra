@@ -8,7 +8,9 @@
   tests/data/CdTe_bulk_IR, Phonopy's symmetry-reduced displacements: the
   bulk Raman tensors for the atoms outside R, Gamma-only like the defect.
 
-Both at ISPIN = 2 with zero moments (inputs.force_ispin2). dirs.txt lists
+Both at ISPIN = 2 with zero moments (inputs.force_ispin2), and at the
+fixtures' ENCUT = 450 eV, which --check-against also requires of the full
+IR run. dirs.txt lists
 the bulk's two runs first, then the defect's by distance from the vacancy,
 so the four Te within 3 A finish first.
 
@@ -52,6 +54,21 @@ NMR_OUTCAR = REPO / "tests" / "data" / "CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR"
 BULK = REPO / "tests" / "data" / "CdTe_bulk_IR" / "phonopy_disp.yaml"
 
 
+def fixture_encut() -> float:
+    """ENCUT of the CdTe fixtures, from the bulk IR runs' own INCAR (450
+    eV), the setting of the v_Cd(0) runs too. The package's INCARs set
+    none, and VASP would take the POTCARs' largest ENMAX, 274 eV."""
+    import warnings
+
+    from pymatgen.io.vasp.outputs import Vasprun
+
+    path = REPO / "tests" / "data" / "CdTe_bulk_IR" / "phonon_displacements" / "disp-001" / "vasprun.xml"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        run = Vasprun(str(path), parse_dos=False, parse_eigen=False, parse_potcar_file=False)
+    return float(run.incar["ENCUT"])
+
+
 def from_outcar(path: Path) -> Structure:
     lines = path.read_text(errors="replace").splitlines()
     i = next(k for k, line in enumerate(lines) if "direct lattice vectors" in line)
@@ -61,7 +78,12 @@ def from_outcar(path: Path) -> Structure:
     return Structure(Lattice(lattice), ["Cd"] * 31 + ["Te"] * 32, frac)
 
 
-def check_against(structure: Structure, phonopy_yaml: Path) -> None:
+def check_against(structure: Structure, phonopy_yaml: Path, encut: float) -> None:
+    incar = phonopy_yaml.parent / "phonon_displacements" / "disp-001" / "INCAR"
+    if not incar.exists():
+        sys.exit(f"no {incar}: cannot check the full run's ENCUT")
+    if abs(float(Incar.from_file(incar).get("ENCUT", 0.0)) - encut) > 1e-6:
+        sys.exit(f"{incar}: ENCUT is not {encut:g} eV, the bulk fixture's; the runs here would not match it")
     full = phonopy_to_pmg(phonopy.load(phonopy_yaml, produce_fc=False, is_nac=False).supercell)
     if [s.specie.symbol for s in full] != [s.specie.symbol for s in structure]:
         sys.exit(f"{phonopy_yaml}: another atom order or count than this cell; pass --structure its POSCAR")
@@ -94,8 +116,9 @@ def main() -> None:
     args = parser.parse_args()
 
     structure = Structure.from_file(args.structure) if args.structure else from_outcar(NMR_OUTCAR)
+    encut = fixture_encut()
     if args.check_against:
-        check_against(structure, args.check_against)
+        check_against(structure, args.check_against, encut)
     bulk = phonopy_to_pmg(phonopy.load(BULK, produce_fc=False, is_nac=False).supercell)
     centre = vacancy_site(structure, bulk)
     kpoints = Kpoints.gamma_automatic((1, 1, 1))
@@ -104,9 +127,12 @@ def main() -> None:
         defect = generate_ir_calculation(
             structure, HERE / "runs" / "vCd0_eps", displace_within=RADIUS,
             defect_frac_coords=centre, with_epsilon=True, kpoints=kpoints,
+            phonon_incar_settings={"ENCUT": encut}, born_incar_settings={"ENCUT": encut},
         )
     with force_ispin2(bulk, source="studies/2026-10-15_vCd0_atomic_raman"):
-        reference = generate_ir_calculation(bulk, HERE / "runs" / "bulk_eps", with_epsilon=True, kpoints=kpoints)
+        reference = generate_ir_calculation(bulk, HERE / "runs" / "bulk_eps", with_epsilon=True, kpoints=kpoints,
+                                            phonon_incar_settings={"ENCUT": encut},
+                                            born_incar_settings={"ENCUT": encut})
 
     order = _by_distance(structure, centre)
     record(reference["displacement_dirs"] + list(defect["displacement_dirs"]), kpoints)

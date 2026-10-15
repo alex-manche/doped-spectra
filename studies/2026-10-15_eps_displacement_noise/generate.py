@@ -5,8 +5,9 @@ One Cd atom of the 64-atom CdTe cell of tests/data/CdTe_bulk_IR is moved
 +/- u along x, for u = 0.005, 0.01, 0.02 and 0.04 A, with LEPSILON at
 EDIFF = 1e-6 and 1e-8, and LCALCEPS at u = 0.01 and 0.02 A with EDIFF =
 1e-8: 20 runs. The INCARs are the package's own
-(inputs.raman_dielectric_incar, NCORE = 1), at ISPIN = 2 with MAGMOM =
-64*0.0 (inputs.force_ispin2), as every new VASP 6.6.0 run here must be.
+(inputs.raman_dielectric_incar, NCORE = 1) with the fixture's ENCUT = 450
+eV, at ISPIN = 2 with MAGMOM = 64*0.0 (inputs.force_ispin2), as every new
+VASP 6.6.0 run here must be.
 
     python generate.py            # writes runs/ and dirs.txt next to this file
 """
@@ -34,16 +35,32 @@ CASES = (
 )
 
 
+def fixture_encut() -> float:
+    """ENCUT of the CdTe fixtures, from the bulk IR runs' own INCAR (450
+    eV), the setting of the v_Cd(0) runs too. The package's INCARs set
+    none, and VASP would take the POTCARs' largest ENMAX, 274 eV."""
+    import warnings
+
+    from pymatgen.io.vasp.outputs import Vasprun
+
+    path = REPO / "tests" / "data" / "CdTe_bulk_IR" / "phonon_displacements" / "disp-001" / "vasprun.xml"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        run = Vasprun(str(path), parse_dos=False, parse_eigen=False, parse_potcar_file=False)
+    return float(run.incar["ENCUT"])
+
+
 def main() -> None:
     cell = phonopy_to_pmg(phonopy.load(
         REPO / "tests" / "data" / "CdTe_bulk_IR" / "phonopy_disp.yaml", produce_fc=False, is_nac=False,
     ).supercell)
     assert cell[0].specie.symbol == "Cd" and np.allclose(cell[0].frac_coords, 0)
     kpoints = Kpoints.gamma_automatic((1, 1, 1))
+    encut = fixture_encut()
     names = []
     with force_ispin2(cell, source="studies/2026-10-15_eps_displacement_noise"):
         for method, ediff, u in CASES:
-            incar = raman_dielectric_incar({"EDIFF": ediff}, method=method)
+            incar = raman_dielectric_incar({"EDIFF": ediff, "ENCUT": encut}, method=method)
             for sign, label in ((1, "plus"), (-1, "minus")):
                 name = f"{method}_ediff{ediff:.0e}_u{u:g}_{label}"
                 directory = HERE / "runs" / name

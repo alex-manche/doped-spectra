@@ -13,8 +13,10 @@
 | LCALCEPS | 1e-8 | 0.01, 0.02 | 4 |
 
 The INCARs are the package's own (`inputs.raman_dielectric_incar`, NCORE =
-1, PREC = Accurate, ENCUT as the fixtures), so this measures what `spec ir
-setup --with-epsilon` will write.
+1, PREC = Accurate), so this measures what `spec ir setup --with-epsilon`
+will write, with ENCUT = 450 eV set explicitly: the fixtures' value, read
+from `tests/data/CdTe_bulk_IR`. The package's INCARs set no ENCUT, and
+VASP would take the POTCARs' largest ENMAX, 274 eV.
 
 ## Why
 

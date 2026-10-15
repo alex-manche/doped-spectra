@@ -10,7 +10,11 @@
   LEPSILON runs. The bulk Raman tensors of the atoms outside R, Γ-only like
   the defect cell, in the same cell.
 
-All at ISPIN = 2 with zero moments, VASP 6.6.0, the package's own INCARs.
+All at ISPIN = 2 with zero moments, VASP 6.6.0, the package's own INCARs
+with ENCUT = 450 eV set explicitly: the value of the CdTe fixtures and of
+the full IR run, read from `tests/data/CdTe_bulk_IR`. The package's INCARs
+set no ENCUT, and VASP would take the POTCARs' largest ENMAX, 274 eV.
+`--check-against` refuses a full run whose INCAR has another.
 
 The v_Cd(0) cell is the one in `tests/data/CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR`:
 PBE-relaxed, 13.0868 Å cube, Te–Te dimer 2.829 Å (atoms 37 and 55).
