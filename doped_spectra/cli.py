@@ -3980,111 +3980,54 @@ _SINGLE_DEFECT_FLAGS = (
 )
 _DEFECT_FILE_KEYS = {"concentration", "dark_charge", "transition_levels", "doped_name", "cross_sections",
                      "electron_capture", "hole_capture", "light_populations"}
-_DOPED_FILE_KEYS = {"thermodynamics", "chempot_limit", "annealing_temperature", "bulk_dos", "gap_tolerance"}
 
 
 def _defects_file(args: argparse.Namespace, host, *, kinetics: bool) -> SimpleNamespace:
     """Several defect species from --defects FILE (YAML or JSON), resolved
     as the single-defect flags resolve one: their dark states, cross-
     sections and capture coefficients, sharing one dark Fermi level.
-    Paths in the file are relative to it."""
-    import yaml
-
-    from . import srh, tas
+    Paths in the file are relative to it. The file is read by
+    ``defects_file``, the loader ``spec sample`` shares."""
+    from . import defects_file, srh, tas
 
     stray = [flag for flag, attr in _SINGLE_DEFECT_FLAGS if getattr(args, attr, None) not in (None, [])]
     if stray:
         raise CLIError(f"--defects describes every defect, so {', '.join(stray)} do not go with it")
-    path = Path(args.defects)
-    data = yaml.safe_load(path.read_text())
-    if not isinstance(data, dict) or not isinstance(data.get("defects"), dict) or not data["defects"]:
-        raise CLIError(f"{path}: expected a mapping with a 'defects' mapping of name: settings")
-    extra = set(data) - {"defects", "dark_fermi_level", "doped"}
-    if extra:
-        raise CLIError(f"{path}: unknown key(s) {sorted(extra)}; expected defects, dark_fermi_level, doped")
-    base = path.parent
-
-    def charges(mapping, what, name, convert=float):
-        try:
-            return {int(q): convert(v) for q, v in (mapping or {}).items()}
-        except (TypeError, ValueError) as exc:
-            raise CLIError(f"{path}: {name}'s {what} must map charge states to values: {exc}") from None
-
-    doped = data.get("doped")
-    dark_fermi_level = None if data.get("dark_fermi_level") is None else float(data["dark_fermi_level"])
-    thermo = None
-    if doped is not None:
-        if not isinstance(doped, dict) or "thermodynamics" not in doped:
-            raise CLIError(f"{path}: 'doped' needs at least 'thermodynamics', the DefectThermodynamics JSON")
-        extra = set(doped) - _DOPED_FILE_KEYS
-        if extra:
-            raise CLIError(f"{path}: unknown key(s) under 'doped': {sorted(extra)}")
-        from . import from_doped
-
-        thermo = from_doped._load_thermodynamics(base / doped["thermodynamics"])
+    try:
+        file = defects_file.read_defects_file(args.defects, defect_keys=_DEFECT_FILE_KEYS)
+    except defects_file.DefectsFileError as exc:
+        raise CLIError(str(exc)) from None
+    path = file.path
 
     species, cross_sections, light, records = [], {}, {}, {}
     any_capture = any_light = False
     fermi_levels = set()
-    for name, settings in data["defects"].items():
-        name = str(name)
-        settings = settings or {}
-        extra = set(settings) - _DEFECT_FILE_KEYS
-        if extra:
-            raise CLIError(f"{path}: unknown key(s) for {name}: {sorted(extra)}; expected {sorted(_DEFECT_FILE_KEYS)}")
-        cross = charges(settings.get("cross_sections"), "cross_sections", name, convert=lambda v: _read_spectrum_json(base / v))
-        if not cross:
-            raise CLIError(f"{path}: {name} needs cross_sections")
-        electron_capture = charges(settings.get("electron_capture"), "electron_capture", name)
-        hole_capture = charges(settings.get("hole_capture"), "hole_capture", name)
-        light_populations = charges(settings.get("light_populations"), "light_populations", name)
-        capture = bool(electron_capture or hole_capture)
-        if kinetics and light_populations:
-            raise CLIError(f"{path}: {name}: light_populations are for 'tas defect'; the kinetics compute them")
-        if capture and light_populations:
-            raise CLIError(f"{path}: {name} has both capture coefficients and light_populations")
-        any_capture |= capture
-        any_light |= not capture
-        links = set(electron_capture) | {q + 1 for q in hole_capture}
-        concentration = settings.get("concentration")
-        concentration = None if concentration is None else float(concentration)
-        if thermo is not None:
-            from . import from_doped
-
-            if "dark_charge" in settings or "transition_levels" in settings:
-                raise CLIError(f"{path}: with 'doped', {name}'s dark state comes from doped: "
-                               "drop its dark_charge and transition_levels")
-            state = from_doped.dark_defect_state(
-                thermo, str(settings.get("doped_name", name)), temperature=args.temperature,
-                fermi_level=dark_fermi_level, annealing_temperature=doped.get("annealing_temperature"),
-                limit=doped.get("chempot_limit"),
-                bulk_dos=None if doped.get("bulk_dos") is None else str(base / doped["bulk_dos"]),
-            )
-            tolerance = doped.get("gap_tolerance", from_doped.HOST_GAP_TOLERANCE_EV)
-            mismatch = state.check_host_gap(host.band_gap_eV, tolerance=float(tolerance))
-            state = state.restricted_to(links | {q - 1 for q in links} if capture else set(cross))
-            dark = state.populations
+    for name, settings in file.defects.items():
+        try:
+            cross = file.charges(settings.get("cross_sections"), "cross_sections", name,
+                                 convert=lambda v: _read_spectrum_json(file.resolve_path(v)))
+            if not cross:
+                raise CLIError(f"{path}: {name} needs cross_sections")
+            electron_capture = file.charges(settings.get("electron_capture"), "electron_capture", name)
+            hole_capture = file.charges(settings.get("hole_capture"), "hole_capture", name)
+            light_populations = file.charges(settings.get("light_populations"), "light_populations", name)
+            capture = bool(electron_capture or hole_capture)
+            if kinetics and light_populations:
+                raise CLIError(f"{path}: {name}: light_populations are for 'tas defect'; the kinetics compute them")
+            if capture and light_populations:
+                raise CLIError(f"{path}: {name} has both capture coefficients and light_populations")
+            any_capture |= capture
+            any_light |= not capture
+            links = set(electron_capture) | {q + 1 for q in hole_capture}
+            keep = (links | {q - 1 for q in links} if capture else set(cross)) if file.thermo is not None else None
+            state = file.dark_state(name, temperature=args.temperature, keep=keep,
+                                    links=links if capture else None, host_band_gap_eV=host.band_gap_eV)
+        except defects_file.DefectsFileError as exc:
+            raise CLIError(str(exc)) from None
+        dark, concentration = state.dark, state.concentration_cm3
+        if state.source == "doped":
             fermi_levels.add(round(state.fermi_level_eV, 12))
-            if concentration is None:
-                concentration = state.defect_concentration_cm3
-            records[name] = {**state.summary(), "host_band_gap_eV": host.band_gap_eV,
-                             "band_gap_mismatch_eV": mismatch}
-        elif dark_fermi_level is not None:
-            levels = charges(settings.get("transition_levels"), "transition_levels", name)
-            if "dark_charge" in settings:
-                raise CLIError(f"{path}: with dark_fermi_level, {name}'s dark state comes from its "
-                               "transition_levels: drop its dark_charge")
-            if not levels or (capture and set(levels) != links):
-                raise CLIError(f"{path}: with dark_fermi_level, {name} needs transition_levels "
-                               "for each link of its chain")
-            dark = srh.equilibrium_populations(levels, dark_fermi_level, args.temperature)
-        else:
-            if "dark_charge" not in settings:
-                raise CLIError(f"{path}: {name} needs a dark_charge (or give the file a dark_fermi_level "
-                               "and transition_levels, or a 'doped' block)")
-            dark = int(settings["dark_charge"])
-        if concentration is None:
-            raise CLIError(f"{path}: {name} needs a concentration (doped gives none without chemical potentials)")
+            records[name] = state.record
         if kinetics and not capture:
             raise CLIError(f"{path}: {name} needs electron_capture and hole_capture: the kinetics follow "
                            "its populations from them")
@@ -4094,7 +4037,8 @@ def _defects_file(args: argparse.Namespace, host, *, kinetics: bool) -> SimpleNa
     if any_capture and any_light:
         raise CLIError(f"{path}: either every defect has capture coefficients (their shared SRH steady "
                        "state) or none does (light_populations), not a mixture: the defects share the carriers")
-    if thermo is not None:
+    dark_fermi_level = file.dark_fermi_level
+    if file.thermo is not None:
         if len(fermi_levels) > 1:  # pragma: no cover - one thermodynamics gives one Fermi level
             raise CLIError(f"{path}: doped gave the defects different Fermi levels: {sorted(fermi_levels)}")
         dark_fermi_level = fermi_levels.pop()
