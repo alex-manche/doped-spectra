@@ -11,6 +11,10 @@ with each filler:
 - ``bulk``: bulk force constants from ``--bulk-fc`` (by default the
   64-atom ``tests/data/CdTe_bulk_IR``).
 
+A radius the bulk filler refuses (an atom outside it more than 0.5 A from
+its bulk site, as two second-shell Cd of the relaxed v_Cd(0) are within
+5.08 A) is recorded as refused, with the reason.
+
 Per (R, filler) it reports the dimer stretch (the mode with the largest
 weight on the two dimer atoms), its weight, and how far the IR spectrum
 is from the full one: the L1 distance between the two, each broadened
@@ -19,7 +23,7 @@ with a Gaussian of ``--fwhm`` cm^-1, over the L1 norm of the full one.
 Usage
 -----
     python convergence.py --fixture tests/data/CdTe_vCd0_IR_near
-    python convergence.py --fixture DIR --radii 3 5 6 --markdown table.md --figure convergence.png
+    python convergence.py --fixture DIR --radii 3 5.1 6 --markdown table.md --figure convergence.png
 """
 
 from __future__ import annotations
@@ -95,10 +99,15 @@ def converge(fixture: Path, bulk_fc: Path, radii: list[float], fwhm: float) -> d
         for radius in radii:
             root, n_atoms = subset(fixture, radius, Path(scratch))
             for name, fill in fillers.items():
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    freqs, eig, provenance = ir.gamma_modes(root, fill=fill)
-                    spectrum = ir.gamma_point_ir_spectrum(root, fill=fill)
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        freqs, eig, provenance = ir.gamma_modes(root, fill=fill)
+                        spectrum = ir.gamma_point_ir_spectrum(root, fill=fill)
+                except ValueError as exc:
+                    rows.append({"radius_ang": radius, "atoms": n_atoms, "statics": 6 * n_atoms,
+                                 "filler": name, "refused": str(exc)})
+                    continue
                 mode = dimer_mode(freqs, eig, structure, dimer)
                 ir_curve = broadened(spectrum.positions, spectrum.intensities, fwhm, grid)
                 row = {
@@ -131,6 +140,11 @@ def markdown(result: dict) -> str:
         "|---|---|---|---|---|---|---|",
     ]
     for row in result["rows"]:
+        if "refused" in row:
+            reason = row["refused"].split(". ")[0]
+            lines.append(f"| {row['radius_ang']:g} | {row['atoms']} / {row['statics']} | {row['filler']} | "
+                         f"refused: {reason} | | | |")
+            continue
         lines.append(
             f"| {row['radius_ang']:g} | {row['atoms']} / {row['statics']} | {row['filler']} | "
             f"{row['dimer_cm1']:.2f} | {row['dimer_shift_cm1']:+.2f} | {row['dimer_weight']:.3f} | "
@@ -148,7 +162,7 @@ def figure(result: dict, path: Path) -> None:
 
     fig, axes = plt.subplots(1, 2, figsize=(7, 3))
     for name, marker in (("clamped", "o"), ("bulk", "s")):
-        rows = [r for r in result["rows"] if r["filler"] == name]
+        rows = [r for r in result["rows"] if r["filler"] == name and "refused" not in r]
         axes[0].plot([r["radius_ang"] for r in rows], [r["dimer_cm1"] for r in rows], marker=marker, label=name)
         axes[1].plot([r["radius_ang"] for r in rows], [r["ir_l1_difference"] for r in rows], marker=marker, label=name)
     axes[0].axhline(result["full"]["dimer_cm1"], color="k", ls="--", lw=1, label="full")
@@ -163,7 +177,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--fixture", type=Path, default=REPO / "tests" / "data" / "CdTe_vCd0_IR_near")
     parser.add_argument("--bulk-fc", type=Path, default=REPO / "tests" / "data" / "CdTe_bulk_IR")
-    parser.add_argument("--radii", type=float, nargs="+", default=[3.0, 5.0, 6.0])
+    parser.add_argument("--radii", type=float, nargs="+", default=[3.0, 5.1, 5.5, 6.0])
     parser.add_argument("--fwhm", type=float, default=3.0, help="Gaussian FWHM for the IR comparison, cm^-1")
     parser.add_argument("--json", type=Path, default=None)
     parser.add_argument("--markdown", type=Path, default=None)

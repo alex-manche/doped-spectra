@@ -366,9 +366,16 @@ Statics per defect state against R. Each is one VASP run with forces.
 
 - **The counts** are from the bulk geometries in `tests/data`: the
   64-atom CdTe cell around one Cd site, and NFPP around each of its 24 Fe
-  sites (`NFPP_bulk_LEFG_OUTCAR`). A relaxed defect moves the shell
-  boundaries a little. At 4 Å around an Fe there are 13 O, 3–5 Fe (the
-  centre included), 3–5 Na and 5–6 P: the cost plan's numbers.
+  sites (`NFPP_bulk_LEFG_OUTCAR`). At 4 Å around an Fe there are 13 O,
+  3–5 Fe (the centre included), 3–5 Na and 5–6 P: the cost plan's
+  numbers.
+- **A relaxed defect can move them, and set a floor on R.** In the relaxed
+  v_Cd(0) cell (`tests/data/CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR`) two of the
+  twelve second-shell Cd moved 0.51 and 0.57 Å from their bulk sites, out
+  to 5.00 and 5.08 Å. Below R = 5.1 Å the bulk filler refuses that cell,
+  as it should: those two are not bulk. R = 5.1 Å holds the 4 Te and all
+  12 Cd, 96 statics; 5.5 Å, 26 atoms; 6 Å, 28. Every atom beyond 5.1 Å sits
+  within 0.25 Å of its bulk site.
 - **NFPP** is costed at the cost plan's 23–35 core-h per 208-atom static.
   The one real 208-atom NFPP static here, `NFPP_bulk_LEFG_OUTCAR`, took
   23.4 core-h (3,006 s on 28 cores, ISPIN=2), the low end.
@@ -410,6 +417,113 @@ difference between two methods' tensors would be meaningless. The manifest
 records the method and the parsed spectrum reports it as `epsilon_method`.
 An LCALCEPS `vasprun.xml` stores ε as `epsilon_scf`, which the parse reads
 as it reads LEPSILON's `epsilon`.
+
+## Raman for every mode, from the IR displacement runs
+
+Per-mode Raman displaces the cell along one mode at a time: two
+dielectric runs per mode, chosen in advance. `spec ir setup --with-epsilon`
+makes every displacement static a LEPSILON (or, with `--epsilon-method
+lcalceps`, LCALCEPS) run as well, so the same runs give the force
+constants and, for each displaced atom a and direction β,
+∂ε/∂u_aβ = (ε(+u) − ε(−u))/2u. The Raman tensor of *any* mode m is then
+
+    α′_m = V/(4π) Σ_aβ (∂ε/∂u_aβ) X_m,aβ
+
+with X the mass-weighted eigendisplacements: the chain rule along the
+displacement raman.py uses, with its V/(4π). `atomic_raman.py` does this.
+
+```bash
+spec ir setup --structure vCd0_CONTCAR --output-dir vCd0/ir_near \
+    --displace-within 5 --defect-frac-coords 0 0 0 --with-epsilon
+spec ir setup --structure CdTe_prim --kpoints "6 6 6" --output-dir bulk/eps --with-epsilon
+# ... run both ...
+spec raman parse --ir-dir vCd0/ir_near --fill bulk --bulk-fc bulk/ir --bulk-tensors bulk/eps
+```
+
+- **The atoms outside R** take bulk atomic Raman tensors (`--bulk-tensors`):
+  from `spec ir setup --with-epsilon` on a bulk cell, with Phonopy's
+  symmetry-reduced displacements. Each displaced atom's tensor is fitted
+  to its runs and their images under its site symmetry, which also fills
+  in a direction Phonopy displaced one way only. It is carried to the
+  equivalent sites by the space group (a rank-3 tensor: all three indices
+  rotate), rescaled by V_bulk/V_defect because ε is a cell average, and
+  mapped onto the defect cell with the bulk filler's site map and its
+  refusals. In primitive CdTe that is 2 runs.
+- **Clamped modes need none of that**: they move the displaced atoms only.
+- **`--modes-from DIR`** takes the modes from another calculation of the
+  same cell, a full finite-displacement or DFPT run, and the tensors from
+  `--ir-dir`. A cell with other atoms or another order is refused.
+- **The sum rule** Σ_a ∂ε/∂u_a = 0 (a rigid translation changes no ε) is
+  checked on every parse, like `born_charge_sum`, and warned about past
+  10% of the largest atomic tensor. A charged cell does not break it: the
+  compensating background is uniform. It is the sharpest test that R is
+  large enough. On the model below, R = 3.5 Å left it at 20% with the
+  intensities still within 1.3% of the strongest line, and R = 5 Å at
+  10⁻⁵.
+- **The noise is measured in the runs.** Each ± pair gives an odd part,
+  the signal, and an even part, ε₀ plus an O(u²) curvature plus noise. The
+  scatter of the even parts is an upper bound on the noise; a median
+  signal-to-noise below 3 warns. On the noiseless model it is about 100,
+  set by the curvature at u = 0.01 Å.
+
+**The displacement is provisional.** 0.01 Å is Phonopy's default for
+forces. Whether ε differences rise far enough above the SCF noise at that
+size is to be measured, not assumed:
+`studies/2026-10-15_eps_displacement_noise/` is prepared to set the
+default and EDIFF from real output.
+
+**What it costs.** Six dielectric runs per displaced atom, against two per
+mode for per-mode Raman, so per-mode Raman stays cheaper for up to
+3 × (displaced atoms) modes. On v_Cd(0) at R = 5 Å: 96 LEPSILON runs,
+≈ 500 core-h at the 5.2 core-h a 64-atom CdTe LEPSILON took at ISPIN=1
+(`CdTe_bulk_IR/born_charges/OUTCAR`; *about twice that* at the ISPIN=2 new
+runs need), against ≈ 94 core-h for the 9 modes done per mode. On NFPP at R = 4 Å: 150–162 runs, ≈ 6,750–45,000 core-h, an
+*estimate* at the cost plan's 45–280 core-h per LEPSILON, against
+900–5,600 for 10 modes. It pays when more modes are wanted than that, or
+when nobody knows in advance which modes carry the defect: then it gives
+all of them, and IR, from one set of runs.
+
+**Without any defect DFT: projection onto bulk Γ modes.** `spec raman
+parse --ir-dir D --projection --bulk-tensors B` follows Hashemi et al.,
+Phys. Rev. Materials 3, 023806 (2019), arXiv:1902.02143, Eqs. 7–8. Each
+mode j is projected onto the bulk primitive cell's Γ modes, folded into
+the cell: w_ij = ⟨e_i^PC|e_j⟩ over the cell's atoms, signed, and
+R_j = Σ_i w_ij R_i^PC. Only the bulk's tensors are needed.
+
+- It cannot describe a mode built on a bond the bulk does not have, on a
+  defect site, or a folded zone-boundary mode the defect made Raman-active.
+  Each mode's captured weight, Σ_i w_ij²/N_cells, is recorded; below 0.8
+  (`--projection-threshold`) the mode is listed under `not_described` and
+  left out of the spectrum. It is never given a silently small intensity.
+- On a model of v_Cd with a 2.83 Å Te–Te dimer, the strongest line is the
+  dimer stretch, and its captured weight is 0.00: the projection lists it.
+  The TO-like lines (captured 0.83–0.86) come out within 4–10% of the
+  atomic tensors'. For Zn on a Cd site, a mass change only, the TO triplet
+  keeps 0.976 and agrees to 1.6%.
+- It needs the bulk's Γ optical modes apart from the folded ones. With a
+  nearly flat optical branch the same vacancy mixed them: no optical mode
+  kept more than 0.70, and nothing was described.
+
+**Checked on known answers** (`tests/test_atomic_raman.py`, with a
+bond-polarisability model whose ε is an exact function of the geometry):
+the T2 Raman tensor of bulk CdTe from atomic tensors matches raman.py's
+per-mode d(ε)/dQ to 2 × 10⁻⁵; the symmetry fit recovers the model's
+tensors on all 64 atoms of the supercell from 2 displacements; the v_Cd
+dimer model's spectrum, DFT tensors within 5 Å and bulk ones outside,
+matches the exact one to 2 × 10⁻⁵.
+
+**On the relaxed v_Cd(0) geometry itself** (a bond-polarisability model
+on the real cell, against the model's exact spectrum): the bulk tensors
+refuse R < 5.1 Å, for the two displaced Cd. From 5.1 Å the strong lines,
+the dimer's among them, are within 2%, but the sum rule warns (17.4% at
+5.1 Å, 14.8% at 5.5, 8.4% at 6.0) and the worst weak line is 30%, 26% and
+13% off. The atoms bonded to the two displaced Cd are not bulk-like
+either. So the sum rule is worth reading before the weak lines are.
+
+**Not yet checked on real output**: whether the 9 per-mode v_Cd(0) lines
+come back with the dimer's intensity relative to the host modes
+(`studies/2026-10-15_vCd0_atomic_raman/`, staged to R = 5.1, 5.5 and
+6.0 Å), and the noise test above.
 
 ## Sorting Raman-candidate modes by frequency is not enough
 

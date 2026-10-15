@@ -375,6 +375,34 @@ Where the two meet, they have to describe the same crystal.
   uses that radius to decide which atoms are far from the defect, and so
   looks at fewer of them in a non-cubic cell.
 
+## Raman from atomic tensors: what can go quietly wrong
+
+`spec raman parse --ir-dir` builds every mode's Raman tensor from
+d(eps)/du ([`techniques.md`](techniques.md#raman-for-every-mode-from-the-ir-displacement-runs)).
+
+- **A displacement too small for eps.** Moving one atom of a 64-atom cell
+  by 0.01 Å changes a cell-averaged eps by little. If that change is not
+  well above the SCF noise, the tensors are noise and the spectrum still
+  looks like one. The parse bounds the noise from the runs' own ± pairs
+  and warns below a signal-to-noise of 3; the default displacement is to
+  be fixed by the prepared measurement, not by habit.
+- **Bulk tensors from other settings or another k-sampling.** The bulk
+  tensors and the defect runs meet at the edge of R, like the bulk and
+  DFT force constants. A primitive cell on a dense mesh against a Γ-only
+  defect cell is a mismatch of this kind. It shows in the sum rule; the
+  cleanest bulk tensors for a Γ-only defect cell are the same supercell's,
+  also Γ-only, which costs 2 runs for CdTe by symmetry.
+- **The projection only sees what the bulk has.** A dimer, a defect site
+  or a newly active zone-boundary mode has no weight in the bulk's Γ
+  modes, and those are exactly the lines that identify a defect. They are
+  listed as not described, and left out, rather than drawn small. Where
+  the bulk's Γ optical modes are close in frequency to its folded ones, a
+  defect mixes them, and in a small cell little or nothing may be
+  described at all.
+- **Per-mode Raman is still cheaper for a few modes.** Six dielectric runs
+  per displaced atom against two per mode: for fewer than 3 × (displaced
+  atoms) modes, select them and run per mode.
+
 ## Potential alignment on a charged supercell
 
 Every VASP calculation fixes its own electrostatic zero. Two supercells

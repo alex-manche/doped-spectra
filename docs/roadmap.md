@@ -291,12 +291,26 @@ Moved here from the README so the README itself stays a one-page overview.
         at 153.6 cm⁻¹ and the IR spectrum against R for each filler,
         against the full 378-static set on BlueBEAR
         (`scripts/vCd0_hybrid_hessian/` extracts the fixture).
-    - **Next: Raman for every mode from the same displacement runs.**
-      LEPSILON or LCALCEPS at each displacement gives d(eps)/du for every
-      atom near the defect; bulk atomic Raman tensors cover the rest; and
-      projection onto bulk Gamma modes (Hashemi et al., arXiv:1902.02143)
-      is the fallback with no extra DFT, which must say where it cannot
-      describe a mode.
+    - **Raman for every mode from the same displacement runs.** *Done*:
+      `atomic_raman.py`, `spec ir setup --with-epsilon`, `spec raman parse
+      --ir-dir [--bulk-tensors] [--modes-from] [--projection]`. LEPSILON or
+      LCALCEPS at each displacement gives d(eps)/du of every displaced
+      atom, and the Raman tensor of any mode follows in raman.py's
+      convention. Bulk atomic tensors, fitted with the site symmetry and
+      carried by the space group, cover the atoms outside R. The sum rule
+      is checked on every parse, and the noise is bounded from the runs'
+      own +/- pairs. Projection onto bulk Gamma modes (Hashemi et al.,
+      arXiv:1902.02143) is the fallback with no defect DFT; it lists the
+      modes it cannot describe.
+      - Checked on a bond-polarisability model: the T2 tensor of bulk CdTe
+        against per-mode d(eps)/dQ to 2e-5; a v_Cd dimer model to 2e-5.
+      - It is not cheaper than per-mode Raman for a few modes: six
+        dielectric runs per displaced atom against two per mode
+        (`docs/techniques.md`).
+      - **Still to check on real output**: the noise against the
+        displacement size, which sets the default
+        (`studies/2026-10-15_eps_displacement_noise/`), and the 9 per-mode
+        v_Cd(0) lines (`studies/2026-10-15_vCd0_atomic_raman/`).
     - **Then an MLIP force engine** for `--fill mlip` (any ASE calculator,
       a fitted model refused across charge states or mixed settings, and a
       validation gate against held-out DFT), and a spike on ML dielectric

@@ -216,6 +216,26 @@ enough. Grow R until the lines you care about stop moving. The same
 [`techniques.md`](techniques.md#a-hybrid-hessian-dft-near-the-defect-bulk-or-a-potential-elsewhere)
 has the costs and what is refused.
 
+**Raman for every mode from the same runs.** Add `--with-epsilon` to the
+setup, and each displacement static computes the dielectric tensor too.
+The atoms outside R then need bulk Raman tensors, from the same setup on a
+bulk cell (2 runs for CdTe by symmetry):
+
+```bash
+spec ir setup --structure vCd0_CONTCAR --output-dir vCd0/ir_near \
+    --displace-within 6 --defect-frac-coords 0.0 0.0 0.0 --with-epsilon
+spec ir setup --structure CdTe_bulk_CONTCAR --output-dir bulk/eps --with-epsilon --symprec 0.01
+# ... run them ...
+spec raman parse --ir-dir vCd0/ir_near --fill bulk --bulk-fc bulk/ir --bulk-tensors bulk/eps
+# no eps in the defect runs at all: project onto the bulk's Gamma modes instead
+spec raman parse --ir-dir vCd0/ir_near --fill bulk --bulk-fc bulk/ir --bulk-tensors bulk/eps --projection
+```
+
+The projection prints the modes it cannot describe, the dimer stretch
+among them, and leaves them out of the spectrum.
+[`techniques.md`](techniques.md#raman-for-every-mode-from-the-ir-displacement-runs)
+says when each route pays.
+
 ### 3.3 v_Cd(−2): IR on a charged cell
 
 `spec ir setup --from-json` **refuses** a charged entry, and that refusal

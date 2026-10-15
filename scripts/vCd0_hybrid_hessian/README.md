@@ -17,12 +17,18 @@ the atoms within R of the vacancy are exactly what `spec ir setup
 from them without a single new calculation. How close does it get to the
 full result as R grows, for each filler?
 
-| R (Å) | atoms displaced | statics |
+| R (Å) | atoms displaced, in the relaxed cell | statics |
 |---|---|---|
 | 3 | 4 (the four Te next to the vacancy) | 24 |
-| 5 | 16 (+ 12 Cd at 4.63 Å) | 96 |
-| 6 | 28 (+ 12 Te at 5.43 Å) | 168 |
+| 5.1 | 16 (+ the 12 second-shell Cd, 4.46–5.08 Å) | 96 |
+| 5.5 | 26 (+ 10 Te, 5.29–5.46 Å) | 156 |
+| 6 | 28 (+ 2 Te at 5.63 and 5.66 Å) | 168 |
 | full | 63 | 378 |
+
+The relaxation moved two of the second-shell Cd 0.51 and 0.57 Å from their
+bulk sites, out to 5.00 and 5.08 Å (`tests/data/CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR`).
+Below 5.1 Å they sit outside R, and the bulk filler refuses the cell, as
+it should; `convergence.py` records the refusal and goes on.
 
 ## Run it
 
@@ -35,7 +41,7 @@ full result as R grows, for each filler?
 python extract_fixture.py --fd-dir <cdte_ir/.../v_Cd_0_IR> --radius 6.0
 
 # 2. The convergence table and figure, from the fixture alone.
-python convergence.py --radii 3 5 6 --markdown table.md --figure convergence.png
+python convergence.py --radii 3 5.1 5.5 6 --markdown table.md --figure convergence.png
 ```
 
 `extract_fixture.py` finds the vacancy with doped
