@@ -8,11 +8,12 @@ on the relaxed v_Cd(0) cell. It needs `pip install "doped-spectra[mlip]"`
 first use.
 
 ```bash
-python check.py --output result.json      # about 30 minutes on a laptop CPU
+python check.py --output result.json      # about 20 minutes on a laptop CPU
 ```
 
 Run on 2026-10-15 (mace-torch 0.3.16, torch 2.14.1 CPU, Intel i5-10210U, 4
-threads, weights SHA-256 75428afe…fb638):
+threads, weights SHA-256
+75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638):
 
 | | result |
 |---|---|
