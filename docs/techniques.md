@@ -256,8 +256,9 @@ item 14. `hessian.py` puts the matrix together in this order:
 - a pair farther apart than `--cutoff` is zero, whatever its source;
 - a pair involving a displaced atom takes the DFT value;
 - every other pair takes the filler's;
-- the result is symmetrised, and the acoustic sum rule is restored on
-  the self-terms, Φ_ii = −Σ_(j≠i) Φ_ij.
+- the result is symmetrised, and the acoustic sum rule is restored: on
+  the self-terms, Φ_ii = −Σ_(j≠i) Φ_ij, and through the pairs for the part
+  a symmetric self-term cannot take (below).
 
 Two departures from the papers, both deliberate:
 

@@ -67,12 +67,11 @@ put 0.27 of the 0.49 eV/A^2 between second-neighbour Cd into an
 antisymmetric part. On a translation-invariant model of v_Cd built from
 them, R = 3 A (its 12 second neighbours outside) left the rigid
 translations at 1.8i cm^-1 with the self-blocks alone, 0.5i at R = 5 A.
-It is removed by the
-smallest change to the pairs already present, weighted by their size
-(``_remove_antisymmetric_remainder``), which leaves zero pairs zero and
-the self-blocks as set. The record holds the self-block correction, the
-remainder and the pair correction; a large remainder says the defect
-changed a pair that reaches outside R.
+The remainder is removed by the smallest change to the pairs already
+present, weighted by their size (``_remove_antisymmetric_remainder``),
+which leaves zero pairs zero and the self-blocks as set. The record holds
+the self-block correction, the remainder and the pair correction; a large
+remainder says the defect changed a pair that reaches outside R.
 
 3. The bulk filler
 ------------------
@@ -184,17 +183,17 @@ HYBRID_HESSIAN_NOTES = {
         "frequencies of a hybrid Hessian: DFT force constants for every pair "
         "involving an atom within the radius, bulk force constants mapped onto "
         "the defect cell for the pairs between the atoms outside it (zero beyond "
-        "the cutoff, if one is set), and the acoustic sum rule restored on the "
-        "self-terms. These are modes of the whole cell, with the crystal outside "
-        "the radius described as bulk instead of held fixed"
+        "the cutoff, if one is set), and the acoustic sum rule restored. These "
+        "are modes of the whole cell, with the crystal outside the radius "
+        "described as bulk instead of held fixed"
     ),
     "mlip": (
         "frequencies of a hybrid Hessian: DFT force constants for every pair "
         "involving an atom within the radius, force constants from the machine-"
         "learned potential named under 'mlip', at the DFT geometry, for the pairs "
-        "between the atoms outside it, and the acoustic sum rule restored on the "
-        "self-terms. These are modes of the whole cell, with the crystal outside "
-        "the radius described by that potential instead of held fixed"
+        "between the atoms outside it, and the acoustic sum rule restored. These "
+        "are modes of the whole cell, with the crystal outside the radius "
+        "described by that potential instead of held fixed"
     ),
 }
 
@@ -276,8 +275,8 @@ def assemble_hybrid_force_constants(
     ``filler_fc`` holds the filler's force constants; only its block
     between the atoms outside R is used. The DFT rows replace every pair
     involving a displaced atom, the result is symmetrised, pairs beyond
-    ``cutoff`` (Angstrom) are zeroed, and the self-terms are set from the
-    acoustic sum rule (module docstring, parts 1 and 2).
+    ``cutoff`` (Angstrom) are zeroed, and the acoustic sum rule is restored
+    (module docstring, parts 1 and 2).
     """
     structure = rows.structure
     n = len(structure)

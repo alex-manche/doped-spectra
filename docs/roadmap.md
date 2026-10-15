@@ -280,10 +280,10 @@ Moved here from the README so the README itself stays a one-page overview.
       onto the defect cell (Razinkovas et al., PRB 104, 045303 (2021),
       Sec. V) or from an interatomic potential at the DFT geometry
       (Sharma et al., arXiv:2505.01403, Eq. 6), and the acoustic sum rule
-      is restored on the self-blocks. The clamped partial Hessian stays the
-      default, and its numbers have not moved. At 4 Å around an Fe in NFPP
-      this is 150–162 statics instead of 1,248
-      (`docs/techniques.md`, "What it costs").
+      is restored exactly, with the Hessian kept symmetric. The clamped
+      partial Hessian stays the default, and its numbers have not moved.
+      At 4 Å around an Fe in NFPP this is 150–162 statics instead of
+      1,248 (`docs/techniques.md`, "What it costs").
       - Checked on known answers: bulk CdTe embedded into itself, for any
         R; spring networks with a stiffened bond or a vacancy, from the
         same cell and from a smaller one.
