@@ -221,3 +221,44 @@ class HarmonicCalculator(Calculator):
             "energy": 0.5 * float(np.einsum("ia,ijab,jb->", u, self.force_constants, u)),
             "forces": harmonic_forces(self.force_constants, u),
         }
+
+
+class NonConservativeCalculator(HarmonicCalculator):
+    """Energy from ``force_constants``, forces from another matrix: what a
+    model that predicts forces directly looks like to the guard."""
+
+    def __init__(self, reference: Structure, force_constants: np.ndarray, force_model: np.ndarray, **kwargs):
+        super().__init__(reference, force_constants, **kwargs)
+        self.force_model = np.asarray(force_model, dtype=float)
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        delta = self.atoms.get_positions() - self.reference
+        frac = delta @ np.linalg.inv(self.cell)
+        u = (frac - np.rint(frac)) @ self.cell
+        self.results["forces"] = harmonic_forces(self.force_model, u)
+
+
+class RoundedEnergyCalculator(HarmonicCalculator):
+    """A conservative model whose energy carries float32-like rounding."""
+
+    def __init__(self, reference: Structure, force_constants: np.ndarray, offset: float = -300.0,
+                 resolution: float = 1e-4, **kwargs):
+        super().__init__(reference, force_constants, **kwargs)
+        self.offset, self.resolution = offset, resolution
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        energy = self.results["energy"] + self.offset
+        self.results["energy"] = round(energy / self.resolution) * self.resolution
+
+
+#: Set by a test, read by ``harmonic_factory``: how the CLI's --model
+#: module:function route gets a harmonic potential of a given cell.
+FACTORY_MODEL: dict = {}
+
+
+def harmonic_factory(device: str = "cpu", dtype: str = "float64"):
+    """``--model _harmonic:harmonic_factory``: a HarmonicCalculator of the
+    cell and force constants in ``FACTORY_MODEL``."""
+    return HarmonicCalculator(FACTORY_MODEL["structure"], FACTORY_MODEL["force_constants"])
