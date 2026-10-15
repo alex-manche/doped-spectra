@@ -325,9 +325,17 @@ def generate_ir_calculation(
     defect_frac_coords=None,
     with_epsilon: bool = False,
     epsilon_method: str = "lepsilon",
+    rattled: int = 0,
+    rattle_amplitude: float = 0.04,
+    rattle_seed: int = 0,
 ) -> dict:
     """Write Phonopy finite-displacement + LEPSILON VASP inputs for the IR
     workflow, starting from a relaxed (defect) supercell.
+
+    ``rattled``: also write that many force statics of the cell with every
+    atom moved uniformly within ``rattle_amplitude`` A (Zhou et al.'s
+    recipe for training an interatomic potential, arXiv:2509.00498), under
+    ``rattled_statics/``, for ``backends.mlip.mlip_training_data``.
 
     ``with_epsilon``: every displacement static also computes the
     dielectric tensor, by ``epsilon_method`` (``"lepsilon"`` or
@@ -422,10 +430,12 @@ def generate_ir_calculation(
     epsilon_record = {"with_epsilon": bool(with_epsilon), "epsilon_method": method}
 
     if displace_within is not None:
-        return _generate_partial_ir_calculation(
+        info = _generate_partial_ir_calculation(
             structure, output_dir, distance, displace_within, defect_frac_coords,
             incar, born_incar, kpts, potcar_path, epsilon_record,
         )
+        return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
+                            phonon_incar(phonon_incar_settings), kpts, potcar_path)
 
     phonon = _build_displacement_phonon(
         structure, distance, is_diagonal, is_plusminus, symprec
@@ -478,13 +488,49 @@ def generate_ir_calculation(
     with open(manifest_path, "w") as f:
         yaml.safe_dump(manifest, f, sort_keys=False)
 
-    return {
+    info = {
         "phonon": phonon,
         "phonopy_yaml": yaml_path,
         "manifest_path": manifest_path,
         "displacement_dirs": disp_dirs,
         "born_charges_dir": born_dir,
     }
+    return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
+                        phonon_incar(phonon_incar_settings), kpts, potcar_path)
+
+
+def _add_rattled(info: dict, structure: Structure, output_dir: Path, count: int, amplitude: float,
+                 seed: int, incar, kpts: Kpoints, potcar_path) -> dict:
+    """``rattled_statics/rattle-NNN``: plain force statics of the cell with
+    every atom moved within ``amplitude`` A, recorded in ir_manifest.yaml."""
+    if count <= 0:
+        return info
+    import yaml
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from .backends.mlip import rattled_structures
+
+    if amplitude <= 0:
+        raise ValueError(f"rattle_amplitude must be positive, got {amplitude}")
+    root = output_dir / "rattled_statics"
+    dirs = []
+    for k, moved in enumerate(rattled_structures(structure, count, amplitude, seed), start=1):
+        d = root / f"rattle-{k:03d}"
+        d.mkdir(parents=True, exist_ok=True)
+        Poscar(moved).write_file(d / "POSCAR")
+        incar.write_file(d / "INCAR")
+        kpts.write_file(d / "KPOINTS")
+        if potcar_path is not None:
+            copy_potcar_if_needed(potcar_path, d / "POTCAR")
+        dirs.append(d)
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    manifest["provenance"]["rattled_statics"] = {
+        "count": count, "amplitude_ang": float(amplitude), "seed": seed,
+        "recipe": "every atom moved uniformly within the amplitude (Zhou et al., arXiv:2509.00498)",
+        "vasp_binary": vasp_binary_for(kpts, incar),
+    }
+    info["manifest_path"].write_text(yaml.safe_dump(manifest, sort_keys=False))
+    return {**info, "rattled_dirs": dirs}
 
 
 _PARTIAL_HESSIAN_YAML = "partial_hessian.yaml"
@@ -674,7 +720,20 @@ def _partial_hessian_rows(output_dir: Path, vasprun_name: str = "vasprun.xml"):
         defect_frac_coords=tuple(float(c) for c in provenance["defect_frac_coords"]),
         n_calcs=len(data["displacements"]),
         poscar_sha256=provenance.get("poscar_sha256"),
+        charge=_run_charge_or_none(vaspruns[0]),
     )
+
+
+def _run_charge_or_none(vasprun: Path) -> int | None:
+    """The cell's charge state from a displacement run's NELECT and
+    POTCAR valences, or ``None`` where the file does not carry them (a
+    trimmed fixture, say)."""
+    from .backends.mlip import run_charge
+
+    try:
+        return run_charge(vasprun)
+    except Exception:  # noqa: BLE001 -- provenance for the mlip charge check, never a precondition
+        return None
 
 
 def partial_hessian_modes(
