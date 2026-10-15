@@ -3,8 +3,8 @@ Hessian.
 
 The potential is an ASE calculator with exact force constants
 (``_harmonic.HarmonicCalculator``), so no model is needed in CI; a
-non-conservative one and one with float32-like energies stand in for what
-the guard must refuse. Training data comes from copies of a real VASP 6.6.0
+non-conservative one stands in for what the guard must refuse, and one
+with float32-like energies for what it must not. Training data comes from copies of a real VASP 6.6.0
 force run (``tests/data/CdTe_bulk_IR``), edited where a test needs another
 setting.
 """
@@ -70,38 +70,57 @@ def test_the_guard_passes_a_conservative_model_and_refuses_the_rest():
     structure = _cubic(3)
     fc = _springs(structure)
     record = check_conservative(HarmonicCalculator(structure, fc), structure)
-    assert record["largest_ev_per_ang"] < 1e-6
+    assert record["largest_asymmetry_ev_per_ang2"] < 1e-8 and len(record["pairs"]) == 6
+    assert {pair["atoms"][0] == pair["atoms"][1] for pair in record["pairs"]} == {True, False}
 
     # A force that circulates in the xy plane is no energy's gradient: the
-    # failure of a model that predicts forces directly.
+    # failure of a model that predicts forces directly. Its force constant
+    # between x and y of one atom is K - 1 one way round and K + 1 the other.
     curl = fc.copy()
     for i in range(len(structure)):
         curl[i, i] += 1.0 * np.array([[0, -1, 0], [1, 0, 0], [0, 0, 0]])
-    with pytest.raises(ValueError, match="not the gradient of its energy"):
+    with pytest.raises(ValueError, match="have a curl"):
         check_conservative(NonConservativeCalculator(structure, fc, curl), structure)
-    # A conservative model with float32-like energy rounding fails too.
-    with pytest.raises(ValueError, match="float64"):
-        check_conservative(RoundedEnergyCalculator(structure, fc), structure)
+    # Energies are not used: rounding them, as float32 does, changes nothing.
+    rounded = check_conservative(RoundedEnergyCalculator(structure, fc), structure)
+    assert rounded["largest_asymmetry_ev_per_ang2"] < 1e-8
 
 
 def test_the_filler_records_residuals_asymmetry_and_the_relaxation(tmp_path):
-    """The potential's minimum 0.03 A away from the DFT geometry, for one
-    atom: a residual force of 0.03 A times that atom's self-term, 2 K1 +
-    4 K2, warned about; the relaxation diagnostic finds the 0.03 A, less
-    the 0.03/27 A by which the whole cell drifts, to within the few mA its
-    fmax of 0.01 eV/A leaves on the softest springs. A
-    non-conservative model, let through on purpose, leaves its mark as an
+    """The potential's minimum 0.03 A away from the DFT geometry for one
+    atom: a residual force of 0.03 A times its self-term, 2 K1 + 4 K2.
+    Inside R it is recorded and not warned about, since the DFT rows are
+    used there; outside R it is warned about. The relaxation diagnostic
+    finds the 0.03 A, less the 0.03/27 A by which the whole cell drifts, to
+    within the few mA its fmax of 0.01 eV/A leaves on the softest springs.
+    A non-conservative model, let through on purpose, leaves its mark as an
     asymmetric force-constant block."""
+    import warnings
+
     structure = _cubic(3)
     fc = _springs(structure)
     rows = _rows(structure, fc, structure[0].frac_coords, 3.1)
-    shifted = structure.copy()
-    shifted.translate_sites([0], [0.03, 0.0, 0.0], frac_coords=False)
-    with pytest.warns(UserWarning, match="not its minimum"):
-        _, record, _ = MLIPFiller(HarmonicCalculator(shifted, fc), relax=True).force_constants(rows)
+    far = _neighbour(structure, 0, [1, 1, 1])
+    assert far not in rows.displaced
+
+    inside = structure.copy()
+    inside.translate_sites([0], [0.03, 0.0, 0.0], frac_coords=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _, record, _ = MLIPFiller(HarmonicCalculator(inside, fc)).force_constants(rows)
+    assert not [w for w in caught if "not its minimum" in str(w.message)]
     assert record["residual_force_max_ev_per_ang"] == pytest.approx(0.03 * (2 * K1 + 4 * K2), rel=1e-6)
+    # Outside R, only the next-nearest springs feel it: K2 times the 0.03 A
+    # along a [110] bond.
+    assert record["residual_force_max_outside_ev_per_ang"] == pytest.approx(K2 * 0.03 / np.sqrt(2), rel=1e-6)
+
+    outside = structure.copy()
+    outside.translate_sites([far], [0.03, 0.0, 0.0], frac_coords=False)
+    with pytest.warns(UserWarning, match=rf"outside R \(atom {far}\)"):
+        _, record, _ = MLIPFiller(HarmonicCalculator(outside, fc), relax=True).force_constants(rows)
+    assert record["residual_force_max_outside_ev_per_ang"] == pytest.approx(0.03 * (2 * K1 + 4 * K2), rel=1e-6)
     assert record["relaxation_diagnostic"]["largest_move_ang"] == pytest.approx(0.03 * 26 / 27, abs=5e-3)
-    assert record["conservative_check"]["largest_ev_per_ang"] < 1e-6
+    assert record["conservative_check"]["largest_asymmetry_ev_per_ang2"] < 1e-8
     assert record["force_constant_asymmetry"] < 1e-8
     assert record["validated"] is False
 
@@ -372,14 +391,11 @@ def test_raman_from_mlip_modes_uses_the_atomic_tensors(tmp_path):
     by_bulk = atomic_raman_spectrum(out, fill=BulkFiller(ir._phonon_with_force_constants(bulk, cdte_springs(bulk))),
                                     bulk_tensors=tmp_path / "prim")
     # The model springs give the Cd 4.68 A from a dimer Te a next-nearest
-    # spring whose constant depends on which atom comes first: no energy
-    # has those forces, and the guard says so. Symmetrised, they are a
-    # potential; the hybrid takes the pairs with displaced atoms from the
-    # DFT rows either way.
+    # spring whose constant depends on which atom comes first: not a
+    # potential. Symmetrised, they are one; the hybrid takes the pairs with
+    # displaced atoms from the DFT rows either way.
     springs = cdte_springs(structure, dimer)
     potential = HarmonicCalculator(structure, 0.5 * (springs + springs.transpose(1, 0, 3, 2)))
-    with pytest.raises(ValueError, match="not the gradient"):
-        MLIPFiller(HarmonicCalculator(structure, springs)).force_constants(ir._partial_hessian_rows(out))
     by_mlip = atomic_raman_spectrum(out, fill=MLIPFiller(potential), bulk_tensors=tmp_path / "prim")
     assert by_mlip.metadata["hybrid_hessian"]["filler"] == "mlip"
     assert by_mlip.intensities == pytest.approx(by_bulk.intensities, rel=1e-4, abs=1e-6)

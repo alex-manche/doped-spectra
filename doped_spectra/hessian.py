@@ -870,12 +870,18 @@ class MLIPFiller:
 
         residual_norms = np.linalg.norm(residual, axis=1) if n else np.zeros(1)
         largest = float(residual_norms.max())
-        if largest > RESIDUAL_FORCE_WARN_EV_PER_ANG:
+        # The force constants the potential gives are those of the atoms
+        # outside R: it is their residual force that says whether it sits
+        # near its own minimum there. Inside R the DFT rows are used.
+        far = residual_norms[outside] if len(outside) else np.zeros(1)
+        largest_outside = float(far.max())
+        if largest_outside > RESIDUAL_FORCE_WARN_EV_PER_ANG:
             warnings.warn(
-                f"The potential's forces at the DFT geometry reach {largest:.3g} eV/A (atom "
-                f"{int(residual_norms.argmax())}): the geometry is not its minimum, and its force "
-                "constants are taken away from it. The relaxation diagnostic (relax=True, CLI "
-                "--mlip-relax) says how far its minimum is; backends/mlip.py, part 3.",
+                f"The potential's forces at the DFT geometry reach {largest_outside:.3g} eV/A on the "
+                f"atoms outside R (atom {int(outside[int(far.argmax())])}): there the geometry is not its "
+                "minimum, and the force constants it gives are taken away from it. The relaxation "
+                "diagnostic (relax=True, CLI --mlip-relax) says how far its minimum is; "
+                "backends/mlip.py, part 3.",
                 stacklevel=3,
             )
         block = fc[np.ix_(outside, outside)]
@@ -889,6 +895,7 @@ class MLIPFiller:
             "force_calls": 1 + 6 * len(outside),
             "n_atoms_from_mlip": len(outside),
             "residual_force_max_ev_per_ang": largest,
+            "residual_force_max_outside_ev_per_ang": largest_outside,
             "residual_force_rms_ev_per_ang": float(np.sqrt(np.mean(residual_norms**2))),
             "conservative_check": guard,
             "force_constant_asymmetry": asymmetry,

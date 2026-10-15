@@ -33,17 +33,27 @@ or ``module:function`` returning a calculator. Loaded lazily, in float64.
   and licence are recorded; a licence this module does not know is
   recorded as unknown, not guessed.
 
-2. Guard: forces must be the energy's gradient
-----------------------------------------------
-Before use, ``check_conservative`` compares the model's forces with -dE/dx
-by central differences at a few coordinates of a rattled geometry, and
-refuses beyond ``CONSERVATIVE_TOLERANCE_EV_PER_ANG``. A conservative model
-in float64 agrees to 10^-6 eV/A or better; a direct-force model disagrees
-by its own force error, tens of meV/A; float32 energies of a few hundred
-atoms carry ~10^-4 eV of rounding, which a 0.005 A difference turns into
-0.01-0.1 eV/A, so a float32 model fails too, as it should for phonons. The
-tolerance is a tenth of the 0.03 eV/A that a 0.01 A displacement produces
-across a 3 eV/A^2 bond: the force differences force constants are made of.
+2. Guard: forces must have no curl
+----------------------------------
+Force constants are differences of forces, and a conservative force field
+has a symmetric Jacobian: the force constant between (i, alpha) and
+(j, beta) is the same whichever of the two is displaced. Before use,
+``check_conservative`` measures both ways round, for random pairs on a
+rattled cell (each atom's own block, across its directions, and its
+neighbours'), and refuses beyond ``CONSERVATIVE_TOLERANCE_EV_PER_ANG2``.
+That is the property phonons need, measured on forces alone.
+
+Loew et al. (arXiv:2412.16551) found that models which "predict forces as
+a separate output rather than deriving them as energy gradients" (ORB,
+eqV2-M) give poor, often imaginary phonons; their Jacobians are not
+symmetric. The test does not compare forces with -dE/dx: energies carry
+rounding that force differences do not. MACE-MPA-0 in float32 differs from
+its own -dE/dx by 0.0021 eV/A on 64-atom CdTe and 0.016 eV/A on 216
+atoms, while its float32 force constants give the float64 Gamma modes to
+0.015 cm^-1 (scripts/mlip_foundation_cdte). The tolerance, 0.01 eV/A^2,
+moves a 140 cm^-1 mode of a 1 eV/A^2 bond by at most 0.7 cm^-1, a third
+of the validation gate's mean (part 6); MACE-MPA-0 sits two orders of
+magnitude inside it.
 
 3. Geometry
 -----------
@@ -106,7 +116,7 @@ import numpy as np
 
 __all__ = [
     "KNOWN_MODELS",
-    "CONSERVATIVE_TOLERANCE_EV_PER_ANG",
+    "CONSERVATIVE_TOLERANCE_EV_PER_ANG2",
     "RESIDUAL_FORCE_WARN_EV_PER_ANG",
     "MAX_TRAINING_FORCE_EV_PER_ANG",
     "VALIDATION_THRESHOLDS",
@@ -132,8 +142,9 @@ KNOWN_MODELS: dict[str, dict] = {
     "mattersim-v1-5m": {"loader": "mattersim", "model": "MatterSim-v1.0.0-5M.pth", "licence": "MIT"},
 }
 
-#: How far a model's forces may sit from -dE/dx before it is refused (part 2).
-CONSERVATIVE_TOLERANCE_EV_PER_ANG = 3e-3
+#: How far a model's force constant may differ between its two ways round
+#: before it is refused (part 2), eV/A^2.
+CONSERVATIVE_TOLERANCE_EV_PER_ANG2 = 0.01
 
 #: The residual force at the DFT geometry above which the parse warns (part
 #: 3): five times VASP's common EDIFFG = -0.01 eV/A. On a 3 eV/A^2 bond it
@@ -285,51 +296,73 @@ def _atoms(structure, calculator):
 def check_conservative(
     calculator,
     structure,
-    n_coordinates: int = 6,
+    n_pairs: int = 6,
     rattle: float = 0.05,
-    step: float = 0.005,
-    tolerance: float = CONSERVATIVE_TOLERANCE_EV_PER_ANG,
+    step: float = 0.01,
+    reach: float = 3.5,
+    tolerance: float = CONSERVATIVE_TOLERANCE_EV_PER_ANG2,
     seed: int = 0,
 ) -> dict:
-    """Refuse a model whose forces are not -dE/dx (part 2): on ``structure``
-    rattled by up to ``rattle`` A, at ``n_coordinates`` random (atom,
-    direction) pairs, the force against the central difference of the
-    energy over +/- ``step``. Returns the record; raises beyond
-    ``tolerance``."""
+    """Refuse a model whose forces have a curl (part 2): on ``structure``
+    rattled by up to ``rattle`` A, ``n_pairs`` force constants, each from
+    displacing either member of a pair by +/- ``step``. Half the pairs are
+    one atom's own block across two directions (xy, yz, zx in turn), half
+    an atom and a neighbour within ``reach`` A. Returns the record; raises
+    beyond ``tolerance`` eV/A^2."""
     rng = np.random.default_rng(seed)
     atoms = _atoms(structure, calculator)
-    base = atoms.get_positions() + rng.uniform(-rattle, rattle, size=(len(atoms), 3))
+    n = len(atoms)
+    base = atoms.get_positions() + rng.uniform(-rattle, rattle, size=(n, 3))
+    columns: dict[tuple[int, int], np.ndarray] = {}
+
+    def column(atom: int, axis: int) -> np.ndarray:
+        """-dF/du of (atom, axis): one row of the force constants."""
+        if (atom, axis) not in columns:
+            forces = []
+            for sign in (1.0, -1.0):
+                moved = base.copy()
+                moved[atom, axis] += sign * step
+                atoms.set_positions(moved)
+                forces.append(np.array(atoms.get_forces(), dtype=float))
+            columns[(atom, axis)] = -(forces[0] - forces[1]) / (2.0 * step)
+        return columns[(atom, axis)]
+
+    pairs = []
+    for k in range(n_pairs):
+        i = int(rng.integers(n))
+        if k % 2 == 0 or n == 1:
+            alpha, beta = ((0, 1), (1, 2), (2, 0))[(k // 2) % 3]
+            j = i
+        else:
+            near = [int(nb.index) for nb in structure.get_neighbors(structure[i], reach) if int(nb.index) != i]
+            j = int(rng.choice(near)) if near else i
+            alpha, beta = int(rng.integers(3)), int(rng.integers(3))
+            if j == i and alpha == beta:
+                beta = (alpha + 1) % 3
+        forward, backward = column(i, alpha)[j, beta], column(j, beta)[i, alpha]
+        pairs.append({"atoms": (i, j), "directions": ("xyz"[alpha], "xyz"[beta]),
+                      "force_constants_ev_per_ang2": (float(forward), float(backward)),
+                      "difference_ev_per_ang2": float(abs(forward - backward))})
     atoms.set_positions(base)
-    forces = np.array(atoms.get_forces(), dtype=float)
-    picks = [(int(rng.integers(len(atoms))), int(rng.integers(3))) for _ in range(n_coordinates)]
-    differences = []
-    for atom, axis in picks:
-        energies = []
-        for sign in (1.0, -1.0):
-            moved = base.copy()
-            moved[atom, axis] += sign * step
-            atoms.set_positions(moved)
-            energies.append(float(atoms.get_potential_energy()))
-        gradient = (energies[0] - energies[1]) / (2.0 * step)
-        differences.append(abs(forces[atom, axis] + gradient))
-    atoms.set_positions(base)
-    largest = float(max(differences))
+    largest = max(pair["difference_ev_per_ang2"] for pair in pairs)
     record = {
-        "largest_ev_per_ang": largest,
-        "tolerance_ev_per_ang": tolerance,
-        "coordinates": len(picks),
-        "evaluations": 1 + 2 * len(picks),
+        "test": "force-constant symmetry: each pair displaced both ways round",
+        "largest_asymmetry_ev_per_ang2": largest,
+        "tolerance_ev_per_ang2": tolerance,
+        "pairs": pairs,
+        "evaluations": 2 * len(columns),
         "rattle_ang": rattle,
         "step_ang": step,
-        "force_rms_ev_per_ang": float(np.sqrt(np.mean(forces**2))),
     }
     if largest > tolerance:
+        worst = max(pairs, key=lambda pair: pair["difference_ev_per_ang2"])
         raise ValueError(
-            f"The model's forces are not the gradient of its energy: they differ from -dE/dx "
-            f"by up to {largest:.3g} eV/A (tolerance {tolerance:g}) on a rattled cell. A model "
-            "that predicts forces directly (ORB, eqV2) gives poor, often imaginary phonons "
-            "(Loew et al., arXiv:2412.16551), and a float32 model's energy rounding does the "
-            "same to finite differences: load it in float64, or use a conservative model."
+            f"The model's forces have a curl: the force constant between atom {worst['atoms'][0]} "
+            f"({worst['directions'][0]}) and atom {worst['atoms'][1]} ({worst['directions'][1]}) is "
+            f"{worst['force_constants_ev_per_ang2'][0]:.4g} or {worst['force_constants_ev_per_ang2'][1]:.4g} "
+            f"eV/A^2 depending on which is displaced (tolerance {tolerance:g}). Its forces are not the "
+            "gradient of any energy, and a model that predicts forces directly gives poor, often "
+            "imaginary phonons (Loew et al., arXiv:2412.16551). Use a conservative model."
         )
     return record
 

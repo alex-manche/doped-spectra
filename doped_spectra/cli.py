@@ -1689,7 +1689,8 @@ def _print_hybrid_summary(provenance: dict) -> None:
         model = mlip.get("model") or {}
         print(f"  potential: {model.get('name', mlip['calculator'])} (licence: "
               f"{model.get('licence', 'unknown')}); force at the DFT geometry up to "
-              f"{mlip['residual_force_max_ev_per_ang']:.3g} eV/A; validated: {mlip['validated']}")
+              f"{mlip['residual_force_max_outside_ev_per_ang']:.3g} eV/A outside R "
+              f"({mlip['residual_force_max_ev_per_ang']:.3g} anywhere); validated: {mlip['validated']}")
         relaxed = mlip.get("relaxation_diagnostic")
         if relaxed:
             print(f"  relaxed with the potential: atoms move up to {relaxed['largest_move_ang']:.3g} A "
