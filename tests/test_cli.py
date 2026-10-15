@@ -336,6 +336,57 @@ def test_ir_parse_and_raman_setup_from_a_partial_hessian(tmp_path, capsys):
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_parse_and_raman_setup_with_a_bulk_filler(tmp_path, capsys):
+    """--fill bulk --bulk-fc: a hybrid Hessian, said so on screen, in the
+    spectrum's metadata and in the Raman manifest."""
+    from test_ir import _partial_dir, _real_ir
+
+    out, info, _, _ = _partial_dir(tmp_path, radius=3.0)
+    bulk = _real_ir(tmp_path)
+    spectrum_json = tmp_path / "ir.json"
+    assert cli.main([
+        "ir", "parse", "--dir", str(out), "--fill", "bulk", "--bulk-fc", str(bulk),
+        "--output", str(spectrum_json),
+    ]) == 0
+    printed = capsys.readouterr().out
+    assert "Hybrid Hessian (bulk filler, 5 atoms within 3 A displaced)" in printed
+    assert "acoustic sum rule: self-terms corrected by up to" in printed
+    assert "outermost displaced atom" in printed
+    metadata = json.loads(spectrum_json.read_text())["metadata"]
+    assert metadata["mode_source"] == "hybrid_hessian"
+    assert metadata["hybrid_hessian"]["bulk"]["bulk_fc"] == str(bulk.resolve())
+
+    raman = tmp_path / "raman"
+    assert cli.main([
+        "raman", "setup", "--structure", str(out / "born_charges" / "POSCAR"), "--ir-dir", str(out),
+        "--fill", "bulk", "--bulk-fc", str(bulk), "--freq-min", "50", "--output-dir", str(raman),
+    ]) == 0
+    assert "Modes from a hybrid Hessian" in capsys.readouterr().out
+    manifest = yaml.safe_load((raman / "raman_manifest.yaml").read_text())
+    assert manifest["provenance"]["mode_source"]["mode_source"] == "hybrid_hessian"
+    assert manifest["provenance"]["mode_source"]["hybrid_hessian"]["filler"] == "bulk"
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_fill_flags_are_checked_before_any_parse(tmp_path, capsys):
+    from test_ir import _partial_dir, _real_ir
+
+    out, _, _, _ = _partial_dir(tmp_path, radius=3.0)
+    bulk = _real_ir(tmp_path)
+    parse = ["ir", "parse", "--dir", str(out), "--output", str(tmp_path / "ir.json")]
+    assert cli.main([*parse, "--fill", "bulk"]) == 2
+    assert "--fill bulk needs --bulk-fc DIR" in capsys.readouterr().err
+    assert cli.main([*parse, "--bulk-fc", str(bulk)]) == 2
+    assert "belong to --fill bulk" in capsys.readouterr().err
+    assert cli.main([
+        "ir", "parse", "--dir", str(bulk), "--fill", "bulk", "--bulk-fc", str(bulk),
+        "--output", str(tmp_path / "bulk.json"),
+    ]) == 2
+    assert "is not one" in capsys.readouterr().err
+    assert not (tmp_path / "ir.json").exists() and not (tmp_path / "bulk.json").exists()
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
 def test_raman_setup_epsilon_method_lcalceps(tmp_path, capsys):
     from test_ir import _dfpt_dir_from_real_fixture
 

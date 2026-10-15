@@ -1,0 +1,760 @@
+"""Hybrid Hessians of a defect cell: DFT force-constant rows for the atoms
+near the defect, and a cheaper source, a *filler*, for the rest.
+
+``ir.generate_ir_calculation(displace_within=R)`` moves only the atoms
+within R of the defect, +/- d along x, y and z. Each of those runs gives
+the forces on every atom of the cell, so it gives a whole row of the force
+constants::
+
+    Phi_(a alpha),(b beta) = -(F_(b beta)(+) - F_(b beta)(-)) / 2d
+
+for every atom b, not only the displaced ones. What the runs cannot give
+is the block between two atoms outside R. A filler supplies it:
+
+- ``clamped``: nothing. Only the block of the displaced atoms is
+  diagonalised, against a clamped crystal. This is
+  ``ir.partial_hessian_modes``, unchanged, and still the default.
+- ``bulk`` (``BulkFiller``): bulk force constants mapped onto the defect
+  cell. This is the embedding of Razinkovas et al., Phys. Rev. B 104,
+  045303 (2021), arXiv:2012.04320, Sec. V.
+- ``mlip`` (``MLIPFiller``): force constants from a machine-learned
+  interatomic potential, at the DFT geometry. This is the "hybrid phonons"
+  scheme of Sharma et al., arXiv:2505.01403, Sec. II F and Eq. 6.
+
+This module holds the arrays. ``ir.py`` reads the displacement runs into
+a ``DisplacementRows``, and builds the modes from what is assembled here
+(``ir.gamma_modes``, ``ir.gamma_point_ir_spectrum``, ``fill=``).
+
+1. Assembly
+-----------
+With the bulk and mlip fillers, in this order of precedence:
+
+- a pair farther apart than the cutoff is zero (bulk only: Razinkovas et
+  al.'s r_c1, 7 A in diamond);
+- a pair involving a displaced atom takes the DFT value;
+- every other pair takes the filler's value.
+
+Each DFT row gives Phi_ab and, by symmetry, Phi_ba. Between two displaced
+atoms both rows give the pair, and the two are averaged; the filler's own
+block is symmetrised the same way. Sharma et al.'s Eq. 6 takes the DFT
+value only where the *displaced* atom is within r_c, which is not
+symmetric; this is its symmetric form. Razinkovas et al. take defect-cell
+values only when both atoms lie within r_c2 = 5.6 A of the defect. They
+had the defect cell's full force constants; here only the rows near the
+defect are computed, and every pair those rows reach is used.
+
+2. The acoustic sum rule
+------------------------
+A rigid translation costs no energy, so sum_j Phi_ij = 0 for every atom i.
+Mixing two sources breaks it. The self-term Phi_ii of an atom outside R
+comes from the filler, while its row now holds DFT values too; a cutoff
+breaks it further. As Razinkovas et al. do, the self-terms are restored
+from the rest of the row, Phi_ii = -sum_(j != i) Phi_ij.
+
+They set only the alpha = alpha components, which keeps the Hessian
+symmetric. Here the whole 3x3 self-block is set to the symmetric part of
+that sum, which keeps it symmetric too. The two agree when the
+off-diagonal sums vanish, as they do by symmetry in a cubic bulk. The
+difference matters next to a vacancy: a neighbour outside R keeps the bulk
+self-term, which still holds the bond to the missing atom, off-diagonal
+components included. What is left of the sum rule is the antisymmetric
+part of each row sum. It is zero for exact force constants, and it cannot
+move a rigid translation off zero (e^T A e = 0 for an antisymmetric A).
+The size of the correction and of that residual are both recorded.
+
+3. The bulk filler
+------------------
+The bulk force constants come from an IR directory this package can
+parse (a ``spec ir setup`` finite-displacement root, or a VASP IBRION=5-8
+run), or from a ``Phonopy`` object that has them.
+
+- **The same supercell** that doped built the defect from is the main
+  case. Sites are matched with doped's own tools:
+  ``get_defect_type_site_idxs_and_unrelaxed_structure`` names the defect
+  (vacancy, substitution or interstitial), ``get_site_mapping_indices``
+  maps every atom outside R to its bulk site, and
+  ``check_atom_mapping_far_from_defect`` checks the two cells are the same
+  definition.
+- **A smaller bulk cell** (NFPP's 104-atom DFPT run under a 208-atom
+  defect cell, say) only when the defect cell is an integer supercell of
+  it, in the same orientation, and every pair that takes a bulk value is
+  shorter than half that cell's smallest perpendicular width. A force
+  constant of a periodic cell is summed over the periodic images of the
+  pair. Below half the width there is one image in reach, so the sum is
+  the pair's own value; above it, two pairs of the large cell would read
+  the same, aliased number. A bulk cell larger than the defect cell is
+  refused.
+- **Refused**, rather than filled with a wrong number: a vacancy whose
+  missing atom lies outside R, a substituent or interstitial outside R,
+  a complex doped cannot name as one point defect, and any atom outside R
+  more than ``BULK_MATCH_TOLERANCE_ANG`` from its bulk site. A cell with
+  the bulk's composition (the pristine cell, or a polaron) has no defect
+  site to check, and only the last test applies.
+- **Is R large enough?** The DFT row of each displaced atom is compared
+  with the bulk row of its bulk site (``dft_rows_against_bulk``). Near the
+  defect they differ; at the edge of R they should agree, to a few per
+  cent if the region outside R is bulk-like and the two calculations used
+  the same settings.
+
+4. What the frequencies are
+---------------------------
+With the bulk or mlip filler they are the modes of the whole cell, 3N of
+them with three rigid translations, and no atom is held fixed. The far
+field is described by the filler instead: bulk force constants, which
+ignore the defect's strain field outside R, or the potential, with its own
+error. ``HYBRID_HESSIAN_NOTES`` says which, wherever the frequencies go.
+Grow R until the lines of interest stop moving, as for the clamped route.
+
+5. The non-analytic correction (``nac=True``)
+---------------------------------------------
+Decided, and refused except in one case. Phonopy's correction subtracts the
+dipole-dipole tail from the supercell force constants before adding the
+macroscopic-field term back, so it needs force constants that carry that
+tail. With the clamped filler there are none for the fixed atoms. The mlip
+filler's come from a potential with no long-range electrostatics (the
+universal models are local), and a cutoff removes the tail outright. Only
+the bulk filler with no pair zeroed has a tail everywhere, the bulk's or
+the DFT's, as the finite-displacement route does, and only there is it
+allowed. At a bare Gamma point it does not change the spectrum on any
+route (see ``ir.gamma_point_ir_spectrum``), so nothing is lost by the
+refusal; LO-TO splittings belong to the finite-displacement or DFPT
+routes.
+"""
+
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar
+
+import numpy as np
+from pymatgen.core import Lattice, Structure
+
+if TYPE_CHECKING:
+    from phonopy import Phonopy
+
+__all__ = [
+    "FILLERS",
+    "HYBRID_HESSIAN_NOTES",
+    "ACOUSTIC_TOLERANCE_CM1",
+    "BULK_MATCH_TOLERANCE_ANG",
+    "DisplacementRows",
+    "ClampedFiller",
+    "BulkFiller",
+    "MLIPFiller",
+    "resolve_filler",
+    "assemble_hybrid_force_constants",
+    "perpendicular_widths",
+    "supercell_matrix",
+    "nac_refusal",
+]
+
+#: The fillers, by name. ``clamped`` is ``ir.partial_hessian_modes``.
+FILLERS = ("clamped", "bulk", "mlip")
+
+#: How far a rigid translation may sit from zero, in cm^-1, once the sum
+#: rule is restored, before the parse warns. ``gamma_point_ir_spectrum``
+#: drops modes below 5 cm^-1 by default, so an acoustic mode above that
+#: would show up in the spectrum as a line.
+ACOUSTIC_TOLERANCE_CM1 = 5.0
+
+#: How far an atom outside R may sit from the bulk site it is mapped to,
+#: in Angstrom. This is doped's own ``displacement_tol`` default in
+#: ``check_atom_mapping_far_from_defect``. An atom the defect moved further
+#: than that is not bulk-like, and belongs inside R.
+BULK_MATCH_TOLERANCE_ANG = 0.5
+
+#: What the frequencies of a hybrid Hessian are, said wherever they go.
+#: The clamped filler keeps ``ir.PARTIAL_HESSIAN_NOTE``.
+HYBRID_HESSIAN_NOTES = {
+    "bulk": (
+        "frequencies of a hybrid Hessian: DFT force constants for every pair "
+        "involving an atom within the radius, bulk force constants mapped onto "
+        "the defect cell for the pairs between the atoms outside it (zero beyond "
+        "the cutoff, if one is set), and the acoustic sum rule restored on the "
+        "self-terms. These are modes of the whole cell, with the crystal outside "
+        "the radius described as bulk instead of held fixed"
+    ),
+    "mlip": (
+        "frequencies of a hybrid Hessian: DFT force constants for every pair "
+        "involving an atom within the radius, force constants from the machine-"
+        "learned potential named under 'mlip', at the DFT geometry, for the pairs "
+        "between the atoms outside it, and the acoustic sum rule restored on the "
+        "self-terms. These are modes of the whole cell, with the crystal outside "
+        "the radius described by that potential instead of held fixed"
+    ),
+}
+
+# Lattices are compared as _check_born_donor in ir.py compares them,
+# component by component: a rotated cell must not pass, because force
+# constants are Cartesian tensors.
+_LATTICE_RTOL = 5e-3
+_LATTICE_ATOL_ANG = 1e-2
+
+
+@dataclass(frozen=True)
+class DisplacementRows:
+    """The force-constant rows a ``displace_within`` calculation gives.
+
+    ``rows[k, b, alpha, beta]`` is Phi_(a alpha),(b beta) for the k-th
+    displaced atom ``a = displaced[k]`` and every atom b of the cell, in
+    eV/A^2: Phonopy's ``force_constants[a, b]`` layout.
+    """
+
+    structure: Structure
+    displaced: tuple[int, ...]
+    rows: np.ndarray
+    distance: float
+    radius: float
+    defect_frac_coords: tuple[float, float, float]
+    n_calcs: int
+    poscar_sha256: str | None = None
+
+    def outside(self) -> list[int]:
+        """The atoms outside R: the ones a filler has to describe."""
+        displaced = set(self.displaced)
+        return [i for i in range(len(self.structure)) if i not in displaced]
+
+
+class ClampedFiller:
+    """The partial Hessian: no filler, the atoms outside R held fixed.
+    ``ir.partial_hessian_modes`` does the work; this only names it."""
+
+    name: ClassVar[str] = "clamped"
+
+    def __repr__(self) -> str:
+        return "ClampedFiller()"
+
+
+def resolve_filler(fill) -> Any:
+    """A filler object from ``fill``: ``None`` or ``"clamped"`` for the
+    partial Hessian, or a filler object as it is. ``"bulk"`` and ``"mlip"``
+    as bare strings are refused, because each needs its source."""
+    if fill is None or (isinstance(fill, str) and fill.strip().lower() == "clamped"):
+        return ClampedFiller()
+    if isinstance(fill, str):
+        name = fill.strip().lower()
+        if name == "bulk":
+            raise ValueError(
+                "fill='bulk' needs the bulk force constants: pass "
+                "BulkFiller(bulk_fc=<bulk IR directory>) (CLI: --fill bulk --bulk-fc DIR)"
+            )
+        if name == "mlip":
+            raise ValueError(
+                "fill='mlip' needs the potential: pass MLIPFiller(calculator=<ASE calculator>)"
+            )
+        raise ValueError(f"fill must be one of {list(FILLERS)} or a filler object, got {fill!r}")
+    if getattr(fill, "name", None) not in FILLERS:
+        raise ValueError(f"{fill!r} is not a filler: it has no name in {list(FILLERS)}")
+    return fill
+
+
+# ---------------------------------------------------------------------------
+# Assembly
+# ---------------------------------------------------------------------------
+
+
+def assemble_hybrid_force_constants(
+    rows: DisplacementRows, filler_fc: np.ndarray, cutoff: float | None = None
+) -> tuple[np.ndarray, dict]:
+    """The hybrid force constants of the whole cell, ``(natoms, natoms, 3,
+    3)`` in eV/A^2, and a record of what was done to them.
+
+    ``filler_fc`` holds the filler's force constants; only its block
+    between the atoms outside R is used. The DFT rows replace every pair
+    involving a displaced atom, the result is symmetrised, pairs beyond
+    ``cutoff`` (Angstrom) are zeroed, and the self-terms are set from the
+    acoustic sum rule (module docstring, parts 1 and 2).
+    """
+    structure = rows.structure
+    n = len(structure)
+    displaced = list(rows.displaced)
+    fc = np.array(filler_fc, dtype=float, copy=True)
+    if fc.shape != (n, n, 3, 3):
+        raise ValueError(f"filler force constants have shape {fc.shape}, expected {(n, n, 3, 3)}")
+    dft = np.asarray(rows.rows, dtype=float)
+    if dft.shape != (len(displaced), n, 3, 3):
+        raise ValueError(f"DFT rows have shape {dft.shape}, expected {(len(displaced), n, 3, 3)}")
+
+    fc[displaced] = dft
+    fc[:, displaced] = dft.transpose(1, 0, 3, 2)
+    fc = 0.5 * (fc + fc.transpose(1, 0, 3, 2))
+
+    zeroed = 0
+    if cutoff is not None:
+        if cutoff <= 0:
+            raise ValueError(f"cutoff must be positive, got {cutoff}")
+        far = np.asarray(structure.distance_matrix) > cutoff
+        np.fill_diagonal(far, False)
+        fc[far] = 0.0
+        zeroed = int(far.sum() // 2)
+
+    asr = _restore_acoustic_sum_rule(fc, displaced)
+    return fc, {"cutoff_ang": cutoff, "pairs_zeroed": zeroed, "acoustic_sum_rule": asr}
+
+
+def _stats(values: np.ndarray) -> dict:
+    if values.size == 0:
+        return {"max": 0.0, "rms": 0.0}
+    return {"max": float(values.max()), "rms": float(np.sqrt(np.mean(values**2)))}
+
+
+def _restore_acoustic_sum_rule(fc: np.ndarray, displaced: list[int]) -> dict:
+    """Set each self-block to minus the symmetric part of the rest of its
+    row, in place (module docstring, part 2). Returns the record."""
+    n = fc.shape[0]
+    index = np.arange(n)
+    before = fc[index, index].copy()
+    rest = fc.sum(axis=1) - before
+    after = -0.5 * (rest + rest.transpose(0, 2, 1))
+    fc[index, index] = after
+
+    correction = np.linalg.norm(after - before, axis=(1, 2))
+    residual = np.linalg.norm(fc.sum(axis=1), axis=(1, 2))
+    scale = float(np.median(np.linalg.norm(before, axis=(1, 2))))
+    inside = np.isin(index, displaced)
+    return {
+        "method": (
+            "each 3x3 self-block set to minus the symmetric part of the sum of the "
+            "rest of its row (Razinkovas et al. 2021, Sec. V, who set the diagonal "
+            "components only)"
+        ),
+        "correction_ev_per_ang2": {
+            "displaced": _stats(correction[inside]),
+            "outside": _stats(correction[~inside]),
+        },
+        "largest_correction_over_median_self_term": (
+            float(correction.max() / scale) if scale > 0 else None
+        ),
+        "residual_ev_per_ang2_max": float(residual.max()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The bulk filler
+# ---------------------------------------------------------------------------
+
+
+def perpendicular_widths(lattice: Lattice) -> np.ndarray:
+    """The three distances between opposite faces of the cell, in
+    Angstrom. Half the smallest is the longest separation a periodic
+    cell's force constants can resolve without aliasing (part 3)."""
+    matrix = np.asarray(lattice.matrix, dtype=float)
+    volume = abs(float(np.linalg.det(matrix)))
+    return np.array([
+        volume / np.linalg.norm(np.cross(matrix[(i + 1) % 3], matrix[(i + 2) % 3]))
+        for i in range(3)
+    ])
+
+
+def supercell_matrix(defect_lattice: Lattice, bulk_lattice: Lattice) -> np.ndarray:
+    """The integer matrix M with defect lattice = M @ bulk lattice (rows
+    are lattice vectors), or a refusal: a defect cell that is not an
+    integer supercell of the bulk cell in the same orientation cannot take
+    its force constants."""
+    defect = np.asarray(defect_lattice.matrix, dtype=float)
+    bulk = np.asarray(bulk_lattice.matrix, dtype=float)
+    matrix = defect @ np.linalg.inv(bulk)
+    rounded = np.rint(matrix)
+    if not np.allclose(rounded @ bulk, defect, rtol=_LATTICE_RTOL, atol=_LATTICE_ATOL_ANG):
+        raise ValueError(
+            "The defect cell is not an integer supercell of the bulk cell in the same "
+            f"orientation: defect lattice = M @ bulk lattice gives M = "
+            f"{np.round(matrix, 3).tolist()}. Force constants are Cartesian tensors "
+            "mapped site by site, so the bulk calculation must be the cell doped built "
+            "the defect from, or a cell that tiles it without rotation. A bulk cell "
+            "larger than the defect cell is not supported either."
+        )
+    determinant = float(np.linalg.det(rounded))
+    if determinant < 0.5:
+        raise ValueError(
+            f"defect lattice = M @ bulk lattice with M = {rounded.astype(int).tolist()}, "
+            f"determinant {determinant:g}: the bulk cell is mirrored relative to the "
+            "defect cell. Use the bulk cell doped built the defect from."
+        )
+    return rounded.astype(int)
+
+
+def _bulk_phonon(source) -> tuple["Phonopy", dict]:
+    """The bulk Phonopy object with force constants, and where it came
+    from: an IR directory this package can parse, or a Phonopy object."""
+    if hasattr(source, "force_constants") and hasattr(source, "supercell"):
+        if source.force_constants is None:
+            raise ValueError("the bulk Phonopy object has no force constants: produce them first")
+        return source, {"bulk_fc": "Phonopy object", "bulk_mode_source": "given"}
+
+    from .ir import _mode_phonon, is_partial_hessian_directory
+
+    path = Path(source)
+    if not path.is_dir():
+        raise FileNotFoundError(
+            f"bulk_fc={path} is not a directory. It must be a bulk IR calculation: a "
+            "'spec ir setup' finite-displacement root or a finished VASP IBRION=5-8 run."
+        )
+    if is_partial_hessian_directory(path):
+        raise ValueError(
+            f"bulk_fc={path} is a displace_within calculation, which has force constants "
+            "only for its displaced atoms. The bulk force constants must be complete: a "
+            "finite-displacement root or a VASP IBRION=5-8 run."
+        )
+    phonon, provenance = _mode_phonon(path)
+    return phonon, {"bulk_fc": str(path.resolve()), "bulk_mode_source": provenance["mode_source"]}
+
+
+def _bulk_in_defect_cell(
+    bulk: Structure, matrix: np.ndarray, defect_lattice: Lattice
+) -> tuple[Structure, np.ndarray]:
+    """The bulk tiled by ``matrix`` and written on the defect cell's
+    lattice, and for each of its sites the bulk-cell atom it copies."""
+    tiled = bulk.copy()
+    tiled.make_supercell(matrix)
+    frac = np.asarray(bulk.lattice.get_fractional_coords(tiled.cart_coords))
+    delta = frac[:, None, :] - np.asarray(bulk.frac_coords)[None, :, :]
+    delta -= np.rint(delta)
+    distances = np.linalg.norm(delta @ np.asarray(bulk.lattice.matrix), axis=2)
+    origin = distances.argmin(axis=1)
+    if distances[np.arange(len(tiled)), origin].max() > 1e-3:
+        raise RuntimeError("tiling the bulk cell lost track of its sites")  # cannot happen
+    return Structure(defect_lattice, tiled.species, tiled.frac_coords), origin
+
+
+def _distance_from(structure: Structure, centre, frac_coords) -> float:
+    return float(structure.lattice.get_distance_and_image(centre, frac_coords)[0])
+
+
+def _identify_defect(bulk_sc: Structure, rows: DisplacementRows) -> dict:
+    """Name the defect with doped, and refuse a defect site outside R."""
+    defect = rows.structure
+    if bulk_sc.composition == defect.composition:
+        return {"defect_type": None, "note": "same composition as the bulk: no defect site to check"}
+
+    from doped.utils.parsing import get_defect_type_site_idxs_and_unrelaxed_structure
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            defect_type, bulk_index, defect_index, _ = (
+                get_defect_type_site_idxs_and_unrelaxed_structure(bulk_sc, defect)
+            )
+    except Exception as exc:  # noqa: BLE001 -- doped raises RuntimeError, among others
+        raise ValueError(
+            "doped could not name this cell as one vacancy, substitution or interstitial "
+            f"of the bulk ({bulk_sc.composition.formula} against "
+            f"{defect.composition.formula}): {exc}. The bulk filler handles single point "
+            "defects, whose site it can check lies inside R. For a complex use the "
+            "clamped or mlip filler."
+        ) from exc
+
+    centre, radius = rows.defect_frac_coords, rows.radius
+    record: dict = {"defect_type": defect_type}
+    if defect_type == "vacancy":
+        site = bulk_sc[bulk_index]
+        distance = _distance_from(defect, centre, site.frac_coords)
+        record.update(vacancy_site_frac_coords=[float(c) for c in site.frac_coords],
+                      vacancy_distance_ang=distance)
+        if distance > radius:
+            raise ValueError(
+                f"The vacancy's missing {site.specie} sat {distance:.2f} A from the defect "
+                f"position, outside R = {radius:g} A. Its neighbours outside R would keep "
+                "bulk force constants that assume it is still there. Grow R past "
+                f"{distance:.2f} A, or centre it on the vacancy."
+            )
+    else:
+        site = defect[defect_index]
+        distance = _distance_from(defect, centre, site.frac_coords)
+        record.update(defect_site_index=int(defect_index), defect_site_distance_ang=distance)
+        if defect_index not in set(rows.displaced):
+            raise ValueError(
+                f"The {defect_type} ({site.specie}, atom {defect_index}) sits {distance:.2f} A "
+                f"from the defect position, outside R = {radius:g} A, so it was not displaced. "
+                "It has no bulk force constants to borrow: it must lie inside R, with DFT "
+                f"rows. Grow R past {distance:.2f} A."
+            )
+    return record
+
+
+def _map_to_bulk(
+    defect: Structure, bulk_sc: Structure, atoms: list[int]
+) -> dict[int, tuple[int, float]]:
+    """``{atom: (bulk site, distance)}`` from doped's
+    ``get_site_mapping_indices``; an atom with no site of its species is
+    left out."""
+    if not atoms:
+        return {}
+    from doped.utils.parsing import get_site_mapping_indices
+
+    subset = Structure(
+        defect.lattice, [defect[i].species for i in atoms], [defect[i].frac_coords for i in atoms]
+    )
+    # threshold=inf: doped's own warning is replaced by the check below.
+    triples = get_site_mapping_indices(subset, bulk_sc, threshold=np.inf)
+    return {
+        atoms[k]: (int(b), float(distance))
+        for distance, k, b in triples
+        if b is not None and k is not None
+    }
+
+
+def _map_outside_atoms(
+    rows: DisplacementRows, bulk_sc: Structure, tolerance: float
+) -> dict[int, tuple[int, float]]:
+    """Every atom outside R mapped to a bulk site of its species, within
+    ``tolerance``, or a refusal naming the worst one."""
+    defect = rows.structure
+    outside = rows.outside()
+    mapping = _map_to_bulk(defect, bulk_sc, outside)
+    worst, worst_distance = None, -1.0
+    for i in outside:
+        distance = mapping[i][1] if i in mapping else np.inf
+        if distance > worst_distance:
+            worst, worst_distance = i, distance
+    if worst is not None and worst_distance > tolerance:
+        centre = _distance_from(defect, rows.defect_frac_coords, defect[worst].frac_coords)
+        what = (
+            f"has no {defect[worst].specie} site in the bulk at all"
+            if not np.isfinite(worst_distance)
+            else f"sits {worst_distance:.2f} A from the nearest free bulk site of its species"
+        )
+        raise ValueError(
+            f"Atom {worst} ({defect[worst].specie}), {centre:.2f} A from the defect and outside "
+            f"R = {rows.radius:g} A, {what} (tolerance {tolerance:g} A). It is an interstitial "
+            "or a substituent, or an atom the defect displaced too far to be described by bulk "
+            f"force constants. It must lie inside R: grow R past {centre:.2f} A."
+        )
+    targets = [mapping[i][0] for i in outside]
+    if len(set(targets)) != len(targets):
+        raise RuntimeError("two atoms outside R were mapped to one bulk site")  # cannot happen
+    return mapping
+
+
+def _check_far_field(bulk_sc: Structure, rows: DisplacementRows) -> None:
+    from doped.utils.parsing import check_atom_mapping_far_from_defect
+
+    if not check_atom_mapping_far_from_defect(
+        bulk_sc, rows.structure, np.asarray(rows.defect_frac_coords), warning=False
+    ):
+        raise ValueError(
+            "doped's check_atom_mapping_far_from_defect finds the atoms far from the defect "
+            "displaced by more than 0.5 A on average from their bulk sites. The bulk and "
+            "defect cells are not the same definition (a shifted origin, another setting), "
+            "or the supercell is not converged: bulk force constants cannot be mapped onto it."
+        )
+
+
+def _rows_against_bulk(
+    rows: DisplacementRows,
+    mapping: dict[int, tuple[int, float]],
+    origin: np.ndarray,
+    bulk_fc: np.ndarray,
+    half_width: float | None,
+) -> list[dict]:
+    """How far each displaced atom's DFT row is from the bulk row of its
+    bulk site, over the atoms both rows can be compared on (part 3)."""
+    defect = rows.structure
+    distances = np.asarray(defect.distance_matrix)
+    mapped = sorted(mapping)
+    entries = []
+    for k, atom in enumerate(rows.displaced):
+        if atom not in mapping:
+            continue
+        columns = [b for b in mapped if half_width is None or distances[atom, b] < half_width]
+        dft = rows.rows[k, columns]
+        bulk_rows = bulk_fc[origin[mapping[atom][0]], [origin[mapping[b][0]] for b in columns]]
+        norm = float(np.linalg.norm(dft))
+        entries.append({
+            "atom": int(atom),
+            "species": defect[atom].specie.symbol,
+            "distance_ang": round(_distance_from(defect, rows.defect_frac_coords, defect[atom].frac_coords), 3),
+            "relative_difference": (
+                round(float(np.linalg.norm(dft - bulk_rows)) / norm, 4) if norm > 0 else None
+            ),
+        })
+    return sorted(entries, key=lambda e: e["distance_ang"])
+
+
+@dataclass
+class BulkFiller:
+    """Bulk force constants for the pairs outside R (module docstring,
+    part 3).
+
+    ``bulk_fc``: a bulk IR directory (a ``spec ir setup`` finite-
+    displacement root or a VASP IBRION=5-8 run), or a ``Phonopy`` object
+    with force constants. ``cutoff`` (Angstrom): pairs farther apart are
+    zero, DFT pairs included; ``None`` zeroes nothing, which a bulk cell
+    smaller than the defect cell does not allow. ``match_tolerance``: how
+    far an atom outside R may sit from its bulk site.
+    """
+
+    bulk_fc: Any
+    cutoff: float | None = None
+    match_tolerance: float = BULK_MATCH_TOLERANCE_ANG
+    name: ClassVar[str] = "bulk"
+
+    def force_constants(self, rows: DisplacementRows) -> tuple[np.ndarray, dict, float | None]:
+        """``(force constants, record, cutoff)`` for ``assemble_hybrid_
+        force_constants``: the bulk block between the atoms outside R."""
+        from ._files import poscar_sha256
+        from .phonons import phonopy_to_pmg
+
+        phonon, source = _bulk_phonon(self.bulk_fc)
+        bulk = phonopy_to_pmg(phonon.supercell)
+        bulk_fc = np.asarray(phonon.force_constants, dtype=float)
+        nb = len(bulk)
+        if bulk_fc.shape != (nb, nb, 3, 3):
+            raise ValueError(
+                f"The bulk force constants have shape {bulk_fc.shape}, not {(nb, nb, 3, 3)}: "
+                "Phonopy's compact form. Produce the full force constants "
+                "(produce_force_constants(calculate_full_force_constants=True))."
+            )
+
+        defect = rows.structure
+        matrix = supercell_matrix(defect.lattice, bulk.lattice)
+        n_cells = int(round(np.linalg.det(matrix)))
+        bulk_sc, origin = _bulk_in_defect_cell(bulk, matrix, defect.lattice)
+
+        identity = _identify_defect(bulk_sc, rows)
+        mapping = _map_outside_atoms(rows, bulk_sc, self.match_tolerance)
+        _check_far_field(bulk_sc, rows)
+
+        outside = rows.outside()
+        distances = np.asarray(defect.distance_matrix)
+        half_width = None
+        if n_cells > 1:
+            half_width = 0.5 * float(perpendicular_widths(bulk.lattice).min())
+            pair = distances[np.ix_(outside, outside)]
+            reach = np.inf if self.cutoff is None else self.cutoff
+            used = pair[(pair > 0) & (pair <= reach)]
+            longest = float(used.max()) if used.size else 0.0
+            if longest >= half_width:
+                raise ValueError(
+                    f"The bulk force constants come from a cell {n_cells} times smaller than "
+                    f"the defect cell, whose smallest perpendicular width is "
+                    f"{2 * half_width:.2f} A. A pair {longest:.2f} A apart would take the "
+                    "value that cell sums over two or more of its periodic images: an aliased "
+                    f"number. Give a cutoff below {half_width:.2f} A (half that width), or bulk "
+                    "force constants from the cell doped built the defect from."
+                )
+
+        fc = np.zeros((len(defect), len(defect), 3, 3))
+        sites = origin[[mapping[i][0] for i in outside]]
+        fc[np.ix_(outside, outside)] = bulk_fc[np.ix_(sites, sites)]
+
+        all_mapped = dict(mapping)
+        for atom, (site, distance) in _map_to_bulk(defect, bulk_sc, list(rows.displaced)).items():
+            if distance <= self.match_tolerance:
+                all_mapped[atom] = (site, distance)
+        largest = max(outside, key=lambda i: mapping[i][1]) if outside else None
+        record = {
+            **source,
+            "bulk_poscar_sha256": poscar_sha256(bulk),
+            "same_supercell": n_cells == 1,
+            "supercell_matrix": matrix.tolist(),
+            "half_width_ang": half_width,
+            "match_tolerance_ang": self.match_tolerance,
+            "largest_match_distance_ang": (
+                round(mapping[largest][1], 4) if largest is not None else None
+            ),
+            "largest_match_atom": largest,
+            "n_atoms_from_bulk": len(outside),
+            **identity,
+            "dft_rows_against_bulk": _rows_against_bulk(rows, all_mapped, origin, bulk_fc, half_width),
+        }
+        return fc, record, self.cutoff
+
+
+# ---------------------------------------------------------------------------
+# The mlip filler
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MLIPFiller:
+    """Force constants from an interatomic potential for the pairs outside
+    R, by central differences of its forces at the DFT geometry (module
+    docstring, part 1; Sharma et al., Eq. 6).
+
+    ``calculator``: any ASE calculator. ``distance``: the displacement, in
+    Angstrom, as the DFT runs use. ``model``: what the potential is (name,
+    version, weights hash, licence), recorded as given.
+    """
+
+    calculator: Any
+    distance: float = 0.01
+    model: dict | None = None
+    name: ClassVar[str] = "mlip"
+
+    def force_constants(self, rows: DisplacementRows) -> tuple[np.ndarray, dict, None]:
+        """``(force constants, record, None)``: the potential's rows for
+        every atom outside R. Six force calls per atom outside R, plus one
+        at the undisplaced geometry for the residual forces."""
+        from pymatgen.io.ase import AseAtomsAdaptor
+
+        if self.distance <= 0:
+            raise ValueError(f"distance must be positive, got {self.distance}")
+        structure = rows.structure
+        atoms = AseAtomsAdaptor.get_atoms(structure)
+        atoms.calc = self.calculator
+        reference = np.array(atoms.get_positions(), dtype=float)
+        residual = np.array(atoms.get_forces(), dtype=float)
+
+        n = len(structure)
+        fc = np.zeros((n, n, 3, 3))
+        outside = rows.outside()
+        try:
+            for j in outside:
+                for alpha in range(3):
+                    forces = []
+                    for sign in (1.0, -1.0):
+                        positions = reference.copy()
+                        positions[j, alpha] += sign * self.distance
+                        atoms.set_positions(positions)
+                        forces.append(np.array(atoms.get_forces(), dtype=float))
+                    fc[j, :, alpha, :] = -(forces[0] - forces[1]) / (2.0 * self.distance)
+        finally:
+            atoms.set_positions(reference)
+
+        calculator = type(self.calculator)
+        residual_norms = np.linalg.norm(residual, axis=1)
+        record = {
+            "calculator": f"{calculator.__module__}.{calculator.__qualname__}",
+            "model": self.model,
+            "distance_ang": self.distance,
+            "force_calls": 1 + 6 * len(outside),
+            "n_atoms_from_mlip": len(outside),
+            "residual_force_max_ev_per_ang": float(residual_norms.max()) if n else 0.0,
+            "residual_force_rms_ev_per_ang": float(np.sqrt(np.mean(residual_norms**2))) if n else 0.0,
+        }
+        return fc, record, None
+
+
+# ---------------------------------------------------------------------------
+# The non-analytic correction (module docstring, part 5)
+# ---------------------------------------------------------------------------
+
+
+def nac_refusal(filler_name: str, pairs_zeroed: int = 0) -> str | None:
+    """Why ``nac=True`` is refused with this filler, or ``None`` where it
+    is allowed: the bulk filler with no pair zeroed."""
+    if filler_name == "clamped":
+        return (
+            "nac=True needs the full force constants, and a displace_within calculation "
+            "has none for the atoms it held fixed."
+        )
+    if filler_name == "mlip":
+        return (
+            "nac=True is refused with the mlip filler: the potential's force constants carry "
+            "no dipole-dipole tail consistent with the Born charges (the universal "
+            "potentials are local), and Phonopy's correction subtracts that tail before "
+            "adding the macroscopic field back. At a bare Gamma point it would not change "
+            "this spectrum anyway; for LO-TO splitting use the finite-displacement or DFPT "
+            "route."
+        )
+    if filler_name == "bulk" and pairs_zeroed:
+        return (
+            f"nac=True is refused here: the cutoff zeroed {pairs_zeroed} pair(s), removing "
+            "the dipole-dipole tail that Phonopy's correction subtracts before adding the "
+            "macroscopic field back. Without a cutoff it is allowed. At a bare Gamma point "
+            "it would not change this spectrum anyway."
+        )
+    return None

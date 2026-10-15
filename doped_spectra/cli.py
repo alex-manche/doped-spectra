@@ -1617,12 +1617,62 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup, structure)
 
 
+def _filler_from_args(args: argparse.Namespace):
+    """The hybrid-Hessian filler ``--fill`` asks for (``hessian.py``), or
+    ``None`` for the clamped partial Hessian."""
+    from . import ir
+    from .hessian import BulkFiller
+
+    fill = getattr(args, "fill", "clamped") or "clamped"
+    if fill != "bulk" and (args.bulk_fc or args.cutoff is not None):
+        raise CLIError("--bulk-fc and --cutoff belong to --fill bulk")
+    if fill == "clamped":
+        return None
+    directory = getattr(args, "dir", None) or getattr(args, "ir_dir", None)
+    if not ir.is_partial_hessian_directory(directory):
+        raise CLIError(
+            f"--fill {fill} completes a 'spec ir setup --displace-within' calculation, and "
+            f"{directory} is not one: it has the force constants of every atom already"
+        )
+    if fill == "bulk":
+        if not args.bulk_fc:
+            raise CLIError(
+                "--fill bulk needs --bulk-fc DIR: the bulk IR calculation whose force constants "
+                "describe the atoms outside R ('spec ir setup' on the bulk supercell, or a "
+                "VASP IBRION=5-8 run)"
+            )
+        return BulkFiller(args.bulk_fc, cutoff=args.cutoff)
+    raise CLIError(f"--fill {fill} is not available")  # argparse choices stop this first
+
+
+def _print_hybrid_summary(provenance: dict) -> None:
+    """What a hybrid Hessian is, and the two numbers that say whether to
+    trust it, wherever its modes are used."""
+    hybrid = provenance["hybrid_hessian"]
+    n = len(hybrid["displaced_atoms"])
+    asr = hybrid["acoustic_sum_rule"]
+    largest = max(asr["correction_ev_per_ang2"]["displaced"]["max"],
+                  asr["correction_ev_per_ang2"]["outside"]["max"])
+    print(f"  Hybrid Hessian ({hybrid['filler']} filler, {n} atoms within "
+          f"{hybrid['displace_within_ang']:g} A displaced): {hybrid['note']}")
+    print(f"  acoustic sum rule: self-terms corrected by up to {largest:.3g} eV/A^2; rigid "
+          f"translations at {', '.join(f'{f:g}' for f in hybrid['acoustic_cm1'])} cm^-1")
+    if hybrid["pairs_zeroed"]:
+        print(f"  cutoff {hybrid['cutoff_ang']:g} A: {hybrid['pairs_zeroed']} pairs zeroed")
+    rows = (hybrid.get("bulk") or {}).get("dft_rows_against_bulk") or []
+    if rows:
+        edge = rows[-1]
+        print(f"  outermost displaced atom ({edge['species']} {edge['atom']}, "
+              f"{edge['distance_ang']:g} A): its DFT row is {edge['relative_difference']:.1%} "
+              "from the bulk row")
+
+
 def _cmd_ir_parse(args: argparse.Namespace) -> int:
     from . import ir
 
     spectrum = ir.gamma_point_ir_spectrum(
         args.dir, drop_below_cm1=args.drop_below, nac=args.nac, born_from=args.born_from,
-        check_eps_ion=not args.no_eps_ion_check,
+        check_eps_ion=not args.no_eps_ion_check, fill=_filler_from_args(args),
     )
     output = args.output or str(Path(args.dir) / "ir_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -1631,11 +1681,35 @@ def _cmd_ir_parse(args: argparse.Namespace) -> int:
     if partial:
         print(f"  Partial Hessian ({len(partial['displaced_atoms'])} atoms within "
               f"{partial['displace_within_ang']:g} A displaced): {partial['note']}")
+    if "hybrid_hessian" in spectrum.metadata:
+        _print_hybrid_summary(spectrum.metadata)
     check = spectrum.metadata.get("eps_ion_check") or {}
     if "relative_deviation" in check:
         print(f"  eps_ion check ({check['status']}): rebuilt from the modes and Born charges, "
               f"{check['relative_deviation']:.2%} from VASP's")
     return 0
+
+
+def _add_fill_args(parser: argparse.ArgumentParser) -> None:
+    """``--fill``/``--bulk-fc``/``--cutoff``: what describes the atoms
+    outside R of a ``--displace-within`` calculation (``hessian.py``)."""
+    parser.add_argument(
+        "--fill", choices=("clamped", "bulk"), default="clamped",
+        help="For a --displace-within calculation: what describes the atoms outside R. "
+             "'clamped' (default): nothing, they are held fixed (a partial Hessian). 'bulk': "
+             "bulk force constants mapped onto the defect cell, a hybrid Hessian of the whole "
+             "cell (needs --bulk-fc)",
+    )
+    parser.add_argument(
+        "--bulk-fc", default=None, metavar="DIR",
+        help="--fill bulk: the bulk IR calculation to take the force constants from ('spec ir "
+             "setup' on the supercell doped built the defect from, or a VASP IBRION=5-8 run)",
+    )
+    parser.add_argument(
+        "--cutoff", type=float, default=None, metavar="ANGSTROM",
+        help="--fill bulk: zero every pair farther apart than this. Required, below half its "
+             "smallest width, when the bulk cell is smaller than the defect cell",
+    )
 
 
 def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
@@ -1666,6 +1740,7 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--nac", action="store_true", help="Attach the non-analytic-term correction (see gamma_point_ir_spectrum's docstring)")
     parse.add_argument("--born-from", default=None, metavar="DIR", help="Take the Born charges and eps_inf from this IR calculation directory instead of --dir's own born_charges/ -- for a charged cell, whose modes are well defined but whose dielectric response is not (see gamma_point_ir_spectrum's docstring)")
     parse.add_argument("--drop-below", type=float, default=5.0, help="Discard modes below this frequency (cm^-1)")
+    _add_fill_args(parse)
     parse.add_argument(
         "--no-eps-ion-check", action="store_true",
         help="For a VASP IBRION=5-8 run: parse even when eps_ion rebuilt from the modes "
@@ -1736,7 +1811,7 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
     kpoints = _parse_kpoints(args.kpoints)
     raman_incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
-    freqs_cm1, eigendisplacements, mode_source = ir.gamma_modes(args.ir_dir)
+    freqs_cm1, eigendisplacements, mode_source = ir.gamma_modes(args.ir_dir, fill=_filler_from_args(args))
     if eigendisplacements.shape[1] != len(structure):
         raise CLIError(
             f"--ir-dir {args.ir_dir} has modes for {eigendisplacements.shape[1]} atoms, "
@@ -1749,6 +1824,9 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
     if mode_source["mode_source"] == "partial_hessian":
         print(f"Modes from a partial Hessian ({args.ir_dir}): "
               f"{mode_source['partial_hessian']['note']}")
+    if mode_source["mode_source"] == "hybrid_hessian":
+        print(f"Modes from a hybrid Hessian ({args.ir_dir}):")
+        _print_hybrid_summary(mode_source)
 
     def _setup(output_dir: Path) -> dict:
         return raman.generate_raman_calculation(
@@ -1779,6 +1857,7 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
     setup = stages.add_parser("setup", help="Write the +/-step LEPSILON VASP inputs for the selected modes")
     _add_common_setup_args(setup)
     setup.add_argument("--ir-dir", required=True, help="Where the modes come from: a completed 'spec ir setup' directory, or a finished VASP IBRION=7/8 (DFPT) or 5/6 run")
+    _add_fill_args(setup)
     setup.add_argument("--step", type=float, default=0.01, help="Normal-coordinate displacement step")
     setup.add_argument(
         "--epsilon-method", choices=("lepsilon", "lcalceps"), default="lepsilon",
