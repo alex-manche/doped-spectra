@@ -17,7 +17,7 @@ the projection's captured weight for each of the nine. R = 3 A is tried
 too, and refused: two Cd the relaxation moved by more than 0.5 A sit
 outside it.
 
-    python compare.py --full-fd <cdte_ir/.../v_Cd_0_IR>     # exits 1 on a fail
+    python compare.py --full-fd /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR     # exits 1 on a fail
 
 Nothing is written into --full-fd: its modes are parsed through a scratch
 directory of symlinks.

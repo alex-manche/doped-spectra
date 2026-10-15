@@ -37,7 +37,8 @@ refuses this cell, as it should: the relaxation moved two second-shell Cd
   rattled statics are, and `check.py` checks that by hash.
 - **The reference**: `reference_full_fd.json` of the hybrid-Hessian
   fixture, which `scripts/vCd0_hybrid_hessian/extract_fixture.py` writes
-  from the full 378-static run on BlueBEAR. Its path is still to be given.
+  from the full 378-static run on BlueBEAR,
+  `/rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR`.
 - **The relaxation**, optionally: v_Cd(0)'s own relaxation vasprun.xml can
   go in with `--relaxation`. If it is an ISPIN = 1 run of VASP 6.6.0, or
   at another ENCUT, `spec ir mlip-data` refuses it, as it should.
@@ -53,7 +54,7 @@ spec ir mlip-data --output data --rattled runs/rattled/rattle-*/vasprun.xml --ho
 python -c "from mace.calculators.foundations_models import download_mace_mp_checkpoint as d; print(d('medium-mpa-0'))"
 sbatch finetune.sh                     # MACE_ENV and FOUNDATION_MODEL set; writes vCd0_0.model
 
-python check.py --model vCd0_0.model --fixture <CdTe_vCd0_IR_near> --also mace-mpa-0
+python check.py --model vCd0_0.model --fixture ../../tests/data/CdTe_vCd0_IR_near --also mace-mpa-0
 ```
 
 `job.sh` refuses to run outside `studies/`, refuses an INCAR that is

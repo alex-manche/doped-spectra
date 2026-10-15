@@ -35,7 +35,7 @@ Writes, under ``--output`` (default ``tests/data/CdTe_vCd0_IR_near``)
 
 Usage
 -----
-    python extract_fixture.py --fd-dir /rds/.../cdte_ir/v_Cd_0_IR
+    python extract_fixture.py --fd-dir /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR
     python extract_fixture.py --fd-dir DIR --radius 6.0 --output tests/data/CdTe_vCd0_IR_near
 
 The vacancy's position comes from doped's

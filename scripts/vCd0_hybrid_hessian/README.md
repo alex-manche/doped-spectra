@@ -11,7 +11,10 @@ stretch sits at 153.6 cm⁻¹, with 89% of the mode's weight on the two
 dimer atoms (`docs/design.md`). The full finite-displacement run behind
 that number is 378 statics: every atom ±0.01 Å along x, y and z.
 
-Each of those statics holds the forces on every atom. So the statics of
+It is `/rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR` on
+BlueBEAR (`phonopy_disp.yaml`, `phonon_displacements/disp-001` to
+`disp-378`, `born_charges/`), with the bulk at `pbe/bulk/_IR`. Each of
+those statics holds the forces on every atom. So the statics of
 the atoms within R of the vacancy are exactly what `spec ir setup
 --displace-within R` would have run, and the hybrid Hessian can be built
 from them without a single new calculation. How close does it get to the
@@ -38,7 +41,7 @@ it should; `convergence.py` records the refusal and goes on.
 #    result computed from all 378. Read-only on --fd-dir. Run it where
 #    the run is, or on a copy of phonopy_disp.yaml, phonon_displacements/
 #    and born_charges/.
-python extract_fixture.py --fd-dir <cdte_ir/.../v_Cd_0_IR> --radius 6.0
+python extract_fixture.py --fd-dir /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR --radius 6.0
 
 # 2. The convergence table and figure, from the fixture alone.
 python convergence.py --radii 3 5.1 5.5 6 --markdown table.md --figure convergence.png

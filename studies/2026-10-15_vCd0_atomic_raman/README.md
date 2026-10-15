@@ -21,7 +21,7 @@ PBE-relaxed, 13.0868 Å cube, Te–Te dimer 2.829 Å (atoms 37 and 55).
 **Check first** that it is the full IR run's cell, atom for atom:
 
 ```bash
-python generate.py --check-against <cdte_ir/.../v_Cd_0_IR>/phonopy_disp.yaml
+python generate.py --check-against /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonopy_disp.yaml
 ```
 
 It refuses a cell with another atom order or positions more than 10⁻³ Å
@@ -85,11 +85,11 @@ geometry with model data, against a reference made from the model.
 ## Run it (on BlueBEAR)
 
 ```bash
-python generate.py --check-against <cdte_ir/.../v_Cd_0_IR>/phonopy_disp.yaml   # writes runs/ and dirs.txt
+python generate.py --check-against /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonopy_disp.yaml   # writes runs/ and dirs.txt
 export POTCAR_SOURCE=<the v_Cd(0) runs' POTCAR, Cd then Te>
 export VASP_MODULE=<the VASP 6.6.0 module>
 sbatch --array=1-98 job.sh            # stage 1; then --array=99-158, then 159-170
-python compare.py --full-fd <cdte_ir/.../v_Cd_0_IR>
+python compare.py --full-fd /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR
 ```
 
 `job.sh` is `../2026-10-15_eps_displacement_noise/job.sh` (copied here):

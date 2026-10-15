@@ -25,7 +25,7 @@ full result's, and the three rigid translations within 1 cm^-1 of zero.
 Each --also model (mace-mpa-0, say, not fine-tuned) is reported, not
 judged.
 
-    python check.py --model vCd0_0.model --fixture <CdTe_vCd0_IR_near> [--also mace-mpa-0]
+    python check.py --model vCd0_0.model --fixture ../../tests/data/CdTe_vCd0_IR_near [--also mace-mpa-0]
     # exits 1 on a fail, 2 when it cannot judge; writes check.json
 
 Nothing is written into the atomic-Raman runs: they are read through a
