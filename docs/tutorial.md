@@ -385,15 +385,18 @@ pristine supercell run with the same settings:
 
 ```bash
 spec xrd sample --bulk-structure CdTe_conventional.cif --bulk-supercell bulk/relax \
-    --defects defects.yaml --elastic 53.5 36.7 19.9 --vasp-stress-sign -1 \
+    --defects defects.yaml --elastic-outcar elastic/OUTCAR --vasp-stress-sign SIGN \
     --resolution 0.005 --output-dir vCd/xrd
 spec xrd plot --input vCd/xrd/sample_xrd.json
 ```
 
 It prints δa/a and the shift of the strongest reflections. `--resolution`
-is your diffractometer's; nothing is called visible without it. Two
-things to know first: `--vasp-stress-sign` is needed until the measurement
-in `studies/2026-10-15_xrd_stress_sign/` has run, and charged states
+is your diffractometer's; nothing is called visible without it.
+`elastic/OUTCAR` is an IBRION = 6, ISIF = 3 run of the primitive cell
+(`--elastic C11 C12 C44` takes cubic constants instead). Two things to
+know first: `--vasp-stress-sign` (+1 or −1) is needed until the
+measurement in `studies/2026-10-15_xrd_stress_sign/` has run, and
+charged states
 are refused unless `--allow-charged`, because a charged cell's pressure is
 not uniquely defined.
 [`techniques.md`](techniques.md#xrd-the-average-crystal-not-the-supercell)

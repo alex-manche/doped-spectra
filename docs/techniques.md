@@ -1126,7 +1126,7 @@ such.
 ```bash
 spec xrd pattern --structure CdTe_conventional.cif --wavelength CuKa --two-theta 10 90
 spec xrd sample --bulk-structure CdTe_conventional.cif --bulk-supercell bulk/relax --defects defects.yaml \
-    --elastic 53.5 36.7 19.9 --vasp-stress-sign -1 --resolution 0.005
+    --elastic-outcar elastic/OUTCAR --vasp-stress-sign SIGN --resolution 0.005   # SIGN: as measured, below
 spec xrd plot --input sample_xrd.json
 ```
 
