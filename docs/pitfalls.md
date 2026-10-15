@@ -403,6 +403,40 @@ d(eps)/du ([`techniques.md`](techniques.md#raman-for-every-mode-from-the-ir-disp
   per displaced atom against two per mode: for fewer than 3 × (displaced
   atoms) modes, select them and run per mode.
 
+## An interatomic potential that looks fine and is not
+
+`--fill mlip` takes the far field from a potential
+([`techniques.md`](techniques.md#the-mlip-filler-a-potential-for-the-far-field)).
+Most of what goes wrong gives a spectrum that looks normal.
+
+- **Forces that are not the energy's gradient.** Some universal models
+  predict forces directly. Their force constants are not symmetric, and
+  their phonons are poor, often imaginary (Loew et al.,
+  arXiv:2412.16551). A float32 model fails the same way, through the
+  rounding of its energies. Both are refused before use; load in float64.
+- **The DFT geometry is not the potential's minimum.** Its force
+  constants are taken there anyway, to match the DFT rows. The parse
+  warns above 0.05 eV/Å of residual force. `--mlip-relax` says how far
+  the potential's minimum is.
+- **Validating on the training data.** Fine-tuning on the
+  `--displace-within` statics and then validating on them proves nothing.
+  Keep the validation runs out of `spec ir mlip-data`. With
+  `<model>.training.yaml` next to the model, `mlip-validate` checks this by
+  hash and fails the gate on any overlap.
+- **One charge state per potential.** A potential cannot tell v_Cd(0)
+  from v_Cd(−2) with the same atoms. Training data mixing charge states
+  is refused, and a model with its training record is refused on another
+  charge state. A foundation model has no record, so nothing checks it.
+- **ISPIN = 1 energies of VASP 6.6.0.** On one build they are wrong
+  (Known issues, above): the 64-atom CdTe statics in `tests/data` report a
+  total energy of +409.1 eV. A potential trained on them learns the
+  error, so `spec ir mlip-data` refuses them. The forces are right, but
+  the training uses energies too.
+- **The licence travels with the weights.** A model fine-tuned from
+  MACE-OMAT-0 or a multihead MACE model is under the Academic Software
+  License, not MIT ([`licence.md`](licence.md)). The model record keeps
+  the licence; a file it does not know is `unknown`.
+
 ## Potential alignment on a charged supercell
 
 Every VASP calculation fixes its own electrostatic zero. Two supercells

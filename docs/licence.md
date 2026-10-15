@@ -54,3 +54,30 @@ tests, with doped's licence text alongside. Citation: S. R. Kavanagh et
 al., "doped: Python toolkit for robust and repeatable charged defect
 supercell calculations", *J. Open Source Softw.* 9, 6433 (2024),
 doi:10.21105/joss.06433.
+
+## Interatomic potentials (`--fill mlip`)
+
+No potential and no weights ship with this package. The `mlip` extra
+installs MACE (`mace-torch`, MIT); MatterSim is installed separately.
+Both download their weights on first use, under the weights' own
+licence, which is not always the code's. `backends/mlip.py` records the
+licence of every model it knows by name, and `unknown` for anything
+else. Checked 2026-10-15:
+
+| `--model` | weights | licence of the weights | source |
+|---|---|---|---|
+| `mace-mp-0-small`, `-medium`, `-large` | MACE-MP-0 | MIT | MACE documentation, foundation models |
+| `mace-mpa-0` | MACE-MPA-0 | MIT | MACE documentation, foundation models |
+| `mace-omat-0` | MACE-OMAT-0 | Academic Software License | MACE documentation, foundation models |
+| (by file) | multihead MACE (`mace-mh-0`, `mace-mh-1`) | Academic Software License | ACEsuit/mace-foundations, release `mace_mh_1` |
+| `mattersim-v1-1m`, `mattersim-v1-5m` | MatterSim-v1 | MIT, "intended for research and experimental purposes" | MatterSim model card |
+
+A fine-tuned model inherits the licence of the model it started from:
+from MACE-MPA-0 it stays MIT; from MACE-OMAT-0, as Turiansky et al.
+(arXiv:2508.09113) did, it is under the Academic Software License, which
+restricts commercial use. A model file is therefore recorded as
+`unknown: a fine-tuned model inherits its foundation model's`.
+Citations: I. Batatia et al., "A foundation model for atomistic
+materials chemistry", arXiv:2401.00096; H. Yang et al., "MatterSim: A
+deep learning atomistic model across elements, temperatures and
+pressures", arXiv:2405.04967.

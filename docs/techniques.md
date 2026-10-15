@@ -249,9 +249,9 @@ spec raman setup --structure vCd0_CONTCAR --ir-dir vCd0/ir --fill bulk --bulk-fc
 
 The bulk filler is the embedding of Razinkovas et al., PRB 104, 045303
 (2021), Sec. V. The mlip filler is the "hybrid phonons" of Sharma et al.,
-arXiv:2505.01403, Sec. II F, Eq. 6; from Python it takes any ASE
-calculator (`hessian.MLIPFiller`), and the `--fill mlip` engine is roadmap
-item 14. `hessian.py` puts the matrix together in this order:
+arXiv:2505.01403, Sec. II F, Eq. 6; it takes any ASE calculator
+(`hessian.MLIPFiller`, or `--fill mlip --model`, in the next section).
+`hessian.py` puts the matrix together in this order:
 
 - a pair farther apart than `--cutoff` is zero, whatever its source;
 - a pair involving a displaced atom takes the DFT value;
@@ -396,7 +396,170 @@ Statics per defect state against R. Each is one VASP run with forces.
   relaxed cell keeps only 2 operations, and 624. The 104-atom DFPT run
   costs nothing more, with its 3.24 Å limit.
 - The mlip filler needs no extra DFT beyond fitting or checking the
-  potential (roadmap item 14).
+  potential: the next section has its cost.
+
+## The mlip filler: a potential for the far field
+
+`--fill mlip --model M` takes the block between the atoms outside R from
+an interatomic potential, by central differences of its forces at the DFT
+geometry (`backends/mlip.py`, `hessian.MLIPFiller`):
+
+```bash
+spec ir parse --dir vCd0/ir --fill mlip --model mace-mpa-0
+spec ir parse --dir vCd0/ir --fill mlip --model vCd0_0.model --mlip-validation vCd0_0.validation.json
+```
+
+It is a force engine only. Born charges still come from the DFT
+LEPSILON run (`born_charges/`). Raman tensors still come from DFT: the
+displacement runs' own d(eps)/du, with `--bulk-tensors` for the atoms
+outside R, or the projection. `--nac` is refused (previous section).
+
+**Which model.** `--model` takes a name, a MACE model file or
+`module:function` returning an ASE calculator. It is loaded lazily, in
+float64. The name, how it was loaded, the package version, the weights'
+SHA-256 and the licence go into the spectrum's metadata. The licences of
+the weights differ, and `docs/licence.md` lists them: MACE-MP-0,
+MACE-MPA-0 and MatterSim-v1 are MIT; MACE-OMAT-0 and the multihead MACE
+models are under the Academic Software License. A file this package does
+not know is recorded as `unknown`, not guessed.
+
+- Loew et al. (arXiv:2412.16551) found MatterSim-v1 the most accurate of
+  the universal potentials they tested for phonons. Models that predict
+  forces directly, not as the energy's gradient (ORB, eqV2-M), gave poor
+  phonons, often imaginary.
+- Sharma et al. (arXiv:2505.01403, Table I): over 791 defects, MatterSim-
+  v1-5M and MACE-MPA-0 gave the lowest Huang–Rhys errors, mean absolute
+  error 0.8 and 1.0.
+- `pip install "doped-spectra[mlip]"` installs MACE (mace-torch, MIT).
+  It is not in `all`: it pulls in PyTorch. MatterSim is `pip install
+  mattersim`; its README asks for Python ≥ 3.12, newer than this
+  package's environments.
+
+**The guard.** Before use, the model's forces are compared with −dE/dx
+by central differences, at 6 random coordinates of a cell rattled by up
+to 0.05 Å, ±0.005 Å. Beyond 3 meV/Å the model is refused
+(`--no-conservative-check` overrides, and the record says so).
+
+- An exact potential passes at 10⁻⁶ eV/Å or better.
+- A direct-force model differs by its own force error, tens of meV/Å.
+- float32 energies of a few hundred atoms carry about 10⁻⁴ eV of
+  rounding. Over a 0.01 Å difference that is 0.01 eV/Å, so a float32 model
+  fails too. That is right for phonons: force constants are force
+  differences of 0.03 eV/Å, a 0.01 Å displacement across a 3 eV/Å² bond.
+  The tolerance is a tenth of that.
+
+**The geometry.** The force constants are taken at the DFT geometry, so
+they fit the DFT rows they sit next to. That geometry is not the
+potential's minimum. Its forces there are recorded, and warned about
+above 0.05 eV/Å: on a 3 eV/Å² bond that puts its minimum about 0.02 Å
+away. Sharma et al. found that relaxing with the potential mattered for
+phonons from the potential alone. `--mlip-relax` does that relaxation
+(BFGS, to 0.01 eV/Å) and reports how far the atoms move, without using it.
+
+**One potential per charge state.** A potential has no notion of
+charge. The training data records its charge state, from NELECT and the
+POTCARs' valences. A fine-tuned model that carries that record
+(`<model>.training.yaml`, next to the model file) is refused on a cell
+of another charge state.
+
+**Training data.** `spec ir mlip-data` writes `train.xyz`, `test.xyz`
+and a manifest from runs the workflow has:
+
+```bash
+spec ir setup --structure CONTCAR --displace-within 5.1 --defect-frac-coords X Y Z --rattled 50 --force-ispin2
+spec ir mlip-data --output vCd0_0_data --relaxation relax/vasprun.xml \
+    --ir-dir vCd0/ir --hold-out 0.2
+```
+
+- every ionic step of a relaxation, dropping frames with a force above
+  2 eV/Å, as Turiansky et al. (arXiv:2508.09113) did;
+- the `--displace-within` statics;
+- rattled statics: `spec ir setup --rattled N` moves every atom
+  uniformly within 0.04 Å, Zhou et al.'s recipe (arXiv:2509.00498), 40
+  per defect. `ir.write_rattled_statics` writes them on their own.
+
+It refuses runs that differ in functional, U, ENCUT, ISPIN or MAGMOM,
+NELECT or POTCARs: the tags `from_doped` carries from a source
+calculation, its hybrid tags, GGA and METAGGA. It refuses ISPIN = 1 runs
+of VASP 6.6.0, whose total energies are wrong on one build
+(`docs/pitfalls.md`). Energies are e_fr_energy, the free energy VASP's
+forces are derivatives of. Held-out frames come from the statics only:
+neighbouring steps of a relaxation are near copies of each other.
+
+**Fine-tuning** happens outside this package, on a GPU. The manifest
+carries a MACE command, with the flags of the MACE documentation's
+fine-tuning example and the hyperparameters of Turiansky et al.:
+learning rate 0.001, batch size 1, float64, forces weighted 10 times the
+energy, up to 500 epochs, stress weight 0.
+
+```bash
+mace_run_train --name=vCd0_0 --foundation_model=medium-mpa-0 --multiheads_finetuning=False \
+  --train_file=train.xyz --valid_fraction=0.1 --test_file=test.xyz \
+  --energy_key=REF_energy --forces_key=REF_forces --stress_key=REF_stress \
+  --energy_weight=1.0 --forces_weight=10.0 --stress_weight=0.0 --E0s=estimated \
+  --lr=0.001 --weight_decay=0.0 --scaling=rms_forces_scaling --batch_size=1 \
+  --max_num_epochs=500 --ema --ema_decay=0.999 --amsgrad --clip_grad=1.0 \
+  --default_dtype=float64 --device=cuda --seed=3
+```
+
+The foundation model sets the licence of the result. MACE-MPA-0 keeps it
+MIT; Turiansky et al. started from MACE-OMAT-0, which is ASL. Copy
+`mlip_data_manifest.yaml` next to the model as `<model>.training.yaml`.
+
+**The validation gate.** `spec ir mlip-validate --dir D --model M
+--held-out test.xyz` compares the model with DFT it has not seen:
+
+| check | default | why |
+|---|---|---|
+| force RMSE on held-out frames | ≤ 20 meV/Å | three times the 4–7 meV/Å Zhou et al. report for a defect-specific model |
+| partial-Hessian frequencies, model against DFT over the same displaced atoms | mean ≤ 2 cm⁻¹, largest ≤ 5 cm⁻¹ | about the width of a room-temperature Raman line |
+| overlap of each DFT mode with the model's modes within 5 cm⁻¹ | median ≥ 0.95, lowest ≥ 0.8 | 90% of the motion the same, for the median mode |
+| `D`'s runs in the model's training set, by hash | none | a model is not validated on its own training data |
+
+Each threshold has a flag. Only a model inside every one gives a spectrum
+marked `validated: true`, and only with `--mlip-validation` pointing at
+the record for the same weights. Without held-out frames the model is
+not validated. A foundation model carries no training record, so the
+last check is not made: validate it on runs it cannot have seen.
+
+**Checked on known answers** (`tests/test_mlip.py`, `tests/test_hessian.py`):
+a harmonic calculator with exact force constants gives each spring
+network's exact modes, and the exact Raman spectrum with the bulk
+tensors. It passes the gate, and the same calculator 20% stiffer fails
+it. A calculator whose forces have a curl, and one with float32-like
+energies, are refused. Training data is checked on edited copies of a
+real 6.6.0 run.
+
+**Not yet run on a real potential.** Neither MACE nor MatterSim is
+installed here, and there is no GPU. Loading them by name and the MACE
+command are untested. The guard's 3 meV/Å is reasoned, not measured on
+real models. The v_Cd(0) check is prepared, not run
+(`studies/2026-10-15_vCd0_mlip/`).
+
+### What it costs
+
+| step | v_Cd(0), 63 atoms, R = 5.1 Å | NFPP, 208 atoms, R = 4 Å |
+|---|---|---|
+| displacement statics (needed by every filler) | 96, 79–157 core-h | 150–162, 3,450–5,670 core-h |
+| rattled statics, 40 to train and 10 held out | 50, 41–82 core-h | 50, 1,150–1,750 core-h |
+| relaxation steps | already run | already run |
+| fine-tuning | under 1 GPU-h | under 1 GPU-h |
+| force calls per parse: 1 + 6 per atom outside R, + 13 for the guard | 296 | 1,100–1,112 |
+
+- The core-h per static are the hybrid Hessian's (previous section):
+  0.82–1.64 for 63-atom CdTe, 23–35 for 208-atom NFPP.
+- **GPU time is not measured here.** Turiansky et al. report fine-tuning
+  "less than an hour" on one GPU (an NVIDIA A100), and about two minutes
+  for a model's whole dynamical matrix. About 300–1,100 force calls on
+  63–208 atoms should take minutes at most on a GPU: *an estimate*.
+- Against the bulk filler: the potential costs 50 statics per charge
+  state, where bulk force constants are paid once per material (156
+  statics for NFPP's 208-atom cell). The potential has no
+  half-cell-width limit, which keeps NFPP's 104-atom bulk force
+  constants to 3.24 Å.
+- A foundation model needs no training statics, only held-out frames
+  (`spec ir mlip-data --hold-out 1` writes every static as test.xyz) and
+  the gate.
 
 ## Raman: LEPSILON or LCALCEPS at each displaced geometry
 

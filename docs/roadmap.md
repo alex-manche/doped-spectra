@@ -311,7 +311,20 @@ Moved here from the README so the README itself stays a one-page overview.
         displacement size, which sets the default
         (`studies/2026-10-15_eps_displacement_noise/`), and the 9 per-mode
         v_Cd(0) lines (`studies/2026-10-15_vCd0_atomic_raman/`).
-    - **Then an MLIP force engine** for `--fill mlip` (any ASE calculator,
-      a fitted model refused across charge states or mixed settings, and a
-      validation gate against held-out DFT), and a spike on ML dielectric
-      response (MACE-Field, arXiv:2508.17870).
+    - **A potential for the far field.** *Done*: `backends/mlip.py`, the
+      `mlip` engine (forces only, for IR and Raman), `--fill mlip --model`
+      on `spec ir parse`, `spec raman setup` and `spec raman parse`, `spec
+      ir mlip-data` and `spec ir mlip-validate`, and `spec ir setup
+      --rattled N`. Any ASE calculator, in float64, refused if its forces
+      are not its energy's gradient. Training data from relaxations,
+      displacement and rattled statics, refusing mixed physics, mixed
+      charge states and ISPIN = 1 energies of VASP 6.6.0. A validation
+      gate against DFT the model has not seen; only a passing model gives
+      a spectrum marked validated.
+      - Checked on exact harmonic potentials, and on edited copies of a
+        real 6.6.0 run for the training data.
+      - **Still to run**: any real model. MACE and MatterSim are not
+        installed here and there is no GPU. The v_Cd(0) check is prepared
+        (`studies/2026-10-15_vCd0_mlip/`).
+    - **ML dielectric response** (MACE-Field, arXiv:2508.17870): a spike,
+      `docs/notes/ml_dielectric_spike.md`.
