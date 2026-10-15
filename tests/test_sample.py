@@ -471,3 +471,46 @@ def test_spec_report_adds_the_spectrum_at_real_concentrations(tmp_path):
                                                   "dirs": {"ir": {0: "defect_fd"}, "xps": {0: "nowhere"}}}}}))
     assert cli.main([*run, "--defects", str(path), "--sample-option", "ir.linewidth=5"]) == 1
     assert cli.main([*run, "--sample-option", "ir.linewidth=5"]) == 2
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_two_supercell_sizes_record_their_difference(tmp_path):
+    """larger_dirs with larger_bulk: the second size's excess is built too
+    and its difference recorded. The same cell twice differs by nothing."""
+    bulk, defect = _network_ir(tmp_path)
+    path = tmp_path / "defects.yaml"
+    path.write_text(json.dumps({"larger_bulk": "bulk", "defects": {"X": {
+        "concentration": 1e18, "dark_charge": 0, "dirs": {0: "defect"}, "larger_dirs": {0: "defect"}}}}))
+    file = read_defects_file(path, defect_keys=sample.SAMPLE_DEFECT_KEYS, top_level_keys=sample.SAMPLE_TOP_LEVEL_KEYS)
+    from doped_spectra.hessian import BulkFiller
+
+    result = sample.sample_from_file("ir", bulk, file, options={"linewidth_cm1": 5.0, "fill": BulkFiller(bulk)})
+    record = result.checks["defects"]["X"]["charge_states"]["X, q = 0"]["supercell_size_difference"]
+    assert record["relative_difference"] < 1e-12 and record["larger_supercell_volume_A3"] == pytest.approx(1728.0)
+    path.write_text(json.dumps({"defects": {"X": {"concentration": 1e18, "dark_charge": 0, "dirs": {0: "defect"},
+                                                  "larger_dirs": {0: "defect"}}}}))
+    file = read_defects_file(path, defect_keys=sample.SAMPLE_DEFECT_KEYS, top_level_keys=sample.SAMPLE_TOP_LEVEL_KEYS)
+    with pytest.raises(DefectsFileError, match="larger_dirs need larger_bulk"):
+        sample.build_excesses("ir", bulk, file, options={"linewidth_cm1": 5.0, "fill": BulkFiller(bulk)})
+
+
+def test_quenched_concentrations_are_dopeds_own(tmp_path):
+    """Against doped's get_fermi_level_and_concentrations directly: v_Cd
+    annealed at 873 K at the CdTe-Te limit, measured at 300 K."""
+    pytest.importorskip("doped")
+    from doped.thermodynamics import DefectThermodynamics
+
+    thermo = DefectThermodynamics.from_json(str(THERMO))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _, _, _, frame = thermo.get_fermi_level_and_concentrations(
+            annealing_temperature=873, quenched_temperature=300, limit="CdTe-Te", per_charge=True,
+            skip_formatting=True)
+    concentrations = frame.loc["v_Cd"]["Concentration (cm^-3)"]
+    file = _doped_file(tmp_path, {"v_Cd": {"dirs": {0: "a", -1: "b", -2: "c"}}}, chempot_limit="CdTe-Te",
+                       annealing_temperature=873)
+    state = file.dark_state("v_Cd", temperature=300.0, keep={0, -1, -2})
+    assert state.concentration_cm3 == pytest.approx(float(concentrations.sum()), rel=1e-6)
+    fractions = state.fractions()
+    for label, value in concentrations.items():
+        assert fractions[int(label)] == pytest.approx(value / concentrations.sum(), rel=1e-6)
