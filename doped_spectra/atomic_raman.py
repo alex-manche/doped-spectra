@@ -544,7 +544,7 @@ def _primitive_gamma(bulk_dir: Path, bulk: AtomicRamanTensors):
     from .ir import _mode_phonon
     from .phonons import THZ_TO_CM1
 
-    phonon, _ = _mode_phonon(bulk_dir)
+    phonon, _ = _mode_phonon(bulk_dir, write_force_sets=False)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # Phonopy's notice that "auto" picked a primitive
         primitive = Phonopy(phonon.supercell, supercell_matrix=np.eye(3, dtype=int), primitive_matrix="auto")

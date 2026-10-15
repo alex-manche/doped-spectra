@@ -474,7 +474,7 @@ def _bulk_phonon(source) -> tuple["Phonopy", dict]:
             "only for its displaced atoms. The bulk force constants must be complete: a "
             "finite-displacement root or a VASP IBRION=5-8 run."
         )
-    phonon, provenance = _mode_phonon(path)
+    phonon, provenance = _mode_phonon(path, write_force_sets=False)
     return phonon, {"bulk_fc": str(path.resolve()), "bulk_mode_source": provenance["mode_source"]}
 
 

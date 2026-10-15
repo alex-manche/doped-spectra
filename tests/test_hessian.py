@@ -453,3 +453,24 @@ def test_a_partial_hessian_directory_cannot_be_the_bulk(tmp_path):
     write_harmonic_displacements(structure, _springs(structure), out, 3.1, structure[0].frac_coords)
     with pytest.raises(ValueError, match="force constants must be complete"):
         BulkFiller(out).force_constants(_rows(structure, _springs(structure), structure[0].frac_coords, 3.1))
+
+
+def test_the_bulk_calculation_is_read_and_left_as_it_was(tmp_path):
+    """The bulk is only borrowed: nothing is written into it, so a
+    read-only one works (parse_force_sets would write FORCE_SETS there)."""
+    import os
+    import shutil
+
+    from test_ir import _REAL_IR_DIR
+
+    from doped_spectra.hessian import _bulk_phonon
+
+    bulk = tmp_path / "bulk"
+    shutil.copytree(_REAL_IR_DIR, bulk, ignore=shutil.ignore_patterns("FORCE_SETS"))
+    os.chmod(bulk, 0o555)
+    try:
+        phonon, record = _bulk_phonon(bulk)
+    finally:
+        os.chmod(bulk, 0o755)
+    assert phonon.force_constants is not None and record["bulk_mode_source"] == "finite_displacement"
+    assert not (bulk / "FORCE_SETS").exists()

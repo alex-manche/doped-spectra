@@ -930,6 +930,7 @@ def parse_force_sets(
     output_dir: str | Path,
     vasprun_name: str = "vasprun.xml",
     phonopy_yaml: str | Path | None = None,
+    write_force_sets: bool = True,
 ) -> "Phonopy":
     """Collect forces from finished displacement calculations and build the
     force constants of the (defect) supercell.
@@ -941,7 +942,9 @@ def parse_force_sets(
 
     Also writes ``output_dir/FORCE_SETS`` (standard Phonopy bookkeeping, and
     lets you re-run ``phonopy.load`` directly later without repeating the
-    parse). Returns the ``Phonopy`` object with force constants produced.
+    parse), unless ``write_force_sets=False``: a calculation only borrowed,
+    as the bulk of a hybrid Hessian is, is read and left as it was. Returns
+    the ``Phonopy`` object with force constants produced.
     """
     _require_phonopy()
     import phonopy as phonopy_module
@@ -982,7 +985,8 @@ def parse_force_sets(
         )
 
     phonon.forces = result["forces"]
-    write_FORCE_SETS(phonon.dataset, filename=output_dir / "FORCE_SETS")
+    if write_force_sets:
+        write_FORCE_SETS(phonon.dataset, filename=output_dir / "FORCE_SETS")
     phonon.produce_force_constants()
     # Acoustic sum rule + permutation symmetry: for a defect cell there is
     # little to no space-group symmetry left to constrain the force
@@ -1386,15 +1390,16 @@ def mode_cell(ir_dir: str | Path) -> Structure:
     return phonopy_to_pmg(phonopy_module.load(yaml_path, produce_fc=False, is_nac=False).supercell)
 
 
-def _mode_phonon(ir_dir: Path) -> tuple["Phonopy", dict]:
+def _mode_phonon(ir_dir: Path, write_force_sets: bool = True) -> tuple["Phonopy", dict]:
     """The Phonopy object with force constants for either layout, and
-    where its modes came from."""
+    where its modes came from. ``write_force_sets=False`` for a
+    calculation that is only read (parse_force_sets)."""
     if is_dfpt_directory(ir_dir):
         return parse_dfpt_force_constants(ir_dir), {
             "mode_source": "dfpt",
             "second_derivatives_from": str(_second_derivative_source(ir_dir)),
         }
-    phonon = parse_force_sets(ir_dir)
+    phonon = parse_force_sets(ir_dir, write_force_sets=write_force_sets)
     return phonon, {
         "mode_source": "finite_displacement",
         "n_displacement_calcs": len(phonon.dataset["first_atoms"]),
