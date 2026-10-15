@@ -1861,6 +1861,12 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     validate.add_argument("--device", default="cpu")
     validate.add_argument("--held-out", default=None, metavar="XYZ", help="test.xyz from 'spec ir mlip-data'")
     validate.add_argument("--output", default=None, help="Record to write (default: <dir>/mlip_validation.json)")
+    validate.add_argument(
+        "--ignore-setting", action="append", default=[], metavar="TAG",
+        help="Accept a difference in this INCAR tag between --dir's runs and the model's training "
+             "data, known to be harmless (e.g. ISPIN, MAGMOM for a non-magnetic cell run at ISPIN=1 "
+             "and ISPIN=2 with zero moments); recorded. Repeatable",
+    )
     for flag, key, unit in (("--max-force-rmse", "force_rmse_ev_per_ang", "eV/A"),
                             ("--max-frequency-mae", "frequency_mae_cm1", "cm^-1"),
                             ("--max-frequency-error", "frequency_max_cm1", "cm^-1"),
@@ -1898,7 +1904,8 @@ def _cmd_ir_mlip_validate(args: argparse.Namespace) -> int:
     thresholds = {key: getattr(args, key) for key in ("force_rmse_ev_per_ang", "frequency_mae_cm1",
                                                       "frequency_max_cm1", "overlap_median", "overlap_min")
                   if getattr(args, key) is not None}
-    record = validate_model(calculator, args.dir, held_out=args.held_out, thresholds=thresholds, model=model)
+    record = validate_model(calculator, args.dir, held_out=args.held_out, thresholds=thresholds, model=model,
+                            ignore_settings=args.ignore_setting)
     output = args.output or str(Path(args.dir) / "mlip_validation.json")
     Path(output).write_text(json.dumps(record, indent=1, default=_json_default))
     print(f"Wrote {output}: validated = {record['validated']}")
@@ -1914,6 +1921,13 @@ def _cmd_ir_mlip_validate(args: argparse.Namespace) -> int:
               f"{overlap['runs']} ({'pass' if overlap['in_training'] == 0 else 'FAIL'})")
     else:
         print(f"  training overlap {overlap}")
+    settings = record.get("settings_against_training")
+    if settings and settings["status"] == "checked":
+        shown = ", ".join(settings["differ"]) or "none"
+        print(f"  settings that differ from the training data: {shown}"
+              + (f" (ignored: {', '.join(settings['ignored'])})" if settings["ignored"] else ""))
+    elif settings:
+        print(f"  settings against the training data: {settings['status']}")
     return 0
 
 

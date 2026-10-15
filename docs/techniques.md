@@ -515,12 +515,16 @@ MIT; Turiansky et al. started from MACE-OMAT-0, which is ASL. Copy
 | partial-Hessian frequencies, model against DFT over the same displaced atoms | mean ≤ 2 cm⁻¹, largest ≤ 5 cm⁻¹ | about the width of a room-temperature Raman line |
 | overlap of each DFT mode with the model's modes within 5 cm⁻¹ | median ≥ 0.95, lowest ≥ 0.8 | 90% of the motion the same, for the median mode |
 | `D`'s runs in the model's training set, by hash | none | a model is not validated on its own training data |
+| `D`'s settings against the training data's (the tags `mlip-data` compares) | the same | DFT of another functional, U, ENCUT, spin, charge or POTCAR is another reference |
 
-Each threshold has a flag. Only a model inside every one gives a spectrum
+Each threshold has a flag. `--ignore-setting TAG` accepts a difference
+known to be harmless, and records it: ISPIN = 1 against ISPIN = 2 with
+zero moments, in a non-magnetic cell, gives the same forces (to 10⁻⁴
+eV/Å in CdTe, `docs/pitfalls.md`). Only a model inside every one gives a spectrum
 marked `validated: true`, and only with `--mlip-validation` pointing at
 the record for the same weights. Without held-out frames the model is
 not validated. A foundation model carries no training record, so the
-last check is not made: validate it on runs it cannot have seen.
+last two checks are not made: validate it on runs it cannot have seen.
 
 **Checked on known answers** (`tests/test_mlip.py`, `tests/test_hessian.py`):
 a harmonic calculator with exact force constants gives each spring

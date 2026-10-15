@@ -666,12 +666,34 @@ def _training_overlap(model: dict | None, ir_dir: Path) -> dict | None:
     return {"runs": len(runs), "in_training": len(seen), "first": seen[:3]}
 
 
+def _settings_against_training(model: dict | None, ir_dir: Path, ignore=()) -> dict | None:
+    """The physics settings of ``ir_dir``'s displacement runs that differ
+    from the model's training data (``{tag: {training, here}}``), or
+    ``None`` when the model carries no training record. Tags in ``ignore``
+    are not compared, and are recorded."""
+    from ..ir import _force_output
+
+    trained = ((model or {}).get("training") or {}).get("settings")
+    if not trained:
+        return None
+    runs = [_force_output(d, "vasprun.xml") for d in sorted((ir_dir / "phonon_displacements").glob("disp-*"))]
+    try:
+        here = _settings(_vasprun(runs[0]))
+    except Exception as exc:  # noqa: BLE001 -- a trimmed vasprun.xml has no parameters to compare
+        return {"status": f"not checked: {type(exc).__name__} reading the INCAR parameters of {runs[0] if runs else ir_dir}",
+                "differ": {}, "ignored": list(ignore)}
+    differ = {tag: {"training": trained.get(tag), "here": here[tag]} for tag in here
+              if tag != "VASP" and tag not in ignore and not _same(here[tag], trained.get(tag))}
+    return {"status": "checked", "differ": differ, "ignored": list(ignore)}
+
+
 def validate_model(
     calculator,
     ir_dir: str | Path,
     held_out=None,
     thresholds: dict | None = None,
     model: dict | None = None,
+    ignore_settings=(),
 ) -> dict:
     """The validation gate (module docstring, part 6) for ``calculator`` on
     ``ir_dir``, a finished ``--displace-within`` calculation it was not
@@ -680,7 +702,10 @@ def validate_model(
     ``mlip_training_data``, or ASE Atoms with REF_forces), the force RMSE.
     Returns every number and ``validated``: true only inside every
     threshold, and, for a model that carries its training record, only if
-    none of ``ir_dir``'s runs were in its training set."""
+    none of ``ir_dir``'s runs were in its training set and they share its
+    physics settings. ``ignore_settings`` names tags whose difference is
+    known to be harmless (ISPIN = 1 against ISPIN = 2 with zero moments,
+    for a non-magnetic cell); they are recorded."""
     from ..ir import _partial_hessian_rows
     from ..phonons import pmg_to_phonopy
 
@@ -744,6 +769,11 @@ def validate_model(
     else:
         record["training_overlap"] = overlap
         checks["runs_not_in_training"] = overlap["in_training"] == 0
+    settings = _settings_against_training(model, Path(ir_dir), tuple(ignore_settings))
+    if settings is not None:
+        record["settings_against_training"] = settings
+        if settings["status"] == "checked":
+            checks["same_settings_as_training"] = not settings["differ"]
     record["checks"] = checks
     record["validated"] = bool(all(checks.values()))
     return record

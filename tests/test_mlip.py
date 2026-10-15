@@ -235,6 +235,29 @@ def test_training_data_writes_frames_and_refuses_mixtures(tmp_path):
             mlip_training_data(tmp_path / f"bad_{name}", rattled=[one, other])
 
 
+def test_validation_runs_must_share_the_training_physics(tmp_path):
+    """The gate compares the displacement runs' settings with the model's
+    training record; a difference fails it unless named as harmless."""
+    from doped_spectra.backends.mlip import _settings_against_training
+
+    manifest = mlip_training_data(tmp_path / "data", rattled=[_edited_run(tmp_path, "a")])
+    model = {"name": "fine-tuned", "training": manifest}
+    ir_dir = tmp_path / "ir"
+    run = _edited_run(tmp_path, "b", ENMAX="500.00000000")
+    (ir_dir / "phonon_displacements" / "disp-001").mkdir(parents=True)
+    shutil.copy(run, ir_dir / "phonon_displacements" / "disp-001" / "vasprun.xml")
+    record = _settings_against_training(model, ir_dir)
+    assert list(record["differ"]) == ["ENMAX"] and record["differ"]["ENMAX"]["here"] == 500.0
+    assert _settings_against_training(model, ir_dir, ignore=("ENMAX",))["differ"] == {}
+    assert _settings_against_training({"name": "foundation"}, ir_dir) is None
+
+    # Runs with no INCAR parameters (the harmonic network's) are not checked.
+    out, structure, fc = _network(tmp_path)
+    record = validate_model(HarmonicCalculator(structure, fc), out, held_out=_held_out(structure, fc), model=model)
+    assert record["settings_against_training"]["status"].startswith("not checked")
+    assert "same_settings_as_training" not in record["checks"] and record["validated"] is True
+
+
 def test_relaxation_frames_with_a_large_force_are_dropped(tmp_path):
     """Every ionic step of a relaxation is a frame, except one with a force
     above 2 eV/A, as Turiansky et al. did: three steps, the last with 5
