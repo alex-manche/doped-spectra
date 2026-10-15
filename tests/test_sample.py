@@ -1,0 +1,262 @@
+"""Spectra at real defect concentrations (sample.py): the sum, its checks,
+the IR oscillator in absolute units, and concentrations from doped."""
+
+from __future__ import annotations
+
+import json
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy.constants import atomic_mass, c, e, epsilon_0
+
+from doped_spectra import sample
+from doped_spectra.core import Spectrum
+from doped_spectra.defects_file import DarkState, DefectsFileError, read_defects_file
+
+DATA = Path(__file__).parent / "data"
+THERMO = DATA / "CdTe_doped_thermo" / "CdTe_LZ_thermo_wout_meta.json.gz"
+GRID = np.linspace(0.0, 10.0, 2001)
+
+
+def _gaussian(centre, width=0.2, height=1.0):
+    return height * np.exp(-0.5 * ((GRID - centre) / width) ** 2)
+
+
+def _bulk():
+    return Spectrum(positions=GRID, intensities=_gaussian(3.0, 0.5, 100.0), kind="optical", units="eV",
+                    is_stick=False, metadata={"intensity_units": "cm^-1"})
+
+
+def _excess(centre, height=1e-16, volume=1000.0, radius=5.0):
+    return Spectrum(positions=GRID, intensities=_gaussian(centre, 0.2, height), kind="optical", units="eV",
+                    is_stick=False, metadata={"supercell_volume_A3": volume, "defects_per_cell": 1,
+                                              "perturbed_radius_ang": radius})
+
+
+def _state(name, concentration, dark):
+    return DarkState(name=name, concentration_cm3=concentration, dark=dark, source="given")
+
+
+# ---------------------------------------------------------------------------
+# The sum (module docstring, parts 0 and 3)
+# ---------------------------------------------------------------------------
+
+
+def test_the_sum_is_linear_and_vanishes_with_the_concentration():
+    excess = {"A": {0: _excess(5.0), -1: _excess(7.0)}}
+    tiny = sample.sample_spectrum(_bulk(), excess, {"A": _state("A", 1e3, {0: 0.25, -1: 0.75})})
+    assert tiny.sample.intensities == pytest.approx(_bulk().intensities, abs=1e-10)
+
+    one = sample.sample_spectrum(_bulk(), excess, {"A": _state("A", 1e17, {0: 0.25, -1: 0.75})})
+    two = sample.sample_spectrum(_bulk(), excess, {"A": _state("A", 2e17, {0: 0.25, -1: 0.75})})
+    assert two.defect_signal == pytest.approx(2 * one.defect_signal, rel=1e-12)
+    assert one.contributions["A, q = -1"].intensities.max() == pytest.approx(0.75 * 1e17 * 1e-16, rel=1e-9)
+    assert one.sample.intensities == pytest.approx(
+        _bulk().intensities + sum(p.intensities for p in one.contributions.values()), rel=1e-12)
+    md = one.sample.metadata["checks"]["defects"]["A"]
+    assert md["fractions"] == {"0": 0.25, "-1": 0.75} and md["supercell_defect_concentration_cm-3"] == 1e21
+
+
+def test_two_identical_halves_and_a_negligible_species_change_nothing():
+    excess = {"A": {0: _excess(5.0)}}
+    whole = sample.sample_spectrum(_bulk(), excess, {"A": _state("A", 1e17, 0)})
+    halves = sample.sample_spectrum(_bulk(), {"A1": excess["A"], "A2": excess["A"]},
+                                    {"A1": _state("A1", 5e16, 0), "A2": _state("A2", 5e16, 0)})
+    assert halves.sample.intensities == pytest.approx(whole.sample.intensities, rel=1e-12)
+    with_b = sample.sample_spectrum(_bulk(), {**excess, "B": {1: _excess(6.0)}},
+                                    {"A": _state("A", 1e17, 0), "B": _state("B", 1e-3, 1)})
+    assert with_b.sample.intensities == pytest.approx(whole.sample.intensities, abs=1e-15)
+
+
+def test_a_sample_denser_than_its_supercell_is_refused_and_overlap_warns():
+    excess = {"A": {0: _excess(5.0, volume=1000.0, radius=8.0)}}
+    with pytest.raises(ValueError, match="above its supercell's own defect concentration"):
+        sample.sample_spectrum(_bulk(), excess, {"A": _state("A", 2e21, 0)})
+    # One per 1000 A^3 is 1e21 cm^-3; at 1e20 an 8 A sphere (2145 A^3) holds
+    # another defect with probability 1 - exp(-0.21).
+    with pytest.warns(UserWarning, match="no longer independent"):
+        result = sample.sample_spectrum(_bulk(), excess, {"A": _state("A", 1e20, 0)})
+    assert result.checks["overlap_probability"] == pytest.approx(1 - np.exp(-1e20 * 4 / 3 * np.pi * 512 * 1e-24))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sample.sample_spectrum(_bulk(), excess, {"A": _state("A", 1e18, 0)})
+
+
+def test_a_charge_state_without_a_spectrum_is_refused():
+    with pytest.raises(ValueError, match=r"no spectrum for charge state\(s\) \[-1\]"):
+        sample.sample_spectrum(_bulk(), {"A": {0: _excess(5.0)}}, {"A": _state("A", 1e17, {0: 0.9, -1: 0.1})})
+
+
+# ---------------------------------------------------------------------------
+# Visibility (part 4)
+# ---------------------------------------------------------------------------
+
+
+def test_visibility_is_called_only_against_a_given_limit():
+    excess = {"A": {0: _excess(5.0, height=1e-16)}}
+    result = sample.sample_spectrum(_bulk(), excess, {"A": _state("A", 1e17, 0)})
+    table = sample.visibility_table(result)
+    assert table["windows_from"] == "sample" and table["note"].startswith("no detection limit")
+    row = max(table["rows"], key=lambda r: r["defect_signal"])
+    assert 4.5 < row["center"] < 5.5 and row["visible"] is None
+    assert row["relative_to_bulk"] == pytest.approx(10.0 / np.abs(_bulk().intensities[(GRID >= row["xmin"]) & (GRID <= row["xmax"])]).max(), rel=1e-3)
+    assert sample.visibility_table(result, detection_limit=0.01)["rows"][0]["visible"] is True
+    assert sample.visibility_table(result, absolute_detection_limit=50.0)["rows"][0]["visible"] is False
+
+    # At 1e12 cm^-3 nothing passes the 5% threshold in the sample: the
+    # windows are then the supercell's, and the table says so.
+    dilute = sample.sample_spectrum(_bulk(), excess, {"A": _state("A", 1e12, 0)})
+    table = sample.visibility_table(dilute, detection_limit=1e-3)
+    assert table["windows_from"] == "supercell" and table["rows"][0]["visible"] is False
+
+
+# ---------------------------------------------------------------------------
+# IR in absolute units (part 5)
+# ---------------------------------------------------------------------------
+
+
+def _modes():
+    """Two optical modes of a 2-atom cell, with anisotropic Born charges."""
+    rng = np.random.default_rng(3)
+    freqs = np.array([0.0, 0.0, 0.0, 150.0, 210.0, 260.0])
+    vectors = np.linalg.qr(rng.normal(size=(6, 6)))[0].T.reshape(6, 2, 3)
+    masses = np.array([112.41, 127.6])
+    eig = vectors / np.sqrt(masses)[None, :, None]
+    born = np.array([2.3 * np.eye(3) + 0.1 * rng.normal(size=(3, 3)), -2.3 * np.eye(3)])
+    born[1] = -born[0]
+    return freqs, eig, born
+
+
+def test_the_ir_oscillators_static_limit_is_the_ionic_dielectric_tensor():
+    from doped_spectra.ir import ionic_dielectric_tensor, ir_spectrum_from_arrays
+
+    freqs, eig, born = _modes()
+    volume = 68.0
+    spectrum = ir_spectrum_from_arrays(freqs, eig, born)
+    omega = 2 * np.pi * c * 100 * spectrum.positions
+    strengths = spectrum.intensities * e**2 / (3 * epsilon_0 * volume * 1e-30 * atomic_mass)
+    static = float(np.sum(strengths / omega**2))
+    assert static == pytest.approx(np.trace(ionic_dielectric_tensor(freqs, eig, born, volume)) / 3, rel=1e-12)
+
+
+def test_the_integrated_absorption_is_the_lorentz_oscillators():
+    """alpha(nu) = 2 w kappa / c of the full oscillator model, integrated,
+    against N sum_m |z_m|^2 e^2 / (12 n c^2 eps0 u) with n = sqrt(eps_inf)."""
+    from doped_spectra.ir import ir_spectrum_from_arrays
+
+    freqs, eig, born = _modes()
+    spectrum = ir_spectrum_from_arrays(freqs, eig, born)
+    density = 1e17 * 1e6  # 1e17 cm^-3, in m^-3
+    eps_inf, gamma_cm1 = 7.2, 0.2
+    nu = np.linspace(1.0, 2000.0, 400_001)
+    omega = 2 * np.pi * c * 100 * nu
+    eps = np.full(nu.shape, eps_inf, dtype=complex)
+    for position, intensity in zip(spectrum.positions, spectrum.intensities):
+        w0, damping = 2 * np.pi * c * 100 * position, 2 * np.pi * c * 100 * gamma_cm1
+        eps += density * intensity * e**2 / (3 * epsilon_0 * atomic_mass) / (w0**2 - omega**2 - 1j * damping * omega)
+    alpha_cm = 2 * omega * np.sqrt(eps).imag / c / 100
+    integrated = np.trapezoid(alpha_cm, nu)
+    expected = 1e17 * sample.ir_integrated_absorption(spectrum.intensities, np.sqrt(eps_inf)).sum()
+    assert integrated == pytest.approx(expected, rel=2e-3)
+    # The prefactor itself: e^2 / (12 c^2 eps0 u), in cm.
+    assert sample.IR_INTEGRATED_ABSORPTION_CM == pytest.approx(1.6188e-16, rel=1e-4)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ir_excess_of_the_bulk_against_itself_is_nothing(tmp_path):
+    pytest.importorskip("phonopy")
+    from test_ir import _real_ir
+
+    bulk = _real_ir(tmp_path)
+    grid = np.linspace(100.0, 200.0, 2001)
+    excess, alpha = sample.ir_excess(bulk, bulk, grid, linewidth_cm1=3.0)
+    assert np.abs(excess.intensities).max() < 1e-12 * alpha.intensities.max() * 1e-21
+    md = excess.metadata
+    assert md["refractive_index"] == pytest.approx(np.sqrt(8.7217), rel=1e-3) and md["intensity_units"] == "cm^2"
+    # The bulk's TO line at 139.3 cm^-1 absorbs some 1e4 cm^-1 at its peak:
+    # the reststrahlen band the docs warn about.
+    assert 1e3 < alpha.intensities.max() < 1e6 and abs(grid[alpha.intensities.argmax()] - 139.3) < 0.5
+
+
+# ---------------------------------------------------------------------------
+# Concentrations and fractions from doped (part 1)
+# ---------------------------------------------------------------------------
+
+
+def _doped_file(tmp_path, defects, **doped):
+    path = tmp_path / "defects.yaml"
+    path.write_text(json.dumps({"doped": {"thermodynamics": str(THERMO), **doped}, "defects": defects}))
+    return read_defects_file(path, defect_keys={"dirs", "configurations"})
+
+
+def test_concentrations_and_fractions_are_dopeds(tmp_path):
+    pytest.importorskip("doped")
+    from doped_spectra import from_doped
+
+    file = _doped_file(tmp_path, {"v_Cd": {"dirs": {0: "a", -1: "b", -2: "c"}}}, chempot_limit="CdTe-Te",
+                       annealing_temperature=873)
+    state = file.dark_state("v_Cd", temperature=300.0, keep={0, -1, -2})
+    reference = from_doped.dark_defect_state(str(THERMO), "v_Cd", temperature=300.0, annealing_temperature=873,
+                                             limit="CdTe-Te")
+    assert state.concentration_cm3 == pytest.approx(reference.defect_concentration_cm3, rel=1e-12)
+    assert state.fractions() == pytest.approx(reference.populations, rel=1e-12)
+    assert state.concentration_from == "doped" and state.record["fermi_level_from"] == "quenched"
+
+
+def test_a_charge_state_with_no_calculation_is_dropped_only_below_max_dropped(tmp_path):
+    """At E_F = 0.33 eV 3.3% of v_Cd sits in q = -2, which has no
+    calculation here: refused at the default 1e-3, dropped at 0.05."""
+    pytest.importorskip("doped")
+    file = _doped_file(tmp_path, {"v_Cd": {"dirs": {0: "a", -1: "b"}}}, chempot_limit="CdTe-Te")
+    with pytest.raises(ValueError, match="more than max_dropped"):
+        file.dark_state("v_Cd", temperature=300.0, keep={0, -1}, overrides={"dark_fermi_level": 0.33})
+    state = file.dark_state("v_Cd", temperature=300.0, keep={0, -1}, max_dropped=0.05,
+                            overrides={"dark_fermi_level": 0.33})
+    assert sum(state.fractions().values()) == pytest.approx(1.0) and "-2" in state.record["dropped_charge_states"]
+
+
+def test_the_file_is_checked_strictly(tmp_path):
+    path = tmp_path / "defects.yaml"
+    path.write_text(json.dumps({"defects": {"A": {"concentration": 1e17, "dark_charge": 0, "colour": "red"}}}))
+    with pytest.raises(DefectsFileError, match="unknown key"):
+        read_defects_file(path, defect_keys={"dirs"})
+    path.write_text(json.dumps({"defects": {"A": {"concentration": 1e17, "dark_charge": 0,
+                                                  "transition_levels": {0: 0.3}}}}))
+    with pytest.raises(DefectsFileError, match="would not be used"):
+        read_defects_file(path).dark_state("A", temperature=300.0)
+    path.write_text(json.dumps({"defects": {"A": {"concentration": 1e17, "dark_charge": -1, "dirs": {0: "x"}}}}))
+    with pytest.raises(DefectsFileError, match="no data for that charge state"):
+        read_defects_file(path, defect_keys={"dirs"}).dark_state("A", temperature=300.0, keep={0})
+
+
+class _Entry:
+    def __init__(self, name, charge, energy):
+        self.name, self.charge_state, self.energy = name, charge, energy
+
+    def formation_energy(self, vbm, fermi_level):
+        return self.energy
+
+
+class _Thermo:
+    vbm = 0.0
+
+    def __init__(self, entries):
+        self.all_entries = {"X": entries}
+
+
+def test_a_configuration_within_a_few_kt_must_be_named():
+    kt = 8.617333262e-5 * 300.0
+    thermo = _Thermo([_Entry("X_0", 0, 1.0), _Entry("X_0_meta", 0, 1.0 + kt), _Entry("X_-1", -1, 1.5)])
+    with pytest.raises(ValueError, match="Say which one"):
+        sample.configuration_check(thermo, "X", {0, -1}, 300.0)
+    record = sample.configuration_check(thermo, "X", {0, -1}, 300.0, chosen={0: "X_0_meta"})
+    assert record["0"]["configuration"] == "X_0_meta"
+    assert record["0"]["share_of_charge_state"] == pytest.approx(np.exp(-1) / (1 + np.exp(-1)))
+    assert record["-1"]["configurations_within_window"] == ["X_-1"]
+    with pytest.raises(ValueError, match="is not a q = \\+0 entry"):
+        sample.configuration_check(thermo, "X", {0}, 300.0, chosen={0: "X_-1"})
+    # Far apart, nothing needs naming.
+    far = _Thermo([_Entry("X_0", 0, 1.0), _Entry("X_0_meta", 0, 1.0 + 10 * kt)])
+    assert sample.configuration_check(far, "X", {0}, 300.0)["0"]["configuration"] == "X_0"
