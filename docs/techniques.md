@@ -1111,3 +1111,106 @@ visibility table or scan for TAS; Raman absolute cross-sections; the local
 field; and any check on real defect data, which waits for the prepared
 runs of package A.
 
+## XRD: the average crystal, not the supercell
+
+A powder pattern is easy to compute. Making it say something about dilute
+defects is the work: at 10¹⁶–10¹⁹ cm⁻³ the Bragg intensities barely
+change, and what a diffractometer can see is the lattice parameter moving.
+So `xrd.py` gives that shift, against a resolution you supply, a clear
+place. **The pattern of a defect supercell is not a sample's**: its
+superlattice reflections come from the periodic order of defects that a
+real sample does not have. `spec xrd pattern` refuses one it can recognise
+(give `--bulk-structure`), and `--defect-supercell` draws it labelled as
+such.
+
+```bash
+spec xrd pattern --structure CdTe_conventional.cif --wavelength CuKa --two-theta 10 90
+spec xrd sample --bulk-structure CdTe_conventional.cif --bulk-supercell bulk/relax --defects defects.yaml \
+    --elastic 53.5 36.7 19.9 --vasp-stress-sign -1 --resolution 0.005
+spec xrd plot --input sample_xrd.json
+```
+
+**Patterns and structure factors.** `structure_factors` returns complex
+F_hkl, vectorised, with pymatgen's atomic scattering parameters,
+occupancies, Debye–Waller factor exp(−B s²) with s = sin θ/λ, and its
+Lorentz-polarisation factor. Neutrons take pymatgen's coherent scattering
+lengths. Bulk CdTe reproduces `XRDCalculator().get_pattern(structure,
+scaled=False)` and `NDCalculator` to 10⁻¹¹, with and without Debye–Waller
+factors and partial occupancy, and a hexagonal cell gets the same
+four-index families. The indices are those of the cell given: pass the
+conventional cell for conventional labels. Not included: anomalous
+dispersion (f′, f″), which matters near an absorption edge of an element
+in the sample; absorption; extinction; preferred orientation; and the
+neutron lengths are pymatgen's real ones, so an absorbing nucleus such as
+Cd is not treated as one.
+
+**The lattice parameter, from the elastic dipole** (Clouet, Varvenne &
+Jourdan, arXiv:1802.04062, Eq. 33). A fixed-cell relaxation leaves a
+residual stress, and P_ij = −V (σ_ij^defect − σ_ij^bulk), the bulk being the
+same supercell with the same settings so that the Pulay stress cancels.
+The relaxation volume tensor is ΔV_ij = S_ijkl P_kl, and at concentrations
+N_X the mean strain is ε̄_ij = Σ_X N_X S_ijkl P_kl^X; in a cubic host,
+δa/a = N ΔV/3 with ΔV = Tr P/(3B).
+
+- The two runs must match in ENCUT, PREC, ISPIN, functional and U, and
+  have the same cell; anything else is refused.
+- **ISPIN = 1 runs of this VASP 6.6.0 build are refused.** Their stress is
+  wrong: every CdTe fixture here prints about 2,144 kB (214 GPa).
+- **The sign of VASP's printed stress is not assumed.** It is measured:
+  pressure must rise on compression, so the compressed of two cells prints
+  the larger mean if VASP prints pressure (`xrd.measure_stress_sign`). No
+  output here can measure it, so `studies/2026-10-15_xrd_stress_sign/`
+  is prepared to. Until it has run, `--vasp-stress-sign` must be given, and
+  it is recorded.
+- Elastic constants are given (`--elastic C11 C12 C44`, cubic) or read
+  from a VASP IBRION = 6, ISIF = 3 OUTCAR ("TOTAL ELASTIC MODULI", whose
+  rows VASP orders XX YY ZZ XY YZ ZX; they are put in Voigt order). Cubic
+  constants for a non-cubic host are warned about: that is an isotropic
+  approximation. `--no-strain` leaves the lattice alone and keeps the
+  amplitudes.
+
+**Charged defects.** The pressure of a charged periodic cell is not
+uniquely defined (Bruneval, Varvenne, Crocombette & Clouet, PRB 91,
+024107 (2015)), so neither is its elastic dipole. q ≠ 0 is refused unless
+`--allow-charged`, which records the caveat. **This matters often**:
+doped's fractions frequently make a charged state the majority. On the
+CdTe fixture, v_Cd quenched from 873 K at the Te-rich limit is 96.5%
+neutral (E_F = 0.33 eV), but at E_F = 0.40 eV 88% of it is v_Cd(−2).
+Bruneval's correction is on the roadmap.
+
+**Static displacements and occupancy, to first order in N.**
+ΔF_X(G) = F_defect cell(G) − F_bulk cell(G) at the bulk's reciprocal-lattice
+points only, after aligning the defect cell onto the tiled bulk (its
+origin may be anywhere). The supercell matrix comes from the two cells; a
+non-integer one is refused. The defect cell's superlattice reflections are
+dropped and counted (6,876 within 90° for a 64-atom CdTe cell with Cu Kα).
+Per bulk cell, F(G) = F_bulk(G) + Σ_X N_X V_bulk ΔF_X(G). For an unrelaxed
+vacancy this is exactly a fractional-occupancy model, to 10⁻¹². **Diffuse
+(Huang) scattering is not included**, nor terms beyond first order in N.
+
+**Peak shifts.** Δ(2θ) = −2 tan θ ε_G, ε_G the strain along G. `spec xrd
+sample` prints δa/a and Δ(2θ) for the five strongest reflections, and calls
+a shift visible only against `--resolution`, which you give; no
+instrument number is built in. `spec xrd plot` overlays sample and bulk,
+zooms on the strongest reflection wide enough that a relative change of
+10⁻⁴ shows, and prints the shift.
+
+**What it costs**: nothing beyond the fixed-cell relaxations doped already
+runs, the bulk supercell with their settings, and one IBRION = 6 run of the
+primitive cell for the elastic constants. The sign measurement is 2–4
+core-h (`studies/2026-10-15_xrd_stress_sign/`).
+
+**Checked on known answers** (`tests/test_xrd.py`): pymatgen's X-ray and
+neutron patterns; a pristine supercell gives n F_prim at the bulk's
+reflections and zero at the others; the unrelaxed-vacancy identity, also
+with the cell's origin moved; the shift formula against the exact Bragg
+angles of strained cells (isotropic, uniaxial, shear); Vegard linearity;
+the cubic relaxation volume; the dipole, its refusals and the sign
+measurement on synthetic OUTCARs; the elastic-moduli reader; and `spec xrd`
+end to end.
+
+**Not done**: the stress sign is not yet measured, so no real dipole is
+quoted; the elastic-moduli reader has not met a real IBRION = 6 OUTCAR;
+diffuse scattering; anomalous dispersion; Bruneval's correction for charged
+cells.
+

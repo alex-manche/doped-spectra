@@ -350,4 +350,20 @@ Moved here from the README so the README itself stays a one-page overview.
     - **Not done**: EXAFS; TAS's visibility table and scans (TAS at real
       concentrations is `spec tas defect --defects`); Raman absolute
       cross-sections; the local-field factor; any real defect data.
+16. **X-ray and neutron diffraction.** *Done*: `xrd.py`, `spec xrd pattern
+    | sample | plot`, `Spectrum(kind="xrd")`. Complex structure factors in
+    pymatgen's conventions (its patterns reproduced to 10⁻¹¹); the pattern
+    of a defect supercell refused unless asked for; the average crystal at
+    real concentrations, to first order in N: the lattice parameter from
+    the elastic dipole (Clouet et al.) and the excess amplitudes at the
+    bulk's reflections, with peak shifts against a resolution the user
+    gives.
+    - **Still to do**: measure the sign of VASP's printed stress
+      (`studies/2026-10-15_xrd_stress_sign/`, prepared), then quote
+      v_Cd(0)'s dipole; check the elastic-moduli reader on a real
+      IBRION = 6 OUTCAR.
+    - **Then**: Bruneval, Varvenne, Crocombette & Clouet's correction for
+      the pressure of charged cells (PRB 91, 024107 (2015)), since doped's
+      fractions often make a charged state the majority; diffuse (Huang)
+      scattering; anomalous dispersion near absorption edges.
 

@@ -476,6 +476,26 @@ What it cannot see:
   apart for bulk CdTe and v_Cd(0) here. The sample records the offset;
   shifts within one cell (internal referencing) do not carry it.
 
+## Diffraction from a defect supercell, and the stress of a charged one
+
+- **A defect supercell's pattern is not a sample's.** Its superlattice
+  reflections come from a periodic array of defects at 10²⁰ cm⁻³; a real
+  sample has neither the order nor the density. `spec xrd pattern` refuses
+  one when `--bulk-structure` shows it is one; without that it cannot
+  tell, so give it.
+- **The stress of a charged cell is not a pressure.** It depends on the
+  compensating background (Bruneval et al., PRB 91, 024107 (2015)), so the
+  elastic dipole of a charged defect is refused by default. doped often
+  puts most of a defect in a charged state, so `--allow-charged` is needed
+  more often than it is safe; the record says so.
+- **An ISPIN = 1 stress of the VASP 6.6.0 build is wrong.** Every CdTe
+  fixture here prints about 2,144 kB at ISPIN = 1. The elastic dipole
+  refuses such runs; the difference of two of them is not to be trusted
+  either.
+- **Which way VASP prints stress** decides the sign of every lattice shift.
+  It is measured, not read (`xrd.measure_stress_sign`), and until the
+  prepared measurement runs it must be given.
+
 ## Potential alignment on a charged supercell
 
 Every VASP calculation fixes its own electrostatic zero. Two supercells
