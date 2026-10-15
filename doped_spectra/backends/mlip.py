@@ -568,7 +568,8 @@ def mlip_training_data(
     test = [statics[i] for i in order[:n_test]]
     train = frames + [statics[i] for i in order[n_test:]]
     output_dir.mkdir(parents=True, exist_ok=True)
-    write(output_dir / "train.xyz", train, format="extxyz")
+    if train:
+        write(output_dir / "train.xyz", train, format="extxyz")
     if test:
         write(output_dir / "test.xyz", test, format="extxyz")
 

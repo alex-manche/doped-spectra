@@ -1837,12 +1837,13 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
              "runs the workflow already has",
     )
     data.add_argument("--output", required=True, help="Directory for train.xyz, test.xyz and the manifest")
-    data.add_argument("--relaxation", action="append", default=[], metavar="VASPRUN",
-                      help="A relaxation's vasprun.xml: every ionic step (repeatable)")
+    data.add_argument("--relaxation", action="extend", nargs="+", default=[], metavar="VASPRUN",
+                      help="Relaxation vasprun.xml files: every ionic step of each")
     data.add_argument("--ir-dir", action="append", default=[], metavar="DIR",
-                      help="A 'spec ir setup' calculation: its displacement and rattled statics (repeatable)")
-    data.add_argument("--rattled", action="append", default=[], metavar="VASPRUN",
-                      help="A further rattled static's vasprun.xml (repeatable)")
+                      help="A 'spec ir setup' calculation: all of its displacement and rattled statics "
+                           "(repeatable). Leave out the one 'spec ir mlip-validate' will check against")
+    data.add_argument("--rattled", action="extend", nargs="+", default=[], metavar="VASPRUN",
+                      help="Rattled statics' vasprun.xml files, e.g. DIR/rattled_statics/rattle-*/vasprun.xml")
     data.add_argument("--hold-out", type=float, default=0.0,
                       help="Fraction of the statics kept back as test.xyz, for the validation gate")
     data.add_argument("--max-force", type=float, default=2.0,
@@ -1882,8 +1883,8 @@ def _cmd_ir_mlip_data(args: argparse.Namespace) -> int:
         hold_out=args.hold_out, max_force=args.max_force, seed=args.seed,
     )
     frames = manifest["frames"]
-    print(f"Wrote {args.output}/train.xyz ({frames['train']} frames)"
-          + (f" and test.xyz ({frames['test']})" if frames["test"] else "")
+    written = [f"{name}.xyz ({frames[name]} frames)" for name in ("train", "test") if frames[name]]
+    print(f"Wrote {args.output}/{' and '.join(written)}"
           + f"; charge state {manifest['charge_state']:+d}; {frames['dropped_above_max_force']} frames "
           f"dropped above {manifest['max_force_ev_per_ang']:g} eV/A")
     print(f"  train with: {manifest['train_with']}")

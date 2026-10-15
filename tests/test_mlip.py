@@ -317,6 +317,14 @@ def test_the_cli_parses_validates_and_writes_training_data(tmp_path, capsys):
         shutil.copytree(_edited_run(tmp_path, f"copy-{name}", source=name).parent, runs / "phonon_displacements" / name)
     assert cli.main(["ir", "mlip-data", "--output", str(tmp_path / "data"), "--ir-dir", str(runs)]) == 0
     assert "charge state +0" in capsys.readouterr().out
+    files = [str(runs / "phonon_displacements" / name / "vasprun.xml") for name in ("disp-001", "disp-002")]
+    assert cli.main(["ir", "mlip-data", "--output", str(tmp_path / "data2"), "--rattled", *files,
+                     "--hold-out", "0.5"]) == 0
+    assert "train.xyz (1 frames) and test.xyz (1 frames)" in capsys.readouterr().out
+    assert cli.main(["ir", "mlip-data", "--output", str(tmp_path / "data3"), "--rattled", *files,
+                     "--hold-out", "1"]) == 0
+    assert "data3/test.xyz (2 frames);" in capsys.readouterr().out
+    assert not (tmp_path / "data3" / "train.xyz").exists()
 
     assert cli.main(["info"]) == 0
     assert "Interatomic potentials for '--fill mlip'" in capsys.readouterr().out
