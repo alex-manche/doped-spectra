@@ -94,6 +94,7 @@ and the Lorentz local-field factor is not included.
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -122,6 +123,13 @@ __all__ = [
     "xas_excess",
     "xas_excess_from_sites",
     "NOT_A_SAMPLE_SUM",
+    "SAMPLE_DEFECT_KEYS",
+    "TECHNIQUES",
+    "technique_dirs",
+    "build_excesses",
+    "dark_states",
+    "sample_from_file",
+    "scan",
 ]
 
 #: The probability of a neighbour within a defect's perturbed region above
@@ -408,7 +416,7 @@ def _ir_cross_section(spectrum: Spectrum, grid: np.ndarray, linewidth: float, re
 def ir_excess(
     defect_dir,
     bulk_dir,
-    grid_cm1: np.ndarray,
+    grid_cm1: np.ndarray | None = None,
     *,
     linewidth_cm1: float,
     refractive_index: float | None = None,
@@ -420,18 +428,20 @@ def ir_excess(
     """``(dS, S_bulk)`` for IR (part 5): the defect cell's absorption cross-
     section minus the bulk's for the same volume, per defect, in cm^2, and
     the bulk's absorption coefficient alpha(nu) in cm^-1, both on
-    ``grid_cm1``. ``refractive_index``: the host's at these wavenumbers,
+    ``grid_cm1`` (by default 0 to past the highest mode, a tenth of a
+    linewidth apart). ``refractive_index``: the host's at these wavenumbers,
     by default sqrt(eps_inf) from the bulk's Born-charge run. ``fill``:
     for a ``--displace-within`` defect calculation, its filler (``hessian.py``)."""
     from .ir import gamma_point_ir_spectrum, mode_cell, parse_born_charges
 
     if linewidth_cm1 <= 0:
         raise ValueError(f"linewidth_cm1 must be positive, got {linewidth_cm1}")
-    grid = np.asarray(grid_cm1, dtype=float)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         bulk = gamma_point_ir_spectrum(bulk_dir, drop_below_cm1=drop_below_cm1)
         defect = gamma_point_ir_spectrum(defect_dir, drop_below_cm1=drop_below_cm1, fill=fill, born_from=born_from)
+    grid = _stick_grid([bulk.positions, defect.positions], linewidth_cm1, lowest=0.0) if grid_cm1 is None else \
+        np.asarray(grid_cm1, dtype=float)
     bulk_cell, defect_cell = mode_cell(bulk_dir), mode_cell(defect_dir)
     if refractive_index is None:
         _, eps_inf = parse_born_charges(bulk_dir)
@@ -507,6 +517,18 @@ def optical_excess(
 LINE_MERGE_CM1 = 0.1
 
 
+def _stick_grid(position_sets, linewidth: float, lowest: float | None = None) -> np.ndarray:
+    """A grid for broadened lines: their range and 20 linewidths beyond,
+    a tenth of a linewidth apart (at least 2000 and at most 200000
+    points), starting no lower than ``lowest``."""
+    values = np.concatenate([np.asarray(p, dtype=float).ravel() for p in position_sets])
+    lo, hi = float(values.min()) - 20 * linewidth, float(values.max()) + 20 * linewidth
+    if lowest is not None:
+        lo = max(lo, lowest)
+    points = int(np.clip((hi - lo) / (linewidth / 10.0), 2000, 200000)) + 1
+    return np.linspace(lo, hi, points)
+
+
 def _broadened(positions, intensities, grid, linewidth) -> np.ndarray:
     out = np.zeros_like(np.asarray(grid, dtype=float))
     for position, intensity in zip(positions, intensities):
@@ -568,7 +590,7 @@ def _raman_source(source, *, fill=None, bulk_tensors=None):
 def raman_excess(
     defect_source,
     bulk_source,
-    grid_cm1: np.ndarray,
+    grid_cm1: np.ndarray | None = None,
     *,
     linewidth_cm1: float,
     perturbed_radius: float | None = None,
@@ -592,7 +614,7 @@ def raman_excess_from_spectra(
     defect_volume_a3: float,
     bulk: Spectrum,
     bulk_volume_a3: float,
-    grid_cm1: np.ndarray,
+    grid_cm1: np.ndarray | None,
     *,
     linewidth_cm1: float,
     perturbed_radius: float,
@@ -605,7 +627,8 @@ def raman_excess_from_spectra(
     frequency and resonance."""
     if linewidth_cm1 <= 0:
         raise ValueError(f"linewidth_cm1 must be positive, got {linewidth_cm1}")
-    grid = np.asarray(grid_cm1, dtype=float)
+    grid = _stick_grid([bulk.positions, defect.positions], linewidth_cm1, lowest=0.0) if grid_cm1 is None else \
+        np.asarray(grid_cm1, dtype=float)
     order = np.argsort(bulk.positions)
     positions, activities = np.asarray(bulk.positions)[order], np.asarray(bulk.intensities)[order]
     lines, current = [], [positions[0], activities[0]]
@@ -698,7 +721,7 @@ def site_shift_excess(
     technique: str,
     defect_dir,
     bulk_dir,
-    grid: np.ndarray,
+    grid: np.ndarray | None = None,
     *,
     species: str,
     linewidth: float,
@@ -763,7 +786,7 @@ def site_excess_from_rows(
     *,
     value_key: str,
     species: str,
-    grid: np.ndarray,
+    grid: np.ndarray | None,
     linewidth: float,
     radius: float,
     species_density_cm3: float,
@@ -781,6 +804,9 @@ def site_excess_from_rows(
     far = [row for row in rows if row["species"] == species and row["distance_ang"] > radius]
     if not near:
         raise ValueError(f"no {species} within {radius:g} A of the defect")
+    if grid is None:
+        reach = max(abs(float(row[value_key])) for row in near)
+        grid = _stick_grid([[-reach, reach]], linewidth)
     grid = np.asarray(grid, dtype=float)
     line = lorentzian(grid, 0.0, linewidth)
     moved = sum(lorentzian(grid, float(row[value_key]), linewidth) - line for row in near)
@@ -897,3 +923,191 @@ NOT_A_SAMPLE_SUM = {
     "tas": "TAS at real concentrations is 'spec tas defect --defects FILE' (the same file): it needs the host "
            "and the pump, and it already adds every defect and charge state, with the carriers they share.",
 }
+
+
+# ---------------------------------------------------------------------------
+# From the --defects file (spec sample)
+# ---------------------------------------------------------------------------
+
+#: The keys ``spec sample`` adds to the shared ``--defects`` file.
+SAMPLE_DEFECT_KEYS = {"dirs", "configurations", "larger_dirs", "defect_frac_coords", "alignment"}
+SAMPLE_TOP_LEVEL_KEYS = {"larger_bulk"}
+TECHNIQUES = ("optical", "ir", "raman", "photoemission", "nmr", "xps", "xas")
+_STICKS = {"ir", "raman", "nmr", "xps"}
+SCAN_PARAMETERS = ("annealing_temperature", "chempot_limit", "dark_fermi_level")
+
+
+def technique_dirs(file, name: str, technique: str, key: str = "dirs") -> dict[int, Path]:
+    """``{q: directory}`` of ``name`` for ``technique``: the file's
+    ``dirs: {q: path}``, or ``dirs: {technique: {q: path}}`` when one file
+    serves several techniques."""
+    from .defects_file import DefectsFileError
+
+    raw = file.defects[name].get(key)
+    if not raw:
+        if key != "dirs":
+            return {}
+        raise DefectsFileError(f"{file.path}: {name} needs dirs: its {technique} calculation for each charge state")
+    if not isinstance(raw, dict):
+        raise DefectsFileError(f"{file.path}: {name}'s {key} must be a mapping")
+    keys = [str(k).strip() for k in raw]
+    if all(k.lstrip("+-").isdigit() for k in keys):
+        chosen = raw
+    elif technique in raw:
+        chosen = raw[technique]
+    else:
+        raise DefectsFileError(f"{file.path}: {name}'s {key} has no {technique!r} entry; it has {sorted(map(str, raw))}")
+    return file.charges(chosen, key, name, convert=file.resolve_path)
+
+
+def _build_one(technique: str, defect_dir: Path, bulk_dir: Path, options: dict, *, charge: int,
+               alignment: float | None, defect_frac_coords) -> tuple[Spectrum, Spectrum]:
+    options = dict(options)
+    radius = options.pop("perturbed_radius", None)
+    if technique == "optical":
+        return optical_excess(defect_dir, bulk_dir, perturbed_radius=radius, **options)
+    if technique == "ir":
+        fill = options.pop("fill", None)
+        from .ir import is_partial_hessian_directory
+
+        return ir_excess(defect_dir, bulk_dir, perturbed_radius=radius,
+                         fill=fill if fill is not None and is_partial_hessian_directory(defect_dir) else None, **options)
+    if technique == "raman":
+        fill = options.pop("fill", None)
+        from .ir import is_partial_hessian_directory
+
+        partial = (Path(defect_dir) / "partial_hessian.yaml").exists() and is_partial_hessian_directory(defect_dir)
+        return raman_excess(defect_dir, bulk_dir, perturbed_radius=radius, fill=fill if partial else None, **options)
+    if technique == "photoemission":
+        return photoemission_excess(defect_dir, bulk_dir, perturbed_radius=radius, **options)
+    if technique in ("nmr", "xps"):
+        return site_shift_excess(technique, defect_dir, bulk_dir, charge=charge, alignment_eV=alignment,
+                                 defect_frac_coords=defect_frac_coords, **options)
+    if technique == "xas":
+        return xas_excess(defect_dir, bulk_dir, alignment_eV=alignment, **options)
+    if technique in NOT_A_SAMPLE_SUM:
+        raise ValueError(NOT_A_SAMPLE_SUM[technique])
+    raise ValueError(f"no sample spectrum for {technique!r}; the techniques are {', '.join(TECHNIQUES)}")
+
+
+def _on_grid(spectrum: Spectrum, grid: np.ndarray, zero_outside: bool) -> Spectrum:
+    order = np.argsort(spectrum.positions)
+    x, y = np.asarray(spectrum.positions)[order], np.asarray(spectrum.intensities)[order]
+    values = np.interp(grid, x, y, left=0.0, right=0.0) if zero_outside else np.interp(grid, x, y)
+    return Spectrum(positions=grid, intensities=values, kind=spectrum.kind, units=spectrum.units, is_stick=False,
+                    labels=None, metadata=dict(spectrum.metadata))
+
+
+def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = None) -> tuple[Spectrum, dict]:
+    """The bulk spectrum and ``{defect: {q: dS}}`` for every defect and
+    charge state the file gives a directory for, on one grid: for lines
+    (IR, Raman, NMR, XPS) the union of their ranges, for continuous
+    spectra (UV-Vis, photoemission, XAS) the range all of them cover. A
+    second supercell size (``larger_dirs``, with ``larger_bulk``) is built
+    too, and its difference recorded."""
+    if technique in NOT_A_SAMPLE_SUM:
+        raise ValueError(NOT_A_SAMPLE_SUM[technique])
+    if technique not in TECHNIQUES:
+        raise ValueError(f"no sample spectrum for {technique!r}; the techniques are {', '.join(TECHNIQUES)}")
+    options = options or {}
+    bulk_dir = Path(bulk_dir)
+    built, bulks, larger = {}, [], {}
+    larger_bulk = file.extra.get("larger_bulk")
+    for name, settings in file.defects.items():
+        alignment = file.charges(settings.get("alignment"), "alignment", name)
+        frac = settings.get("defect_frac_coords")
+        for charge, directory in technique_dirs(file, name, technique).items():
+            delta, bulk = _build_one(technique, directory, bulk_dir, options, charge=charge,
+                                     alignment=alignment.get(charge), defect_frac_coords=frac)
+            built.setdefault(name, {})[charge] = delta
+            bulks.append(bulk)
+        for charge, directory in technique_dirs(file, name, technique, key="larger_dirs").items():
+            if larger_bulk is None:
+                from .defects_file import DefectsFileError
+
+                raise DefectsFileError(f"{file.path}: larger_dirs need larger_bulk, the bulk of that supercell")
+            larger[(name, charge)] = _build_one(technique, directory, file.resolve_path(larger_bulk), options,
+                                                charge=charge, alignment=alignment.get(charge), defect_frac_coords=frac)[0]
+    sticks = technique in _STICKS
+    if sticks:
+        lo = min(float(np.min(b.positions)) for b in bulks + [d for q in built.values() for d in q.values()])
+        hi = max(float(np.max(b.positions)) for b in bulks + [d for q in built.values() for d in q.values()])
+        step = min(float(np.min(np.diff(np.sort(d.positions)))) for d in bulks)
+    else:
+        spectra = bulks + [d for q in built.values() for d in q.values()]
+        lo = max(float(np.min(sp.positions)) for sp in spectra)
+        hi = min(float(np.max(sp.positions)) for sp in spectra)
+        step = min(float(np.min(np.diff(np.sort(sp.positions)))) for sp in bulks)
+        if hi <= lo:
+            raise ValueError("the spectra share no energy range")
+    grid = np.linspace(lo, hi, int(np.clip((hi - lo) / step, 2, 200000)) + 1)
+    bulk = _on_grid(bulks[0], grid, zero_outside=sticks)
+    excess = {name: {q: _on_grid(d, grid, zero_outside=sticks) for q, d in charges.items()}
+              for name, charges in built.items()}
+    for (name, charge), other in larger.items():
+        if charge not in excess.get(name, {}):
+            continue
+        delta = excess[name][charge]
+        on_grid = _on_grid(other, grid, zero_outside=sticks).intensities
+        scale = float(np.max(np.abs(on_grid))) or 1.0
+        delta.metadata["supercell_size_difference"] = {
+            "larger_supercell_volume_A3": other.metadata["supercell_volume_A3"],
+            "relative_difference": float(np.max(np.abs(on_grid - delta.intensities)) / scale),
+        }
+    return bulk, excess
+
+
+def dark_states(file, technique: str, *, temperature: float = 300.0, max_dropped: float | None = None,
+                overrides: dict | None = None) -> dict:
+    """Each defect's concentration and charge-state fractions, kept to the
+    charge states it has a ``technique`` directory for, with the
+    configurations checked against doped (part 3)."""
+    from .defects_file import MAX_DROPPED
+
+    states = {}
+    for name, settings in file.defects.items():
+        keep = set(technique_dirs(file, name, technique))
+        state = file.dark_state(name, temperature=temperature, keep=keep,
+                                max_dropped=MAX_DROPPED if max_dropped is None else max_dropped, overrides=overrides)
+        if file.thermo is not None:
+            record = state.record or {}
+            frozen_at = record.get("annealing_temperature_K") if record.get("fermi_level_from") == "quenched" else None
+            configurations = configuration_check(file.thermo, str(settings.get("doped_name", name)), keep,
+                                                 float(frozen_at or temperature), settings.get("configurations"))
+            state = dataclasses.replace(state, record={**record, "configurations": configurations})
+        states[name] = state
+    return states
+
+
+def sample_from_file(technique: str, bulk_dir, file, *, temperature: float = 300.0, max_dropped: float | None = None,
+                     options: dict | None = None, overrides: dict | None = None,
+                     built: tuple | None = None) -> SampleSpectrum:
+    """The sample spectrum of ``technique`` for the defects in ``file``
+    (module docstring): ``build_excesses``, ``dark_states``,
+    ``sample_spectrum``. ``built`` reuses ``build_excesses``' result,
+    for a scan."""
+    bulk, excess = built if built is not None else build_excesses(technique, bulk_dir, file, options=options)
+    states = dark_states(file, technique, temperature=temperature, max_dropped=max_dropped, overrides=overrides)
+    for name, state in states.items():
+        configurations = (state.record or {}).get("configurations") or {}
+        for charge, delta in excess[name].items():
+            if str(charge) in configurations:
+                delta.metadata["configuration"] = configurations[str(charge)]
+    metadata = {"technique": technique, "bulk_dir": str(bulk_dir), "defects_file": str(file.path),
+                "temperature_K": temperature, "max_dropped": max_dropped, "conditions": overrides or {}}
+    return sample_spectrum(bulk, {name: excess[name] for name in states}, states, metadata=metadata)
+
+
+def scan(technique: str, bulk_dir, file, parameter: str, values, *, temperature: float = 300.0,
+         max_dropped: float | None = None, options: dict | None = None) -> list[tuple]:
+    """The sample spectrum at each of ``values`` of ``parameter``
+    (``annealing_temperature``, ``chempot_limit`` or ``dark_fermi_level``),
+    through ``dark_defect_state`` at each point; the excesses are built
+    once."""
+    if parameter not in SCAN_PARAMETERS:
+        raise ValueError(f"scan over {parameter!r}? The conditions are {', '.join(SCAN_PARAMETERS)}")
+    if parameter != "dark_fermi_level" and file.thermo is None:
+        raise ValueError(f"a scan over {parameter} needs a 'doped' block in the defects file")
+    built = build_excesses(technique, bulk_dir, file, options=options)
+    return [(value, sample_from_file(technique, bulk_dir, file, temperature=temperature, max_dropped=max_dropped,
+                                     overrides={parameter: value}, built=built)) for value in values]
