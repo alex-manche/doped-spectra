@@ -435,24 +435,32 @@ not know is recorded as `unknown`, not guessed.
   mattersim`; its README asks for Python ≥ 3.12, newer than this
   package's environments.
 
-**The guard.** Before use, the model's forces are compared with −dE/dx
-by central differences, at 6 random coordinates of a cell rattled by up
-to 0.05 Å, ±0.005 Å. Beyond 3 meV/Å the model is refused
-(`--no-conservative-check` overrides, and the record says so).
+**The guard.** Forces without curl have a symmetric Jacobian: the force
+constant between (i, α) and (j, β) is the same whichever is displaced.
+Before use, six pairs are measured both ways round, ±0.01 Å, on a cell
+rattled by up to 0.05 Å: an atom's own block across two directions, and
+an atom and a neighbour within 3.5 Å. Beyond 0.01 eV/Å² the model is
+refused (`--no-conservative-check` overrides, and the record says so).
 
-- An exact potential passes at 10⁻⁶ eV/Å or better.
-- A direct-force model differs by its own force error, tens of meV/Å.
-- float32 energies of a few hundred atoms carry about 10⁻⁴ eV of
-  rounding. Over a 0.01 Å difference that is 0.01 eV/Å, so a float32 model
-  fails too. That is right for phonons: force constants are force
-  differences of 0.03 eV/Å, a 0.01 Å displacement across a 3 eV/Å² bond.
-  The tolerance is a tenth of that.
+- MACE-MPA-0 differs by 4×10⁻⁵ eV/Å² in float64 and 1–3×10⁻⁴ in float32,
+  on 64-atom and 216-atom CdTe. A curl of 1 eV/Å², in the tests, is
+  refused.
+- 0.01 eV/Å² moves a 140 cm⁻¹ mode of a 1 eV/Å² bond by at most 0.7
+  cm⁻¹, a third of the validation gate's 2 cm⁻¹ mean.
+- Energies are not used, because they carry rounding that force
+  differences do not. In float32, MACE-MPA-0's forces differ from its own
+  −dE/dx by 0.0021 eV/Å on 64 atoms and 0.016 eV/Å on 216, yet its float32
+  force constants give the float64 Γ modes to 0.015 cm⁻¹. A first version
+  of this guard compared forces with −dE/dx and would have refused that
+  model on the larger cell.
 
 **The geometry.** The force constants are taken at the DFT geometry, so
 they fit the DFT rows they sit next to. That geometry is not the
 potential's minimum. Its forces there are recorded, and warned about
-above 0.05 eV/Å: on a 3 eV/Å² bond that puts its minimum about 0.02 Å
-away. Sharma et al. found that relaxing with the potential mattered for
+above 0.05 eV/Å on the atoms outside R, whose force constants it gives:
+on a 3 eV/Å² bond that puts its minimum about 0.02 Å away. On v_Cd(0),
+MACE-MPA-0's forces reach 0.52 eV/Å on the two dimer atoms, inside R,
+and 0.09 eV/Å beyond 5.1 Å. Sharma et al. found that relaxing with the potential mattered for
 phonons from the potential alone. `--mlip-relax` does that relaxation
 (BFGS, to 0.01 eV/Å) and reports how far the atoms move, without using it.
 
@@ -530,15 +538,32 @@ last two checks are not made: validate it on runs it cannot have seen.
 a harmonic calculator with exact force constants gives each spring
 network's exact modes, and the exact Raman spectrum with the bulk
 tensors. It passes the gate, and the same calculator 20% stiffer fails
-it. A calculator whose forces have a curl, and one with float32-like
-energies, are refused. Training data is checked on edited copies of a
-real 6.6.0 run.
+it. A calculator whose forces have a curl is refused; one whose energies
+are rounded as float32 rounds them is not. Training data is checked on
+edited copies of a real 6.6.0 run.
 
-**Not yet run on a real potential.** Neither MACE nor MatterSim is
-installed here, and there is no GPU. Loading them by name and the MACE
-command are untested. The guard's 3 meV/Å is reasoned, not measured on
-real models. The v_Cd(0) check is prepared, not run
-(`studies/2026-10-15_vCd0_mlip/`).
+**Run on a real potential:** MACE-MPA-0 (mace-torch 0.3.16, float64, on a
+CPU), against the real CdTe force constants of `tests/data/CdTe_bulk_IR`
+(`scripts/mlip_foundation_cdte/check.py`):
+
+| | Γ modes from DFT: mean | largest | DFT 139.3 cm⁻¹ mode |
+|---|---|---|---|
+| the potential alone | 2.1 cm⁻¹ | 6.8 cm⁻¹ | 138.4 cm⁻¹ |
+| DFT within 3 Å of a Cd (5 atoms), the potential outside | 1.7 | 6.1 | 138.6 |
+| DFT within 5 Å (17 atoms), the potential outside | 1.5 | 5.1 | 138.6 |
+
+- The gate over the 5 atoms within 3 Å fails, narrowly: a mean of 2.04
+  cm⁻¹ against 2.0 (largest 2.5, overlaps 1.000). Its held-out frames here,
+  the fixture's two displaced statics, test little: their forces are
+  near zero, and the RMSE is 0.2 meV/Å. Rattled statics are what the gate
+  needs.
+- On v_Cd(0), relaxing with it opens the Te–Te dimer from 2.83 Å to 4.10 Å
+  and moves atoms up to 0.70 Å. A universal potential need not know a
+  defect's own bonding: keep the defect inside R, where the DFT rows are,
+  or fine-tune.
+- Not run: MatterSim (it needs Python ≥ 3.12), fine-tuning, and the
+  v_Cd(0) check (`studies/2026-10-15_vCd0_mlip/`, with a GPU job for
+  BlueBEAR's A100s).
 
 ### What it costs
 
@@ -548,14 +573,17 @@ real models. The v_Cd(0) check is prepared, not run
 | rattled statics, 40 to train and 10 held out | 50, 41–82 core-h | 50, 1,150–1,750 core-h |
 | relaxation steps | already run | already run |
 | fine-tuning | under 1 GPU-h | under 1 GPU-h |
-| force calls per parse: 1 + 6 per atom outside R, + 13 for the guard | 296 | 1,100–1,112 |
+| force calls per parse: 1 + 6 per atom outside R, + up to 24 for the guard | up to 307 | up to 1,123 |
 
 - The core-h per static are the hybrid Hessian's (previous section):
   0.82–1.64 for 63-atom CdTe, 23–35 for 208-atom NFPP.
+- **On a CPU**, one MACE-MPA-0 force call on 64-atom CdTe took 0.83 s
+  (float64, an Intel i5-10210U laptop with 4 threads): a v_Cd(0) parse at
+  R = 5.1 Å is about 4 minutes. For 208 atoms, *estimated* linear in the
+  atoms, about 50 minutes.
 - **GPU time is not measured here.** Turiansky et al. report fine-tuning
   "less than an hour" on one GPU (an NVIDIA A100), and about two minutes
-  for a model's whole dynamical matrix. About 300–1,100 force calls on
-  63–208 atoms should take minutes at most on a GPU: *an estimate*.
+  for a model's whole dynamical matrix.
 - Against the bulk filler: the potential costs 50 statics per charge
   state, where bulk force constants are paid once per material (156
   statics for NFPP's 208-atom cell). The potential has no

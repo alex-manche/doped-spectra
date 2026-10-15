@@ -323,8 +323,13 @@ Moved here from the README so the README itself stays a one-page overview.
       a spectrum marked validated.
       - Checked on exact harmonic potentials, and on edited copies of a
         real 6.6.0 run for the training data.
-      - **Still to run**: any real model. MACE and MatterSim are not
-        installed here and there is no GPU. The v_Cd(0) check is prepared
-        (`studies/2026-10-15_vCd0_mlip/`).
+      - Run with MACE-MPA-0 on the real CdTe force constants: the bulk
+        modes 2.1 cm⁻¹ from DFT on average, 1.5 with DFT within 5 Å; the
+        guard passes it 200 times inside its tolerance; relaxed on its
+        own, it opens v_Cd(0)'s dimer from 2.83 to 4.10 Å
+        (`docs/techniques.md`).
+      - **Still to run**: fine-tuning, MatterSim (Python ≥ 3.12), and the
+        v_Cd(0) check (`studies/2026-10-15_vCd0_mlip/`, a GPU job for
+        BlueBEAR's A100s).
     - **ML dielectric response** (MACE-Field, arXiv:2508.17870): a spike,
       `docs/notes/ml_dielectric_spike.md`.

@@ -412,8 +412,15 @@ Most of what goes wrong gives a spectrum that looks normal.
 - **Forces that are not the energy's gradient.** Some universal models
   predict forces directly. Their force constants are not symmetric, and
   their phonons are poor, often imaginary (Loew et al.,
-  arXiv:2412.16551). A float32 model fails the same way, through the
-  rounding of its energies. Both are refused before use; load in float64.
+  arXiv:2412.16551). The guard measures that symmetry and refuses them. It
+  does not compare forces with −dE/dx: float32 energies round enough to
+  fail such a test on a 216-atom cell while the float32 force constants
+  are right to 0.015 cm⁻¹ (MACE-MPA-0 on CdTe).
+- **A universal potential need not know the defect.** Relaxed with
+  MACE-MPA-0, v_Cd(0)'s Te–Te dimer opens from 2.83 Å to 4.10 Å, the
+  vacancy's bulk-like shape. Its force constants away from the defect are
+  close to DFT's (1.5 cm⁻¹ on average, bulk CdTe); keep the defect itself
+  inside R, where the DFT rows are, or fine-tune.
 - **The DFT geometry is not the potential's minimum.** Its force
   constants are taken there anyway, to match the DFT rows. The parse
   warns above 0.05 eV/Å of residual force. `--mlip-relax` says how far
