@@ -260,3 +260,43 @@ def test_a_sample_pattern_from_the_defects_file(tmp_path):
     _, _, record = xrd.sample_from_defects_file(primitive, tmp_path / "bulk", file, elastic_gpa=elastic,
                                                 stress_sign=-1, allow_charged=True)
     assert "Bruneval" in record["per_charge_state"]["v_Cd, q = -2"]["dipole"]["caveat"]
+
+
+def test_spec_xrd_end_to_end(tmp_path, capsys):
+    import json
+
+    from doped_spectra import cli
+
+    primitive, cell, _ = _vacancy_cell()
+    primitive.to(filename=str(tmp_path / "bulk.vasp"), fmt="poscar")
+    cell.to(filename=str(tmp_path / "defect.vasp"), fmt="poscar")
+    out = tmp_path / "pattern.json"
+    assert cli.main(["xrd", "pattern", "--structure", str(tmp_path / "bulk.vasp"), "--output", str(out)]) == 0
+    data = json.loads(out.read_text())
+    assert data["kind"] == "xrd" and data["positions"] == pytest.approx(xrd.powder_pattern(primitive, two_theta_range=(10, 90)).positions.tolist())
+
+    # A defect supercell's pattern is refused, and drawn only when asked, labelled.
+    run = ["xrd", "pattern", "--structure", str(tmp_path / "defect.vasp"), "--bulk-structure", str(tmp_path / "bulk.vasp"),
+           "--output", str(tmp_path / "defect.json")]
+    assert cli.main(run) == 2
+    assert "not a sample's" in capsys.readouterr().err
+    assert cli.main([*run, "--defect-supercell"]) == 0
+    assert "DEFECT SUPERCELL PATTERN" in json.loads((tmp_path / "defect.json").read_text())["metadata"]["warning"]
+
+    for name, stress in (("bulk_sc", [1.0, 1.0, 1.0, 0, 0, 0]), ("vCd0", [-9.0, -9.0, -9.0, 0, 0, 0])):
+        (tmp_path / name).mkdir()
+        _outcar(tmp_path / name / "OUTCAR", stress, volume=round(cell.volume, 4))
+        cell.to(filename=str(tmp_path / name / "CONTCAR"), fmt="poscar")
+    defects = tmp_path / "defects.yaml"
+    defects.write_text(json.dumps({"defects": {"v_Cd": {"concentration": 1e18, "dark_charge": 0,
+                                                        "dirs": {0: "vCd0"}}}}))
+    run = ["xrd", "sample", "--bulk-structure", str(tmp_path / "bulk.vasp"), "--bulk-supercell", str(tmp_path / "bulk_sc"),
+           "--defects", str(defects), "--elastic", "53.5", "36.7", "19.9", "--output-dir", str(tmp_path / "s")]
+    assert cli.main(run) == 1  # the sign of VASP's stress is not measured yet
+    assert cli.main([*run, "--vasp-stress-sign", "-1", "--resolution", "0.01"]) == 0
+    printed = capsys.readouterr().out
+    assert "delta a / a = -" in printed and "below the resolution" in printed
+    assert cli.main(["xrd", "plot", "--input", str(tmp_path / "s" / "sample_xrd.json"),
+                     "--output", str(tmp_path / "s" / "sample.png")]) == 0
+    assert "relative lattice change -" in capsys.readouterr().out
+    assert (tmp_path / "s" / "sample.png").exists()
