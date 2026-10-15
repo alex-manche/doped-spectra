@@ -4,12 +4,14 @@ electronic dielectric tensor and atomic Raman tensors, on bulk CdTe and
 v_Cd(0) (docs/notes/ml_dielectric_spike.md). A spike: no CLI, nothing in
 the package depends on it.
 
-The model is an ASE calculator whose results carry ``"becs"`` (N, 3, 3), in
-e, and ``"polarizability"`` (3, 3), the susceptibility dP/dE in e/(V A),
-as MACE-Field's ``MACECalculator(model_type="MACEField")`` documents them
-(github.com/mdi-group/mace-field, README). From it:
+The model is an ASE calculator whose results carry ``"becs"`` (N, 3, 3),
+d(dipole)/dR in e, and ``"polarizability"`` (3, 3), the dimensionless
+susceptibility chi = d(dipole)/d(field) / (V eps0), as MACE-Field's
+``MACECalculator(model_type="MACEField")`` computes them
+(mace/modules/extensions.py, release 1.0.2; the README's table gives
+e/(V A), the unit of the training label before that division). From it:
 
-- eps_inf = 1 + chi / eps0, with eps0 = 0.0055263 e/(V A);
+- eps_inf = 1 + chi;
 - d(eps)/du of an atom by central differences of eps over +/- u, the DFT
   runs' own displacement, as ``atomic_raman.py`` takes it from VASP.
 
@@ -24,7 +26,8 @@ Against DFT, each part only when its data is given, and said so otherwise:
 - v_Cd(0) atomic Raman tensors: a finished ``--displace-within
   --with-epsilon`` run (``--defect-eps``).
 
-    python compare.py --macefield MACEField.model [--bulk-eps DIR] [--defect-born DIR] [--defect-eps DIR]
+    python compare.py --macefield MACEField-MH-0-omat-dielectric.model --head mp-dielectric \
+        [--bulk-eps DIR] [--defect-born DIR] [--defect-eps DIR]
     python compare.py --model module:function ...      # any calculator with those results
 """
 
@@ -43,16 +46,19 @@ sys.path.insert(0, str(REPO))
 import numpy as np  # noqa: E402
 from pymatgen.core import Structure  # noqa: E402
 
-EPS0_E_PER_V_ANG = 0.0055263  # vacuum permittivity, e / (V A)
 BULK_IR = REPO / "tests" / "data" / "CdTe_bulk_IR"
 
 
-def macefield(path: str, device: str = "cpu"):
-    """MACE-Field's ASE calculator at zero field, as its README loads it."""
+def macefield(path: str, device: str = "cpu", head: str | None = None):
+    """MACE-Field's ASE calculator at zero field. Its README passes
+    ``model_path``; the calculator's argument is ``model_paths``. A
+    multihead model needs ``head``: the MH-0 foundation model's Born
+    charges and polarisabilities are its ``mp-dielectric`` head's."""
     from mace.calculators import MACECalculator
 
-    return MACECalculator(model_path=path, model_type="MACEField", electric_field=[0.0, 0.0, 0.0],
-                          device=device, default_dtype="float64")
+    extra = {"head": head} if head else {}
+    return MACECalculator(model_paths=path, model_type="MACEField", electric_field=[0.0, 0.0, 0.0],
+                          device=device, default_dtype="float64", **extra)
 
 
 def respond(calculator, structure: Structure) -> tuple[np.ndarray, np.ndarray]:
@@ -64,7 +70,7 @@ def respond(calculator, structure: Structure) -> tuple[np.ndarray, np.ndarray]:
     atoms.get_potential_energy()
     becs = np.asarray(calculator.results["becs"], dtype=float).reshape(len(structure), 3, 3)
     chi = np.asarray(calculator.results["polarizability"], dtype=float).reshape(3, 3)
-    return becs, np.eye(3) + chi / EPS0_E_PER_V_ANG
+    return becs, np.eye(3) + chi
 
 
 def model_tensors(calculator, structure: Structure, atoms, distance: float) -> np.ndarray:
@@ -176,6 +182,7 @@ def main(argv=None) -> int:
     source.add_argument("--macefield", help="A MACE-Field model file")
     source.add_argument("--model", help="module:function returning an ASE calculator with becs and polarizability")
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--head", default=None, help="For a multihead MACE-Field model, e.g. mp-dielectric")
     parser.add_argument("--bulk-eps", type=Path, default=None)
     parser.add_argument("--defect-born", type=Path, default=None)
     parser.add_argument("--defect-eps", type=Path, default=None)
@@ -183,7 +190,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     if args.macefield:
-        calculator = macefield(args.macefield, args.device)
+        calculator = macefield(args.macefield, args.device, args.head)
     else:
         module, function = args.model.split(":", 1)
         calculator = getattr(importlib.import_module(module), function)()

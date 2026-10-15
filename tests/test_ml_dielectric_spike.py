@@ -53,7 +53,7 @@ class FieldStub(Calculator):
             becs, eps = self.bulk_z, self.bulk_eps
         else:
             becs, eps = np.zeros((len(structure), 3, 3)), np.eye(3) + self.scale * (self.model.epsilon(structure) - np.eye(3))
-        self.results = {"energy": 0.0, "becs": becs, "polarizability": (eps - np.eye(3)) * 0.0055263}
+        self.results = {"energy": 0.0, "becs": becs, "polarizability": eps - np.eye(3)}
 
 
 @pytest.fixture(scope="module")
