@@ -95,6 +95,109 @@ def write_harmonic_displacements(
     return info
 
 
+def displacement_from(reference: Structure, structure: Structure) -> np.ndarray:
+    """Each atom's minimum-image displacement from ``reference``, in A."""
+    frac = np.asarray(structure.frac_coords) - np.asarray(reference.frac_coords)
+    frac -= np.rint(frac)
+    return frac @ np.asarray(reference.lattice.matrix)
+
+
+class BondPolarisability:
+    """A dielectric tensor that is an exact, known function of the
+    geometry: eps0 I plus, for each bond, ((a_par - a_perp) b b^T + a_perp I)
+    / V, with a_par and a_perp linear in the bond length about its
+    reference. It depends on bond vectors only, so a rigid translation
+    changes nothing (the Raman sum rule holds exactly), and the bonds carry
+    the crystal's symmetry into the atomic Raman tensors.
+
+    ``bonds(i, j, distance)`` returns ``(a_par, a_perp, da_par, da_perp)``
+    for a pair of the reference within ``reach``, or ``None`` for none.
+    """
+
+    def __init__(self, reference: Structure, bonds, reach: float, eps0: float = 7.0):
+        self.reference = reference
+        self.eps0 = eps0
+        self.pairs = []
+        cart = np.asarray(reference.cart_coords)
+        for i in range(len(reference)):
+            for neighbour in reference.get_neighbors(reference[i], reach):
+                j = int(neighbour.index)
+                image = np.rint(np.asarray(neighbour.frac_coords) - reference[j].frac_coords).astype(int)
+                if j < i or (j == i and tuple(image) <= (0, 0, 0)):
+                    continue  # each bond once: from its lower index, or its positive image
+                vector = neighbour.coords - cart[i]
+                params = bonds(i, j, float(np.linalg.norm(vector)))
+                if params is not None:
+                    self.pairs.append((i, j, image, float(np.linalg.norm(vector)), params))
+
+    def epsilon(self, structure: Structure) -> np.ndarray:
+        u = displacement_from(self.reference, structure)
+        cart = np.asarray(self.reference.cart_coords) + u
+        lattice = np.asarray(self.reference.lattice.matrix)
+        eps = self.eps0 * np.eye(3)
+        for i, j, image, r0, (a_par, a_perp, da_par, da_perp) in self.pairs:
+            vector = cart[j] + image @ lattice - cart[i]
+            r = float(np.linalg.norm(vector))
+            unit = vector / r
+            par = a_par + da_par * (r - r0)
+            perp = a_perp + da_perp * (r - r0)
+            eps += ((par - perp) * np.outer(unit, unit) + perp * np.eye(3)) / self.reference.volume
+        return eps
+
+    def atomic_tensors(self, step: float = 1e-5) -> np.ndarray:
+        """d(eps)/du of every atom by a tiny central difference: the model's
+        exact tensors, to O(step^2)."""
+        tensors = np.zeros((len(self.reference), 3, 3, 3))
+        for a in range(len(self.reference)):
+            for beta in range(3):
+                shifted = []
+                for sign in (1.0, -1.0):
+                    moved = self.reference.copy()
+                    moved.translate_sites([a], sign * step * np.eye(3)[beta], frac_coords=False, to_unit_cell=False)
+                    shifted.append(self.epsilon(moved))
+                tensors[a, beta] = (shifted[0] - shifted[1]) / (2 * step)
+        return tensors
+
+
+def fake_vasprun(frac_positions, forces=None, epsilon=None, epsilon_name: str = "epsilon",
+                 version: str = "6.6.0") -> str:
+    """A vasprun.xml with forces, a dielectric tensor, or both: what a
+    --with-epsilon displacement static writes."""
+    lines = ['<?xml version="1.0" encoding="ISO-8859-1"?>', "<modeling>",
+             f'<generator><i type="string" name="version">{version}</i></generator>',
+             "<calculation>", "<structure>", '<varray name="positions">']
+    lines += [f"<v> {p[0]:.10f} {p[1]:.10f} {p[2]:.10f} </v>" for p in frac_positions]
+    lines += ["</varray>", "</structure>"]
+    if forces is not None:
+        lines.append('<varray name="forces">')
+        lines += [f"<v> {f[0]:.10f} {f[1]:.10f} {f[2]:.10f} </v>" for f in forces]
+        lines.append("</varray>")
+    if epsilon is not None:
+        lines.append(f'<varray name="{epsilon_name}">')
+        lines += [f"<v> {r[0]:.12f} {r[1]:.12f} {r[2]:.12f} </v>" for r in epsilon]
+        lines.append("</varray>")
+    lines += ["<energy>", '<i name="e_fr_energy"> -1.0 </i>', '<i name="e_wo_entrp"> -1.0 </i>',
+              '<i name="e_0_energy"> -1.0 </i>', "</energy>", "</calculation></modeling>"]
+    return "\n".join(lines)
+
+
+def finish_runs(directories, reference: Structure, force_constants=None, model=None, noise=0.0, rng=None,
+                epsilon_name: str = "epsilon") -> None:
+    """Write each directory's vasprun.xml from its own POSCAR: forces from
+    ``force_constants`` (harmonic about ``reference``), eps from ``model``
+    (a ``BondPolarisability``), with Gaussian noise of ``noise`` on eps."""
+    for directory in directories:
+        structure = Structure.from_file(Path(directory) / "POSCAR")
+        u = displacement_from(reference, structure)
+        forces = harmonic_forces(force_constants, u) if force_constants is not None else None
+        eps = model.epsilon(structure) if model is not None else None
+        if eps is not None and noise:
+            eps = eps + rng.normal(scale=noise, size=(3, 3))
+        (Path(directory) / "vasprun.xml").write_text(
+            fake_vasprun(structure.frac_coords, forces, eps, epsilon_name)
+        )
+
+
 class HarmonicCalculator(Calculator):
     """An ASE calculator whose force constants are ``force_constants``
     exactly, about the positions of ``reference``: E = u.Phi.u / 2."""

@@ -1596,6 +1596,8 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
             "--displace-within measures its radius from the defect: give "
             "--defect-frac-coords, or --from-json, which supplies it"
         )
+    if args.epsilon_method != "lepsilon" and not args.with_epsilon:
+        raise CLIError("--epsilon-method chooses how --with-epsilon computes eps: give --with-epsilon too")
 
     def _setup(output_dir: Path) -> dict:
         info = ir.generate_ir_calculation(
@@ -1605,7 +1607,12 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
             born_incar_settings=born_incar_settings or None,
             kpoints=kpoints, potcar_path=args.potcar,
             displace_within=args.displace_within, defect_frac_coords=args.defect_frac_coords,
+            with_epsilon=args.with_epsilon, epsilon_method=args.epsilon_method,
         )
+        if args.with_epsilon:
+            print(f"Every displacement static also computes eps ({args.epsilon_method}): the same runs "
+                  "give the force constants and d(eps)/du of every displaced atom, for Raman "
+                  "('spec raman parse --ir-dir').")
         if args.displace_within is not None:
             n = len(info["displaced_atoms"])
             print(f"Partial Hessian: displacing the {n} atoms within {args.displace_within:g} A of "
@@ -1733,6 +1740,17 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
         "--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None,
         help="Defect position, for --displace-within (supplied by --from-json)",
     )
+    setup.add_argument(
+        "--with-epsilon", action="store_true",
+        help="Compute the dielectric tensor in every displacement static too, so the same runs "
+             "give d(eps)/du of each displaced atom: Raman for every mode ('spec raman parse "
+             "--ir-dir'). Each static then costs a LEPSILON (or LCALCEPS) run",
+    )
+    setup.add_argument(
+        "--epsilon-method", choices=("lepsilon", "lcalceps"), default="lepsilon",
+        help="With --with-epsilon: how eps is computed, as for 'spec raman setup' "
+             "(see inputs.raman_dielectric_incar)",
+    )
     setup.set_defaults(func=_cmd_ir_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
@@ -1842,11 +1860,63 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
 def _cmd_raman_parse(args: argparse.Namespace) -> int:
     from . import raman
 
+    if bool(args.dir) == bool(args.ir_dir):
+        raise CLIError(
+            "give --dir (a 'spec raman setup' directory, per-mode Raman) or --ir-dir (a "
+            "'spec ir setup --with-epsilon' directory: every mode from atomic Raman tensors, "
+            "or with --projection from the bulk's Gamma modes)"
+        )
+    if args.ir_dir:
+        return _raman_parse_from_ir(args)
+    if args.projection or args.bulk_tensors or args.fill != "clamped" or args.bulk_fc:
+        raise CLIError("--projection, --bulk-tensors and --fill go with --ir-dir, not --dir")
     structure = _read_structure(args.structure) if args.structure else None
     spectrum = raman.parse_raman_calculation(args.dir, structure=structure)
     output = args.output or str(Path(args.dir) / "raman_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output} ({spectrum.positions.size} modes)")
+    return 0
+
+
+def _raman_parse_from_ir(args: argparse.Namespace) -> int:
+    """``spec raman parse --ir-dir``: every mode, from atomic Raman tensors
+    or by projection (atomic_raman.py)."""
+    from . import atomic_raman
+
+    args.dir = args.ir_dir  # _filler_from_args reads the calculation's directory there
+    fill = _filler_from_args(args)
+    if args.projection:
+        if not args.bulk_tensors:
+            raise CLIError(
+                "--projection needs --bulk-tensors DIR: the bulk 'spec ir setup --with-epsilon' "
+                "calculation whose Gamma modes and Raman tensors the modes are projected onto"
+            )
+        spectrum = atomic_raman.projected_raman_spectrum(
+            args.ir_dir, args.bulk_tensors, fill=fill, threshold=args.projection_threshold,
+        )
+    else:
+        spectrum = atomic_raman.atomic_raman_spectrum(
+            args.ir_dir, fill=fill, bulk_tensors=args.bulk_tensors,
+        )
+    output = args.output or str(Path(args.ir_dir) / "raman_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    md = spectrum.metadata
+    print(f"Wrote {output} ({spectrum.positions.size} modes; {md['raman_route']})")
+    if "hybrid_hessian" in md:
+        _print_hybrid_summary(md)
+    sum_rule = md.get("sum_rule")
+    if sum_rule:
+        print(f"  Raman sum rule ({sum_rule['status']}): sum_a d(eps)/du_a is "
+              f"{sum_rule['relative']:.2%} of the largest atomic tensor")
+    tensors = md.get("atomic_tensors") or {}
+    if "signal_to_noise" in tensors:
+        print(f"  eps signal over noise: median {tensors['signal_to_noise']['median']:.3g}")
+    missing = md.get("not_described") or []
+    if missing:
+        shown = ", ".join(f"{m['frequency_cm1']:.1f} ({m['captured_weight']:.2f})" for m in missing[:8])
+        more = f" and {len(missing) - 8} more" if len(missing) > 8 else ""
+        print(f"  NOT DESCRIBED by the projection, left out of the spectrum: {len(missing)} modes, "
+              f"cm^-1 (captured weight): {shown}{more}")
     return 0
 
 
@@ -1875,7 +1945,29 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
     setup.set_defaults(func=_cmd_raman_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
-    parse.add_argument("--dir", required=True, help="generate_raman_calculation output directory")
+    parse.add_argument("--dir", default=None, help="generate_raman_calculation output directory (per-mode Raman)")
+    parse.add_argument(
+        "--ir-dir", default=None,
+        help="A 'spec ir setup --with-epsilon' calculation instead: Raman for every mode, from the "
+             "atomic Raman tensors its displacement statics give (atomic_raman.py)",
+    )
+    parse.add_argument(
+        "--bulk-tensors", default=None, metavar="DIR",
+        help="With --ir-dir: a bulk 'spec ir setup --with-epsilon' finite-displacement calculation, "
+             "whose atomic Raman tensors describe the atoms outside R (and, with --projection, "
+             "whose Gamma modes the modes are projected onto)",
+    )
+    parse.add_argument(
+        "--projection", action="store_true",
+        help="With --ir-dir and --bulk-tensors: project each mode onto the bulk's Gamma modes "
+             "(Hashemi et al. 2019) instead, which needs no eps from --ir-dir. Modes it cannot "
+             "describe are listed and left out",
+    )
+    parse.add_argument(
+        "--projection-threshold", type=float, default=0.8,
+        help="With --projection: the captured weight below which a mode is not described (default 0.8)",
+    )
+    _add_fill_args(parse)
     parse.add_argument("--structure", default=None, help="Undisplaced structure, for a POSCAR-hash integrity check")
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/raman_spectrum.json)")
     parse.add_argument(

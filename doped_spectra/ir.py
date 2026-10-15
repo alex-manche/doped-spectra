@@ -91,7 +91,7 @@ from pymatgen.io.vasp.inputs import Kpoints
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
-from .inputs import born_charges_incar, phonon_incar
+from .inputs import born_charges_incar, phonon_incar, raman_dielectric_incar
 from .phonons import (
     THZ_TO_CM1,
     gamma_eigendisplacements,
@@ -323,9 +323,20 @@ def generate_ir_calculation(
     potcar_path: str | Path | None = None,
     displace_within: float | None = None,
     defect_frac_coords=None,
+    with_epsilon: bool = False,
+    epsilon_method: str = "lepsilon",
 ) -> dict:
     """Write Phonopy finite-displacement + LEPSILON VASP inputs for the IR
     workflow, starting from a relaxed (defect) supercell.
+
+    ``with_epsilon``: every displacement static also computes the
+    dielectric tensor, by ``epsilon_method`` (``"lepsilon"`` or
+    ``"lcalceps"``, as ``raman.generate_raman_calculation`` takes it, with
+    ``inputs.raman_dielectric_incar``'s NCORE = 1 and hybrid rules). The
+    forces are there as before, so the one set of runs gives the force
+    constants for IR and d(eps)/du for every displaced atom, from which
+    ``atomic_raman.py`` builds the Raman tensor of any mode. Recorded in
+    ``ir_manifest.yaml`` (and ``partial_hessian.yaml``).
 
     ``displace_within`` (Angstrom, with ``defect_frac_coords``): displace
     only the atoms within that distance of the defect, +/- along x, y and
@@ -397,13 +408,23 @@ def generate_ir_calculation(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
-    incar = phonon_incar(phonon_incar_settings)
+    if not with_epsilon and str(epsilon_method).strip().lower() != "lepsilon":
+        raise ValueError(
+            f"epsilon_method={epsilon_method!r} applies with with_epsilon=True only: without it "
+            "the displacement statics compute forces and no dielectric tensor"
+        )
+    method = str(epsilon_method).strip().lower() if with_epsilon else None
+    incar = (
+        raman_dielectric_incar(phonon_incar_settings, method=method)
+        if with_epsilon else phonon_incar(phonon_incar_settings)
+    )
     born_incar = born_charges_incar(born_incar_settings)
+    epsilon_record = {"with_epsilon": bool(with_epsilon), "epsilon_method": method}
 
     if displace_within is not None:
         return _generate_partial_ir_calculation(
             structure, output_dir, distance, displace_within, defect_frac_coords,
-            incar, born_incar, kpts, potcar_path,
+            incar, born_incar, kpts, potcar_path, epsilon_record,
         )
 
     phonon = _build_displacement_phonon(
@@ -447,6 +468,8 @@ def generate_ir_calculation(
             "generated_by": "doped_spectra.ir.generate_ir_calculation",
             "displacements_vasp_binary": vasp_binary_for(kpts, incar),
             "born_charges_vasp_binary": vasp_binary_for(kpts, born_incar),
+            **epsilon_record,
+            "distance_ang": float(distance),
         },
     }
     manifest_path = output_dir / "ir_manifest.yaml"
@@ -486,6 +509,7 @@ def _generate_partial_ir_calculation(
     born_incar,
     kpts: Kpoints,
     potcar_path,
+    epsilon_record: dict,
 ) -> dict:
     """``generate_ir_calculation(displace_within=...)``: +/- x, y, z for
     each atom within ``radius`` of the defect, and nothing else."""
@@ -548,6 +572,7 @@ def _generate_partial_ir_calculation(
             "distance_ang": float(distance),
             "displaced_atoms": [int(a) for a in atoms],
             "note": PARTIAL_HESSIAN_NOTE,
+            **epsilon_record,
             "poscar_sha256": poscar_sha256(structure),
             # Through JSON: plain types only, whatever numpy site properties
             # the structure arrived with.
@@ -567,6 +592,8 @@ def _generate_partial_ir_calculation(
                 "displacements_vasp_binary": vasp_binary_for(kpts, incar),
                 "born_charges_vasp_binary": vasp_binary_for(kpts, born_incar),
                 "partial_hessian": True,
+                **epsilon_record,
+                "distance_ang": float(distance),
             },
         }, f, sort_keys=False)
 
@@ -1247,6 +1274,27 @@ def gamma_modes(ir_dir: str | Path, fill=None) -> tuple[np.ndarray, np.ndarray, 
     phonon, provenance = _mode_phonon(ir_dir)
     freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
     return freqs_cm1, eigendisplacements, provenance
+
+
+def mode_cell(ir_dir: str | Path) -> Structure:
+    """The cell whose modes ``gamma_modes(ir_dir)`` returns, for any of
+    its three layouts."""
+    ir_dir = Path(ir_dir)
+    if is_partial_hessian_directory(ir_dir):
+        data = read_manifest(ir_dir / _PARTIAL_HESSIAN_YAML, _PARTIAL_SCHEMA_VERSION)
+        return Structure.from_dict(data["provenance"]["structure"])
+    if is_dfpt_directory(ir_dir):
+        return _run_structure(ir_dir)
+    _require_phonopy()
+    import phonopy as phonopy_module
+
+    yaml_path = ir_dir / "phonopy_disp.yaml"
+    if not yaml_path.exists():
+        raise FileNotFoundError(
+            f"{ir_dir} is none of the IR layouts: no partial_hessian.yaml, no VASP second "
+            "derivatives, no phonopy_disp.yaml"
+        )
+    return phonopy_to_pmg(phonopy_module.load(yaml_path, produce_fc=False, is_nac=False).supercell)
 
 
 def _mode_phonon(ir_dir: Path) -> tuple["Phonopy", dict]:

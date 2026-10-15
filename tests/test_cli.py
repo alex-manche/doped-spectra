@@ -386,6 +386,65 @@ def test_fill_flags_are_checked_before_any_parse(tmp_path, capsys):
     assert not (tmp_path / "ir.json").exists() and not (tmp_path / "bulk.json").exists()
 
 
+def test_ir_setup_with_epsilon_writes_dielectric_statics(cdte_supercell_contcar, tmp_path, capsys):
+    out = tmp_path / "ir"
+    assert cli.main([
+        "ir", "setup", "--structure", str(cdte_supercell_contcar), "--displace-within", "3",
+        "--defect-frac-coords", "0", "0", "0", "--with-epsilon", "--epsilon-method", "lcalceps",
+        "--output-dir", str(out),
+    ]) == 0
+    assert "also computes eps (lcalceps)" in capsys.readouterr().out
+    incar = (out / "phonon_displacements" / "disp-001" / "INCAR").read_text()
+    assert "LCALCEPS = True" in incar and "NCORE = 1" in incar
+    provenance = yaml.safe_load((out / "partial_hessian.yaml").read_text())["provenance"]
+    assert provenance["with_epsilon"] is True and provenance["epsilon_method"] == "lcalceps"
+
+    assert cli.main([
+        "ir", "setup", "--structure", str(cdte_supercell_contcar), "--epsilon-method", "lcalceps",
+        "--output-dir", str(tmp_path / "no"), "--dry-run",
+    ]) == 2
+    assert "give --with-epsilon too" in capsys.readouterr().err
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_raman_parse_from_the_ir_runs(tmp_path, capsys):
+    """spec raman parse --ir-dir: every mode from atomic Raman tensors, or by
+    projection, which lists what it cannot describe."""
+    from _harmonic import finish_runs
+    from test_atomic_raman import _bulk, _defect_run, _model, _primitive, _springs, _vacancy_dimer
+
+    from doped_spectra import ir
+
+    prim = _primitive()
+    info = ir.generate_ir_calculation(prim, tmp_path / "prim", with_epsilon=True)
+    finish_runs(info["displacement_dirs"], prim, _springs(prim), _model(prim))
+    bulk = _bulk()
+    info = ir.generate_ir_calculation(bulk, tmp_path / "bulk")
+    finish_runs(info["displacement_dirs"], bulk, _springs(bulk))
+    structure, dimer = _vacancy_dimer()
+    defect, _ = _defect_run(tmp_path, structure, dimer, 5.0)
+    common = ["raman", "parse", "--ir-dir", str(defect), "--fill", "bulk", "--bulk-fc", str(tmp_path / "bulk"),
+              "--bulk-tensors", str(tmp_path / "prim")]
+
+    out = tmp_path / "atomic.json"
+    assert cli.main([*common, "--output", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "atomic Raman tensors" in printed and "Raman sum rule (passed)" in printed
+    assert json.loads(out.read_text())["metadata"]["mode_source"] == "hybrid_hessian"
+
+    out = tmp_path / "projected.json"
+    assert cli.main([*common, "--projection", "--output", str(out)]) == 0
+    assert "NOT DESCRIBED by the projection" in capsys.readouterr().out
+    assert json.loads(out.read_text())["metadata"]["not_described"]
+
+    assert cli.main(["raman", "parse", "--ir-dir", str(defect), "--projection"]) == 2
+    assert "--projection needs --bulk-tensors" in capsys.readouterr().err
+    assert cli.main(["raman", "parse", "--dir", str(defect), "--ir-dir", str(defect)]) == 2
+    assert cli.main(["raman", "parse"]) == 2
+    assert cli.main(["raman", "parse", "--dir", str(defect), "--projection"]) == 2
+    assert "go with --ir-dir" in capsys.readouterr().err
+
+
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_raman_setup_epsilon_method_lcalceps(tmp_path, capsys):
     from test_ir import _dfpt_dir_from_real_fixture

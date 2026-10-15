@@ -150,7 +150,10 @@ __all__ = [
     "HYBRID_HESSIAN_NOTES",
     "ACOUSTIC_TOLERANCE_CM1",
     "BULK_MATCH_TOLERANCE_ANG",
+    "DefectRegion",
     "DisplacementRows",
+    "BulkSiteMap",
+    "map_onto_bulk",
     "ClampedFiller",
     "BulkFiller",
     "MLIPFiller",
@@ -205,7 +208,23 @@ _LATTICE_ATOL_ANG = 1e-2
 
 
 @dataclass(frozen=True)
-class DisplacementRows:
+class DefectRegion:
+    """A defect cell, the atoms displaced within ``radius`` (Angstrom) of
+    ``defect_frac_coords``, and so the atoms outside it."""
+
+    structure: Structure
+    displaced: tuple[int, ...]
+    radius: float
+    defect_frac_coords: tuple[float, float, float]
+
+    def outside(self) -> list[int]:
+        """The atoms outside R: the ones a filler has to describe."""
+        displaced = set(self.displaced)
+        return [i for i in range(len(self.structure)) if i not in displaced]
+
+
+@dataclass(frozen=True)
+class DisplacementRows(DefectRegion):
     """The force-constant rows a ``displace_within`` calculation gives.
 
     ``rows[k, b, alpha, beta]`` is Phi_(a alpha),(b beta) for the k-th
@@ -213,19 +232,10 @@ class DisplacementRows:
     eV/A^2: Phonopy's ``force_constants[a, b]`` layout.
     """
 
-    structure: Structure
-    displaced: tuple[int, ...]
     rows: np.ndarray
     distance: float
-    radius: float
-    defect_frac_coords: tuple[float, float, float]
     n_calcs: int
     poscar_sha256: str | None = None
-
-    def outside(self) -> list[int]:
-        """The atoms outside R: the ones a filler has to describe."""
-        displaced = set(self.displaced)
-        return [i for i in range(len(self.structure)) if i not in displaced]
 
 
 class ClampedFiller:
@@ -488,7 +498,7 @@ def _distance_from(structure: Structure, centre, frac_coords) -> float:
     return float(structure.lattice.get_distance_and_image(centre, frac_coords)[0])
 
 
-def _identify_defect(bulk_sc: Structure, rows: DisplacementRows) -> dict:
+def _identify_defect(bulk_sc: Structure, rows: DefectRegion) -> dict:
     """Name the defect with doped, and refuse a defect site outside R."""
     defect = rows.structure
     if bulk_sc.composition == defect.composition:
@@ -562,7 +572,7 @@ def _map_to_bulk(
 
 
 def _map_outside_atoms(
-    rows: DisplacementRows, bulk_sc: Structure, tolerance: float
+    rows: DefectRegion, bulk_sc: Structure, tolerance: float
 ) -> dict[int, tuple[int, float]]:
     """Every atom outside R mapped to a bulk site of its species, within
     ``tolerance``, or a refusal naming the worst one."""
@@ -593,7 +603,7 @@ def _map_outside_atoms(
     return mapping
 
 
-def _check_far_field(bulk_sc: Structure, rows: DisplacementRows) -> None:
+def _check_far_field(bulk_sc: Structure, rows: DefectRegion) -> None:
     from doped.utils.parsing import check_atom_mapping_far_from_defect
 
     if not check_atom_mapping_far_from_defect(
@@ -638,6 +648,86 @@ def _rows_against_bulk(
     return sorted(entries, key=lambda e: e["distance_ang"])
 
 
+@dataclass(frozen=True)
+class BulkSiteMap:
+    """Where the atoms of a defect cell sit in a bulk cell (part 3).
+
+    ``tiled`` is the bulk tiled by ``supercell_matrix`` onto the defect
+    cell's lattice, and ``origin[k]`` the bulk-cell atom its site k
+    copies. ``outside`` maps every atom outside R to ``(site of tiled,
+    distance in A)``; ``displaced`` maps the displaced atoms that also sit
+    within ``tolerance`` of a site of their species. ``defect`` is doped's
+    name for the defect. ``half_width`` is half the bulk cell's smallest
+    width when it is smaller than the defect cell, else ``None``.
+    """
+
+    bulk: Structure
+    supercell_matrix: np.ndarray
+    n_cells: int
+    tiled: Structure
+    origin: np.ndarray
+    outside: dict
+    displaced: dict
+    defect: dict
+    half_width: float | None
+    tolerance: float
+
+    def bulk_atom(self, atom: int) -> int:
+        """The bulk-cell atom ``atom`` of the defect cell maps to."""
+        site = self.outside.get(atom) or self.displaced.get(atom)
+        if site is None:
+            raise KeyError(f"atom {atom} has no bulk site within {self.tolerance:g} A")
+        return int(self.origin[site[0]])
+
+    def record(self) -> dict:
+        """The part of the map a spectrum's metadata keeps."""
+        from ._files import poscar_sha256
+
+        largest = max(self.outside, key=lambda i: self.outside[i][1]) if self.outside else None
+        return {
+            "bulk_poscar_sha256": poscar_sha256(self.bulk),
+            "same_supercell": self.n_cells == 1,
+            "supercell_matrix": self.supercell_matrix.tolist(),
+            "half_width_ang": self.half_width,
+            "match_tolerance_ang": self.tolerance,
+            "largest_match_distance_ang": (
+                round(self.outside[largest][1], 4) if largest is not None else None
+            ),
+            "largest_match_atom": largest,
+            **self.defect,
+        }
+
+
+def map_onto_bulk(
+    region: DefectRegion, bulk: Structure, tolerance: float = BULK_MATCH_TOLERANCE_ANG
+) -> BulkSiteMap:
+    """Map a defect cell onto a bulk cell with doped's tools, refusing
+    whatever the bulk cannot describe outside R (part 3): a cell that is
+    not an integer supercell of the bulk in the same orientation, a defect
+    site outside R, a complex, an atom outside R more than ``tolerance``
+    from its bulk site, or a cell doped's far-field check calls another
+    definition. Shared by the bulk filler and the Raman tensors of
+    ``atomic_raman.py``."""
+    defect = region.structure
+    matrix = supercell_matrix(defect.lattice, bulk.lattice)
+    n_cells = int(round(np.linalg.det(matrix)))
+    tiled, origin = _bulk_in_defect_cell(bulk, matrix, defect.lattice)
+    identity = _identify_defect(tiled, region)
+    outside = _map_outside_atoms(region, tiled, tolerance)
+    _check_far_field(tiled, region)
+    displaced = {
+        atom: site
+        for atom, site in _map_to_bulk(defect, tiled, list(region.displaced)).items()
+        if site[1] <= tolerance
+    }
+    half_width = 0.5 * float(perpendicular_widths(bulk.lattice).min()) if n_cells > 1 else None
+    return BulkSiteMap(
+        bulk=bulk, supercell_matrix=matrix, n_cells=n_cells, tiled=tiled, origin=origin,
+        outside=outside, displaced=displaced, defect=identity, half_width=half_width,
+        tolerance=tolerance,
+    )
+
+
 @dataclass
 class BulkFiller:
     """Bulk force constants for the pairs outside R (module docstring,
@@ -659,7 +749,6 @@ class BulkFiller:
     def force_constants(self, rows: DisplacementRows) -> tuple[np.ndarray, dict, float | None]:
         """``(force constants, record, cutoff)`` for ``assemble_hybrid_
         force_constants``: the bulk block between the atoms outside R."""
-        from ._files import poscar_sha256
         from .phonons import phonopy_to_pmg
 
         phonon, source = _bulk_phonon(self.bulk_fc)
@@ -673,57 +762,36 @@ class BulkFiller:
                 "(produce_force_constants(calculate_full_force_constants=True))."
             )
 
+        sites = map_onto_bulk(rows, bulk, self.match_tolerance)
         defect = rows.structure
-        matrix = supercell_matrix(defect.lattice, bulk.lattice)
-        n_cells = int(round(np.linalg.det(matrix)))
-        bulk_sc, origin = _bulk_in_defect_cell(bulk, matrix, defect.lattice)
-
-        identity = _identify_defect(bulk_sc, rows)
-        mapping = _map_outside_atoms(rows, bulk_sc, self.match_tolerance)
-        _check_far_field(bulk_sc, rows)
-
         outside = rows.outside()
-        distances = np.asarray(defect.distance_matrix)
-        half_width = None
-        if n_cells > 1:
-            half_width = 0.5 * float(perpendicular_widths(bulk.lattice).min())
-            pair = distances[np.ix_(outside, outside)]
+        if sites.half_width is not None:
+            pair = np.asarray(defect.distance_matrix)[np.ix_(outside, outside)]
             reach = np.inf if self.cutoff is None else self.cutoff
             used = pair[(pair > 0) & (pair <= reach)]
             longest = float(used.max()) if used.size else 0.0
-            if longest >= half_width:
+            if longest >= sites.half_width:
                 raise ValueError(
-                    f"The bulk force constants come from a cell {n_cells} times smaller than "
-                    f"the defect cell, whose smallest perpendicular width is "
-                    f"{2 * half_width:.2f} A. A pair {longest:.2f} A apart would take the "
+                    f"The bulk force constants come from a cell {sites.n_cells} times smaller "
+                    f"than the defect cell, whose smallest perpendicular width is "
+                    f"{2 * sites.half_width:.2f} A. A pair {longest:.2f} A apart would take the "
                     "value that cell sums over two or more of its periodic images: an aliased "
-                    f"number. Give a cutoff below {half_width:.2f} A (half that width), or bulk "
-                    "force constants from the cell doped built the defect from."
+                    f"number. Give a cutoff below {sites.half_width:.2f} A (half that width), or "
+                    "bulk force constants from the cell doped built the defect from."
                 )
 
         fc = np.zeros((len(defect), len(defect), 3, 3))
-        sites = origin[[mapping[i][0] for i in outside]]
-        fc[np.ix_(outside, outside)] = bulk_fc[np.ix_(sites, sites)]
+        bulk_index = [sites.bulk_atom(i) for i in outside]
+        fc[np.ix_(outside, outside)] = bulk_fc[np.ix_(bulk_index, bulk_index)]
 
-        all_mapped = dict(mapping)
-        for atom, (site, distance) in _map_to_bulk(defect, bulk_sc, list(rows.displaced)).items():
-            if distance <= self.match_tolerance:
-                all_mapped[atom] = (site, distance)
-        largest = max(outside, key=lambda i: mapping[i][1]) if outside else None
+        all_mapped = {**sites.outside, **sites.displaced}
         record = {
             **source,
-            "bulk_poscar_sha256": poscar_sha256(bulk),
-            "same_supercell": n_cells == 1,
-            "supercell_matrix": matrix.tolist(),
-            "half_width_ang": half_width,
-            "match_tolerance_ang": self.match_tolerance,
-            "largest_match_distance_ang": (
-                round(mapping[largest][1], 4) if largest is not None else None
-            ),
-            "largest_match_atom": largest,
+            **sites.record(),
             "n_atoms_from_bulk": len(outside),
-            **identity,
-            "dft_rows_against_bulk": _rows_against_bulk(rows, all_mapped, origin, bulk_fc, half_width),
+            "dft_rows_against_bulk": _rows_against_bulk(
+                rows, all_mapped, sites.origin, bulk_fc, sites.half_width
+            ),
         }
         return fc, record, self.cutoff
 
