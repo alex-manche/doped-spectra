@@ -58,8 +58,9 @@ python check.py --model vCd0_0.model --fixture <CdTe_vCd0_IR_near> --also mace-m
 
 `job.sh` refuses to run outside `studies/`, refuses an INCAR that is
 not ISPIN = 2, and copies the POTCAR on BlueBEAR, where it stays.
-`finetune.sh` refuses outside `studies/` too; add your GPU QoS and
-account to its header. It copies the training manifest next to the model
+`finetune.sh` refuses outside `studies/` too. Its header asks for one
+of BlueBEAR's A100-80GB GPUs (`--qos=bbgpu`, `--gres=gpu:a100_80:1`); set
+`--account` to a project with GPU access. It copies the training manifest next to the model
 as `vCd0_0.model.training.yaml`, which carries the charge state and the
 hashes of the training runs.
 

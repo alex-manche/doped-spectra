@@ -1,15 +1,16 @@
 #!/bin/bash
-# Fine-tune MACE-MPA-0 on the v_Cd(0) training set, on one GPU: sbatch finetune.sh
+# Fine-tune MACE-MPA-0 on the v_Cd(0) training set, on one A100: sbatch finetune.sh
 # Prepared, not submitted. Needs data/ from 'spec ir mlip-data', MACE_ENV and
-# FOUNDATION_MODEL (README.md). Add the GPU QoS and account of your
-# allocation: they are not guessed here.
+# FOUNDATION_MODEL (README.md). The QoS and GPU lines are BlueBEAR's for its
+# A100-80GB nodes (docs.bear.bham.ac.uk/bluebear/bbgpu, which recommends at
+# most 18 cores per GPU); set the account to a project with GPU access.
 #SBATCH --job-name=vcd0-mace
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --gres=gpu:1
+#SBATCH --qos=bbgpu
+#SBATCH --gres=gpu:a100_80:1
 #SBATCH --time=04:00:00
-# #SBATCH --account=<your-account>
-# #SBATCH --qos=<your GPU qos>
+# #SBATCH --account=<a project with GPU access>
 
 set -euo pipefail
 
