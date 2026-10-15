@@ -1608,7 +1608,11 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
             kpoints=kpoints, potcar_path=args.potcar,
             displace_within=args.displace_within, defect_frac_coords=args.defect_frac_coords,
             with_epsilon=args.with_epsilon, epsilon_method=args.epsilon_method,
+            rattled=args.rattled, rattle_amplitude=args.rattle_amplitude,
         )
+        if args.rattled:
+            print(f"Rattled statics: {args.rattled}, every atom moved within {args.rattle_amplitude:g} A, "
+                  "for training a potential ('spec ir mlip-data').")
         if args.with_epsilon:
             print(f"Every displacement static also computes eps ({args.epsilon_method}): the same runs "
                   "give the force constants and d(eps)/du of every displaced atom, for Raman "
@@ -1633,6 +1637,9 @@ def _filler_from_args(args: argparse.Namespace):
     fill = getattr(args, "fill", "clamped") or "clamped"
     if fill != "bulk" and (args.bulk_fc or args.cutoff is not None):
         raise CLIError("--bulk-fc and --cutoff belong to --fill bulk")
+    mlip_flags = args.model or args.mlip_validation or args.mlip_relax or args.no_conservative_check
+    if fill != "mlip" and mlip_flags:
+        raise CLIError("--model, --mlip-validation, --mlip-relax and --no-conservative-check belong to --fill mlip")
     if fill == "clamped":
         return None
     directory = getattr(args, "dir", None) or getattr(args, "ir_dir", None)
@@ -1649,7 +1656,18 @@ def _filler_from_args(args: argparse.Namespace):
                 "VASP IBRION=5-8 run)"
             )
         return BulkFiller(args.bulk_fc, cutoff=args.cutoff)
-    raise CLIError(f"--fill {fill} is not available")  # argparse choices stop this first
+    if not args.model:
+        raise CLIError(
+            "--fill mlip needs --model: a potential by name (mace-mpa-0, mattersim-v1-5m, ...), "
+            "a model file, or module:function"
+        )
+    from .backends.mlip import load_model
+    from .hessian import MLIPFiller
+
+    calculator, model = load_model(args.model, device=args.device)
+    validation = json.loads(Path(args.mlip_validation).read_text()) if args.mlip_validation else None
+    return MLIPFiller(calculator, model=model, check=not args.no_conservative_check,
+                      relax=args.mlip_relax, validation=validation)
 
 
 def _print_hybrid_summary(provenance: dict) -> None:
@@ -1666,6 +1684,16 @@ def _print_hybrid_summary(provenance: dict) -> None:
           f"translations at {', '.join(f'{f:g}' for f in hybrid['acoustic_cm1'])} cm^-1")
     if hybrid["pairs_zeroed"]:
         print(f"  cutoff {hybrid['cutoff_ang']:g} A: {hybrid['pairs_zeroed']} pairs zeroed")
+    mlip = hybrid.get("mlip")
+    if mlip:
+        model = mlip.get("model") or {}
+        print(f"  potential: {model.get('name', mlip['calculator'])} (licence: "
+              f"{model.get('licence', 'unknown')}); force at the DFT geometry up to "
+              f"{mlip['residual_force_max_ev_per_ang']:.3g} eV/A; validated: {mlip['validated']}")
+        relaxed = mlip.get("relaxation_diagnostic")
+        if relaxed:
+            print(f"  relaxed with the potential: atoms move up to {relaxed['largest_move_ang']:.3g} A "
+                  f"(rms {relaxed['rms_move_ang']:.3g} A)")
     rows = (hybrid.get("bulk") or {}).get("dft_rows_against_bulk") or []
     if rows:
         edge = rows[-1]
@@ -1701,11 +1729,34 @@ def _add_fill_args(parser: argparse.ArgumentParser) -> None:
     """``--fill``/``--bulk-fc``/``--cutoff``: what describes the atoms
     outside R of a ``--displace-within`` calculation (``hessian.py``)."""
     parser.add_argument(
-        "--fill", choices=("clamped", "bulk"), default="clamped",
+        "--fill", choices=("clamped", "bulk", "mlip"), default="clamped",
         help="For a --displace-within calculation: what describes the atoms outside R. "
              "'clamped' (default): nothing, they are held fixed (a partial Hessian). 'bulk': "
              "bulk force constants mapped onto the defect cell, a hybrid Hessian of the whole "
-             "cell (needs --bulk-fc)",
+             "cell (needs --bulk-fc). 'mlip': an interatomic potential at the DFT geometry "
+             "(needs --model)",
+    )
+    parser.add_argument(
+        "--model", default=None, metavar="NAME|PATH|module:function",
+        help="--fill mlip: the potential, by name (mace-mpa-0, mace-mp-0-medium, mace-omat-0, "
+             "mattersim-v1-5m, ...), a MACE model file, or module:function returning an ASE "
+             "calculator. Its name, version, weights hash and licence are recorded",
+    )
+    parser.add_argument("--device", default="cpu", help="--fill mlip: where the potential runs (cpu, cuda)")
+    parser.add_argument(
+        "--mlip-validation", default=None, metavar="FILE",
+        help="--fill mlip: the record 'spec ir mlip-validate' wrote for this model. Only a passing "
+             "one marks the spectrum validated",
+    )
+    parser.add_argument(
+        "--mlip-relax", action="store_true",
+        help="--fill mlip: also relax the cell with the potential, as a diagnostic of how far the "
+             "DFT geometry is from its minimum (the force constants stay at the DFT geometry)",
+    )
+    parser.add_argument(
+        "--no-conservative-check", action="store_true",
+        help="--fill mlip: use the potential even if its forces are not its energy's gradient "
+             "(recorded)",
     )
     parser.add_argument(
         "--bulk-fc", default=None, metavar="DIR",
@@ -1751,6 +1802,14 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
         help="With --with-epsilon: how eps is computed, as for 'spec raman setup' "
              "(see inputs.raman_dielectric_incar)",
     )
+    setup.add_argument(
+        "--rattled", type=int, default=0, metavar="N",
+        help="Also write N force statics of the cell with every atom moved within "
+             "--rattle-amplitude, for training an interatomic potential ('spec ir mlip-data'). "
+             "Zhou et al. used 40",
+    )
+    setup.add_argument("--rattle-amplitude", type=float, default=0.04, metavar="ANGSTROM",
+                       help="With --rattled: the largest move of each atom (default 0.04 A, Zhou et al.)")
     setup.set_defaults(func=_cmd_ir_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
@@ -1772,9 +1831,81 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     )
     parse.set_defaults(func=_cmd_ir_parse)
 
+    data = stages.add_parser(
+        "mlip-data",
+        help="Write an extxyz training set and manifest for an interatomic potential, from DFT "
+             "runs the workflow already has",
+    )
+    data.add_argument("--output", required=True, help="Directory for train.xyz, test.xyz and the manifest")
+    data.add_argument("--relaxation", action="append", default=[], metavar="VASPRUN",
+                      help="A relaxation's vasprun.xml: every ionic step (repeatable)")
+    data.add_argument("--ir-dir", action="append", default=[], metavar="DIR",
+                      help="A 'spec ir setup' calculation: its displacement and rattled statics (repeatable)")
+    data.add_argument("--rattled", action="append", default=[], metavar="VASPRUN",
+                      help="A further rattled static's vasprun.xml (repeatable)")
+    data.add_argument("--hold-out", type=float, default=0.0,
+                      help="Fraction of the statics kept back as test.xyz, for the validation gate")
+    data.add_argument("--max-force", type=float, default=2.0,
+                      help="Drop frames with any force above this, eV/A (default 2, Turiansky et al.)")
+    data.add_argument("--seed", type=int, default=0)
+    data.set_defaults(func=_cmd_ir_mlip_data)
+
+    validate = stages.add_parser(
+        "mlip-validate",
+        help="Check a potential against DFT it has not seen: held-out forces, and its partial "
+             "Hessian against the DFT one over the same displaced atoms",
+    )
+    validate.add_argument("--dir", required=True, help="A finished --displace-within calculation")
+    validate.add_argument("--model", required=True, metavar="NAME|PATH|module:function")
+    validate.add_argument("--device", default="cpu")
+    validate.add_argument("--held-out", default=None, metavar="XYZ", help="test.xyz from 'spec ir mlip-data'")
+    validate.add_argument("--output", default=None, help="Record to write (default: <dir>/mlip_validation.json)")
+    for flag, key, unit in (("--max-force-rmse", "force_rmse_ev_per_ang", "eV/A"),
+                            ("--max-frequency-mae", "frequency_mae_cm1", "cm^-1"),
+                            ("--max-frequency-error", "frequency_max_cm1", "cm^-1"),
+                            ("--min-overlap-median", "overlap_median", ""),
+                            ("--min-overlap", "overlap_min", "")):
+        validate.add_argument(flag, type=float, default=None, dest=key,
+                              help=f"Threshold {unit} (default in backends.mlip.VALIDATION_THRESHOLDS)")
+    validate.set_defaults(func=_cmd_ir_mlip_validate)
+
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
     _add_common_plot_args(plot)
     plot.set_defaults(func=_cmd_plot_generic)
+
+
+def _cmd_ir_mlip_data(args: argparse.Namespace) -> int:
+    from .backends.mlip import mlip_training_data
+
+    manifest = mlip_training_data(
+        args.output, relaxations=args.relaxation, ir_dirs=args.ir_dir, rattled=args.rattled,
+        hold_out=args.hold_out, max_force=args.max_force, seed=args.seed,
+    )
+    frames = manifest["frames"]
+    print(f"Wrote {args.output}/train.xyz ({frames['train']} frames)"
+          + (f" and test.xyz ({frames['test']})" if frames["test"] else "")
+          + f"; charge state {manifest['charge_state']:+d}; {frames['dropped_above_max_force']} frames "
+          f"dropped above {manifest['max_force_ev_per_ang']:g} eV/A")
+    print(f"  train with: {manifest['train_with']}")
+    return 0
+
+
+def _cmd_ir_mlip_validate(args: argparse.Namespace) -> int:
+    from .backends.mlip import load_model, validate_model
+
+    calculator, model = load_model(args.model, device=args.device)
+    thresholds = {key: getattr(args, key) for key in ("force_rmse_ev_per_ang", "frequency_mae_cm1",
+                                                      "frequency_max_cm1", "overlap_median", "overlap_min")
+                  if getattr(args, key) is not None}
+    record = validate_model(calculator, args.dir, held_out=args.held_out, thresholds=thresholds, model=model)
+    output = args.output or str(Path(args.dir) / "mlip_validation.json")
+    Path(output).write_text(json.dumps(record, indent=1, default=_json_default))
+    print(f"Wrote {output}: validated = {record['validated']}")
+    for key, passed in record["checks"].items():
+        value = record.get(key)
+        shown = "not checked" if value is None else f"{value:.4g}"
+        print(f"  {key}: {shown} ({'pass' if passed else 'FAIL'}, threshold {record['thresholds'][key]:g})")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -4742,6 +4873,11 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print(_dependency_status("phonopy", "phonopy", _require_phonopy))
     print(_dependency_status("galore", "galore", _require_galore))
     print(_feff_status())
+    from .backends.mlip import mlip_status
+
+    print("Interatomic potentials for '--fill mlip' (optional; 'mlip' extra or pip install mattersim):")
+    for line in mlip_status():
+        print(f"  {line}")
     print()
     print("Implemented backend capabilities (setup and parse):")
     for name in available_backends():
