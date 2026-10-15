@@ -561,3 +561,29 @@ def test_real_vcd0_nmr_site_excess(tmp_path):
     assert density == pytest.approx(32 / (outcar_cell(_REAL_LCHIMAG_OUTCAR, 64).volume * 1e-24))
     sample.sample_spectrum(line, {"v_Cd": {0: excess}}, {"v_Cd": _state("v_Cd", 1e17, 0)})
     assert 1e17 * md["affected_per_defect_cm3"] == pytest.approx(1e17 * 4 / density)
+
+
+def test_uv_vis_is_routed_through_absorption_cross_section(tmp_path):
+    """optical_excess gives absorption_cross_section's cross-section and
+    absorption_coefficient's bulk, on the energies both cover: GPAW-format
+    optical directories written as test_optical_gpaw writes them."""
+    from pymatgen.core import Lattice, Structure
+
+    from test_optical_gpaw import export, setup
+
+    from doped_spectra import optical
+
+    a = 5.43 / 2
+    cell = Structure(Lattice([[0, a, a], [a, 0, a], [a, a, 0]]), ["Si", "Si"], [[0, 0, 0], [0.25, 0.25, 0.25]])
+    bulk, defect = tmp_path / "bulk", tmp_path / "defect"
+    for directory, scale in ((bulk, 1.0), (defect, 1.3)):
+        setup(cell, directory)
+        eps = np.array([[2 + 1j, 1 + 2j, -2 + 0.5j], [3 + 2j, 2 + 3j, -1 + 1j], [4 + 3j, 3 + 4j, -0.5 + 2j]])
+        export(directory, eps_lfe_xyz=eps * scale)
+    excess, alpha = sample.optical_excess(defect, bulk)
+    sigma = optical.absorption_cross_section(optical.parse_optical_calculation(defect),
+                                             optical.parse_optical_calculation(bulk))
+    assert excess.intensities == pytest.approx(np.interp(excess.positions, sigma.positions, sigma.intensities))
+    reference = optical.absorption_coefficient(optical.parse_optical_calculation(bulk))
+    assert alpha.intensities == pytest.approx(np.interp(alpha.positions, reference.positions, reference.intensities))
+    assert excess.metadata["intensity_units"] == "cm^2" and alpha.metadata["intensity_units"] == "cm^-1"
