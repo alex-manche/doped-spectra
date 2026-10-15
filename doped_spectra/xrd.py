@@ -98,6 +98,9 @@ __all__ = [
     "relaxation_volume_tensor",
     "mean_strain",
     "peak_shifts",
+    "sample_pattern",
+    "XRD_DEFECT_KEYS",
+    "sample_from_defects_file",
 ]
 
 #: One kbar in eV/A^3: 1e8 Pa over 160.2176634 GPa.
@@ -338,6 +341,8 @@ def structure_factor_excess(
     probe: str = "xray",
     debye_waller: dict | None = None,
     match_tolerance: float = 0.5,
+    wavelength=None,
+    two_theta_range=(0.0, 90.0),
 ) -> tuple[np.ndarray, dict]:
     """DeltaF(G) = F_defect cell(G) - F_bulk cell(G) at the bulk's
     reflections ``hkl_bulk`` (module docstring, part 2b), the defect cell
@@ -354,6 +359,12 @@ def structure_factor_excess(
     f_bulk = round(abs(np.linalg.det(matrix))) * structure_factors(bulk, hkl_bulk, probe=probe,
                                                                     debye_waller=debye_waller)
     record.update(supercell_matrix=matrix.tolist(), cells=int(round(abs(np.linalg.det(matrix)))))
+    if wavelength is not None:
+        every, _ = reflections(defect.lattice, wavelength_of(wavelength), two_theta_range)
+        mask, _ = fundamental_reflections(every, matrix)
+        record["superlattice_reflections_dropped"] = int((~mask).sum())
+        record["superlattice_note"] = ("the defect cell's own superlattice reflections come from its periodic "
+                                       "order of defects, which a sample does not have: dropped")
     return f_defect - f_bulk, record
 
 
@@ -536,3 +547,181 @@ def peak_shifts(lattice, hkl, strain: np.ndarray, wavelength) -> tuple[np.ndarra
     along = np.einsum("ni,ij,nj->n", unit, np.asarray(strain, dtype=float), unit)
     theta = np.arcsin(lam * g / 2.0)
     return np.degrees(2 * theta), np.degrees(-2.0 * np.tan(theta) * along)
+
+
+# ---------------------------------------------------------------------------
+# The sample's pattern (part 2)
+# ---------------------------------------------------------------------------
+
+
+def _crystal_system(structure) -> str:
+    from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+    return SpacegroupAnalyzer(structure, symprec=1e-3).get_crystal_system()
+
+
+def _looks_cubic(elastic: np.ndarray) -> bool:
+    c = np.asarray(elastic, dtype=float)
+    scale = max(np.abs(c).max(), 1e-12)
+    pattern = cubic_elastic_constants(c[0, 0], c[0, 1], c[3, 3])
+    return bool(np.abs(c - pattern).max() <= 1e-6 * scale)
+
+
+def _strained(structure, strain: np.ndarray):
+    """``structure`` with its lattice vectors a -> a (I + strain), the
+    same fractional coordinates."""
+    from pymatgen.core import Lattice, Structure
+
+    matrix = np.asarray(structure.lattice.matrix) @ (np.eye(3) + np.asarray(strain, dtype=float))
+    return Structure(Lattice(matrix), [site.species for site in structure], structure.frac_coords)
+
+
+def sample_pattern(
+    bulk,
+    contributions: list[dict],
+    *,
+    wavelength="CuKa",
+    two_theta_range=(0.0, 90.0),
+    probe: str = "xray",
+    debye_waller: dict | None = None,
+    resolution_deg: float | None = None,
+    strongest: int = 5,
+    metadata: dict | None = None,
+) -> tuple[Spectrum, Spectrum, dict]:
+    """The pattern of the bulk with dilute defects, to first order in N
+    (module docstring, part 2), the bulk's own, and the record.
+
+    ``contributions``: one per defect and charge state, ``{"label",
+    "concentration_cm3"`` (N f), ``"excess"`` (``structure_factor_excess``
+    at this function's bulk reflections, or None), ``"relaxation_volume"``
+    (DeltaV in A^3, or None)``}``. The lattice takes the mean strain
+    sum N DeltaV; the amplitudes, per bulk cell, F_bulk + N V_bulk DeltaF.
+    The shifts of the ``strongest`` reflections go against
+    ``resolution_deg``, which the user gives; none is built in."""
+    lam = wavelength_of(wavelength)
+    hkl, g = reflections(bulk.lattice, lam, two_theta_range)
+    strain = mean_strain([(c["concentration_cm3"], c["relaxation_volume"]) for c in contributions
+                          if c.get("relaxation_volume") is not None])
+    strained = _strained(bulk, strain)
+    amplitude = structure_factors(strained, hkl, probe=probe, debye_waller=debye_waller)
+    for c in contributions:
+        if c.get("excess") is not None:
+            excess = np.asarray(c["excess"])
+            if excess.shape != amplitude.shape:
+                raise ValueError(f"{c['label']}: the excess is not at this pattern's {len(hkl)} reflections")
+            amplitude = amplitude + c["concentration_cm3"] * 1e-24 * bulk.volume * excess
+    reciprocal = np.asarray(strained.lattice.reciprocal_lattice_crystallographic.matrix, dtype=float)
+    g_strained = np.linalg.norm(hkl @ reciprocal, axis=1)
+    inside = lam * g_strained / 2.0 < 1.0
+    theta = np.arcsin(lam * g_strained[inside] / 2.0)
+    intensity = (amplitude[inside] * amplitude[inside].conjugate()).real * lorentz_factor(theta, probe)
+    x, y, families, spacings = _merge(np.degrees(2 * theta), intensity, hkl[inside], 1.0 / g_strained[inside],
+                                      bulk.lattice.is_hexagonal())
+    reference = powder_pattern(bulk, wavelength=lam, two_theta_range=two_theta_range, probe=probe,
+                               debye_waller=debye_waller)
+
+    order = np.argsort(reference.intensities)[::-1][:strongest]
+    rows = []
+    for k in order:
+        family = reference.metadata["hkls"][k][0]["hkl"]
+        index = family if len(family) == 3 else (family[0], family[1], family[3])
+        two_theta, shift = peak_shifts(bulk.lattice, [index], strain, lam)
+        near = int(np.argmin(np.abs(x - reference.positions[k])))
+        rows.append({
+            "hkl": list(index), "two_theta_deg": float(two_theta[0]), "shift_deg": float(shift[0]),
+            "relative_intensity_change": float(y[near] / reference.intensities[k] - 1.0),
+            "visible": None if resolution_deg is None else bool(abs(shift[0]) >= resolution_deg),
+        })
+    cubic = _crystal_system(bulk) == "cubic"
+    record = {
+        "mean_strain": strain.tolist(),
+        "delta_a_over_a": float(np.trace(strain) / 3.0) if cubic else None,
+        "strongest_reflections": rows,
+        "resolution_deg": resolution_deg,
+        "resolution_note": None if resolution_deg is not None else
+        "no resolution given: nothing is called visible or not",
+        "contributions": [{k: v for k, v in c.items() if k not in ("excess",)} for c in contributions],
+        "not_included": "diffuse (Huang) scattering; anomalous dispersion; terms beyond first order in N",
+    }
+    md = {**reference.metadata, "quantity": "sample_powder_pattern", "sample": record,
+          "bulk_pattern": {"positions": reference.positions.tolist(), "intensities": reference.intensities.tolist(),
+                           "labels": reference.labels}, **(metadata or {})}
+    labels = [" ".join(f"({' '.join(str(i) for i in fam['hkl'])})" for fam in group) for group in families]
+    sample = Spectrum(positions=x, intensities=y, kind="xrd", units="deg", is_stick=True, labels=labels, metadata=md)
+    return sample, reference, record
+
+
+#: The keys ``spec xrd sample`` adds to the shared ``--defects`` file: a
+#: fixed-cell relaxation per charge state (its CONTCAR and OUTCAR).
+XRD_DEFECT_KEYS = {"dirs", "configurations"}
+
+
+def _relaxed_structure(directory: Path):
+    from pymatgen.core import Structure
+
+    for name in ("CONTCAR", "POSCAR"):
+        if (directory / name).exists() and (directory / name).stat().st_size > 0:
+            return Structure.from_file(directory / name)
+    raise FileNotFoundError(f"no CONTCAR or POSCAR in {directory}")
+
+
+def sample_from_defects_file(
+    bulk,
+    bulk_supercell_dir,
+    file,
+    *,
+    elastic_gpa: np.ndarray | None,
+    stress_sign: int | None = None,
+    allow_charged: bool = False,
+    temperature: float = 300.0,
+    max_dropped: float | None = None,
+    **pattern,
+) -> tuple[Spectrum, Spectrum, dict]:
+    """``sample_pattern`` for the defects in a ``--defects`` file (the loader
+    ``spec sample`` and ``spec tas`` share): for each defect and charge
+    state, its fixed-cell relaxation (``dirs: {q: DIR}`` or ``dirs: {xrd:
+    {q: DIR}}``) gives the excess amplitude (CONTCAR) and the elastic
+    dipole (OUTCAR, against ``bulk_supercell_dir``'s OUTCAR); concentrations
+    and fractions as ``sample.dark_states``. Without ``elastic_gpa`` the
+    lattice is left unstrained, and the record says so."""
+    from .sample import dark_states, technique_dirs
+
+    if elastic_gpa is not None and _crystal_system(bulk) != "cubic" and _looks_cubic(elastic_gpa):
+        warnings.warn(f"The host is {_crystal_system(bulk)}, and its elastic constants have cubic symmetry: an "
+                      "isotropic approximation, not the host's. Give its full elastic tensor (an IBRION = 6, "
+                      "ISIF = 3 OUTCAR) for the anisotropic strain.", stacklevel=2)
+    bulk_supercell_dir = Path(bulk_supercell_dir)
+    lam = wavelength_of(pattern.get("wavelength", "CuKa"))
+    two_theta_range = pattern.get("two_theta_range", (0.0, 90.0))
+    hkl, _ = reflections(bulk.lattice, lam, two_theta_range)
+    states = dark_states(file, "xrd", temperature=temperature, max_dropped=max_dropped)
+    contributions, details = [], {}
+    for name, state in states.items():
+        for charge, directory in technique_dirs(file, name, "xrd").items():
+            fraction = state.fractions().get(charge, 0.0)
+            if fraction == 0.0:
+                continue
+            excess, record = structure_factor_excess(_relaxed_structure(directory), bulk, hkl,
+                                                     probe=pattern.get("probe", "xray"),
+                                                     debye_waller=pattern.get("debye_waller"),
+                                                     wavelength=lam, two_theta_range=two_theta_range)
+            volume = None
+            if elastic_gpa is not None:
+                dipole, dipole_record = elastic_dipole(directory / "OUTCAR", bulk_supercell_dir / "OUTCAR",
+                                                       stress_sign=stress_sign, charge=charge,
+                                                       allow_charged=allow_charged)
+                volume = relaxation_volume_tensor(dipole, elastic_gpa)
+                record.update(elastic_dipole_eV=dipole.tolist(), dipole=dipole_record,
+                              relaxation_volume_A3=float(np.trace(volume)))
+            label = f"{name}, q = {charge:+d}" if charge else f"{name}, q = 0"
+            contributions.append({"label": label, "concentration_cm3": state.concentration_cm3 * fraction,
+                                  "excess": excess, "relaxation_volume": volume,
+                                  "relaxation_volume_A3": None if volume is None else float(np.trace(volume))})
+            details[label] = record
+    sample, reference, record = sample_pattern(bulk, contributions, metadata={"defects_file": str(file.path)},
+                                               **pattern)
+    record["per_charge_state"] = details
+    record["lattice_strain_from"] = "elastic dipoles" if elastic_gpa is not None else \
+        "nothing: no elastic constants given, so the lattice is left unstrained"
+    sample.metadata["sample"] = record
+    return sample, reference, record
