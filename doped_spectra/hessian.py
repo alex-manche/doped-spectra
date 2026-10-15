@@ -236,6 +236,7 @@ class DisplacementRows(DefectRegion):
     distance: float
     n_calcs: int
     poscar_sha256: str | None = None
+    charge: int | None = None
 
 
 class ClampedFiller:
@@ -805,16 +806,25 @@ class BulkFiller:
 class MLIPFiller:
     """Force constants from an interatomic potential for the pairs outside
     R, by central differences of its forces at the DFT geometry (module
-    docstring, part 1; Sharma et al., Eq. 6).
+    docstring, part 1; Sharma et al., Eq. 6; ``backends/mlip.py``).
 
-    ``calculator``: any ASE calculator. ``distance``: the displacement, in
-    Angstrom, as the DFT runs use. ``model``: what the potential is (name,
-    version, weights hash, licence), recorded as given.
+    ``calculator``: any ASE calculator (``backends.mlip.load_model`` loads
+    one by name or path, with its ``model`` record). ``distance``: the
+    displacement, in Angstrom, as the DFT runs use. ``check``: refuse a
+    model whose forces are not its energy's gradient (``False`` skips it,
+    and says so in the record). ``relax``: also relax the cell with the
+    potential, as a diagnostic of how far the DFT geometry is from its
+    minimum. ``validation``: the record ``backends.mlip.validate_model``
+    returned for this model; only a passing one marks the spectrum
+    ``validated``.
     """
 
     calculator: Any
     distance: float = 0.01
     model: dict | None = None
+    check: bool = True
+    relax: bool = False
+    validation: dict | None = None
     name: ClassVar[str] = "mlip"
 
     def force_constants(self, rows: DisplacementRows) -> tuple[np.ndarray, dict, None]:
@@ -823,9 +833,20 @@ class MLIPFiller:
         at the undisplaced geometry for the residual forces."""
         from pymatgen.io.ase import AseAtomsAdaptor
 
+        from .backends.mlip import RESIDUAL_FORCE_WARN_EV_PER_ANG, check_conservative, relax_diagnostic
+
         if self.distance <= 0:
             raise ValueError(f"distance must be positive, got {self.distance}")
+        model = self.model or {}
+        trained_on = (model.get("training") or {}).get("charge_state")
+        if trained_on is not None and rows.charge is not None and int(trained_on) != rows.charge:
+            raise ValueError(
+                f"The potential was trained on charge state {trained_on:+d}, and this cell is "
+                f"{rows.charge:+d}. A potential has no notion of charge: train one per charge state."
+            )
         structure = rows.structure
+        guard = (check_conservative(self.calculator, structure) if self.check
+                 else {"status": "skipped (check=False, CLI --no-conservative-check)"})
         atoms = AseAtomsAdaptor.get_atoms(structure)
         atoms.calc = self.calculator
         reference = np.array(atoms.get_positions(), dtype=float)
@@ -847,18 +868,53 @@ class MLIPFiller:
         finally:
             atoms.set_positions(reference)
 
+        residual_norms = np.linalg.norm(residual, axis=1) if n else np.zeros(1)
+        largest = float(residual_norms.max())
+        if largest > RESIDUAL_FORCE_WARN_EV_PER_ANG:
+            warnings.warn(
+                f"The potential's forces at the DFT geometry reach {largest:.3g} eV/A (atom "
+                f"{int(residual_norms.argmax())}): the geometry is not its minimum, and its force "
+                "constants are taken away from it. The relaxation diagnostic (relax=True, CLI "
+                "--mlip-relax) says how far its minimum is; backends/mlip.py, part 3.",
+                stacklevel=3,
+            )
+        block = fc[np.ix_(outside, outside)]
+        asymmetry = float(np.linalg.norm(block - block.transpose(1, 0, 3, 2)) / max(np.linalg.norm(block), 1e-300))
+
         calculator = type(self.calculator)
-        residual_norms = np.linalg.norm(residual, axis=1)
         record = {
             "calculator": f"{calculator.__module__}.{calculator.__qualname__}",
-            "model": self.model,
+            "model": model or None,
             "distance_ang": self.distance,
             "force_calls": 1 + 6 * len(outside),
             "n_atoms_from_mlip": len(outside),
-            "residual_force_max_ev_per_ang": float(residual_norms.max()) if n else 0.0,
-            "residual_force_rms_ev_per_ang": float(np.sqrt(np.mean(residual_norms**2))) if n else 0.0,
+            "residual_force_max_ev_per_ang": largest,
+            "residual_force_rms_ev_per_ang": float(np.sqrt(np.mean(residual_norms**2))),
+            "conservative_check": guard,
+            "force_constant_asymmetry": asymmetry,
         }
+        if self.relax:
+            record["relaxation_diagnostic"] = relax_diagnostic(self.calculator, structure)
+        record.update(_validation_record(self.validation, model))
         return fc, record, None
+
+
+def _validation_record(validation: dict | None, model: dict) -> dict:
+    """Whether a spectrum from this model may say ``validated: true``: only
+    with a passing record of ``backends.mlip.validate_model`` for the same
+    weights (backends/mlip.py, part 6). Weights with no hash (a factory, a
+    file MACE did not say where it keeps) are matched by name as well."""
+    if validation is None:
+        return {"validated": False, "validation": "not run: see 'spec ir mlip-validate'"}
+    validated_model = validation.get("model") or {}
+    digest = str(model.get("weights_sha256"))
+    same = validated_model.get("weights_sha256") == model.get("weights_sha256")
+    if not (len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)):
+        same = same and validated_model.get("name") == model.get("name")
+    if not same:
+        return {"validated": False, "validation": {
+            **validation, "note": "this validation is for other weights than the model in use"}}
+    return {"validated": bool(validation.get("validated")), "validation": validation}
 
 
 # ---------------------------------------------------------------------------

@@ -143,7 +143,8 @@ def test_every_filler_gives_the_exact_answer_on_a_stiffened_bond(tmp_path):
         assert np.sort(hybrid) == pytest.approx(exact, abs=1e-4)
         assert max(abs(f) for f in _acoustic(hybrid)) < 1.0
         mlip = provenance["hybrid_hessian"]["mlip"]
-        assert mlip["force_calls"] == calculator.calls == 1 + 6 * (64 - 7)
+        assert mlip["force_calls"] == 1 + 6 * (64 - 7)
+        assert calculator.calls == mlip["force_calls"] + mlip["conservative_check"]["evaluations"]
         assert mlip["residual_force_max_ev_per_ang"] == pytest.approx(0.0, abs=1e-12)
         assert mlip["calculator"].endswith("HarmonicCalculator")
 

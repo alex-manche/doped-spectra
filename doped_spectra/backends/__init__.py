@@ -1,7 +1,8 @@
 """Capabilities implemented by doped-spectra, independent of installed engines.
 
 XAS and optical adapters are loaded on demand. Other techniques use their existing
-VASP workflows; listing them here does not imply they have GPAW equivalents.
+VASP workflows; listing them here does not imply they have GPAW equivalents. The
+``mlip`` engine supplies forces only, for IR and Raman modes (``backends/mlip.py``).
 """
 
 from __future__ import annotations
@@ -52,6 +53,13 @@ _CAPABILITIES = {
     "feff": BackendCapabilities(
         "feff", ("xas", "xanes", "exafs"), ("FEFF",),
         ("Finite clusters; no periodic electronic-structure workflows.",),
+    ),
+    "mlip": BackendCapabilities(
+        "mlip", ("ir", "raman"), ("ASE", "an interatomic potential: MACE, MatterSim, or any ASE calculator"),
+        ("Forces only: the force constants of the atoms outside R of a hybrid Hessian (--fill mlip).",
+         "No dielectric response: Born charges and Raman tensors still come from DFT.",
+         "One potential per charge state: it has no notion of charge.",
+         "Refused if its forces are not its energy's gradient (backends/mlip.py, part 2)."),
     ),
     "gpaw": BackendCapabilities(
         "gpaw", ("xas", "xanes", "optical", "eels"), ("GPAW", "ASE", "PAW datasets"),

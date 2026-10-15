@@ -189,6 +189,15 @@ notebooks = ["ipywidgets>=8.0"]
 # read_magres/write_magres pair this uses; 3.29.0 is the version actually
 # checked against.
 magres = ["ase>=3.22"]
+# An interatomic potential as the mlip force engine (backends/mlip.py):
+# MACE, whose MACE-MP-0 and MACE-MPA-0 weights are MIT (MACE documentation,
+# foundation models). >=0.3.10 because MACE-MPA-0 needs it (same page).
+# MACE-OMAT-0 and MACE-MATPES-0 weights are under the Academic Software
+# License instead, which load_model records. MatterSim (MIT, Python >= 3.12)
+# is an alternative installed separately: pip install mattersim. Deliberately
+# NOT in "all": torch is heavy, and the tests use a harmonic ASE calculator,
+# so CI needs none of it.
+mlip = ["mace-torch>=0.3.10"]
 # Convenience extra for the canonical "everything" install this project's
 # README points at (full test matrix, every optional dependency) -- one
 # name to remember instead of listing every extra by hand, and the single

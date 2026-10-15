@@ -1,0 +1,722 @@
+"""The ``mlip`` force engine: a machine-learned interatomic potential as the
+source of force constants for the atoms outside R of a hybrid Hessian
+(``hessian.MLIPFiller``), and of nothing else.
+
+0. What it is for, and what it is not
+-------------------------------------
+Forces only. A potential gives the far-field force constants of the
+"hybrid phonons" of Sharma et al., arXiv:2505.01403 (Sec. II F, Eq. 6):
+DFT rows near the defect, the potential elsewhere. It gives no dielectric
+response: Born charges still come from one DFT LEPSILON run
+(``born_charges/``, ``born_from``), and Raman tensors from DFT
+(``atomic_raman.py``: the displacement runs near the defect, the bulk's
+tensors, or the projection). Training happens outside this package, on a
+GPU; ``mlip_training_data`` writes what it needs from DFT runs the
+workflow already has (part 5).
+
+1. Which model
+--------------
+Any ASE calculator: a name from ``KNOWN_MODELS``, a path to a model file,
+or ``module:function`` returning a calculator. Loaded lazily, in float64.
+
+- Loew et al., arXiv:2412.16551: MatterSim-v1 is "the most accurate uMLIP
+  for the calculation of phonons" of those they tested. ORB and eqV2-M,
+  which "predict forces as a separate output rather than deriving them as
+  energy gradients", "yield very low quality phonons, often imaginary".
+- Sharma et al., arXiv:2505.01403, Table I: on 791 defects MatterSim-v1-5M
+  and MACE-MPA-0 gave the lowest Huang-Rhys errors, MAE 0.8 and 1.0.
+- Licences of the weights, checked 2026-10-15: MACE-MP-0 and MACE-MPA-0
+  MIT (MACE documentation, foundation models); MACE-OMAT-0, which Turiansky
+  et al. fine-tuned, and MACE-MATPES-0 under the Academic Software License;
+  MatterSim-v1 MIT (its model card), "intended for research and
+  experimental purposes". Every model's name, package version, weights hash
+  and licence are recorded; a licence this module does not know is
+  recorded as unknown, not guessed.
+
+2. Guard: forces must be the energy's gradient
+----------------------------------------------
+Before use, ``check_conservative`` compares the model's forces with -dE/dx
+by central differences at a few coordinates of a rattled geometry, and
+refuses beyond ``CONSERVATIVE_TOLERANCE_EV_PER_ANG``. A conservative model
+in float64 agrees to 10^-6 eV/A or better; a direct-force model disagrees
+by its own force error, tens of meV/A; float32 energies of a few hundred
+atoms carry ~10^-4 eV of rounding, which a 0.005 A difference turns into
+0.01-0.1 eV/A, so a float32 model fails too, as it should for phonons. The
+tolerance is a tenth of the 0.03 eV/A that a 0.01 A displacement produces
+across a 3 eV/A^2 bond: the force differences force constants are made of.
+
+3. Geometry
+-----------
+The force constants are taken at the DFT geometry, so they are consistent
+with the DFT rows. That geometry is not the potential's minimum: its
+residual forces there are recorded, and warned about above
+``RESIDUAL_FORCE_WARN_EV_PER_ANG``. Sharma et al. found that relaxing with
+the potential, from the DFT structure, mattered for pure-MLIP phonons;
+``relax_diagnostic`` does that relaxation and reports how far the
+structure moves, without using it.
+
+4. One model per charge state
+-----------------------------
+A potential has no notion of charge. ``mlip_training_data`` records the
+charge state of its runs (from NELECT and the POTCARs' valences) and
+refuses to mix charge states; a model trained on one charge state, given
+that record, is refused on a cell of another.
+
+5. Fine-tuning data, not fine-tuning
+------------------------------------
+``mlip_training_data`` (``spec ir mlip-data``) writes an extxyz training
+set and a manifest from:
+
+- relaxation trajectories (doped/ShakeNBreak vasprun.xml): every ionic
+  step, dropping frames with any force above 2 eV/A, as Turiansky et al.
+  (arXiv:2508.09113) did;
+- the ``--displace-within`` displacement statics;
+- rattled statics, which ``spec ir setup --rattled N`` writes: every atom
+  moved uniformly within 0.04 A, Zhou et al.'s recipe (arXiv:2509.00498,
+  40 per defect).
+
+It refuses to mix runs whose functional, U, ENCUT, ISPIN/MAGMOM, NELECT
+(charge state) or POTCARs differ (the tags ``from_doped`` propagates, and
+its hybrid tags), and ISPIN = 1 runs of VASP 6.6.0, whose total energies
+are wrong on one build (docs/pitfalls.md: a 64-atom CdTe static there
+reports +409 eV). Energies are the free energies VASP's forces are
+derivatives of (e_fr_energy). The MACE command to fine-tune on it is in
+the manifest and in docs/techniques.md.
+
+6. The validation gate
+----------------------
+``validate_model`` compares, on DFT data the model has not seen: force RMSE
+on held-out frames, and the model's partial Hessian over the *same*
+displaced atoms against the DFT one (frequencies, and the overlap of each
+DFT mode with the model's modes within the frequency tolerance). Only a
+model inside every threshold of ``VALIDATION_THRESHOLDS`` (overridable)
+gives a spectrum marked ``validated: true``; every number is recorded
+either way.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import warnings
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+__all__ = [
+    "KNOWN_MODELS",
+    "CONSERVATIVE_TOLERANCE_EV_PER_ANG",
+    "RESIDUAL_FORCE_WARN_EV_PER_ANG",
+    "MAX_TRAINING_FORCE_EV_PER_ANG",
+    "VALIDATION_THRESHOLDS",
+    "load_model",
+    "check_conservative",
+    "relax_diagnostic",
+    "run_charge",
+    "rattled_structures",
+    "mlip_training_data",
+    "validate_model",
+    "mlip_status",
+]
+
+#: Models known by name: how to load them, and the licence of their weights
+#: (part 1). Anything else is allowed, by path or ``module:function``.
+KNOWN_MODELS: dict[str, dict] = {
+    "mace-mp-0-small": {"loader": "mace_mp", "model": "small", "licence": "MIT"},
+    "mace-mp-0-medium": {"loader": "mace_mp", "model": "medium", "licence": "MIT"},
+    "mace-mp-0-large": {"loader": "mace_mp", "model": "large", "licence": "MIT"},
+    "mace-mpa-0": {"loader": "mace_mp", "model": "medium-mpa-0", "licence": "MIT"},
+    "mace-omat-0": {"loader": "mace_mp", "model": "medium-omat-0", "licence": "Academic Software License"},
+    "mattersim-v1-1m": {"loader": "mattersim", "model": "MatterSim-v1.0.0-1M.pth", "licence": "MIT"},
+    "mattersim-v1-5m": {"loader": "mattersim", "model": "MatterSim-v1.0.0-5M.pth", "licence": "MIT"},
+}
+
+#: How far a model's forces may sit from -dE/dx before it is refused (part 2).
+CONSERVATIVE_TOLERANCE_EV_PER_ANG = 3e-3
+
+#: The residual force at the DFT geometry above which the parse warns (part
+#: 3): five times VASP's common EDIFFG = -0.01 eV/A. On a 3 eV/A^2 bond it
+#: puts the potential's own minimum about 0.02 A away.
+RESIDUAL_FORCE_WARN_EV_PER_ANG = 0.05
+
+#: Relaxation frames with any force above this are dropped from training
+#: data, as Turiansky et al. did (part 5).
+MAX_TRAINING_FORCE_EV_PER_ANG = 2.0
+
+#: The validation gate's defaults (part 6), each overridable:
+#:
+#: - force RMSE on held-out frames: 20 meV/A, three times the 4-7 meV/A
+#:   Zhou et al. report on held-out frames for a defect-specific model;
+#: - partial-Hessian frequencies, model against DFT over the same displaced
+#:   atoms: mean absolute difference 2 cm^-1, largest 5 cm^-1, about the
+#:   width of a room-temperature Raman line and the smallest gap across
+#:   which lines are told apart;
+#: - each DFT mode's overlap with the span of the model's modes within that
+#:   5 cm^-1: median 0.95 (90% of the motion the same), lowest 0.8.
+VALIDATION_THRESHOLDS = {
+    "force_rmse_ev_per_ang": 0.02,
+    "frequency_mae_cm1": 2.0,
+    "frequency_max_cm1": 5.0,
+    "overlap_median": 0.95,
+    "overlap_min": 0.8,
+    "frequency_window_cm1": 5.0,
+}
+
+# eV / (A^2 amu) -> cm^-1, as ir.partial_hessian_modes converts.
+def _to_cm1(eigenvalues: np.ndarray) -> np.ndarray:
+    from scipy.constants import atomic_mass, c, e, pi
+
+    omega = np.sqrt(np.abs(eigenvalues) * e / (1e-20 * atomic_mass))
+    return np.sign(eigenvalues) * omega / (2.0 * pi * c * 100.0)
+
+
+# ---------------------------------------------------------------------------
+# Loading a model (part 1)
+# ---------------------------------------------------------------------------
+
+
+def _package_version(name: str) -> str | None:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def load_model(spec: str, device: str = "cpu", dtype: str = "float64") -> tuple[Any, dict]:
+    """``(ASE calculator, record)`` for ``spec``: a name in ``KNOWN_MODELS``,
+    a path to a MACE ``.model`` file, or ``module:function``, which is
+    imported and called with ``device`` and ``dtype`` keywords. The record
+    holds what the spectrum's metadata keeps: name, how it was loaded, the
+    package version, the weights' SHA-256 where a file is known, the
+    licence (``"unknown"`` when this module does not know it)."""
+    record: dict = {"name": spec, "device": device, "dtype": dtype}
+    if spec in KNOWN_MODELS:
+        known = KNOWN_MODELS[spec]
+        record["licence"] = known["licence"]
+        if known["loader"] == "mace_mp":
+            mace = _import("mace.calculators", "mace-torch", spec)
+            calculator = mace.mace_mp(model=known["model"], device=device, default_dtype=dtype)
+            record.update(loaded_with=f"mace.calculators.mace_mp(model={known['model']!r})",
+                          version=_package_version("mace-torch"))
+            path = _mace_checkpoint(known["model"])
+        else:
+            mattersim = _import("mattersim.forcefield", "mattersim", spec)
+            calculator = mattersim.MatterSimCalculator(load_path=known["model"], device=device)
+            record.update(loaded_with=f"MatterSimCalculator(load_path={known['model']!r})",
+                          version=_package_version("mattersim"))
+            path = None
+            if dtype != "float32":
+                record["dtype"] = "as MatterSim loads it"
+        record["weights_sha256"] = _sha256(path) if path else "not recorded: the file was not located"
+        return calculator, record
+
+    if Path(spec).exists():
+        mace = _import("mace.calculators", "mace-torch", spec)
+        calculator = mace.MACECalculator(model_paths=str(spec), device=device, default_dtype=dtype)
+        record.update(loaded_with="mace.calculators.MACECalculator(model_paths=...)",
+                      version=_package_version("mace-torch"), weights_sha256=_sha256(Path(spec)),
+                      licence="unknown: a fine-tuned model inherits its foundation model's")
+        sidecar = Path(f"{spec}.training.yaml")
+        if sidecar.exists():
+            import yaml
+
+            record["training"] = yaml.safe_load(sidecar.read_text())
+        return calculator, record
+
+    if ":" in spec:
+        module_name, function_name = spec.split(":", 1)
+        factory = getattr(importlib.import_module(module_name), function_name)
+        calculator = factory(device=device, dtype=dtype)
+        record.update(loaded_with=f"{spec}(device, dtype)", version=None,
+                      weights_sha256="not recorded: a factory", licence="unknown")
+        return calculator, record
+    raise ValueError(
+        f"model={spec!r} is not a known name ({', '.join(KNOWN_MODELS)}), a model file, or "
+        "'module:function' returning an ASE calculator"
+    )
+
+
+def _import(module: str, package: str, spec: str):
+    try:
+        return importlib.import_module(module)
+    except ImportError as exc:
+        raise ImportError(
+            f"model {spec!r} needs {package}, which is not installed here: "
+            f'pip install "doped-spectra[mlip]" (MACE) or pip install mattersim'
+        ) from exc
+
+
+def _mace_checkpoint(model: str) -> Path | None:
+    """The local file mace_mp loaded, where MACE says where it keeps it."""
+    try:
+        from mace.calculators.foundations_models import download_mace_mp_checkpoint
+    except ImportError:
+        return None
+    try:
+        return Path(download_mace_mp_checkpoint(model))
+    except Exception:  # noqa: BLE001 -- the hash is provenance, not a precondition
+        return None
+
+
+# ---------------------------------------------------------------------------
+# The guard and the geometry (parts 2 and 3)
+# ---------------------------------------------------------------------------
+
+
+def _atoms(structure, calculator):
+    from pymatgen.io.ase import AseAtomsAdaptor
+
+    atoms = AseAtomsAdaptor.get_atoms(structure)
+    atoms.calc = calculator
+    return atoms
+
+
+def check_conservative(
+    calculator,
+    structure,
+    n_coordinates: int = 6,
+    rattle: float = 0.05,
+    step: float = 0.005,
+    tolerance: float = CONSERVATIVE_TOLERANCE_EV_PER_ANG,
+    seed: int = 0,
+) -> dict:
+    """Refuse a model whose forces are not -dE/dx (part 2): on ``structure``
+    rattled by up to ``rattle`` A, at ``n_coordinates`` random (atom,
+    direction) pairs, the force against the central difference of the
+    energy over +/- ``step``. Returns the record; raises beyond
+    ``tolerance``."""
+    rng = np.random.default_rng(seed)
+    atoms = _atoms(structure, calculator)
+    base = atoms.get_positions() + rng.uniform(-rattle, rattle, size=(len(atoms), 3))
+    atoms.set_positions(base)
+    forces = np.array(atoms.get_forces(), dtype=float)
+    picks = [(int(rng.integers(len(atoms))), int(rng.integers(3))) for _ in range(n_coordinates)]
+    differences = []
+    for atom, axis in picks:
+        energies = []
+        for sign in (1.0, -1.0):
+            moved = base.copy()
+            moved[atom, axis] += sign * step
+            atoms.set_positions(moved)
+            energies.append(float(atoms.get_potential_energy()))
+        gradient = (energies[0] - energies[1]) / (2.0 * step)
+        differences.append(abs(forces[atom, axis] + gradient))
+    atoms.set_positions(base)
+    largest = float(max(differences))
+    record = {
+        "largest_ev_per_ang": largest,
+        "tolerance_ev_per_ang": tolerance,
+        "coordinates": len(picks),
+        "evaluations": 1 + 2 * len(picks),
+        "rattle_ang": rattle,
+        "step_ang": step,
+        "force_rms_ev_per_ang": float(np.sqrt(np.mean(forces**2))),
+    }
+    if largest > tolerance:
+        raise ValueError(
+            f"The model's forces are not the gradient of its energy: they differ from -dE/dx "
+            f"by up to {largest:.3g} eV/A (tolerance {tolerance:g}) on a rattled cell. A model "
+            "that predicts forces directly (ORB, eqV2) gives poor, often imaginary phonons "
+            "(Loew et al., arXiv:2412.16551), and a float32 model's energy rounding does the "
+            "same to finite differences: load it in float64, or use a conservative model."
+        )
+    return record
+
+
+def relax_diagnostic(calculator, structure, fmax: float = 0.01, steps: int = 500) -> dict:
+    """Relax ``structure`` with the potential (ASE BFGS, cell fixed) and say
+    how far it moved: a diagnostic of how far the DFT geometry is from the
+    potential's minimum (part 3). The force constants are not taken there."""
+    from ase.optimize import BFGS
+
+    atoms = _atoms(structure, calculator)
+    start = atoms.get_positions().copy()
+    optimiser = BFGS(atoms, logfile=None)
+    converged = bool(optimiser.run(fmax=fmax, steps=steps))
+    delta = atoms.get_positions() - start
+    frac = delta @ np.linalg.inv(np.asarray(atoms.get_cell()))
+    delta = (frac - np.rint(frac)) @ np.asarray(atoms.get_cell())
+    moved = np.linalg.norm(delta, axis=1)
+    return {
+        "converged": converged,
+        "fmax_ev_per_ang": fmax,
+        "steps": int(optimiser.nsteps),
+        "largest_move_ang": float(moved.max()),
+        "rms_move_ang": float(np.sqrt(np.mean(moved**2))),
+        "atom_moved_most": int(moved.argmax()),
+    }
+
+
+def mlip_status() -> list[str]:
+    """``spec info`` lines: ASE and the model packages, and whether each
+    imports."""
+    lines = []
+    for display, package, module in (("ASE", "ase", "ase"), ("MACE", "mace-torch", "mace"),
+                                     ("MatterSim", "mattersim", "mattersim")):
+        version = _package_version(package)
+        try:
+            importlib.import_module(module)
+        except ImportError as exc:
+            state = "MISSING" if version is None else "BROKEN"
+            lines.append(f"[{state}] {display} ({version or 'not installed'}) -- {str(exc).splitlines()[0]}")
+        else:
+            lines.append(f"[OK]      {display} {version}")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Training data (parts 4 and 5)
+# ---------------------------------------------------------------------------
+
+# What a training set must not mix (part 5): the physics from_doped carries
+# from a source calculation, its hybrid tags, the functional, and the
+# electron count.
+def _physics_tags() -> tuple[str, ...]:
+    from ..from_doped import _HYBRID_TAGS, PROPAGATED_INCAR_TAGS
+
+    return ("GGA", "METAGGA", "ENMAX", *PROPAGATED_INCAR_TAGS, *_HYBRID_TAGS, "NELECT")
+
+
+def _vasprun(path: Path):
+    from pymatgen.io.vasp.outputs import Vasprun
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return Vasprun(str(path), parse_dos=False, parse_eigen=False, parse_projected_eigen=False,
+                       parse_potcar_file=False)
+
+
+def _valences(path: Path) -> dict[str, float]:
+    """``{element: ZVAL}`` from vasprun.xml's atominfo (gzipped or not)."""
+    import xml.etree.ElementTree as ET
+
+    from monty.io import zopen
+
+    with zopen(str(path), "rb") as handle:
+        for _, element in ET.iterparse(handle):
+            if element.tag == "array" and element.attrib.get("name") == "atomtypes":
+                out = {}
+                for row in element.iter("rc"):
+                    cells = [c.text.strip() for c in row.findall("c")]
+                    out[cells[1]] = float(cells[3])
+                return out
+    raise ValueError(f"{path} has no atominfo block")
+
+
+def run_charge(path: str | Path) -> int:
+    """The charge state of the cell a vasprun.xml describes: the neutral
+    electron count from its POTCARs' valences, minus NELECT."""
+    path = Path(path)
+    return _charge(_vasprun(path), path)
+
+
+def _charge(run, path: Path) -> int:
+    valence = _valences(path)
+    neutral = sum(valence[site.specie.symbol] for site in run.final_structure)
+    return int(round(neutral - float(run.parameters["NELECT"])))
+
+
+def _settings(run) -> dict:
+    parameters = run.parameters
+    settings = {tag: parameters.get(tag) for tag in _physics_tags()}
+    if settings.get("ENMAX") is None:
+        settings["ENMAX"] = run.incar.get("ENCUT")
+    settings["POTCAR"] = list(run.potcar_symbols)
+    settings["VASP"] = run.vasp_version
+    return settings
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+        try:
+            return np.allclose(np.asarray(a, dtype=float), np.asarray(b, dtype=float))
+        except (TypeError, ValueError):
+            return list(a or []) == list(b or [])
+    if isinstance(a, float) or isinstance(b, float):
+        return a is not None and b is not None and abs(float(a) - float(b)) < 1e-6
+    return a == b
+
+
+def rattled_structures(structure, count: int, amplitude: float = 0.04, seed: int = 0) -> list:
+    """``count`` copies of ``structure`` with every atom moved uniformly
+    within ``amplitude`` A: radius and direction uniform, as Zhou et al.
+    describe."""
+    from pymatgen.core import Structure
+
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(count):
+        direction = rng.normal(size=(len(structure), 3))
+        direction /= np.linalg.norm(direction, axis=1)[:, None]
+        radius = rng.uniform(0.0, amplitude, size=(len(structure), 1))
+        out.append(Structure(structure.lattice, structure.species,
+                             np.asarray(structure.cart_coords) + direction * radius,
+                             coords_are_cartesian=True, to_unit_cell=True))
+    return out
+
+
+def _frames(run, path: Path, every_step: bool, max_force: float) -> tuple[list, int]:
+    """ASE Atoms for a parsed vasprun.xml's ionic steps (all, or the last),
+    with REF_energy, REF_forces and REF_stress; frames with any force above
+    ``max_force`` are dropped and counted."""
+    from pymatgen.io.ase import AseAtomsAdaptor
+
+    steps = run.ionic_steps if every_step else run.ionic_steps[-1:]
+    frames, dropped = [], 0
+    for k, step in enumerate(steps):
+        forces = np.asarray(step["forces"], dtype=float)
+        if np.linalg.norm(forces, axis=1).max() > max_force:
+            dropped += 1
+            continue
+        atoms = AseAtomsAdaptor.get_atoms(step["structure"])
+        atoms.info["REF_energy"] = float(step["e_fr_energy"])
+        if step.get("stress") is not None:
+            # VASP prints kBar, compressive positive; ASE's convention is eV/A^3, tensile positive.
+            atoms.info["REF_stress"] = (-0.1 / 160.21766208 * np.asarray(step["stress"], dtype=float)).reshape(-1)
+        atoms.arrays["REF_forces"] = forces
+        atoms.info["source"] = str(path)
+        atoms.info["ionic_step"] = k
+        frames.append(atoms)
+    return frames, dropped
+
+
+def _ir_vaspruns(ir_dir: Path) -> list[Path]:
+    from ..ir import _force_output
+
+    disp = sorted((ir_dir / "phonon_displacements").glob("disp-*"))
+    rattled = sorted((ir_dir / "rattled_statics").glob("rattle-*"))
+    return [_force_output(d, "vasprun.xml") for d in disp + rattled]
+
+
+def mlip_training_data(
+    output_dir: str | Path,
+    relaxations=(),
+    ir_dirs=(),
+    rattled=(),
+    hold_out: float = 0.0,
+    max_force: float = MAX_TRAINING_FORCE_EV_PER_ANG,
+    seed: int = 0,
+) -> dict:
+    """Write ``train.xyz`` (and ``test.xyz`` with ``hold_out`` > 0) and
+    ``mlip_data_manifest.yaml`` from DFT runs the workflow already has
+    (module docstring, part 5): relaxation vasprun.xml files (every ionic
+    step), IR calculation roots (their displacement and rattled statics),
+    and further rattled-static vasprun.xml files. Refuses runs that differ
+    in physics or charge state, and ISPIN = 1 runs of VASP 6.6.0. The
+    held-out frames are drawn from the statics, never the relaxations,
+    whose neighbouring steps are near copies of each other."""
+    import yaml
+    from ase.io import write
+
+    output_dir = Path(output_dir)
+    sources = (
+        [(Path(p), "relaxation", True) for p in relaxations]
+        + [(p, "displacement", False) for d in ir_dirs for p in _ir_vaspruns(Path(d))]
+        + [(Path(p), "rattled", False) for p in rattled]
+    )
+    if not sources:
+        raise ValueError("no runs given: pass relaxations=, ir_dirs= or rattled=")
+    missing = [str(p) for p, *_ in sources if not p.exists()]
+    if missing:
+        raise FileNotFoundError(f"missing vasprun.xml: {missing[:5]}{' ...' if len(missing) > 5 else ''}")
+
+    reference, reference_path, charge = None, None, None
+    frames, statics, dropped, records = [], [], 0, []
+    for path, kind, every_step in sources:
+        run = _vasprun(path)
+        settings = _settings(run)
+        if str(settings["VASP"]).startswith("6.6.0") and run.parameters.get("ISPIN", 1) == 1:
+            raise ValueError(
+                f"{path} is an ISPIN = 1 run of VASP 6.6.0, whose total energies are wrong on one "
+                "build (docs/pitfalls.md, 'Known issues'; the CdTe fixture's static reports +409 eV "
+                "for 64 atoms). A potential trained on those energies learns the error. Rerun at "
+                "ISPIN = 2 (--force-ispin2), or leave these runs out."
+            )
+        if reference is None:
+            reference, reference_path, charge = settings, path, _charge(run, path)
+        else:
+            differ = [tag for tag in settings if tag != "VASP" and not _same(settings[tag], reference[tag])]
+            if differ:
+                shown = "; ".join(f"{tag}: {reference[tag]} in {reference_path}, {settings[tag]} here" for tag in differ[:4])
+                raise ValueError(
+                    f"{path} does not describe the same physics as the other runs ({shown}). A "
+                    "potential trained on a mixture learns neither: functional, U, ENCUT, "
+                    "ISPIN/MAGMOM, NELECT (the charge state) and POTCARs must all match."
+                )
+        new, lost = _frames(run, path, every_step, max_force)
+        dropped += lost
+        for atoms in new:
+            atoms.info["config_type"] = kind
+        (frames if kind == "relaxation" else statics).extend(new)
+        records.append({"path": str(path), "kind": kind, "frames": len(new), "dropped": lost,
+                        "sha256": _sha256(path)})
+
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(len(statics))
+    n_test = int(round(hold_out * len(statics)))
+    test = [statics[i] for i in order[:n_test]]
+    train = frames + [statics[i] for i in order[n_test:]]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    write(output_dir / "train.xyz", train, format="extxyz")
+    if test:
+        write(output_dir / "test.xyz", test, format="extxyz")
+
+    manifest = {
+        "schema_version": 1,
+        "generated_by": "doped_spectra.backends.mlip.mlip_training_data",
+        "charge_state": charge,
+        "settings": {k: (v if not isinstance(v, np.ndarray) else v.tolist()) for k, v in reference.items()},
+        "energy": "e_fr_energy (the free energy VASP's forces are derivatives of), as REF_energy",
+        "keys": {"energy": "REF_energy", "forces": "REF_forces", "stress": "REF_stress"},
+        "max_force_ev_per_ang": max_force,
+        "frames": {"train": len(train), "test": len(test), "dropped_above_max_force": dropped},
+        "hold_out": hold_out,
+        "seed": seed,
+        "sources": records,
+        "train_with": MACE_FINETUNE_COMMAND,
+    }
+    (output_dir / "mlip_data_manifest.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
+    return manifest
+
+
+#: The MACE fine-tuning command for a training set from mlip_training_data,
+#: with the flags of the MACE documentation's naive fine-tuning example
+#: (mace-docs, "Fine-tuning", checked 2026-10-15) and the keys this module
+#: writes. Turiansky et al. used lr 0.001, batch size 1, float64, forces
+#: weighted 10x the energy and up to 500 epochs; the documentation's
+#: example uses 6 epochs and batch size 2. The stress weight is zero: the
+#: relaxations were at fixed cell, and Turiansky et al. set stress to zero
+#: too. The foundation model is a choice with a licence attached (part
+#: 1). Copy mlip_data_manifest.yaml next to the fine-tuned model as
+#: <model>.training.yaml, and load_model reads its charge state and runs.
+MACE_FINETUNE_COMMAND = (
+    "mace_run_train --name=<defect>_<charge> --foundation_model=<medium-mpa-0 or a path> "
+    "--multiheads_finetuning=False --train_file=train.xyz --valid_fraction=0.1 "
+    "--test_file=test.xyz --energy_key=REF_energy --forces_key=REF_forces "
+    "--stress_key=REF_stress --energy_weight=1.0 --forces_weight=10.0 --stress_weight=0.0 --E0s=estimated "
+    "--lr=0.001 --weight_decay=0.0 --scaling=rms_forces_scaling --batch_size=1 "
+    "--max_num_epochs=<100-500> --ema --ema_decay=0.999 --amsgrad --clip_grad=1.0 "
+    "--default_dtype=float64 --device=cuda --seed=3"
+)
+
+
+# ---------------------------------------------------------------------------
+# The validation gate (part 6)
+# ---------------------------------------------------------------------------
+
+
+def _model_rows(calculator, structure, atoms_displaced, distance: float) -> np.ndarray:
+    """The model's force-constant rows of the displaced atoms, over those
+    atoms only: the block a clamped partial Hessian uses."""
+    atoms = _atoms(structure, calculator)
+    reference = np.array(atoms.get_positions(), dtype=float)
+    n = len(atoms_displaced)
+    block = np.zeros((n, n, 3, 3))
+    try:
+        for k, atom in enumerate(atoms_displaced):
+            for alpha in range(3):
+                forces = []
+                for sign in (1.0, -1.0):
+                    moved = reference.copy()
+                    moved[atom, alpha] += sign * distance
+                    atoms.set_positions(moved)
+                    forces.append(np.array(atoms.get_forces(), dtype=float)[atoms_displaced])
+                block[k, :, alpha, :] = -(forces[0] - forces[1]) / (2.0 * distance)
+    finally:
+        atoms.set_positions(reference)
+    return block
+
+
+def _block_modes(block: np.ndarray, masses: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Frequencies (cm^-1) and mass-weighted eigenvectors of a symmetrised
+    force-constant block, as ir.partial_hessian_modes diagonalises it."""
+    n = block.shape[0]
+    matrix = block.transpose(0, 2, 1, 3).reshape(3 * n, 3 * n)
+    matrix = 0.5 * (matrix + matrix.T)
+    weights = np.repeat(np.sqrt(masses), 3)
+    eigenvalues, vectors = np.linalg.eigh(matrix / np.outer(weights, weights))
+    return _to_cm1(eigenvalues), vectors
+
+
+def validate_model(
+    calculator,
+    ir_dir: str | Path,
+    held_out=None,
+    thresholds: dict | None = None,
+    model: dict | None = None,
+) -> dict:
+    """The validation gate (module docstring, part 6) for ``calculator`` on
+    ``ir_dir``, a finished ``--displace-within`` calculation it was not
+    trained on: the model's partial Hessian over the same displaced atoms
+    against the DFT one, and, with ``held_out`` (an extxyz written by
+    ``mlip_training_data``, or ASE Atoms with REF_forces), the force RMSE.
+    Returns every number and ``validated``: true only inside every
+    threshold."""
+    from ..ir import _partial_hessian_rows
+    from ..phonons import pmg_to_phonopy
+
+    limits = {**VALIDATION_THRESHOLDS, **(thresholds or {})}
+    rows = _partial_hessian_rows(Path(ir_dir))
+    displaced = list(rows.displaced)
+    masses = np.asarray(pmg_to_phonopy(rows.structure).masses)[displaced]
+    dft_freqs, dft_vectors = _block_modes(rows.rows[:, displaced], masses)
+    ml_freqs, ml_vectors = _block_modes(_model_rows(calculator, rows.structure, displaced, rows.distance), masses)
+
+    differences = np.abs(np.sort(ml_freqs) - np.sort(dft_freqs))
+    window = limits["frequency_window_cm1"]
+    overlaps = []
+    for i, f in enumerate(dft_freqs):
+        near = np.abs(ml_freqs - f) <= window
+        overlaps.append(float(np.linalg.norm(ml_vectors[:, near].T @ dft_vectors[:, i])) if near.any() else 0.0)
+    overlaps = np.asarray(overlaps)
+    record: dict = {
+        "ir_dir": str(Path(ir_dir).resolve()),
+        "displaced_atoms": displaced,
+        "frequency_mae_cm1": float(differences.mean()),
+        "frequency_max_cm1": float(differences.max()),
+        "overlap_median": float(np.median(overlaps)),
+        "overlap_min": float(overlaps.min()),
+        "dft_frequencies_cm1": np.round(dft_freqs, 3).tolist(),
+        "model_frequencies_cm1": np.round(ml_freqs, 3).tolist(),
+        "thresholds": limits,
+        "model": model,
+    }
+    checks = {
+        "frequency_mae_cm1": record["frequency_mae_cm1"] <= limits["frequency_mae_cm1"],
+        "frequency_max_cm1": record["frequency_max_cm1"] <= limits["frequency_max_cm1"],
+        "overlap_median": record["overlap_median"] >= limits["overlap_median"],
+        "overlap_min": record["overlap_min"] >= limits["overlap_min"],
+    }
+    if held_out is not None:
+        frames = held_out
+        if isinstance(held_out, (str, Path)):
+            from ase.io import read
+
+            frames = read(str(held_out), index=":")
+        errors = []
+        for frame in frames:
+            reference = np.asarray(frame.arrays["REF_forces"], dtype=float)
+            atoms = frame.copy()
+            atoms.calc = calculator
+            errors.append(np.asarray(atoms.get_forces(), dtype=float) - reference)
+        record["force_rmse_ev_per_ang"] = float(np.sqrt(np.mean(np.concatenate(errors) ** 2)))
+        record["held_out_frames"] = len(errors)
+        checks["force_rmse_ev_per_ang"] = record["force_rmse_ev_per_ang"] <= limits["force_rmse_ev_per_ang"]
+    else:
+        record["force_rmse_ev_per_ang"] = None
+        checks["force_rmse_ev_per_ang"] = False
+        record["note"] = "no held-out frames given: the force RMSE is not checked, and the model is not validated"
+    record["checks"] = checks
+    record["validated"] = bool(all(checks.values()))
+    return record
