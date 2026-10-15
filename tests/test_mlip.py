@@ -157,6 +157,19 @@ def test_the_gate_passes_the_exact_model_and_fails_a_stiffer_one(tmp_path):
 
     unchecked = validate_model(HarmonicCalculator(structure, fc), out)
     assert unchecked["validated"] is False and "not validated" in unchecked["note"]
+    assert unchecked["training_overlap"].startswith("not checked")
+
+    # A model whose training record holds one of these runs is not
+    # validated on them, however well it does.
+    import hashlib
+
+    run = out / "phonon_displacements" / "disp-001" / "vasprun.xml"
+    trained = {"name": "fine-tuned", "training": {"sources": [{"sha256": hashlib.sha256(run.read_bytes()).hexdigest()}]}}
+    seen = validate_model(HarmonicCalculator(structure, fc), out, held_out=held_out, model=trained)
+    assert seen["validated"] is False and seen["training_overlap"]["in_training"] == 1
+    assert seen["checks"]["runs_not_in_training"] is False
+    trained["training"]["sources"][0]["sha256"] = "0" * 64
+    assert validate_model(HarmonicCalculator(structure, fc), out, held_out=held_out, model=trained)["validated"]
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
@@ -252,6 +265,14 @@ def test_setup_writes_rattled_statics_for_training(tmp_path):
         assert "LEPSILON" not in (directory / "INCAR").read_text()  # a force static
     provenance = ir.read_ir_manifest(tmp_path / "ir")
     assert provenance["rattled_statics"]["count"] == 5 and provenance["rattled_statics"]["amplitude_ang"] == 0.04
+
+    # Alone, for a potential whose validation runs exist already: the same
+    # cells for the same seed.
+    alone, record = ir.write_rattled_statics(structure, tmp_path / "alone", 5, 0.04)
+    assert record["count"] == 5 and [d.name for d in alone] == [d.name for d in info["rattled_dirs"]]
+    assert (alone[2] / "POSCAR").read_text() == (info["rattled_dirs"][2] / "POSCAR").read_text()
+    with pytest.raises(ValueError, match="must be positive"):
+        ir.write_rattled_statics(structure, tmp_path / "none", 3, amplitude=0.0)
 
 
 # ---------------------------------------------------------------------------

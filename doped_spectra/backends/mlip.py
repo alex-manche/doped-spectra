@@ -649,6 +649,22 @@ def _block_modes(block: np.ndarray, masses: np.ndarray) -> tuple[np.ndarray, np.
     return _to_cm1(eigenvalues), vectors
 
 
+def _training_overlap(model: dict | None, ir_dir: Path) -> dict | None:
+    """How many of ``ir_dir``'s displacement runs went into the model's
+    training set, by SHA-256 against its training record (the manifest
+    ``load_model`` reads from ``<model>.training.yaml``); ``None`` when the
+    model carries no record."""
+    from ..ir import _force_output
+
+    sources = ((model or {}).get("training") or {}).get("sources")
+    if not sources:
+        return None
+    trained = {source.get("sha256") for source in sources}
+    runs = [_force_output(d, "vasprun.xml") for d in sorted((ir_dir / "phonon_displacements").glob("disp-*"))]
+    seen = [str(run) for run in runs if run.exists() and _sha256(run) in trained]
+    return {"runs": len(runs), "in_training": len(seen), "first": seen[:3]}
+
+
 def validate_model(
     calculator,
     ir_dir: str | Path,
@@ -662,7 +678,8 @@ def validate_model(
     against the DFT one, and, with ``held_out`` (an extxyz written by
     ``mlip_training_data``, or ASE Atoms with REF_forces), the force RMSE.
     Returns every number and ``validated``: true only inside every
-    threshold."""
+    threshold, and, for a model that carries its training record, only if
+    none of ``ir_dir``'s runs were in its training set."""
     from ..ir import _partial_hessian_rows
     from ..phonons import pmg_to_phonopy
 
@@ -717,6 +734,15 @@ def validate_model(
         record["force_rmse_ev_per_ang"] = None
         checks["force_rmse_ev_per_ang"] = False
         record["note"] = "no held-out frames given: the force RMSE is not checked, and the model is not validated"
+    overlap = _training_overlap(model, Path(ir_dir))
+    if overlap is None:
+        record["training_overlap"] = (
+            "not checked: the model carries no training record (<model>.training.yaml). Validate "
+            "on runs it was not trained on."
+        )
+    else:
+        record["training_overlap"] = overlap
+        checks["runs_not_in_training"] = overlap["in_training"] == 0
     record["checks"] = checks
     record["validated"] = bool(all(checks.values()))
     return record

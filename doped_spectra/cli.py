@@ -1902,9 +1902,17 @@ def _cmd_ir_mlip_validate(args: argparse.Namespace) -> int:
     Path(output).write_text(json.dumps(record, indent=1, default=_json_default))
     print(f"Wrote {output}: validated = {record['validated']}")
     for key, passed in record["checks"].items():
+        if key not in record["thresholds"]:
+            continue
         value = record.get(key)
         shown = "not checked" if value is None else f"{value:.4g}"
         print(f"  {key}: {shown} ({'pass' if passed else 'FAIL'}, threshold {record['thresholds'][key]:g})")
+    overlap = record["training_overlap"]
+    if isinstance(overlap, dict):
+        print(f"  runs of {args.dir} in the model's training set: {overlap['in_training']} of "
+              f"{overlap['runs']} ({'pass' if overlap['in_training'] == 0 else 'FAIL'})")
+    else:
+        print(f"  training overlap {overlap}")
     return 0
 
 
