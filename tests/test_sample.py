@@ -427,3 +427,47 @@ def test_spec_sample_ir_end_to_end(tmp_path):
         from doped_spectra import sample as s
 
         s.ir_excess(defect, bulk, linewidth_cm1=5.0)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_spec_report_adds_the_spectrum_at_real_concentrations(tmp_path):
+    """spec report --defects: the IR technique the file has directories for
+    gets its sample figure and a visibility table in summary.md. The defect
+    is a full finite-displacement run here: its atom 0 moved 0.05 A along
+    the stiff bond, so Phonopy's symmetry is the defect's own."""
+    from _harmonic import finish_runs
+    from test_hessian import _cubic, _neighbour, _springs
+    from test_ir import _fake_lepsilon_vasprun
+
+    from doped_spectra import cli
+    from doped_spectra.ir import generate_ir_calculation
+
+    bulk, _ = _network_ir(tmp_path)
+    structure = _cubic(4)
+    stiff = (0, _neighbour(structure, 0, [1, 0, 0]))
+    moved = structure.copy()
+    moved.translate_sites([0], [0.05, 0.0, 0.0], frac_coords=False)
+    defect = tmp_path / "defect_fd"
+    info = generate_ir_calculation(moved, defect)
+    finish_runs(info["displacement_dirs"], moved, _springs(structure, stiff))
+    (defect / "born_charges" / "vasprun.xml").write_text((bulk / "born_charges" / "vasprun.xml").read_text())
+
+    path = tmp_path / "defects.yaml"
+    path.write_text(json.dumps({"defects": {"X": {"concentration": 1e19, "dark_charge": 0,
+                                                  "dirs": {"ir": {0: "defect_fd"}}}}}))
+    out = tmp_path / "report"
+    run = ["report", "--defect", f"ir={defect}", "--bulk", f"ir={bulk}", "--output-dir", str(out)]
+    assert cli.main([*run, "--defects", str(path), "--sample-option", "ir.linewidth=5",
+                     "--detection-limit", "ir=0.01"]) == 0
+    summary = (out / "summary.md").read_text()
+    assert "### At real concentrations" in summary and "X: 1e+19 cm^-3 (file); q = 0: 1" in summary
+    assert (out / "ir_sample.png").exists()
+
+    # Over several techniques the dirs must name theirs; a technique with
+    # directories in the file but no --defect cannot be drawn.
+    path.write_text(json.dumps({"defects": {"X": {"concentration": 1e19, "dark_charge": 0, "dirs": {0: "defect_fd"}}}}))
+    assert cli.main([*run, "--defects", str(path)]) == 2
+    path.write_text(json.dumps({"defects": {"X": {"concentration": 1e19, "dark_charge": 0,
+                                                  "dirs": {"ir": {0: "defect_fd"}, "xps": {0: "nowhere"}}}}}))
+    assert cli.main([*run, "--defects", str(path), "--sample-option", "ir.linewidth=5"]) == 1
+    assert cli.main([*run, "--sample-option", "ir.linewidth=5"]) == 2

@@ -4900,16 +4900,21 @@ def _cmd_report(args: argparse.Namespace) -> int:
             f"--defect {unusable_bulk[0]}=DIR, or drop the --bulk"
         )
     structure = _read_structure(args.structure) if args.structure else None
+    defects, sample_options, limits = _report_sample_args(args)
 
     result = analyse_defect(
         bulk_dirs or None, defect_dirs, args.defect_frac_coords, args.output_dir,
         structure=structure, reference_radius=args.reference_radius, threshold=args.threshold,
-        max_zooms=args.max_zooms,
+        max_zooms=args.max_zooms, defects=defects, sample_options=sample_options, detection_limits=limits,
+        temperature=args.temperature,
     )
 
     for kind in sorted(result["techniques"]):
         entry = result["techniques"][kind]
         print(f"{kind}: {len(entry['windows'])} window(s) -- {entry['figures'][0]}")
+        if "sample" in entry:
+            print(f"  at real concentrations: {entry['sample']['figure']}, "
+                  f"{len(entry['sample']['visibility']['rows'])} window(s) in summary.md")
         for i, window in enumerate(entry["windows"], start=1):
             _vprint(
                 args,
@@ -4945,6 +4950,43 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_sample_args(args: argparse.Namespace):
+    """``(defects file, {kind: options}, {kind: detection limit})`` from
+    ``spec report --defects ... --sample-option ... --detection-limit``."""
+    from . import defects_file, sample
+
+    options: dict[str, dict] = {}
+    limits: dict[str, float] = {}
+    if not args.defects:
+        if args.sample_option or args.detection_limit:
+            raise CLIError("--sample-option and --detection-limit go with --defects")
+        return None, None, None
+    try:
+        file = defects_file.read_defects_file(args.defects, defect_keys=sample.SAMPLE_DEFECT_KEYS,
+                                              top_level_keys=sample.SAMPLE_TOP_LEVEL_KEYS)
+        sample.dirs_by_technique(file)
+    except defects_file.DefectsFileError as exc:
+        raise CLIError(str(exc)) from None
+    for item in args.sample_option or []:
+        key, _, value = item.partition("=")
+        kind, _, option = key.partition(".")
+        if not value or not option or kind not in sample.TECHNIQUES:
+            raise CLIError(f"--sample-option {item!r}: expected TECHNIQUE.KEY=VALUE, TECHNIQUE one of "
+                           f"{', '.join(sample.TECHNIQUES)}")
+        option = {"linewidth": "linewidth_cm1"}.get(option, option) if kind in ("ir", "raman") else option
+        try:
+            options.setdefault(kind, {})[option] = float(value)
+        except ValueError:
+            options.setdefault(kind, {})[option] = value
+    for item in args.detection_limit or []:
+        kind, _, value = item.partition("=")
+        try:
+            limits[kind] = float(value)
+        except ValueError:
+            raise CLIError(f"--detection-limit {item!r}: expected TECHNIQUE=FRACTION") from None
+    return file, options, limits
+
+
 def _add_report_parser(subparsers: argparse._SubParsersAction) -> None:
     report = subparsers.add_parser("report", help="Automated bulk-vs-defect analysis across every available technique")
     report.add_argument(
@@ -4958,6 +5000,18 @@ def _add_report_parser(subparsers: argparse._SubParsersAction) -> None:
     report.add_argument("--reference-radius", type=float, default=6.0)
     report.add_argument("--threshold", type=float, default=0.05)
     report.add_argument("--max-zooms", type=int, default=None)
+    report.add_argument(
+        "--defects", default=None, metavar="FILE",
+        help="A --defects file whose dirs name their techniques (dirs: {ir: {0: DIR}}): each such technique "
+             "also gets its spectrum at those concentrations and a visibility table in summary.md",
+    )
+    report.add_argument("--temperature", type=float, default=300.0, help="With --defects: measurement temperature, K")
+    report.add_argument("--sample-option", action="append", default=None, metavar="TECHNIQUE.KEY=VALUE",
+                        help="With --defects: an option of that technique's sample spectrum, e.g. ir.linewidth=4, "
+                             "xps.species=Te, xps.level=3d (repeatable)")
+    report.add_argument("--detection-limit", action="append", default=None, metavar="TECHNIQUE=FRACTION",
+                        help="With --defects: the smallest change the measurement resolves, relative to the bulk "
+                             "(repeatable); without one nothing is called visible")
     report.add_argument("--verbose", action="store_true")
     # `report` writes figures too, so the same flags apply -- and the
     # transparent default reaches them either way, via styled_plot.

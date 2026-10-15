@@ -126,6 +126,7 @@ __all__ = [
     "SAMPLE_DEFECT_KEYS",
     "TECHNIQUES",
     "technique_dirs",
+    "dirs_by_technique",
     "build_excesses",
     "dark_states",
     "sample_from_file",
@@ -970,6 +971,24 @@ def technique_dirs(file, name: str, technique: str, key: str = "dirs") -> dict[i
     else:
         raise DefectsFileError(f"{file.path}: {name}'s {key} has no {technique!r} entry; it has {sorted(map(str, raw))}")
     return file.charges(chosen, key, name, convert=file.resolve_path)
+
+
+def dirs_by_technique(file) -> dict[str, set[str]]:
+    """``{defect: techniques}`` when every defect's ``dirs`` names its
+    techniques (``dirs: {ir: {0: ...}}``), as a report over several
+    techniques needs; refused when any gives bare charge states."""
+    from .defects_file import DefectsFileError
+
+    out = {}
+    for name, settings in file.defects.items():
+        raw = settings.get("dirs") or {}
+        if not isinstance(raw, dict):
+            raise DefectsFileError(f"{file.path}: {name}'s dirs must be a mapping")
+        if raw and all(str(k).strip().lstrip("+-").isdigit() for k in raw):
+            raise DefectsFileError(f"{file.path}: {name}'s dirs give charge states without a technique; over "
+                                   "several techniques they must name it: dirs: {ir: {0: DIR}, xps: {0: DIR}}")
+        out[name] = {str(k) for k in raw}
+    return out
 
 
 def _build_one(technique: str, defect_dir: Path, bulk_dir: Path, options: dict, *, charge: int,

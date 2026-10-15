@@ -387,6 +387,62 @@ def _top_lines_in_windows(result: TechniqueResult, windows: list[dict], n: int =
     return by_window
 
 
+_LINEWIDTH_OPTION = {"ir": "linewidth_cm1", "raman": "linewidth_cm1", "nmr": "linewidth", "xps": "linewidth"}
+
+
+def _sample_section(kind, bulk_dir, defects, options, result, output_dir, threshold, detection_limit,
+                    temperature, reference_radius) -> dict:
+    """The sample spectrum of ``kind`` at the defects file's concentrations,
+    its figure and visibility table (``analyse_defect``'s ``defects``)."""
+    from . import plotting, sample
+    from .windows import default_broadening_fwhm
+
+    if kind not in sample.TECHNIQUES:
+        raise ValueError(f"no spectrum at real concentrations for {kind}")
+    if bulk_dir is None:
+        raise ValueError(f"needs the bulk: --bulk {kind}=DIR")
+    options = dict(options)
+    defaults = {}
+    if kind in _LINEWIDTH_OPTION and _LINEWIDTH_OPTION[kind] not in options:
+        options[_LINEWIDTH_OPTION[kind]] = defaults["linewidth"] = float(default_broadening_fwhm(result.spectrum))
+    if kind in ("nmr", "xps", "xas") and "radius" not in options:
+        options["radius"] = defaults["radius"] = reference_radius
+    for needed in {"nmr": ("species",), "xps": ("species", "level")}.get(kind, ()):
+        if needed not in options:
+            raise ValueError(f"needs --sample-option {kind}.{needed}=...")
+    spectrum = sample.sample_from_file(kind, bulk_dir, defects, temperature=temperature, options=options)
+    table = sample.visibility_table(spectrum, detection_limit=detection_limit, threshold=threshold)
+    spectrum.sample.metadata.update(visibility=table, report_defaults=defaults)
+    figure = output_dir / f"{kind}_sample.png"
+    plotting.plot_sample_spectrum(spectrum, filename=str(figure))
+    return {"figure": figure, "visibility": table, "checks": spectrum.checks, "defaults": defaults,
+            "spectrum": spectrum}
+
+
+def _sample_lines(entry: dict) -> list[str]:
+    section = entry["sample"]
+    table, checks = section["visibility"], section["checks"]
+    lines = ["### At real concentrations", "", f"Figure: `{section['figure'].name}`", ""]
+    for name, record in checks["defects"].items():
+        fractions = ", ".join(f"q = {q}: {f:.3g}" for q, f in record["fractions"].items())
+        lines.append(f"- {name}: {record['defect_concentration_cm-3']:.3g} cm^-3 ({record['concentration_from']}); "
+                     f"{fractions}")
+    lines.append(f"- probability of another defect within a perturbed region: {checks['overlap_probability']:.2g}")
+    if section["defaults"]:
+        lines.append("- defaults used: " + ", ".join(f"{k} {v:g}" for k, v in section["defaults"].items()))
+    lines += ["", f"Windows from the {table['windows_from']}; "
+              + (table["note"] or "visible against the detection limit given") + ".", "",
+              "| window | defect signal | bulk | defects / bulk | visible |", "|---|---|---|---|---|"]
+    for row in table["rows"]:
+        visible = "—" if row["visible"] is None else ("yes" if row["visible"] else "no")
+        lines.append(f"| {row['xmin']:.4g} to {row['xmax']:.4g} | {row['defect_signal']:.3g} | {row['bulk']:.3g} "
+                     f"| {row['relative_to_bulk']:.3g} | {visible} |")
+    if not table["rows"]:
+        lines.append("| no window above the threshold | | | | |")
+    lines.append("")
+    return lines
+
+
 def _write_summary(techniques: dict[str, dict], skipped: dict[str, str], path: Path) -> None:
     lines = ["# Defect analysis summary", ""]
 
@@ -418,6 +474,8 @@ def _write_summary(techniques: dict[str, dict], skipped: dict[str, str], path: P
                 "threshold, or no outlier peaks found (see windows.py)."
             )
             lines.append("")
+            if "sample" in entry:
+                lines += _sample_lines(entry)
             continue
 
         lines.append("| # | window | score | method | figure |")
@@ -435,6 +493,8 @@ def _write_summary(techniques: dict[str, dict], skipped: dict[str, str], path: P
             for desc in top_lines[i]:
                 lines.append(f"- {desc}")
             lines.append("")
+        if "sample" in entry:
+            lines += _sample_lines(entry)
 
     path.write_text("\n".join(lines) + "\n")
 
@@ -448,6 +508,10 @@ def analyse_defect(
     reference_radius: float = 6.0,
     threshold: float = 0.05,
     max_zooms: int | None = None,
+    defects=None,
+    sample_options: dict | None = None,
+    detection_limits: dict | None = None,
+    temperature: float = 300.0,
 ) -> dict:
     """Parse every technique with a directory in ``defect_dirs``, detect
     the windows worth a closer look (``windows.interesting_windows``),
@@ -492,6 +556,16 @@ def analyse_defect(
         Cap the number of zoom figures/summary rows per technique to the
         top ``max_zooms`` by score. ``None`` (default): every window
         found gets its own figure.
+    defects, sample_options, detection_limits, temperature
+        A ``--defects`` file (``defects_file.read_defects_file`` with
+        ``sample.SAMPLE_DEFECT_KEYS``) whose ``dirs`` name their
+        techniques: each technique it has directories for also gets its
+        spectrum at those concentrations (``sample.sample_from_file``), a
+        ``{kind}_sample.png`` and a visibility table in ``summary.md``,
+        "visible" only against ``detection_limits[kind]``.
+        ``sample_options[kind]`` go to that technique's builder; the
+        linewidth defaults to ``windows.default_broadening_fwhm`` and the
+        site radius to ``reference_radius``, both recorded.
 
     Returns
     -------
@@ -509,6 +583,13 @@ def analyse_defect(
 
     techniques: dict[str, dict] = {}
     skipped: dict[str, str] = {}
+    if defects is not None:
+        from .sample import dirs_by_technique
+
+        wanted = dirs_by_technique(defects)
+        for kind in sorted({k for kinds in wanted.values() for k in kinds} - set(defect_dirs)):
+            skipped[f"{kind} at real concentrations"] = (
+                f"the defects file has {kind} directories, but there is no --defect {kind}=DIR to analyse")
 
     for kind, adapter in _ADAPTERS.items():
         if kind not in defect_dirs:
@@ -527,12 +608,23 @@ def analyse_defect(
 
         figures = _make_figures(kind, result, windows, output_dir)
         techniques[kind] = {"result": result, "windows": windows, "figures": figures}
+        if defects is not None and any(kind in kinds for kinds in wanted.values()):
+            try:
+                techniques[kind]["sample"] = _sample_section(
+                    kind, bulk_dirs.get(kind), defects, (sample_options or {}).get(kind, {}), result,
+                    output_dir, threshold, (detection_limits or {}).get(kind), temperature, reference_radius,
+                )
+            except Exception as exc:  # noqa: BLE001 -- as for the techniques: recorded, never raised
+                skipped[f"{kind} at real concentrations"] = f"{type(exc).__name__}: {exc}"
 
     summary_path = output_dir / "summary.md"
     _write_summary(techniques, skipped, summary_path)
 
     return {
-        "techniques": {k: {"windows": v["windows"], "figures": v["figures"]} for k, v in techniques.items()},
+        "techniques": {k: {"windows": v["windows"], "figures": v["figures"],
+                           **({"sample": {key: v["sample"][key] for key in ("figure", "visibility", "checks")}}
+                              if "sample" in v else {})}
+                       for k, v in techniques.items()},
         "skipped": skipped,
         "summary_path": summary_path,
     }
