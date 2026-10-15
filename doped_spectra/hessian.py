@@ -57,10 +57,22 @@ that sum, which keeps it symmetric too. The two agree when the
 off-diagonal sums vanish, as they do by symmetry in a cubic bulk. The
 difference matters next to a vacancy: a neighbour outside R keeps the bulk
 self-term, which still holds the bond to the missing atom, off-diagonal
-components included. What is left of the sum rule is the antisymmetric
-part of each row sum. It is zero for exact force constants, and it cannot
-move a rigid translation off zero (e^T A e = 0 for an antisymmetric A).
-The size of the correction and of that residual are both recorded.
+components included.
+
+That leaves the antisymmetric part of each row sum, which no symmetric
+self-block can take. It is zero in a crystal with an inversion centre
+between every pair (diamond, Razinkovas et al.'s case), and not in one
+without (zinc-blende CdTe, Pna2_1 NFPP): the real CdTe force constants
+put 0.27 of the 0.49 eV/A^2 between second-neighbour Cd into an
+antisymmetric part. On a translation-invariant model of v_Cd built from
+them, R = 3 A (its 12 second neighbours outside) left the rigid
+translations at 1.8i cm^-1 with the self-blocks alone, 0.5i at R = 5 A.
+It is removed by the
+smallest change to the pairs already present, weighted by their size
+(``_remove_antisymmetric_remainder``), which leaves zero pairs zero and
+the self-blocks as set. The record holds the self-block correction, the
+remainder and the pair correction; a large remainder says the defect
+changed a pair that reaches outside R.
 
 3. The bulk filler
 ------------------
@@ -301,8 +313,10 @@ def _stats(values: np.ndarray) -> dict:
 
 
 def _restore_acoustic_sum_rule(fc: np.ndarray, displaced: list[int]) -> dict:
-    """Set each self-block to minus the symmetric part of the rest of its
-    row, in place (module docstring, part 2). Returns the record."""
+    """Restore sum_j Phi_ij = 0 in place, keeping the matrix symmetric
+    (module docstring, part 2): each self-block takes the symmetric part,
+    and the antisymmetric remainder goes to the pairs. Returns the
+    record."""
     n = fc.shape[0]
     index = np.arange(n)
     before = fc[index, index].copy()
@@ -311,14 +325,17 @@ def _restore_acoustic_sum_rule(fc: np.ndarray, displaced: list[int]) -> dict:
     fc[index, index] = after
 
     correction = np.linalg.norm(after - before, axis=(1, 2))
+    remainder = _remove_antisymmetric_remainder(fc)
     residual = np.linalg.norm(fc.sum(axis=1), axis=(1, 2))
     scale = float(np.median(np.linalg.norm(before, axis=(1, 2))))
     inside = np.isin(index, displaced)
     return {
         "method": (
             "each 3x3 self-block set to minus the symmetric part of the sum of the "
-            "rest of its row (Razinkovas et al. 2021, Sec. V, who set the diagonal "
-            "components only)"
+            "rest of its row (Razinkovas et al. 2021, Sec. V, set the diagonal "
+            "components only); the antisymmetric remainder, which no symmetric "
+            "self-block can take, removed by the smallest change to the pairs "
+            "present, weighted by their size"
         ),
         "correction_ev_per_ang2": {
             "displaced": _stats(correction[inside]),
@@ -327,8 +344,57 @@ def _restore_acoustic_sum_rule(fc: np.ndarray, displaced: list[int]) -> dict:
         "largest_correction_over_median_self_term": (
             float(correction.max() / scale) if scale > 0 else None
         ),
+        **remainder,
         "residual_ev_per_ang2_max": float(residual.max()),
     }
+
+
+def _axial(antisymmetric: np.ndarray) -> np.ndarray:
+    """The three independent components (yz, zx, xy) of antisymmetric 3x3
+    blocks, last two axes."""
+    return np.stack(
+        [antisymmetric[..., 1, 2], antisymmetric[..., 2, 0], antisymmetric[..., 0, 1]], axis=-1
+    )
+
+
+def _remove_antisymmetric_remainder(fc: np.ndarray) -> dict:
+    """Once the self-blocks hold the symmetric part, each row sums to an
+    antisymmetric 3x3 remainder, and a symmetric Hessian cannot take it on
+    the diagonal. It comes from pair blocks that are not themselves
+    symmetric, which a crystal without an inversion centre has: in the
+    real zinc-blende CdTe force constants, 0.27 of the 0.49 eV/A^2 between
+    second-neighbour Cd. A vacancy whose second shell lies outside R leaves
+    up to that much on each of them.
+
+    The fix adds antisymmetric blocks A_ij = -A_ji to the pairs already
+    present, as small as possible with each weighted by |Phi_ij|, so that
+    every row sums to zero. Their three independent components are the
+    gradient flow of a potential on the graph of pairs: A_ij = w_ij
+    (lambda_i - lambda_j), with L lambda = -remainder for the weighted
+    graph Laplacian L. The remainders sum to zero over the cell (the
+    matrix is symmetric), so a connected graph removes them exactly.
+    Pairs that are zero, past a cutoff say, stay zero; the symmetric part
+    of every row sum, set by the self-blocks, is untouched."""
+    remainder = _axial(fc.sum(axis=1))
+    largest = float(np.linalg.norm(remainder, axis=1).max()) if len(remainder) else 0.0
+    record = {"antisymmetric_remainder_ev_per_ang2_max": largest}
+    if largest < 1e-12:
+        return {**record, "pair_correction_ev_per_ang2": {"max": 0.0, "rms": 0.0}}
+
+    weights = np.linalg.norm(fc, axis=(2, 3))
+    np.fill_diagonal(weights, 0.0)
+    weights = 0.5 * (weights + weights.T)
+    laplacian = np.diag(weights.sum(axis=1)) - weights
+    potential = np.linalg.lstsq(laplacian, -remainder, rcond=None)[0]
+    flow = weights[:, :, None] * (potential[:, None, :] - potential[None, :, :])
+    pair = np.zeros_like(fc)
+    for component, (a, b) in enumerate(((1, 2), (2, 0), (0, 1))):
+        pair[..., a, b] = flow[..., component]
+        pair[..., b, a] = -flow[..., component]
+    fc += pair
+    sizes = np.linalg.norm(pair, axis=(2, 3))
+    present = sizes[weights > 0]
+    return {**record, "pair_correction_ev_per_ang2": _stats(present)}
 
 
 # ---------------------------------------------------------------------------

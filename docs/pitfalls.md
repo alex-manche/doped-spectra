@@ -340,6 +340,41 @@ geometry, the neutral system sits in a diabatic configuration. It can
 converge poorly, or to fractional occupations. That is visible in the
 output and is not something this package can guess at — look.
 
+## A hybrid Hessian is only as good as the seam between its sources
+
+`--fill bulk` puts DFT force constants next to bulk ones
+([`techniques.md`](techniques.md#a-hybrid-hessian-dft-near-the-defect-bulk-or-a-potential-elsewhere)).
+Where the two meet, they have to describe the same crystal.
+
+- **Run the bulk with the defect's settings.** Functional, U, ENCUT,
+  PREC and the lattice parameter must match the displacement runs. A
+  mismatch does not fail anything; it shows up as a large sum-rule
+  correction on the atoms outside R, and as DFT rows far from the bulk
+  rows at the edge of R. `spec ir parse` prints the outermost displaced
+  atom's difference. It should be a few per cent. A lattice that differs
+  by more than about 0.5% is refused outright.
+- **A smaller bulk cell aliases.** A periodic cell's force constant is
+  summed over the periodic images of the pair, so it describes one pair
+  only below half the cell's smallest width. Past that, it is refused.
+  For NFPP's 104-atom cell (6.49 × 10.61 × 18.0 Å) that leaves pairs
+  within 3.24 Å, about the first shell.
+- **Symmetry decides what the bulk costs.** At the default `--symprec
+  1e-5` the relaxed 208-atom NFPP bulk keeps 2 of its 8 symmetry
+  operations, and Phonopy writes 624 displacements instead of 156. For a
+  bulk cell, `spec ir setup --symprec 0.01` finds them. For a defect
+  cell keep the default: a looser tolerance imposes symmetries the relaxed
+  defect only nearly has.
+- **doped's "Wigner-Seitz radius" is half the *largest* width.**
+  `doped.utils.parsing.get_wigner_seitz_radius` is documented as "the
+  maximum radius of a sphere fitting inside the cell" but returns
+  `max(widths) / 2`: 10 Å for a 5 × 10 × 20 Å cell, where the largest
+  sphere that fits has radius 2.5 Å. A cubic cell is unaffected. The
+  aliasing rule above needs the smallest width, so `hessian.py` computes
+  it itself (`perpendicular_widths`). doped's own
+  `check_atom_mapping_far_from_defect`, which the bulk filler also runs,
+  uses that radius to decide which atoms are far from the defect, and so
+  looks at fewer of them in a non-cubic cell.
+
 ## Potential alignment on a charged supercell
 
 Every VASP calculation fixes its own electrostatic zero. Two supercells

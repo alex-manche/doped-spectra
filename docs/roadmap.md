@@ -266,3 +266,38 @@ Moved here from the README so the README itself stays a one-page overview.
       polarisation-resolved components, which need `ISYM=0`; and `spec
       report` support, once defect TAS exists. windows.py and report.py
       already treat negative peaks as features.
+14. **Cheaper IR and Raman for large defect cells.** For one NFPP defect
+    state (208 atoms, P1), full finite-displacement IR is 1,248 statics
+    plus a Born-charge run, ≈ 29,000–44,000 core-h, and Raman on 10
+    hand-picked modes is 20 LEPSILON runs, ≈ 900–5,600 core-h (the cost
+    plan's numbers, at 23–35 core-h per 208-atom static).
+    - **A hybrid Hessian.** *Done*: `hessian.py`, `fill=` on
+      `ir.gamma_modes` and `gamma_point_ir_spectrum`, and `--fill bulk
+      --bulk-fc DIR [--cutoff R]` on `spec ir parse` and `spec raman
+      setup`. The `--displace-within` runs give whole rows of the force
+      constants, since each holds the forces on every atom. The block
+      between the atoms outside R comes from bulk force constants mapped
+      onto the defect cell (Razinkovas et al., PRB 104, 045303 (2021),
+      Sec. V) or from an interatomic potential at the DFT geometry
+      (Sharma et al., arXiv:2505.01403, Eq. 6), and the acoustic sum rule
+      is restored on the self-blocks. The clamped partial Hessian stays the
+      default, and its numbers have not moved. At 4 Å around an Fe in NFPP
+      this is 150–162 statics instead of 1,248
+      (`docs/techniques.md`, "What it costs").
+      - Checked on known answers: bulk CdTe embedded into itself, for any
+        R; spring networks with a stiffened bond or a vacancy, from the
+        same cell and from a smaller one.
+      - **Still to check on a real defect**: v_Cd(0)'s Te–Te dimer stretch
+        at 153.6 cm⁻¹ and the IR spectrum against R for each filler,
+        against the full 378-static set on BlueBEAR
+        (`scripts/vCd0_hybrid_hessian/` extracts the fixture).
+    - **Next: Raman for every mode from the same displacement runs.**
+      LEPSILON or LCALCEPS at each displacement gives d(eps)/du for every
+      atom near the defect; bulk atomic Raman tensors cover the rest; and
+      projection onto bulk Gamma modes (Hashemi et al., arXiv:1902.02143)
+      is the fallback with no extra DFT, which must say where it cannot
+      describe a mode.
+    - **Then an MLIP force engine** for `--fill mlip` (any ASE calculator,
+      a fitted model refused across charge states or mixed settings, and a
+      validation gate against held-out DFT), and a spike on ML dielectric
+      response (MACE-Field, arXiv:2508.17870).

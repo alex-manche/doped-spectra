@@ -7,7 +7,7 @@ wired up, what's pinned against real VASP output, and what's still open
 
 | Technique | VASP route | Module | Status |
 |-----------|------------|--------|--------|
-| IR | Phonopy phonons + LEPSILON Born charges | `ir.py` | setup (`generate_ir_calculation`, now also writing `ir_manifest.yaml` for `vasp_binary` provenance) + parse (`parse_force_sets`/`parse_born_charges`/`gamma_point_ir_spectrum`) wired; **pinned against a real VASP 6.6.0 calculation** (`tests/data/CdTe_bulk_IR/`, CdTe bulk 64 atoms) — Z*(Cd) = +2.335 (isotropic), eps_inf = 8.72, exactly one triply-degenerate IR-active mode (139.3 cm⁻¹, intensity 2.92) with the other 186 modes exactly IR-silent (zinc-blende T2 selection rule); ISPIN=1 and ISPIN=2 reruns give identical forces and Born charges; `parse_born_charges` gained an `OUTCAR` fallback (`pymatgen.io.vasp.outputs.Outcar.read_lepsilon()`) alongside its original `vasprun.xml` path, since the real fixture ships an `OUTCAR` for the Born-charges step; **charged cells**: `born_charge_sum` checks the acoustic sum rule on every parse (an integer-scale signal that LEPSILON ran on a charged cell), and `born_from=` / `--born-from` takes the Born charges + eps_inf from a *separate* IR directory (charged-cell modes + neutral-cell Z\*), refusing any donor whose atom count, species sequence or lattice differs — see [`pitfalls.md`](pitfalls.md) |
+| IR | Phonopy phonons + LEPSILON Born charges | `ir.py` | setup (`generate_ir_calculation`, now also writing `ir_manifest.yaml` for `vasp_binary` provenance) + parse (`parse_force_sets`/`parse_born_charges`/`gamma_point_ir_spectrum`) wired; **pinned against a real VASP 6.6.0 calculation** (`tests/data/CdTe_bulk_IR/`, CdTe bulk 64 atoms) — Z*(Cd) = +2.335 (isotropic), eps_inf = 8.72, exactly one triply-degenerate IR-active mode (139.3 cm⁻¹, intensity 2.92) with the other 186 modes exactly IR-silent (zinc-blende T2 selection rule); ISPIN=1 and ISPIN=2 reruns give identical forces and Born charges; `parse_born_charges` gained an `OUTCAR` fallback (`pymatgen.io.vasp.outputs.Outcar.read_lepsilon()`) alongside its original `vasprun.xml` path, since the real fixture ships an `OUTCAR` for the Born-charges step; **charged cells**: `born_charge_sum` checks the acoustic sum rule on every parse (an integer-scale signal that LEPSILON ran on a charged cell), and `born_from=` / `--born-from` takes the Born charges + eps_inf from a *separate* IR directory (charged-cell modes + neutral-cell Z\*), refusing any donor whose atom count, species sequence or lattice differs — see [`pitfalls.md`](pitfalls.md); **large defect cells**: `--displace-within R` displaces only the atoms near the defect, and `--fill bulk` completes the rest of the cell from bulk force constants, a hybrid Hessian (see below) |
 | Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`geometry.sites_within`, plus **mode-character analysis** (`phonons.mode_character`/`rank_modes_by_character`/`geometry.find_shortest_pair`, `raman.character_filter`) — see below for why frequency/localisation alone aren't enough; **checked against a real VASP 6.6.0 output** (CdTe v_Cd neutral, 63 atoms, 9 selected modes, 32–154 cm⁻¹; not a `tests/data/` fixture). The strongest line, 153.6 cm⁻¹, lies inside the bulk phonon band (bulk maximum 157.3 cm⁻¹ in the same 64-atom cell; bulk TO 139.3 cm⁻¹): consistent with a zone-boundary optical mode folded to Γ by the supercell and made Raman-active by the vacancy |
 | NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; **shielding (LCHIMAG) parsing is pinned against a real VASP 6.6.0 `OUTCAR`** (`tests/data/CdTe_bulk_LCHIMAG_OUTCAR`, CdTe bulk 64 atoms) via a hand-rolled parser of VASP's own "CSA tensor" block — this replaced pymatgen's `Outcar.read_chemical_shielding()`, which crashes (`IndexError`) against real output; an ISPIN=2 rerun gives identical shieldings (< 0.01 ppm); EFG (LEFG) parsing goes through pymatgen and is **pinned against a real VASP 6.6.0 `OUTCAR`** too (`tests/data/NFPP_bulk_LEFG_OUTCAR`, NFPP bulk 208 atoms, `QUAD_EFG` set — see `tests/data/README.md`); only the `LEFG`-without-`QUAD_EFG` layout still lacks a real fixture. `spec nmr parse` now reads an EFG-only run without referencing (it used to demand shielding-referencing flags, then fail in `nmr_shifts`) — that route is to be checked on the real run (see the NMR section below) |
 | XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0**, and a real `ICORELEVEL=2` `OUTCAR` (`tests/data/CdTe_bulk_XAS_TeK_OUTCAR`) confirmed the parser reads real output cleanly but also surfaced a real bug: left at VASP's ground-state-default `NBANDS`, the spectrum was 998/1000 exactly zero (too few empty conduction-band states) — `generate_xas_calculation` now defaults `NBANDS` generously via `resolve_nbands` (shared with `optical.py`, not duplicated) and warns on a Gamma-only k-mesh too, both documented in the module docstring; see `tests/data/README.md` for the fixture's full story and what's still *not* pinned (real spectrum values, since this specific fixture's spectrum isn't physically meaningful). **A second backend, `backend="feff"`, is also wired** (`_feff.py`, via `pymatgen.io.feff`): a finite real-space cluster per absorber instead of a periodic supercell, so no core-hole periodic images, no POTCAR/NBANDS/k-mesh, and `xmu.dat` energies that are already absolute (hence stamped `aligned=True`, unlike the VASP route) -- everything technique-level (site enumeration, distance truncation, manifest, multiplicity weighting, the returned `Spectrum`) is shared between the two, see `docs/backends.md`. On the CLI the two spectral *regions* are their own front doors -- `spec xanes` (FMS, mu(E)) and `spec exafs` (RPATH, chi(k)/chi(R)), both over the same handlers as the generic `spec xas` -- and `spec info` reports whether a FEFF binary is actually present, since FEFF is not a pip dependency (see `docs/tutorial.md` section 4); **potential alignment** (`charge.py`): `--alignment` / `--alignment-from-outcars` (neutral cells) / `--alignment-from-entry` (charged, via a doped entry's `corrections_metadata`), with the route chosen by the cell's charge rather than by the user — see [`pitfalls.md`](pitfalls.md#potential-alignment-on-a-charged-supercell) |
@@ -228,6 +228,167 @@ With every atom inside R the partial Hessian is the full one, and the
 spectrum matches the finite-displacement route (checked on CdTe).
 `--nac` is refused on this route, because it needs force constants for
 the atoms held fixed.
+
+## A hybrid Hessian: DFT near the defect, bulk or a potential elsewhere
+
+The `--displace-within` runs give more than the partial Hessian uses.
+Each `vasprun.xml` holds the forces on every atom, so each pair of runs
+gives a whole row of the force constants. Only the block between two
+atoms outside R is missing. `--fill` says what fills it:
+
+| `--fill` | the block between the atoms outside R | the modes |
+|---|---|---|
+| `clamped` (default) | nothing: those atoms are held fixed | 3 per displaced atom, against a clamped crystal |
+| `bulk` | bulk force constants mapped onto the defect cell (`--bulk-fc DIR`) | all 3N of the cell |
+| `mlip` | an interatomic potential, at the DFT geometry | all 3N of the cell |
+
+```bash
+spec ir parse --dir vCd0/ir --fill bulk --bulk-fc bulk/ir
+spec raman setup --structure vCd0_CONTCAR --ir-dir vCd0/ir --fill bulk --bulk-fc bulk/ir ...
+```
+
+The bulk filler is the embedding of Razinkovas et al., PRB 104, 045303
+(2021), Sec. V. The mlip filler is the "hybrid phonons" of Sharma et al.,
+arXiv:2505.01403, Sec. II F, Eq. 6; from Python it takes any ASE
+calculator (`hessian.MLIPFiller`), and the `--fill mlip` engine is roadmap
+item 14. `hessian.py` puts the matrix together in this order:
+
+- a pair farther apart than `--cutoff` is zero, whatever its source;
+- a pair involving a displaced atom takes the DFT value;
+- every other pair takes the filler's;
+- the result is symmetrised, and the acoustic sum rule is restored on
+  the self-terms, Φ_ii = −Σ_(j≠i) Φ_ij.
+
+Two departures from the papers, both deliberate:
+
+- Sharma et al.'s Eq. 6 takes the DFT value where the *displaced* atom
+  is near the defect, which is not symmetric. Here every pair touching a
+  displaced atom takes the DFT value, both ways round.
+- Razinkovas et al. restore only the diagonal (αα) components of each
+  self-term. Here the whole 3×3 block is set to the symmetric part of the
+  sum. Without that, a vacancy's neighbour outside R keeps half of its
+  bond to the missing atom: K/2 in xy for a bond along [110], in the
+  tests' spring network.
+- That leaves the antisymmetric part of each row sum, which no symmetric
+  self-block can take. It vanishes in diamond, their case, where every
+  pair has an inversion centre between its atoms, and not in zinc-blende
+  CdTe or Pna2₁ NFPP: in the real CdTe force constants, 0.27 of the
+  0.49 eV/Å² between second-neighbour Cd is antisymmetric. On a
+  translation-invariant model of v_Cd built from them, R = 3 Å (the 12
+  second neighbours outside) left the rigid translations at 1.8i cm⁻¹,
+  and 0.5i at R = 5 Å. So the remainder is removed by the smallest change
+  to the pairs already present, weighted by their size: a graph-Laplacian
+  solve that keeps the matrix symmetric, leaves zero pairs zero and makes
+  every row sum vanish. On that model the change is at most 0.035 eV/Å²,
+  the rigid translations go to zero, and at R = 5 Å the optical modes
+  match the model's to 0.07 cm⁻¹ (0.17 cm⁻¹ without the change).
+
+**What the bulk filler checks.** It refuses rather than fill in a wrong
+number:
+
+- the defect cell must be the bulk supercell doped built it from, or an
+  integer supercell of a smaller bulk cell, in the same orientation;
+- doped names the defect (`get_defect_type_site_idxs_and_unrelaxed_structure`).
+  A vacancy's missing atom, a substituent and an interstitial must lie
+  inside R. A complex is refused;
+- every atom outside R maps to a bulk site of its species
+  (`get_site_mapping_indices`) within 0.5 Å, doped's own
+  `displacement_tol`, and `check_atom_mapping_far_from_defect` passes;
+- from a smaller bulk cell, every pair that takes a bulk value must be
+  shorter than half that cell's smallest perpendicular width. Past it, a
+  periodic cell's force constant is the sum over two or more images of
+  the pair. For NFPP that is restrictive. Its 104-atom cell is
+  6.49 × 10.61 × 18.0 Å (Pna2₁, from `tests/data/NFPP_bulk_LEFG_OUTCAR`),
+  so under the 208-atom cell its force constants can describe pairs up
+  to 3.24 Å apart, about the first shell. Bulk force constants in the
+  208-atom cell itself have no such limit.
+
+**What a spectrum from this route records** (`mode_source:
+hybrid_hessian`, and a `hybrid_hessian` block):
+
+- the filler, R, the displaced atoms, the cutoff and how many pairs it
+  zeroed;
+- the sum-rule correction, for the displaced atoms and for the rest; the
+  antisymmetric remainder and the pair correction that removed it (a
+  large remainder says the defect changed a pair that reaches outside R);
+  and what is left of the sum rule;
+- the three rigid translations in cm⁻¹, warned about past 5 cm⁻¹: above
+  the default `--drop-below`, they would show in the spectrum;
+- a note in place of the partial Hessian's: these are the modes of the
+  whole cell, with the far field described as bulk, or by the potential,
+  instead of held fixed;
+- for the bulk filler: the bulk directory and its hash, the supercell
+  matrix, the defect doped found, the largest site-mapping distance, and
+  how far each displaced atom's DFT row is from the bulk row of its site
+  (`dft_rows_against_bulk`). That list says whether R is large enough: at
+  the edge of R the two rows should agree to a few per cent. `spec ir
+  parse` prints the outermost one.
+
+**`--nac`** is refused with the clamped and mlip fillers, and with the
+bulk filler once the cutoff has zeroed any pair. Phonopy's correction
+subtracts the dipole-dipole tail from the supercell force constants
+before adding the macroscopic field back. Clamped atoms have no force
+constants, a cutoff removes the tail, and the universal potentials are
+local, with no long-range electrostatics. Only the bulk filler without a
+cutoff carries a tail everywhere, as the finite-displacement route does.
+At a bare Γ point `--nac` does not change the spectrum on any route, so
+nothing is lost by refusing it.
+
+**Checked on known answers** (`tests/test_hessian.py`):
+
+- with every atom inside R, all three fillers reproduce the
+  finite-displacement spectrum of the real 64-atom CdTe cell;
+- bulk CdTe embedded into itself gives the bulk modes to 10⁻³ cm⁻¹ for
+  R = 2 Å and R = 5 Å (one atom and seventeen displaced);
+- spring networks with a stiffened bond or a vacancy give each filler's
+  exact answer, from the same cell and from a bulk cell half the size,
+  and three modes lie within 1 cm⁻¹ of zero.
+
+**Not yet checked on a real defect.** The target is v_Cd(0)'s Te–Te
+dimer stretch at 153.6 cm⁻¹: how it and the IR spectrum converge with R
+for each filler, against the full finite-displacement set of 378
+statics. `scripts/vCd0_hybrid_hessian/` extracts the compact fixture
+that needs from those runs.
+
+### What it costs
+
+Statics per defect state against R. Each is one VASP run with forces.
+
+| R (Å) | v_Cd(0), 63 atoms: atoms / statics | v_Cd(0) core-h | NFPP, 208 atoms, around an Fe: atoms / statics | NFPP core-h |
+|---|---|---|---|---|
+| 3 | 4 / 24 | 20–39 | 7–9 / 42–54 | 970–1,890 |
+| 3.5 | 4 / 24 | 20–39 | 16–17 / 96–102 | 2,210–3,570 |
+| 4 | 4 / 24 | 20–39 | 25–27 / 150–162 | 3,450–5,670 |
+| 5 | 16 / 96 | 79–157 | 41–43 / 246–258 | 5,660–9,030 |
+| 6 | 28 / 168 | 138–276 | 70–75 / 420–450 | 9,660–15,750 |
+| full | 63 / 378 | 310–620 | 208 / 1,248 | 28,700–43,700 |
+
+- **The counts** are from the bulk geometries in `tests/data`: the
+  64-atom CdTe cell around one Cd site, and NFPP around each of its 24 Fe
+  sites (`NFPP_bulk_LEFG_OUTCAR`). A relaxed defect moves the shell
+  boundaries a little. At 4 Å around an Fe there are 13 O, 3–5 Fe (the
+  centre included), 3–5 Na and 5–6 P: the cost plan's numbers.
+- **NFPP** is costed at the cost plan's 23–35 core-h per 208-atom static.
+  The one real 208-atom NFPP static here, `NFPP_bulk_LEFG_OUTCAR`, took
+  23.4 core-h (3,006 s on 28 cores, ISPIN=2), the low end.
+- **CdTe** is costed at 0.82–1.64 core-h per static. 0.82 is measured: a
+  64-atom static, `CdTe_bulk_ICORELEVEL1_OUTCAR`, took 123 s on 24 cores
+  at ISPIN=1, 33 SCF steps to EDIFF = 1e-8. New runs go at ISPIN=2
+  (`docs/pitfalls.md`, "Known issues"), which is *estimated* to double
+  it. The extraction script reads the v_Cd(0) runs' own timings.
+- **Every route also needs one Born-charge LEPSILON run.** On 64-atom
+  CdTe that took 5.2 core-h (`CdTe_bulk_IR/born_charges/OUTCAR`, 1,560 s
+  on 12 cores). On NFPP it is about 45–280 core-h, *an estimate*: a
+  twentieth of the cost plan's 900–5,600 core-h for 20 LEPSILON runs.
+- **The bulk force constants are paid once per material**, not per
+  defect: 2 statics for zinc-blende CdTe, by symmetry
+  (`tests/data/CdTe_bulk_IR/`). For NFPP's 208-atom cell, Phonopy finds 8
+  symmetry operations at `--symprec 0.01` and generates 156
+  displacements, 3,590–5,460 core-h. At the default `--symprec 1e-5` the
+  relaxed cell keeps only 2 operations, and 624. The 104-atom DFPT run
+  costs nothing more, with its 3.24 Å limit.
+- The mlip filler needs no extra DFT beyond fitting or checking the
+  potential (roadmap item 14).
 
 ## Raman: LEPSILON or LCALCEPS at each displaced geometry
 

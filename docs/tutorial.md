@@ -189,6 +189,33 @@ spec photoemission plot --input vCd0/pdos/photoemission_spectrum.json \
     --bulk bulk/pdos/photoemission_spectrum.json --output vCd0_pdos.png
 ```
 
+### 3.2b A large defect cell: displace only the atoms near the defect
+
+A full finite-displacement set is 6 statics per atom: 378 for v_Cd(0),
+1,248 for a 208-atom NFPP defect. `--displace-within R` displaces only the
+atoms within R Å of the defect. Each of those runs still gives the forces
+on every atom, so the parse can complete the rest of the cell from the
+bulk's force constants instead of holding it fixed:
+
+```bash
+spec ir setup --structure vCd0_CONTCAR --output-dir vCd0/ir_near \
+    --displace-within 6 --defect-frac-coords 0.0 0.0 0.0
+# ... run every phonon_displacements/disp-*/ and born_charges/ with VASP ...
+
+spec ir parse --dir vCd0/ir_near                                # clamped: a partial Hessian
+spec ir parse --dir vCd0/ir_near --fill bulk --bulk-fc bulk/ir  # the whole cell
+```
+
+`--bulk-fc` is a finished `spec ir setup` of the bulk supercell doped
+built the defect from (section 3.1), or a VASP IBRION=5-8 run. The parse
+prints what the frequencies now are, how much the acoustic sum rule had
+to be corrected, and how far the outermost displaced atom's DFT row is
+from the bulk row of its site: a few per cent there means R is large
+enough. Grow R until the lines you care about stop moving. The same
+`--fill`/`--bulk-fc` flags work on `spec raman setup --ir-dir`.
+[`techniques.md`](techniques.md#a-hybrid-hessian-dft-near-the-defect-bulk-or-a-potential-elsewhere)
+has the costs and what is refused.
+
 ### 3.3 v_Cd(−2): IR on a charged cell
 
 `spec ir setup --from-json` **refuses** a charged entry, and that refusal

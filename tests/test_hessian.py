@@ -268,6 +268,50 @@ def test_bulk_into_bulk_gives_the_bulk_modes_for_any_radius(tmp_path, real_bulk,
     assert max(e["relative_difference"] for e in bulk["dft_rows_against_bulk"]) < 1e-5
 
 
+def test_the_antisymmetric_remainder_goes_to_the_pairs_present(real_bulk):
+    """Zinc blende has no inversion centre, so its pair blocks need not be
+    symmetric: the real second-neighbour Cd-Cd blocks are 0.27 of their
+    0.49 eV/A^2 antisymmetric. Remove a Cd and set the self-blocks from
+    the rest of each row, and every one of its twelve second neighbours
+    is left with an antisymmetric row sum no symmetric self-block can
+    take. The pair step removes it exactly, keeps the matrix symmetric,
+    leaves zero pairs zero and the self-blocks as they were set."""
+    from doped_spectra.hessian import _restore_acoustic_sum_rule
+
+    phonon, _ = real_bulk
+    cell = _bulk_cell(real_bulk)
+    distances = cell.distance_matrix[0]
+    second = np.flatnonzero(np.isclose(distances, 4.627, atol=0.01))
+    assert len(second) == 12 and all(cell[j].specie.symbol == "Cd" for j in second)
+    blocks = phonon.force_constants[0, second]
+    antisymmetric = np.linalg.norm(0.5 * (blocks - blocks.transpose(0, 2, 1)), axis=(1, 2))
+    assert antisymmetric.max() == pytest.approx(0.267, abs=0.001)
+    assert np.linalg.norm(blocks, axis=(1, 2)).max() == pytest.approx(0.495, abs=0.001)
+
+    keep = list(range(1, len(cell)))
+    fc = phonon.force_constants[np.ix_(keep, keep)].copy()
+    defect = cell.copy()
+    defect.remove_sites([0])
+    far = defect.distance_matrix > 6.0
+    fc[far] = 0.0
+    record = _restore_acoustic_sum_rule(fc, [])
+    assert record["antisymmetric_remainder_ev_per_ang2_max"] > 0.1  # the order of the missing blocks' 0.27
+    assert record["pair_correction_ev_per_ang2"]["max"] > 0
+    assert record["residual_ev_per_ang2_max"] < 1e-10
+    assert np.abs(fc.sum(axis=1)).max() < 1e-10
+    assert np.abs(fc - fc.transpose(1, 0, 3, 2)).max() < 1e-12
+    assert np.abs(fc[far]).max() == 0.0
+    index = np.arange(len(keep))
+    assert np.abs(fc[index, index] - fc[index, index].transpose(0, 2, 1)).max() < 1e-12
+    assert max(abs(f) for f in _acoustic(_frequencies(defect, fc))) < 1.0
+
+    # Nothing to do on a matrix that already obeys the rule.
+    before = fc.copy()
+    again = _restore_acoustic_sum_rule(fc, [])
+    assert again["pair_correction_ev_per_ang2"]["max"] == 0.0
+    assert np.abs(fc - before).max() < 1e-12
+
+
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_nac_is_allowed_only_with_the_bulk_filler_and_no_pair_zeroed(tmp_path, real_bulk):
     from test_ir import _partial_dir
