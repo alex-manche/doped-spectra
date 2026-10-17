@@ -70,6 +70,11 @@ Defect-specific notes
   statics instead of over a thousand for a 208-atom cell, at the price of
   a partial Hessian whose frequencies are the defect's local modes against
   a clamped crystal (``partial_hessian_modes``, ``PARTIAL_HESSIAN_NOTE``).
+  Those runs give the forces on every atom, so they give whole rows of the
+  force constants; ``gamma_modes(fill=...)`` and
+  ``gamma_point_ir_spectrum(fill=...)`` complete the rest of the cell
+  from bulk force constants or an interatomic potential instead of
+  clamping it, a hybrid Hessian (``hessian.py``).
 """
 
 from __future__ import annotations
@@ -86,7 +91,7 @@ from pymatgen.io.vasp.inputs import Kpoints
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
-from .inputs import born_charges_incar, phonon_incar
+from .inputs import born_charges_incar, phonon_incar, raman_dielectric_incar
 from .phonons import (
     THZ_TO_CM1,
     gamma_eigendisplacements,
@@ -103,6 +108,7 @@ __all__ = [
     "ir_spectrum_from_arrays",
     "phonopy_available",
     "generate_ir_calculation",
+    "write_rattled_statics",
     "read_ir_manifest",
     "parse_force_sets",
     "parse_born_charges",
@@ -318,9 +324,28 @@ def generate_ir_calculation(
     potcar_path: str | Path | None = None,
     displace_within: float | None = None,
     defect_frac_coords=None,
+    with_epsilon: bool = False,
+    epsilon_method: str = "lepsilon",
+    rattled: int = 0,
+    rattle_amplitude: float = 0.04,
+    rattle_seed: int = 0,
 ) -> dict:
     """Write Phonopy finite-displacement + LEPSILON VASP inputs for the IR
     workflow, starting from a relaxed (defect) supercell.
+
+    ``rattled``: also write that many force statics of the cell with every
+    atom moved uniformly within ``rattle_amplitude`` A (Zhou et al.'s
+    recipe for training an interatomic potential, arXiv:2509.00498), under
+    ``rattled_statics/``, for ``backends.mlip.mlip_training_data``.
+
+    ``with_epsilon``: every displacement static also computes the
+    dielectric tensor, by ``epsilon_method`` (``"lepsilon"`` or
+    ``"lcalceps"``, as ``raman.generate_raman_calculation`` takes it, with
+    ``inputs.raman_dielectric_incar``'s NCORE = 1 and hybrid rules). The
+    forces are there as before, so the one set of runs gives the force
+    constants for IR and d(eps)/du for every displaced atom, from which
+    ``atomic_raman.py`` builds the Raman tensor of any mode. Recorded in
+    ``ir_manifest.yaml`` (and ``partial_hessian.yaml``).
 
     ``displace_within`` (Angstrom, with ``defect_frac_coords``): displace
     only the atoms within that distance of the defect, +/- along x, y and
@@ -392,14 +417,26 @@ def generate_ir_calculation(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
-    incar = phonon_incar(phonon_incar_settings)
+    if not with_epsilon and str(epsilon_method).strip().lower() != "lepsilon":
+        raise ValueError(
+            f"epsilon_method={epsilon_method!r} applies with with_epsilon=True only: without it "
+            "the displacement statics compute forces and no dielectric tensor"
+        )
+    method = str(epsilon_method).strip().lower() if with_epsilon else None
+    incar = (
+        raman_dielectric_incar(phonon_incar_settings, method=method)
+        if with_epsilon else phonon_incar(phonon_incar_settings)
+    )
     born_incar = born_charges_incar(born_incar_settings)
+    epsilon_record = {"with_epsilon": bool(with_epsilon), "epsilon_method": method}
 
     if displace_within is not None:
-        return _generate_partial_ir_calculation(
+        info = _generate_partial_ir_calculation(
             structure, output_dir, distance, displace_within, defect_frac_coords,
-            incar, born_incar, kpts, potcar_path,
+            incar, born_incar, kpts, potcar_path, epsilon_record,
         )
+        return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
+                            phonon_incar_settings, kpts, potcar_path)
 
     phonon = _build_displacement_phonon(
         structure, distance, is_diagonal, is_plusminus, symprec
@@ -442,6 +479,8 @@ def generate_ir_calculation(
             "generated_by": "doped_spectra.ir.generate_ir_calculation",
             "displacements_vasp_binary": vasp_binary_for(kpts, incar),
             "born_charges_vasp_binary": vasp_binary_for(kpts, born_incar),
+            **epsilon_record,
+            "distance_ang": float(distance),
         },
     }
     manifest_path = output_dir / "ir_manifest.yaml"
@@ -450,13 +489,78 @@ def generate_ir_calculation(
     with open(manifest_path, "w") as f:
         yaml.safe_dump(manifest, f, sort_keys=False)
 
-    return {
+    info = {
         "phonon": phonon,
         "phonopy_yaml": yaml_path,
         "manifest_path": manifest_path,
         "displacement_dirs": disp_dirs,
         "born_charges_dir": born_dir,
     }
+    return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
+                        phonon_incar_settings, kpts, potcar_path)
+
+
+def write_rattled_statics(
+    structure: Structure,
+    output_dir: str | Path,
+    count: int,
+    amplitude: float = 0.04,
+    seed: int = 0,
+    incar_settings: dict | None = None,
+    kpoints: Kpoints | None = None,
+    potcar_path: str | Path | None = None,
+) -> tuple[list[Path], dict]:
+    """``output_dir/rattle-NNN``: ``count`` plain force statics of
+    ``structure`` with every atom moved uniformly within ``amplitude`` A
+    (Zhou et al.'s recipe for training an interatomic potential,
+    arXiv:2509.00498), with ``inputs.phonon_incar(incar_settings)`` and
+    Gamma-only k-points by default, as the displacement statics. Returns
+    the directories and the record ``ir_manifest.yaml`` keeps. ``spec ir
+    setup --rattled N`` writes them next to an IR calculation; this writes
+    them alone, for a potential whose validation runs exist already."""
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from .backends.mlip import rattled_structures
+
+    if count <= 0:
+        raise ValueError(f"count must be positive, got {count}")
+    if amplitude <= 0:
+        raise ValueError(f"rattle_amplitude must be positive, got {amplitude}")
+    root = Path(output_dir)
+    incar = phonon_incar(incar_settings)
+    kpts = kpoints if kpoints is not None else Kpoints.gamma_automatic((1, 1, 1))
+    dirs = []
+    for k, moved in enumerate(rattled_structures(structure, count, amplitude, seed), start=1):
+        d = root / f"rattle-{k:03d}"
+        d.mkdir(parents=True, exist_ok=True)
+        Poscar(moved).write_file(d / "POSCAR")
+        incar.write_file(d / "INCAR")
+        kpts.write_file(d / "KPOINTS")
+        if potcar_path is not None:
+            copy_potcar_if_needed(potcar_path, d / "POTCAR")
+        dirs.append(d)
+    record = {
+        "count": count, "amplitude_ang": float(amplitude), "seed": seed,
+        "recipe": "every atom moved uniformly within the amplitude (Zhou et al., arXiv:2509.00498)",
+        "vasp_binary": vasp_binary_for(kpts, incar),
+    }
+    return dirs, record
+
+
+def _add_rattled(info: dict, structure: Structure, output_dir: Path, count: int, amplitude: float,
+                 seed: int, incar_settings, kpts: Kpoints, potcar_path) -> dict:
+    """``rattled_statics/`` next to an IR calculation, recorded in its
+    ir_manifest.yaml."""
+    if count <= 0:
+        return info
+    import yaml
+
+    dirs, record = write_rattled_statics(structure, output_dir / "rattled_statics", count, amplitude,
+                                         seed, incar_settings, kpts, potcar_path)
+    manifest = yaml.safe_load(info["manifest_path"].read_text())
+    manifest["provenance"]["rattled_statics"] = record
+    info["manifest_path"].write_text(yaml.safe_dump(manifest, sort_keys=False))
+    return {**info, "rattled_dirs": dirs}
 
 
 _PARTIAL_HESSIAN_YAML = "partial_hessian.yaml"
@@ -481,6 +585,7 @@ def _generate_partial_ir_calculation(
     born_incar,
     kpts: Kpoints,
     potcar_path,
+    epsilon_record: dict,
 ) -> dict:
     """``generate_ir_calculation(displace_within=...)``: +/- x, y, z for
     each atom within ``radius`` of the defect, and nothing else."""
@@ -543,6 +648,7 @@ def _generate_partial_ir_calculation(
             "distance_ang": float(distance),
             "displaced_atoms": [int(a) for a in atoms],
             "note": PARTIAL_HESSIAN_NOTE,
+            **epsilon_record,
             "poscar_sha256": poscar_sha256(structure),
             # Through JSON: plain types only, whatever numpy site properties
             # the structure arrived with.
@@ -562,6 +668,8 @@ def _generate_partial_ir_calculation(
                 "displacements_vasp_binary": vasp_binary_for(kpts, incar),
                 "born_charges_vasp_binary": vasp_binary_for(kpts, born_incar),
                 "partial_hessian": True,
+                **epsilon_record,
+                "distance_ang": float(distance),
             },
         }, f, sort_keys=False)
 
@@ -581,30 +689,29 @@ def is_partial_hessian_directory(directory: str | Path) -> bool:
     return (Path(directory) / _PARTIAL_HESSIAN_YAML).exists()
 
 
-def partial_hessian_modes(
-    output_dir: str | Path, vasprun_name: str = "vasprun.xml"
-) -> tuple[np.ndarray, np.ndarray, Structure, dict]:
-    """``(frequencies_cm1, eigendisplacements, structure, provenance)``
-    from a ``displace_within`` calculation: the modes of the partial
-    Hessian of the displaced atoms.
+def _force_output(directory: Path, vasprun_name: str) -> Path:
+    """``vasprun_name`` in ``directory``, or its gzipped copy if only that
+    is there (Phonopy's reader takes either)."""
+    path = directory / vasprun_name
+    gzipped = directory / f"{vasprun_name}.gz"
+    return gzipped if not path.exists() and gzipped.exists() else path
 
-    Phi_(a,alpha),(b,beta) = -(F_b,beta(+) - F_b,beta(-)) / (2 d), from
-    the central difference of the forces on the displaced atoms b when atom
-    a is moved by +/- d along alpha. The block is symmetrised, mass-
-    weighted with Phonopy's masses (as the full route's modes are) and
-    diagonalised. The eigendisplacements are mass-weighted, with zero
-    motion on every fixed atom, in the shape every downstream consumer
-    takes; there are 3 x (displaced atoms) modes. No acoustic sum rule
-    applies: with the rest of the crystal clamped there are no rigid
-    translations.
-    """
-    import yaml
-    from scipy.constants import atomic_mass, c, e, pi
+
+def _partial_hessian_rows(output_dir: Path, vasprun_name: str = "vasprun.xml"):
+    """The force-constant rows of every displaced atom of a
+    ``displace_within`` calculation, over every atom of the cell, as a
+    ``hessian.DisplacementRows``:
+
+        Phi_(a,alpha),(b,beta) = -(F_b,beta(+) - F_b,beta(-)) / (2 d)
+
+    from the central difference of the forces on each atom b when atom a
+    is moved by +/- d along alpha. Every vasprun.xml holds the forces on
+    all atoms, so each row is complete."""
+    from .hessian import DisplacementRows
 
     _require_phonopy()
     from phonopy.interface.vasp import parse_set_of_forces
 
-    output_dir = Path(output_dir)
     data = read_manifest(
         output_dir / _PARTIAL_HESSIAN_YAML, _PARTIAL_SCHEMA_VERSION,
         not_found_hint="run generate_ir_calculation(displace_within=...) first",
@@ -614,7 +721,7 @@ def partial_hessian_modes(
     atoms = [int(a) for a in provenance["displaced_atoms"]]
     distance = float(provenance["distance_ang"])
 
-    vaspruns = [output_dir / entry["dir"] / vasprun_name for entry in data["displacements"]]
+    vaspruns = [_force_output(output_dir / entry["dir"], vasprun_name) for entry in data["displacements"]]
     missing = [str(v) for v in vaspruns if not v.exists()]
     if missing:
         raise FileNotFoundError(f"Missing force output(s): {missing}")
@@ -624,8 +731,7 @@ def partial_hessian_modes(
     forces = np.asarray(parsed["forces"], dtype=float)
 
     position = {atom: k for k, atom in enumerate(atoms)}
-    n = len(atoms)
-    hessian = np.zeros((3 * n, 3 * n))
+    rows = np.zeros((len(atoms), len(structure), 3, 3))
     plus: dict[tuple[int, int], np.ndarray] = {}
     minus: dict[tuple[int, int], np.ndarray] = {}
     for entry, f in zip(data["displacements"], forces):
@@ -634,9 +740,58 @@ def partial_hessian_modes(
     for (atom, axis), f_plus in plus.items():
         if (atom, axis) not in minus:
             raise ValueError(f"No minus displacement recorded for atom {atom}, axis {'xyz'[axis]}")
-        row = 3 * position[atom] + axis
-        delta = (f_plus - minus[(atom, axis)])[atoms].reshape(-1)
-        hessian[row] = -delta / (2.0 * distance)
+        rows[position[atom], :, axis, :] = -(f_plus - minus[(atom, axis)]) / (2.0 * distance)
+    return DisplacementRows(
+        structure=structure,
+        displaced=tuple(atoms),
+        rows=rows,
+        distance=distance,
+        radius=float(provenance["displace_within_ang"]),
+        defect_frac_coords=tuple(float(c) for c in provenance["defect_frac_coords"]),
+        n_calcs=len(data["displacements"]),
+        poscar_sha256=provenance.get("poscar_sha256"),
+        charge=_run_charge_or_none(vaspruns[0]),
+    )
+
+
+def _run_charge_or_none(vasprun: Path) -> int | None:
+    """The cell's charge state from a displacement run's NELECT and
+    POTCAR valences, or ``None`` where the file does not carry them (a
+    trimmed fixture, say)."""
+    from .backends.mlip import run_charge
+
+    try:
+        return run_charge(vasprun)
+    except Exception:  # noqa: BLE001 -- provenance for the mlip charge check, never a precondition
+        return None
+
+
+def partial_hessian_modes(
+    output_dir: str | Path, vasprun_name: str = "vasprun.xml"
+) -> tuple[np.ndarray, np.ndarray, Structure, dict]:
+    """``(frequencies_cm1, eigendisplacements, structure, provenance)``
+    from a ``displace_within`` calculation: the modes of the partial
+    Hessian of the displaced atoms (the ``clamped`` filler).
+
+    Phi_(a,alpha),(b,beta) = -(F_b,beta(+) - F_b,beta(-)) / (2 d), from
+    the central difference of the forces on the displaced atoms b when atom
+    a is moved by +/- d along alpha. The block is symmetrised, mass-
+    weighted with Phonopy's masses (as the full route's modes are) and
+    diagonalised. The eigendisplacements are mass-weighted, with zero
+    motion on every fixed atom, in the shape every downstream consumer
+    takes; there are 3 x (displaced atoms) modes. No acoustic sum rule
+    applies: with the rest of the crystal clamped there are no rigid
+    translations. The forces on the fixed atoms are read too, but only a
+    filler can use them (``hessian.py``, ``gamma_modes(fill=...)``).
+    """
+    from scipy.constants import atomic_mass, c, e, pi
+
+    output_dir = Path(output_dir)
+    rows = _partial_hessian_rows(output_dir, vasprun_name)
+    structure = rows.structure
+    atoms = list(rows.displaced)
+    n = len(atoms)
+    hessian = rows.rows[:, atoms].transpose(0, 2, 1, 3).reshape(3 * n, 3 * n)
     hessian = 0.5 * (hessian + hessian.T)
 
     masses = np.asarray(pmg_to_phonopy(structure).masses)[atoms]
@@ -661,13 +816,87 @@ def partial_hessian_modes(
     return freqs_cm1, eigendisplacements, structure, {
         "mode_source": "partial_hessian",
         "partial_hessian": {
-            "displace_within_ang": provenance["displace_within_ang"],
+            "filler": "clamped",
+            "displace_within_ang": rows.radius,
             "displaced_atoms": atoms,
-            "defect_frac_coords": provenance["defect_frac_coords"],
+            "defect_frac_coords": list(rows.defect_frac_coords),
             "note": PARTIAL_HESSIAN_NOTE,
         },
-        "n_displacement_calcs": len(data["displacements"]),
+        "n_displacement_calcs": rows.n_calcs,
     }
+
+
+def _phonon_with_force_constants(structure: Structure, force_constants: np.ndarray) -> "Phonopy":
+    """A Phonopy object of ``structure`` as its own unit cell (like
+    ``parse_dfpt_force_constants``'s), holding ``force_constants`` as they
+    are: no symmetrisation of Phonopy's on top."""
+    from phonopy import Phonopy
+
+    phonon = Phonopy(pmg_to_phonopy(structure), supercell_matrix=_IDENTITY, primitive_matrix="P")
+    phonon.force_constants = force_constants
+    return phonon
+
+
+def _hybrid_phonon(output_dir: Path, filler, vasprun_name: str = "vasprun.xml") -> tuple["Phonopy", dict]:
+    """The Phonopy object of a hybrid Hessian (``hessian.py``): the DFT
+    rows of a ``displace_within`` calculation, ``filler`` for the pairs
+    outside R, the acoustic sum rule restored. Returns it with the record
+    every spectrum from this route carries."""
+    from .hessian import (
+        ACOUSTIC_TOLERANCE_CM1,
+        HYBRID_HESSIAN_NOTES,
+        assemble_hybrid_force_constants,
+    )
+
+    rows = _partial_hessian_rows(output_dir, vasprun_name)
+    filler_fc, filler_record, cutoff = filler.force_constants(rows)
+    force_constants, assembly = assemble_hybrid_force_constants(rows, filler_fc, cutoff=cutoff)
+    phonon = _phonon_with_force_constants(rows.structure, force_constants)
+
+    phonon.run_qpoints([[0.0, 0.0, 0.0]])
+    freqs = phonon.qpoints.frequencies[0] * THZ_TO_CM1
+    acoustic = sorted(freqs.tolist(), key=abs)[:3]
+    if max(abs(f) for f in acoustic) > ACOUSTIC_TOLERANCE_CM1:
+        warnings.warn(
+            f"The three rigid translations of the hybrid Hessian in {output_dir} sit at "
+            f"{', '.join(f'{f:.2f}' for f in acoustic)} cm^-1 after the acoustic sum rule "
+            f"was restored, not within {ACOUSTIC_TOLERANCE_CM1:g} cm^-1 of zero, so they "
+            "would show up in the spectrum. What is left of the sum rule is the "
+            "antisymmetric part of each row sum (recorded under acoustic_sum_rule): the "
+            "DFT rows and the filler disagree where they meet. Check the bulk or potential "
+            "used the same settings as the displacement runs.",
+            stacklevel=3,
+        )
+    _warn_if_imaginary(phonon, output_dir, f"hybrid Hessian, {filler.name} filler")
+
+    provenance = {
+        "mode_source": "hybrid_hessian",
+        "hybrid_hessian": {
+            "filler": filler.name,
+            "displace_within_ang": rows.radius,
+            "displaced_atoms": list(rows.displaced),
+            "defect_frac_coords": list(rows.defect_frac_coords),
+            **assembly,
+            "acoustic_cm1": [round(f, 4) for f in acoustic],
+            "defect_poscar_sha256": rows.poscar_sha256,
+            "note": HYBRID_HESSIAN_NOTES[filler.name],
+            filler.name: filler_record,
+        },
+        "n_displacement_calcs": rows.n_calcs,
+    }
+    return phonon, provenance
+
+
+def _refuse_fill_off_partial(fill, directory: Path) -> None:
+    """A filler only fills what a ``displace_within`` calculation lacks."""
+    from .hessian import resolve_filler
+
+    filler = resolve_filler(fill)
+    if filler.name != "clamped":
+        raise ValueError(
+            f"fill={filler!r} applies to a displace_within calculation, and {directory} is "
+            "not one: it has the force constants of every atom already."
+        )
 
 
 def read_ir_manifest(output_dir: str | Path) -> dict:
@@ -701,6 +930,7 @@ def parse_force_sets(
     output_dir: str | Path,
     vasprun_name: str = "vasprun.xml",
     phonopy_yaml: str | Path | None = None,
+    write_force_sets: bool = True,
 ) -> "Phonopy":
     """Collect forces from finished displacement calculations and build the
     force constants of the (defect) supercell.
@@ -712,7 +942,9 @@ def parse_force_sets(
 
     Also writes ``output_dir/FORCE_SETS`` (standard Phonopy bookkeeping, and
     lets you re-run ``phonopy.load`` directly later without repeating the
-    parse). Returns the ``Phonopy`` object with force constants produced.
+    parse), unless ``write_force_sets=False``: a calculation only borrowed,
+    as the bulk of a hybrid Hessian is, is read and left as it was. Returns
+    the ``Phonopy`` object with force constants produced.
     """
     _require_phonopy()
     import phonopy as phonopy_module
@@ -753,7 +985,8 @@ def parse_force_sets(
         )
 
     phonon.forces = result["forces"]
-    write_FORCE_SETS(phonon.dataset, filename=output_dir / "FORCE_SETS")
+    if write_force_sets:
+        write_FORCE_SETS(phonon.dataset, filename=output_dir / "FORCE_SETS")
     phonon.produce_force_constants()
     # Acoustic sum rule + permutation symmetry: for a defect cell there is
     # little to no space-group symmetry left to constrain the force
@@ -1107,31 +1340,66 @@ def _born_and_epsilon(directory: Path) -> tuple[np.ndarray, np.ndarray]:
     return parse_born_charges(directory)
 
 
-def gamma_modes(ir_dir: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
+def gamma_modes(ir_dir: str | Path, fill=None) -> tuple[np.ndarray, np.ndarray, dict]:
     """``(frequencies_cm1, eigendisplacements, provenance)`` at Gamma, from
     whichever kind of IR calculation ``ir_dir`` holds: a
     ``generate_ir_calculation`` root (Phonopy finite displacements, or a
     ``displace_within`` partial Hessian) or a VASP IBRION=5-8 run. The mode
     source for both ``gamma_point_ir_spectrum`` and Raman setup (``spec
-    raman setup --ir-dir``)."""
+    raman setup --ir-dir``).
+
+    ``fill`` (a ``displace_within`` calculation only): what describes the
+    atoms outside R. ``None`` or ``"clamped"`` keeps them fixed (the
+    partial Hessian); a ``hessian.BulkFiller`` or ``hessian.MLIPFiller``
+    builds a hybrid Hessian of the whole cell (see ``hessian.py``)."""
     ir_dir = Path(ir_dir)
     if is_partial_hessian_directory(ir_dir):
-        freqs_cm1, eigendisplacements, _, provenance = partial_hessian_modes(ir_dir)
+        from .hessian import resolve_filler
+
+        filler = resolve_filler(fill)
+        if filler.name == "clamped":
+            freqs_cm1, eigendisplacements, _, provenance = partial_hessian_modes(ir_dir)
+            return freqs_cm1, eigendisplacements, provenance
+        phonon, provenance = _hybrid_phonon(ir_dir, filler)
+        freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
         return freqs_cm1, eigendisplacements, provenance
+    _refuse_fill_off_partial(fill, ir_dir)
     phonon, provenance = _mode_phonon(ir_dir)
     freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
     return freqs_cm1, eigendisplacements, provenance
 
 
-def _mode_phonon(ir_dir: Path) -> tuple["Phonopy", dict]:
+def mode_cell(ir_dir: str | Path) -> Structure:
+    """The cell whose modes ``gamma_modes(ir_dir)`` returns, for any of
+    its three layouts."""
+    ir_dir = Path(ir_dir)
+    if is_partial_hessian_directory(ir_dir):
+        data = read_manifest(ir_dir / _PARTIAL_HESSIAN_YAML, _PARTIAL_SCHEMA_VERSION)
+        return Structure.from_dict(data["provenance"]["structure"])
+    if is_dfpt_directory(ir_dir):
+        return _run_structure(ir_dir)
+    _require_phonopy()
+    import phonopy as phonopy_module
+
+    yaml_path = ir_dir / "phonopy_disp.yaml"
+    if not yaml_path.exists():
+        raise FileNotFoundError(
+            f"{ir_dir} is none of the IR layouts: no partial_hessian.yaml, no VASP second "
+            "derivatives, no phonopy_disp.yaml"
+        )
+    return phonopy_to_pmg(phonopy_module.load(yaml_path, produce_fc=False, is_nac=False).supercell)
+
+
+def _mode_phonon(ir_dir: Path, write_force_sets: bool = True) -> tuple["Phonopy", dict]:
     """The Phonopy object with force constants for either layout, and
-    where its modes came from."""
+    where its modes came from. ``write_force_sets=False`` for a
+    calculation that is only read (parse_force_sets)."""
     if is_dfpt_directory(ir_dir):
         return parse_dfpt_force_constants(ir_dir), {
             "mode_source": "dfpt",
             "second_derivatives_from": str(_second_derivative_source(ir_dir)),
         }
-    phonon = parse_force_sets(ir_dir)
+    phonon = parse_force_sets(ir_dir, write_force_sets=write_force_sets)
     return phonon, {
         "mode_source": "finite_displacement",
         "n_displacement_calcs": len(phonon.dataset["first_atoms"]),
@@ -1573,11 +1841,20 @@ def gamma_point_ir_spectrum(
     metadata: dict | None = None,
     born_from: str | Path | None = None,
     check_eps_ion: bool = True,
+    fill=None,
 ) -> Spectrum:
     """End-to-end IR post-processing of a completed ``generate_ir_calculation``
     directory: parse forces -> force constants -> Gamma-point frequencies and
     mass-weighted eigendisplacements, parse Born charges, and combine via
     ``ir_spectrum_from_arrays``.
+
+    For a ``displace_within`` calculation, ``fill`` says what describes
+    the atoms outside R, as in ``gamma_modes``: ``None``/``"clamped"``
+    (the partial Hessian, ``metadata["mode_source"] == "partial_hessian"``)
+    or a filler object from ``hessian.py`` (a hybrid Hessian of the whole
+    cell, ``"hybrid_hessian"``, with a ``hybrid_hessian`` record: the
+    filler, R, the displaced atoms, the cutoff, the acoustic-sum-rule
+    correction and ``hessian.HYBRID_HESSIAN_NOTES``' note).
 
     ``output_dir`` can also be a finished VASP IBRION=7/8 (DFPT) or 5/6
     run with LEPSILON (``is_dfpt_directory``): the force constants, Born
@@ -1610,6 +1887,12 @@ def gamma_point_ir_spectrum(
         object for downstream reuse (e.g. picking a propagation direction
         to inspect the LO-TO splitting for reflectivity/polarised work,
         which is out of scope for this stick spectrum).
+
+        On a ``displace_within`` calculation it is refused, except with
+        the bulk filler when no pair was zeroed: the correction needs
+        force constants that carry the dipole-dipole tail, which the
+        clamped atoms, a cutoff and an interatomic potential do not
+        (``hessian.py``'s module docstring, part 5; ``hessian.nac_refusal``).
     born_from
         Read the Born charges from *this* completed IR calculation
         directory instead of from ``output_dir/born_charges/``. ``None``
@@ -1695,15 +1978,23 @@ def gamma_point_ir_spectrum(
     output_dir = Path(output_dir)
     partial_modes = None
     if is_partial_hessian_directory(output_dir):
-        if nac:
-            raise ValueError(
-                "nac=True needs the full force constants, and a displace_within "
-                "calculation has none for the atoms it held fixed."
-            )
-        *partial_modes, partial_structure, mode_metadata = partial_hessian_modes(output_dir)
-        phonon = None
-        cell = pmg_to_phonopy(partial_structure)
+        from .hessian import nac_refusal, resolve_filler
+
+        filler = resolve_filler(fill)
+        if nac and filler.name != "bulk":
+            raise ValueError(nac_refusal(filler.name))
+        if filler.name == "clamped":
+            *partial_modes, partial_structure, mode_metadata = partial_hessian_modes(output_dir)
+            phonon = None
+            cell = pmg_to_phonopy(partial_structure)
+        else:
+            phonon, mode_metadata = _hybrid_phonon(output_dir, filler)
+            refusal = nac_refusal(filler.name, mode_metadata["hybrid_hessian"]["pairs_zeroed"])
+            if nac and refusal:
+                raise ValueError(refusal)
+            cell = phonon.supercell
     else:
+        _refuse_fill_off_partial(fill, output_dir)
         phonon, mode_metadata = _mode_phonon(output_dir)
         cell = phonon.supercell
 

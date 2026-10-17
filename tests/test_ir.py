@@ -387,21 +387,40 @@ def test_partial_hessian_modes_are_the_mass_weighted_block(tmp_path):
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
-def test_a_partial_hessian_over_the_whole_cell_is_the_full_spectrum(tmp_path):
+@pytest.mark.parametrize("filler", ["clamped", "bulk", "mlip"])
+def test_a_partial_hessian_over_the_whole_cell_is_the_full_spectrum(tmp_path, filler):
     """With every atom inside the radius the partial Hessian is the full
-    one, so the spectrum is the finite-displacement route's."""
-    out, info, _, _ = _partial_dir(tmp_path, radius=30.0)
+    one, so the spectrum is the finite-displacement route's -- whatever
+    fills the (now empty) region outside R."""
+    from doped_spectra.hessian import BulkFiller, MLIPFiller
+    from doped_spectra.phonons import phonopy_to_pmg
+
+    out, info, fc, real = _partial_dir(tmp_path, radius=30.0)
     assert len(info["displaced_atoms"]) == 64
 
-    partial = gamma_point_ir_spectrum(out)
+    if filler == "clamped":
+        fill = None
+    elif filler == "bulk":
+        fill = BulkFiller(_real_ir(tmp_path))
+    else:
+        pytest.importorskip("ase")
+        from _harmonic import HarmonicCalculator
+
+        fill = MLIPFiller(HarmonicCalculator(phonopy_to_pmg(real.supercell), fc))
+    partial = gamma_point_ir_spectrum(out, fill=fill)
     full = gamma_point_ir_spectrum(_real_ir(tmp_path))
     assert partial.positions == pytest.approx(full.positions, rel=1e-5)
     assert partial.intensities == pytest.approx(full.intensities, rel=1e-4, abs=1e-8)
 
     md = partial.metadata
-    assert md["mode_source"] == "partial_hessian"
-    assert "partial Hessian" in md["partial_hessian"]["note"]
     assert md["n_displacement_calcs"] == 384
+    if filler == "clamped":
+        assert md["mode_source"] == "partial_hessian"
+        assert "partial Hessian" in md["partial_hessian"]["note"]
+    else:
+        assert md["mode_source"] == "hybrid_hessian"
+        assert md["hybrid_hessian"]["filler"] == filler
+        assert "hybrid Hessian" in md["hybrid_hessian"]["note"]
 
 
 def test_a_partial_hessian_refuses_nac_and_a_missing_defect(tmp_path):

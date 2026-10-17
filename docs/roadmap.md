@@ -266,3 +266,70 @@ Moved here from the README so the README itself stays a one-page overview.
       polarisation-resolved components, which need `ISYM=0`; and `spec
       report` support, once defect TAS exists. windows.py and report.py
       already treat negative peaks as features.
+14. **Cheaper IR and Raman for large defect cells.** For one NFPP defect
+    state (208 atoms, P1), full finite-displacement IR is 1,248 statics
+    plus a Born-charge run, ≈ 29,000–44,000 core-h, and Raman on 10
+    hand-picked modes is 20 LEPSILON runs, ≈ 900–5,600 core-h (the cost
+    plan's numbers, at 23–35 core-h per 208-atom static).
+    - **A hybrid Hessian.** *Done*: `hessian.py`, `fill=` on
+      `ir.gamma_modes` and `gamma_point_ir_spectrum`, and `--fill bulk
+      --bulk-fc DIR [--cutoff R]` on `spec ir parse` and `spec raman
+      setup`. The `--displace-within` runs give whole rows of the force
+      constants, since each holds the forces on every atom. The block
+      between the atoms outside R comes from bulk force constants mapped
+      onto the defect cell (Razinkovas et al., PRB 104, 045303 (2021),
+      Sec. V) or from an interatomic potential at the DFT geometry
+      (Sharma et al., arXiv:2505.01403, Eq. 6), and the acoustic sum rule
+      is restored exactly, with the Hessian kept symmetric. The clamped
+      partial Hessian stays the default, and its numbers have not moved.
+      At 4 Å around an Fe in NFPP this is 150–162 statics instead of
+      1,248 (`docs/techniques.md`, "What it costs").
+      - Checked on known answers: bulk CdTe embedded into itself, for any
+        R; spring networks with a stiffened bond or a vacancy, from the
+        same cell and from a smaller one.
+      - **Still to check on a real defect**: v_Cd(0)'s Te–Te dimer stretch
+        at 153.6 cm⁻¹ and the IR spectrum against R for each filler,
+        against the full 378-static set on BlueBEAR
+        (`scripts/vCd0_hybrid_hessian/` extracts the fixture).
+    - **Raman for every mode from the same displacement runs.** *Done*:
+      `atomic_raman.py`, `spec ir setup --with-epsilon`, `spec raman parse
+      --ir-dir [--bulk-tensors] [--modes-from] [--projection]`. LEPSILON or
+      LCALCEPS at each displacement gives d(eps)/du of every displaced
+      atom, and the Raman tensor of any mode follows in raman.py's
+      convention. Bulk atomic tensors, fitted with the site symmetry and
+      carried by the space group, cover the atoms outside R. The sum rule
+      is checked on every parse, and the noise is bounded from the runs'
+      own +/- pairs. Projection onto bulk Gamma modes (Hashemi et al.,
+      arXiv:1902.02143) is the fallback with no defect DFT; it lists the
+      modes it cannot describe.
+      - Checked on a bond-polarisability model: the T2 tensor of bulk CdTe
+        against per-mode d(eps)/dQ to 2e-5; a v_Cd dimer model to 2e-5.
+      - It is not cheaper than per-mode Raman for a few modes: six
+        dielectric runs per displaced atom against two per mode
+        (`docs/techniques.md`).
+      - **Still to check on real output**: the noise against the
+        displacement size, which sets the default
+        (`studies/2026-10-15_eps_displacement_noise/`), and the 9 per-mode
+        v_Cd(0) lines (`studies/2026-10-15_vCd0_atomic_raman/`).
+    - **A potential for the far field.** *Done*: `backends/mlip.py`, the
+      `mlip` engine (forces only, for IR and Raman), `--fill mlip --model`
+      on `spec ir parse`, `spec raman setup` and `spec raman parse`, `spec
+      ir mlip-data` and `spec ir mlip-validate`, and `spec ir setup
+      --rattled N`. Any ASE calculator, in float64, refused if its forces
+      are not its energy's gradient. Training data from relaxations,
+      displacement and rattled statics, refusing mixed physics, mixed
+      charge states and ISPIN = 1 energies of VASP 6.6.0. A validation
+      gate against DFT the model has not seen; only a passing model gives
+      a spectrum marked validated.
+      - Checked on exact harmonic potentials, and on edited copies of a
+        real 6.6.0 run for the training data.
+      - Run with MACE-MPA-0 on the real CdTe force constants: the bulk
+        modes 2.1 cm⁻¹ from DFT on average, 1.5 with DFT within 5 Å; the
+        guard passes it 200 times inside its tolerance; relaxed on its
+        own, it opens v_Cd(0)'s dimer from 2.83 to 4.10 Å
+        (`docs/techniques.md`).
+      - **Still to run**: fine-tuning, MatterSim (Python ≥ 3.12), and the
+        v_Cd(0) check (`studies/2026-10-15_vCd0_mlip/`, a GPU job for
+        BlueBEAR's A100s).
+    - **ML dielectric response** (MACE-Field, arXiv:2508.17870): a spike,
+      `docs/notes/ml_dielectric_spike.md`.

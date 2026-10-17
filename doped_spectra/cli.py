@@ -1596,6 +1596,8 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
             "--displace-within measures its radius from the defect: give "
             "--defect-frac-coords, or --from-json, which supplies it"
         )
+    if args.epsilon_method != "lepsilon" and not args.with_epsilon:
+        raise CLIError("--epsilon-method chooses how --with-epsilon computes eps: give --with-epsilon too")
 
     def _setup(output_dir: Path) -> dict:
         info = ir.generate_ir_calculation(
@@ -1605,7 +1607,16 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
             born_incar_settings=born_incar_settings or None,
             kpoints=kpoints, potcar_path=args.potcar,
             displace_within=args.displace_within, defect_frac_coords=args.defect_frac_coords,
+            with_epsilon=args.with_epsilon, epsilon_method=args.epsilon_method,
+            rattled=args.rattled, rattle_amplitude=args.rattle_amplitude,
         )
+        if args.rattled:
+            print(f"Rattled statics: {args.rattled}, every atom moved within {args.rattle_amplitude:g} A, "
+                  "for training a potential ('spec ir mlip-data').")
+        if args.with_epsilon:
+            print(f"Every displacement static also computes eps ({args.epsilon_method}): the same runs "
+                  "give the force constants and d(eps)/du of every displaced atom, for Raman "
+                  "('spec raman parse --ir-dir').")
         if args.displace_within is not None:
             n = len(info["displaced_atoms"])
             print(f"Partial Hessian: displacing the {n} atoms within {args.displace_within:g} A of "
@@ -1617,12 +1628,87 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup, structure)
 
 
+def _filler_from_args(args: argparse.Namespace):
+    """The hybrid-Hessian filler ``--fill`` asks for (``hessian.py``), or
+    ``None`` for the clamped partial Hessian."""
+    from . import ir
+    from .hessian import BulkFiller
+
+    fill = getattr(args, "fill", "clamped") or "clamped"
+    if fill != "bulk" and (args.bulk_fc or args.cutoff is not None):
+        raise CLIError("--bulk-fc and --cutoff belong to --fill bulk")
+    mlip_flags = args.model or args.mlip_validation or args.mlip_relax or args.no_conservative_check
+    if fill != "mlip" and mlip_flags:
+        raise CLIError("--model, --mlip-validation, --mlip-relax and --no-conservative-check belong to --fill mlip")
+    if fill == "clamped":
+        return None
+    directory = getattr(args, "dir", None) or getattr(args, "ir_dir", None)
+    if not ir.is_partial_hessian_directory(directory):
+        raise CLIError(
+            f"--fill {fill} completes a 'spec ir setup --displace-within' calculation, and "
+            f"{directory} is not one: it has the force constants of every atom already"
+        )
+    if fill == "bulk":
+        if not args.bulk_fc:
+            raise CLIError(
+                "--fill bulk needs --bulk-fc DIR: the bulk IR calculation whose force constants "
+                "describe the atoms outside R ('spec ir setup' on the bulk supercell, or a "
+                "VASP IBRION=5-8 run)"
+            )
+        return BulkFiller(args.bulk_fc, cutoff=args.cutoff)
+    if not args.model:
+        raise CLIError(
+            "--fill mlip needs --model: a potential by name (mace-mpa-0, mattersim-v1-5m, ...), "
+            "a model file, or module:function"
+        )
+    from .backends.mlip import load_model
+    from .hessian import MLIPFiller
+
+    calculator, model = load_model(args.model, device=args.device)
+    validation = json.loads(Path(args.mlip_validation).read_text()) if args.mlip_validation else None
+    return MLIPFiller(calculator, model=model, check=not args.no_conservative_check,
+                      relax=args.mlip_relax, validation=validation)
+
+
+def _print_hybrid_summary(provenance: dict) -> None:
+    """What a hybrid Hessian is, and the two numbers that say whether to
+    trust it, wherever its modes are used."""
+    hybrid = provenance["hybrid_hessian"]
+    n = len(hybrid["displaced_atoms"])
+    asr = hybrid["acoustic_sum_rule"]
+    largest = max(asr["correction_ev_per_ang2"]["displaced"]["max"],
+                  asr["correction_ev_per_ang2"]["outside"]["max"])
+    print(f"  Hybrid Hessian ({hybrid['filler']} filler, {n} atoms within "
+          f"{hybrid['displace_within_ang']:g} A displaced): {hybrid['note']}")
+    print(f"  acoustic sum rule: self-terms corrected by up to {largest:.3g} eV/A^2; rigid "
+          f"translations at {', '.join(f'{f:g}' for f in hybrid['acoustic_cm1'])} cm^-1")
+    if hybrid["pairs_zeroed"]:
+        print(f"  cutoff {hybrid['cutoff_ang']:g} A: {hybrid['pairs_zeroed']} pairs zeroed")
+    mlip = hybrid.get("mlip")
+    if mlip:
+        model = mlip.get("model") or {}
+        print(f"  potential: {model.get('name', mlip['calculator'])} (licence: "
+              f"{model.get('licence', 'unknown')}); force at the DFT geometry up to "
+              f"{mlip['residual_force_max_outside_ev_per_ang']:.3g} eV/A outside R "
+              f"({mlip['residual_force_max_ev_per_ang']:.3g} anywhere); validated: {mlip['validated']}")
+        relaxed = mlip.get("relaxation_diagnostic")
+        if relaxed:
+            print(f"  relaxed with the potential: atoms move up to {relaxed['largest_move_ang']:.3g} A "
+                  f"(rms {relaxed['rms_move_ang']:.3g} A)")
+    rows = (hybrid.get("bulk") or {}).get("dft_rows_against_bulk") or []
+    if rows:
+        edge = rows[-1]
+        print(f"  outermost displaced atom ({edge['species']} {edge['atom']}, "
+              f"{edge['distance_ang']:g} A): its DFT row is {edge['relative_difference']:.1%} "
+              "from the bulk row")
+
+
 def _cmd_ir_parse(args: argparse.Namespace) -> int:
     from . import ir
 
     spectrum = ir.gamma_point_ir_spectrum(
         args.dir, drop_below_cm1=args.drop_below, nac=args.nac, born_from=args.born_from,
-        check_eps_ion=not args.no_eps_ion_check,
+        check_eps_ion=not args.no_eps_ion_check, fill=_filler_from_args(args),
     )
     output = args.output or str(Path(args.dir) / "ir_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -1631,11 +1717,58 @@ def _cmd_ir_parse(args: argparse.Namespace) -> int:
     if partial:
         print(f"  Partial Hessian ({len(partial['displaced_atoms'])} atoms within "
               f"{partial['displace_within_ang']:g} A displaced): {partial['note']}")
+    if "hybrid_hessian" in spectrum.metadata:
+        _print_hybrid_summary(spectrum.metadata)
     check = spectrum.metadata.get("eps_ion_check") or {}
     if "relative_deviation" in check:
         print(f"  eps_ion check ({check['status']}): rebuilt from the modes and Born charges, "
               f"{check['relative_deviation']:.2%} from VASP's")
     return 0
+
+
+def _add_fill_args(parser: argparse.ArgumentParser) -> None:
+    """``--fill``/``--bulk-fc``/``--cutoff``: what describes the atoms
+    outside R of a ``--displace-within`` calculation (``hessian.py``)."""
+    parser.add_argument(
+        "--fill", choices=("clamped", "bulk", "mlip"), default="clamped",
+        help="For a --displace-within calculation: what describes the atoms outside R. "
+             "'clamped' (default): nothing, they are held fixed (a partial Hessian). 'bulk': "
+             "bulk force constants mapped onto the defect cell, a hybrid Hessian of the whole "
+             "cell (needs --bulk-fc). 'mlip': an interatomic potential at the DFT geometry "
+             "(needs --model)",
+    )
+    parser.add_argument(
+        "--model", default=None, metavar="NAME|PATH|module:function",
+        help="--fill mlip: the potential, by name (mace-mpa-0, mace-mp-0-medium, mace-omat-0, "
+             "mattersim-v1-5m, ...), a MACE model file, or module:function returning an ASE "
+             "calculator. Its name, version, weights hash and licence are recorded",
+    )
+    parser.add_argument("--device", default="cpu", help="--fill mlip: where the potential runs (cpu, cuda)")
+    parser.add_argument(
+        "--mlip-validation", default=None, metavar="FILE",
+        help="--fill mlip: the record 'spec ir mlip-validate' wrote for this model. Only a passing "
+             "one marks the spectrum validated",
+    )
+    parser.add_argument(
+        "--mlip-relax", action="store_true",
+        help="--fill mlip: also relax the cell with the potential, as a diagnostic of how far the "
+             "DFT geometry is from its minimum (the force constants stay at the DFT geometry)",
+    )
+    parser.add_argument(
+        "--no-conservative-check", action="store_true",
+        help="--fill mlip: use the potential even if its forces are not its energy's gradient "
+             "(recorded)",
+    )
+    parser.add_argument(
+        "--bulk-fc", default=None, metavar="DIR",
+        help="--fill bulk: the bulk IR calculation to take the force constants from ('spec ir "
+             "setup' on the supercell doped built the defect from, or a VASP IBRION=5-8 run)",
+    )
+    parser.add_argument(
+        "--cutoff", type=float, default=None, metavar="ANGSTROM",
+        help="--fill bulk: zero every pair farther apart than this. Required, below half its "
+             "smallest width, when the bulk cell is smaller than the defect cell",
+    )
 
 
 def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
@@ -1659,6 +1792,25 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
         "--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None,
         help="Defect position, for --displace-within (supplied by --from-json)",
     )
+    setup.add_argument(
+        "--with-epsilon", action="store_true",
+        help="Compute the dielectric tensor in every displacement static too, so the same runs "
+             "give d(eps)/du of each displaced atom: Raman for every mode ('spec raman parse "
+             "--ir-dir'). Each static then costs a LEPSILON (or LCALCEPS) run",
+    )
+    setup.add_argument(
+        "--epsilon-method", choices=("lepsilon", "lcalceps"), default="lepsilon",
+        help="With --with-epsilon: how eps is computed, as for 'spec raman setup' "
+             "(see inputs.raman_dielectric_incar)",
+    )
+    setup.add_argument(
+        "--rattled", type=int, default=0, metavar="N",
+        help="Also write N force statics of the cell with every atom moved within "
+             "--rattle-amplitude, for training an interatomic potential ('spec ir mlip-data'). "
+             "Zhou et al. used 40",
+    )
+    setup.add_argument("--rattle-amplitude", type=float, default=0.04, metavar="ANGSTROM",
+                       help="With --rattled: the largest move of each atom (default 0.04 A, Zhou et al.)")
     setup.set_defaults(func=_cmd_ir_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
@@ -1666,6 +1818,7 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--nac", action="store_true", help="Attach the non-analytic-term correction (see gamma_point_ir_spectrum's docstring)")
     parse.add_argument("--born-from", default=None, metavar="DIR", help="Take the Born charges and eps_inf from this IR calculation directory instead of --dir's own born_charges/ -- for a charged cell, whose modes are well defined but whose dielectric response is not (see gamma_point_ir_spectrum's docstring)")
     parse.add_argument("--drop-below", type=float, default=5.0, help="Discard modes below this frequency (cm^-1)")
+    _add_fill_args(parse)
     parse.add_argument(
         "--no-eps-ion-check", action="store_true",
         help="For a VASP IBRION=5-8 run: parse even when eps_ion rebuilt from the modes "
@@ -1679,9 +1832,104 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     )
     parse.set_defaults(func=_cmd_ir_parse)
 
+    data = stages.add_parser(
+        "mlip-data",
+        help="Write an extxyz training set and manifest for an interatomic potential, from DFT "
+             "runs the workflow already has",
+    )
+    data.add_argument("--output", required=True, help="Directory for train.xyz, test.xyz and the manifest")
+    data.add_argument("--relaxation", action="extend", nargs="+", default=[], metavar="VASPRUN",
+                      help="Relaxation vasprun.xml files: every ionic step of each")
+    data.add_argument("--ir-dir", action="append", default=[], metavar="DIR",
+                      help="A 'spec ir setup' calculation: all of its displacement and rattled statics "
+                           "(repeatable). Leave out the one 'spec ir mlip-validate' will check against")
+    data.add_argument("--rattled", action="extend", nargs="+", default=[], metavar="VASPRUN",
+                      help="Rattled statics' vasprun.xml files, e.g. DIR/rattled_statics/rattle-*/vasprun.xml")
+    data.add_argument("--hold-out", type=float, default=0.0,
+                      help="Fraction of the statics kept back as test.xyz, for the validation gate")
+    data.add_argument("--max-force", type=float, default=2.0,
+                      help="Drop frames with any force above this, eV/A (default 2, Turiansky et al.)")
+    data.add_argument("--seed", type=int, default=0)
+    data.set_defaults(func=_cmd_ir_mlip_data)
+
+    validate = stages.add_parser(
+        "mlip-validate",
+        help="Check a potential against DFT it has not seen: held-out forces, and its partial "
+             "Hessian against the DFT one over the same displaced atoms",
+    )
+    validate.add_argument("--dir", required=True, help="A finished --displace-within calculation")
+    validate.add_argument("--model", required=True, metavar="NAME|PATH|module:function")
+    validate.add_argument("--device", default="cpu")
+    validate.add_argument("--held-out", default=None, metavar="XYZ", help="test.xyz from 'spec ir mlip-data'")
+    validate.add_argument("--output", default=None, help="Record to write (default: <dir>/mlip_validation.json)")
+    validate.add_argument(
+        "--ignore-setting", action="append", default=[], metavar="TAG",
+        help="Accept a difference in this INCAR tag between --dir's runs and the model's training "
+             "data, known to be harmless (e.g. ISPIN, MAGMOM for a non-magnetic cell run at ISPIN=1 "
+             "and ISPIN=2 with zero moments); recorded. Repeatable",
+    )
+    for flag, key, unit in (("--max-force-rmse", "force_rmse_ev_per_ang", "eV/A"),
+                            ("--max-frequency-mae", "frequency_mae_cm1", "cm^-1"),
+                            ("--max-frequency-error", "frequency_max_cm1", "cm^-1"),
+                            ("--min-overlap-median", "overlap_median", ""),
+                            ("--min-overlap", "overlap_min", "")):
+        validate.add_argument(flag, type=float, default=None, dest=key,
+                              help=f"Threshold {unit} (default in backends.mlip.VALIDATION_THRESHOLDS)")
+    validate.set_defaults(func=_cmd_ir_mlip_validate)
+
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
     _add_common_plot_args(plot)
     plot.set_defaults(func=_cmd_plot_generic)
+
+
+def _cmd_ir_mlip_data(args: argparse.Namespace) -> int:
+    from .backends.mlip import mlip_training_data
+
+    manifest = mlip_training_data(
+        args.output, relaxations=args.relaxation, ir_dirs=args.ir_dir, rattled=args.rattled,
+        hold_out=args.hold_out, max_force=args.max_force, seed=args.seed,
+    )
+    frames = manifest["frames"]
+    written = [f"{name}.xyz ({frames[name]} frames)" for name in ("train", "test") if frames[name]]
+    print(f"Wrote {args.output}/{' and '.join(written)}"
+          + f"; charge state {manifest['charge_state']:+d}; {frames['dropped_above_max_force']} frames "
+          f"dropped above {manifest['max_force_ev_per_ang']:g} eV/A")
+    print(f"  train with: {manifest['train_with']}")
+    return 0
+
+
+def _cmd_ir_mlip_validate(args: argparse.Namespace) -> int:
+    from .backends.mlip import load_model, validate_model
+
+    calculator, model = load_model(args.model, device=args.device)
+    thresholds = {key: getattr(args, key) for key in ("force_rmse_ev_per_ang", "frequency_mae_cm1",
+                                                      "frequency_max_cm1", "overlap_median", "overlap_min")
+                  if getattr(args, key) is not None}
+    record = validate_model(calculator, args.dir, held_out=args.held_out, thresholds=thresholds, model=model,
+                            ignore_settings=args.ignore_setting)
+    output = args.output or str(Path(args.dir) / "mlip_validation.json")
+    Path(output).write_text(json.dumps(record, indent=1, default=_json_default))
+    print(f"Wrote {output}: validated = {record['validated']}")
+    for key, passed in record["checks"].items():
+        if key not in record["thresholds"]:
+            continue
+        value = record.get(key)
+        shown = "not checked" if value is None else f"{value:.4g}"
+        print(f"  {key}: {shown} ({'pass' if passed else 'FAIL'}, threshold {record['thresholds'][key]:g})")
+    overlap = record["training_overlap"]
+    if isinstance(overlap, dict):
+        print(f"  runs of {args.dir} in the model's training set: {overlap['in_training']} of "
+              f"{overlap['runs']} ({'pass' if overlap['in_training'] == 0 else 'FAIL'})")
+    else:
+        print(f"  training overlap {overlap}")
+    settings = record.get("settings_against_training")
+    if settings and settings["status"] == "checked":
+        shown = ", ".join(settings["differ"]) or "none"
+        print(f"  settings that differ from the training data: {shown}"
+              + (f" (ignored: {', '.join(settings['ignored'])})" if settings["ignored"] else ""))
+    elif settings:
+        print(f"  settings against the training data: {settings['status']}")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1736,7 +1984,7 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
     kpoints = _parse_kpoints(args.kpoints)
     raman_incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
-    freqs_cm1, eigendisplacements, mode_source = ir.gamma_modes(args.ir_dir)
+    freqs_cm1, eigendisplacements, mode_source = ir.gamma_modes(args.ir_dir, fill=_filler_from_args(args))
     if eigendisplacements.shape[1] != len(structure):
         raise CLIError(
             f"--ir-dir {args.ir_dir} has modes for {eigendisplacements.shape[1]} atoms, "
@@ -1749,6 +1997,9 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
     if mode_source["mode_source"] == "partial_hessian":
         print(f"Modes from a partial Hessian ({args.ir_dir}): "
               f"{mode_source['partial_hessian']['note']}")
+    if mode_source["mode_source"] == "hybrid_hessian":
+        print(f"Modes from a hybrid Hessian ({args.ir_dir}):")
+        _print_hybrid_summary(mode_source)
 
     def _setup(output_dir: Path) -> dict:
         return raman.generate_raman_calculation(
@@ -1764,11 +2015,67 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
 def _cmd_raman_parse(args: argparse.Namespace) -> int:
     from . import raman
 
+    if bool(args.dir) == bool(args.ir_dir):
+        raise CLIError(
+            "give --dir (a 'spec raman setup' directory, per-mode Raman) or --ir-dir (a "
+            "'spec ir setup --with-epsilon' directory: every mode from atomic Raman tensors, "
+            "or with --projection from the bulk's Gamma modes)"
+        )
+    if args.ir_dir:
+        return _raman_parse_from_ir(args)
+    if args.projection or args.bulk_tensors or args.fill != "clamped" or args.bulk_fc:
+        raise CLIError("--projection, --bulk-tensors and --fill go with --ir-dir, not --dir")
     structure = _read_structure(args.structure) if args.structure else None
     spectrum = raman.parse_raman_calculation(args.dir, structure=structure)
     output = args.output or str(Path(args.dir) / "raman_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output} ({spectrum.positions.size} modes)")
+    return 0
+
+
+def _raman_parse_from_ir(args: argparse.Namespace) -> int:
+    """``spec raman parse --ir-dir``: every mode, from atomic Raman tensors
+    or by projection (atomic_raman.py)."""
+    from . import atomic_raman
+
+    # --fill completes the calculation the modes come from; _filler_from_args
+    # reads that directory from args.dir.
+    args.dir = args.modes_from or args.ir_dir
+    fill = _filler_from_args(args)
+    if args.projection:
+        if args.modes_from:
+            raise CLIError("--modes-from goes with the atomic route; --projection takes the modes of --ir-dir")
+        if not args.bulk_tensors:
+            raise CLIError(
+                "--projection needs --bulk-tensors DIR: the bulk 'spec ir setup --with-epsilon' "
+                "calculation whose Gamma modes and Raman tensors the modes are projected onto"
+            )
+        spectrum = atomic_raman.projected_raman_spectrum(
+            args.ir_dir, args.bulk_tensors, fill=fill, threshold=args.projection_threshold,
+        )
+    else:
+        spectrum = atomic_raman.atomic_raman_spectrum(
+            args.ir_dir, fill=fill, bulk_tensors=args.bulk_tensors, modes_from=args.modes_from,
+        )
+    output = args.output or str(Path(args.ir_dir) / "raman_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    md = spectrum.metadata
+    print(f"Wrote {output} ({spectrum.positions.size} modes; {md['raman_route']})")
+    if "hybrid_hessian" in md:
+        _print_hybrid_summary(md)
+    sum_rule = md.get("sum_rule")
+    if sum_rule:
+        print(f"  Raman sum rule ({sum_rule['status']}): sum_a d(eps)/du_a is "
+              f"{sum_rule['relative']:.2%} of the largest atomic tensor")
+    tensors = md.get("atomic_tensors") or {}
+    if "signal_to_noise" in tensors:
+        print(f"  eps signal over noise: median {tensors['signal_to_noise']['median']:.3g}")
+    missing = md.get("not_described") or []
+    if missing:
+        shown = ", ".join(f"{m['frequency_cm1']:.1f} ({m['captured_weight']:.2f})" for m in missing[:8])
+        more = f" and {len(missing) - 8} more" if len(missing) > 8 else ""
+        print(f"  NOT DESCRIBED by the projection, left out of the spectrum: {len(missing)} modes, "
+              f"cm^-1 (captured weight): {shown}{more}")
     return 0
 
 
@@ -1779,6 +2086,7 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
     setup = stages.add_parser("setup", help="Write the +/-step LEPSILON VASP inputs for the selected modes")
     _add_common_setup_args(setup)
     setup.add_argument("--ir-dir", required=True, help="Where the modes come from: a completed 'spec ir setup' directory, or a finished VASP IBRION=7/8 (DFPT) or 5/6 run")
+    _add_fill_args(setup)
     setup.add_argument("--step", type=float, default=0.01, help="Normal-coordinate displacement step")
     setup.add_argument(
         "--epsilon-method", choices=("lepsilon", "lcalceps"), default="lepsilon",
@@ -1796,7 +2104,34 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
     setup.set_defaults(func=_cmd_raman_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
-    parse.add_argument("--dir", required=True, help="generate_raman_calculation output directory")
+    parse.add_argument("--dir", default=None, help="generate_raman_calculation output directory (per-mode Raman)")
+    parse.add_argument(
+        "--ir-dir", default=None,
+        help="A 'spec ir setup --with-epsilon' calculation instead: Raman for every mode, from the "
+             "atomic Raman tensors its displacement statics give (atomic_raman.py)",
+    )
+    parse.add_argument(
+        "--bulk-tensors", default=None, metavar="DIR",
+        help="With --ir-dir: a bulk 'spec ir setup --with-epsilon' finite-displacement calculation, "
+             "whose atomic Raman tensors describe the atoms outside R (and, with --projection, "
+             "whose Gamma modes the modes are projected onto)",
+    )
+    parse.add_argument(
+        "--projection", action="store_true",
+        help="With --ir-dir and --bulk-tensors: project each mode onto the bulk's Gamma modes "
+             "(Hashemi et al. 2019) instead, which needs no eps from --ir-dir. Modes it cannot "
+             "describe are listed and left out",
+    )
+    parse.add_argument(
+        "--modes-from", default=None, metavar="DIR",
+        help="With --ir-dir: take the modes from this IR calculation of the same cell (a full "
+             "finite-displacement or DFPT run), and the Raman tensors from --ir-dir's eps runs",
+    )
+    parse.add_argument(
+        "--projection-threshold", type=float, default=0.8,
+        help="With --projection: the captured weight below which a mode is not described (default 0.8)",
+    )
+    _add_fill_args(parse)
     parse.add_argument("--structure", default=None, help="Undisplaced structure, for a POSCAR-hash integrity check")
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/raman_spectrum.json)")
     parse.add_argument(
@@ -4562,6 +4897,11 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print(_dependency_status("phonopy", "phonopy", _require_phonopy))
     print(_dependency_status("galore", "galore", _require_galore))
     print(_feff_status())
+    from .backends.mlip import mlip_status
+
+    print("Interatomic potentials for '--fill mlip' (optional; 'mlip' extra or pip install mattersim):")
+    for line in mlip_status():
+        print(f"  {line}")
     print()
     print("Implemented backend capabilities (setup and parse):")
     for name in available_backends():

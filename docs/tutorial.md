@@ -189,6 +189,83 @@ spec photoemission plot --input vCd0/pdos/photoemission_spectrum.json \
     --bulk bulk/pdos/photoemission_spectrum.json --output vCd0_pdos.png
 ```
 
+### 3.2b A large defect cell: displace only the atoms near the defect
+
+A full finite-displacement set is 6 statics per atom: 378 for v_Cd(0),
+1,248 for a 208-atom NFPP defect. `--displace-within R` displaces only the
+atoms within R Å of the defect. Each of those runs still gives the forces
+on every atom, so the parse can complete the rest of the cell from the
+bulk's force constants instead of holding it fixed:
+
+```bash
+spec ir setup --structure vCd0_CONTCAR --output-dir vCd0/ir_near \
+    --displace-within 6 --defect-frac-coords 0.0 0.0 0.0
+# ... run every phonon_displacements/disp-*/ and born_charges/ with VASP ...
+
+spec ir parse --dir vCd0/ir_near                                # clamped: a partial Hessian
+spec ir parse --dir vCd0/ir_near --fill bulk --bulk-fc bulk/ir  # the whole cell
+```
+
+`--bulk-fc` is a finished `spec ir setup` of the bulk supercell doped
+built the defect from (section 3.1), or a VASP IBRION=5-8 run. The parse
+prints what the frequencies now are, how much the acoustic sum rule had
+to be corrected, and how far the outermost displaced atom's DFT row is
+from the bulk row of its site: a few per cent there means R is large
+enough. Grow R until the lines you care about stop moving. The same
+`--fill`/`--bulk-fc` flags work on `spec raman setup --ir-dir`.
+[`techniques.md`](techniques.md#a-hybrid-hessian-dft-near-the-defect-bulk-or-a-potential-elsewhere)
+has the costs and what is refused.
+
+**Raman for every mode from the same runs.** Add `--with-epsilon` to the
+setup, and each displacement static computes the dielectric tensor too.
+The atoms outside R then need bulk Raman tensors, from the same setup on a
+bulk cell (2 runs for CdTe by symmetry):
+
+```bash
+spec ir setup --structure vCd0_CONTCAR --output-dir vCd0/ir_near \
+    --displace-within 6 --defect-frac-coords 0.0 0.0 0.0 --with-epsilon
+spec ir setup --structure CdTe_bulk_CONTCAR --output-dir bulk/eps --with-epsilon --symprec 0.01
+# ... run them ...
+spec raman parse --ir-dir vCd0/ir_near --fill bulk --bulk-fc bulk/ir --bulk-tensors bulk/eps
+# no eps in the defect runs at all: project onto the bulk's Gamma modes instead
+spec raman parse --ir-dir vCd0/ir_near --fill bulk --bulk-fc bulk/ir --bulk-tensors bulk/eps --projection
+```
+
+The projection prints the modes it cannot describe, the dimer stretch
+among them, and leaves them out of the spectrum.
+[`techniques.md`](techniques.md#raman-for-every-mode-from-the-ir-displacement-runs)
+says when each route pays.
+
+**An interatomic potential for the far field.** With no bulk force
+constants, or a bulk cell too small for them, `--fill mlip` takes the
+atoms outside R from a potential. A foundation model needs no training,
+only a check against DFT it has not seen. A fine-tuned one needs about
+50 statics more per charge state:
+
+```bash
+pip install "doped-spectra[mlip]"
+# the setup above, with 50 rattled statics as well
+spec ir setup --structure vCd0_CONTCAR --output-dir vCd0/ir_near \
+    --displace-within 6 --defect-frac-coords 0.0 0.0 0.0 --rattled 50 --force-ispin2
+# ... run them all with VASP ...
+spec ir mlip-data --output vCd0_0_data --relaxation vCd0/relax/vasprun.xml \
+    --rattled vCd0/ir_near/rattled_statics/rattle-*/vasprun.xml --hold-out 0.2
+# ... fine-tune on a GPU with the command the manifest prints ...
+cp vCd0_0_data/mlip_data_manifest.yaml vCd0_0.model.training.yaml
+spec ir mlip-validate --dir vCd0/ir_near --model vCd0_0.model --held-out vCd0_0_data/test.xyz
+spec ir parse --dir vCd0/ir_near --fill mlip --model vCd0_0.model \
+    --mlip-validation vCd0/ir_near/mlip_validation.json
+```
+
+`mlip-validate` must see runs the model was not trained on: here the
+displacements, kept out of `mlip-data`. With the training manifest next
+to the model, it checks that by hash. Only a model that passes every
+check gives a spectrum marked `validated: true`. A foundation model
+(`--model mace-mpa-0`) skips the training: `spec ir mlip-data
+--rattled ... --hold-out 1` writes every static as held-out frames.
+[`techniques.md`](techniques.md#the-mlip-filler-a-potential-for-the-far-field)
+has the checks, the licences of the models and the cost.
+
 ### 3.3 v_Cd(−2): IR on a charged cell
 
 `spec ir setup --from-json` **refuses** a charged entry, and that refusal

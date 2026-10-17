@@ -340,6 +340,110 @@ geometry, the neutral system sits in a diabatic configuration. It can
 converge poorly, or to fractional occupations. That is visible in the
 output and is not something this package can guess at — look.
 
+## A hybrid Hessian is only as good as the seam between its sources
+
+`--fill bulk` puts DFT force constants next to bulk ones
+([`techniques.md`](techniques.md#a-hybrid-hessian-dft-near-the-defect-bulk-or-a-potential-elsewhere)).
+Where the two meet, they have to describe the same crystal.
+
+- **Run the bulk with the defect's settings.** Functional, U, ENCUT,
+  PREC and the lattice parameter must match the displacement runs. A
+  mismatch does not fail anything; it shows up as a large sum-rule
+  correction on the atoms outside R, and as DFT rows far from the bulk
+  rows at the edge of R. `spec ir parse` prints the outermost displaced
+  atom's difference. It should be a few per cent. A lattice that differs
+  by more than about 0.5% is refused outright.
+- **A smaller bulk cell aliases.** A periodic cell's force constant is
+  summed over the periodic images of the pair, so it describes one pair
+  only below half the cell's smallest width. Past that, it is refused.
+  For NFPP's 104-atom cell (6.49 × 10.61 × 18.0 Å) that leaves pairs
+  within 3.24 Å, about the first shell.
+- **Symmetry decides what the bulk costs.** At the default `--symprec
+  1e-5` the relaxed 208-atom NFPP bulk keeps 2 of its 8 symmetry
+  operations, and Phonopy writes 624 displacements instead of 156. For a
+  bulk cell, `spec ir setup --symprec 0.01` finds them. For a defect
+  cell keep the default: a looser tolerance imposes symmetries the relaxed
+  defect only nearly has.
+- **doped's "Wigner-Seitz radius" is half the *largest* width.**
+  `doped.utils.parsing.get_wigner_seitz_radius` is documented as "the
+  maximum radius of a sphere fitting inside the cell" but returns
+  `max(widths) / 2`: 10 Å for a 5 × 10 × 20 Å cell, where the largest
+  sphere that fits has radius 2.5 Å. A cubic cell is unaffected. The
+  aliasing rule above needs the smallest width, so `hessian.py` computes
+  it itself (`perpendicular_widths`). doped's own
+  `check_atom_mapping_far_from_defect`, which the bulk filler also runs,
+  uses that radius to decide which atoms are far from the defect, and so
+  looks at fewer of them in a non-cubic cell.
+
+## Raman from atomic tensors: what can go quietly wrong
+
+`spec raman parse --ir-dir` builds every mode's Raman tensor from
+d(eps)/du ([`techniques.md`](techniques.md#raman-for-every-mode-from-the-ir-displacement-runs)).
+
+- **A displacement too small for eps.** Moving one atom of a 64-atom cell
+  by 0.01 Å changes a cell-averaged eps by little. If that change is not
+  well above the SCF noise, the tensors are noise and the spectrum still
+  looks like one. The parse bounds the noise from the runs' own ± pairs
+  and warns below a signal-to-noise of 3; the default displacement is to
+  be fixed by the prepared measurement, not by habit.
+- **Bulk tensors from other settings or another k-sampling.** The bulk
+  tensors and the defect runs meet at the edge of R, like the bulk and
+  DFT force constants. A primitive cell on a dense mesh against a Γ-only
+  defect cell is a mismatch of this kind. It shows in the sum rule; the
+  cleanest bulk tensors for a Γ-only defect cell are the same supercell's,
+  also Γ-only, which costs 2 runs for CdTe by symmetry.
+- **The projection only sees what the bulk has.** A dimer, a defect site
+  or a newly active zone-boundary mode has no weight in the bulk's Γ
+  modes, and those are exactly the lines that identify a defect. They are
+  listed as not described, and left out, rather than drawn small. Where
+  the bulk's Γ optical modes are close in frequency to its folded ones, a
+  defect mixes them, and in a small cell little or nothing may be
+  described at all.
+- **Per-mode Raman is still cheaper for a few modes.** Six dielectric runs
+  per displaced atom against two per mode: for fewer than 3 × (displaced
+  atoms) modes, select them and run per mode.
+
+## An interatomic potential that looks fine and is not
+
+`--fill mlip` takes the far field from a potential
+([`techniques.md`](techniques.md#the-mlip-filler-a-potential-for-the-far-field)).
+Most of what goes wrong gives a spectrum that looks normal.
+
+- **Forces that are not the energy's gradient.** Some universal models
+  predict forces directly. Their force constants are not symmetric, and
+  their phonons are poor, often imaginary (Loew et al.,
+  arXiv:2412.16551). The guard measures that symmetry and refuses them. It
+  does not compare forces with −dE/dx: float32 energies round enough to
+  fail such a test on a 216-atom cell while the float32 force constants
+  are right to 0.015 cm⁻¹ (MACE-MPA-0 on CdTe).
+- **A universal potential need not know the defect.** Relaxed with
+  MACE-MPA-0, v_Cd(0)'s Te–Te dimer opens from 2.83 Å to 4.10 Å, the
+  vacancy's bulk-like shape. Its force constants away from the defect are
+  close to DFT's (1.5 cm⁻¹ on average, bulk CdTe); keep the defect itself
+  inside R, where the DFT rows are, or fine-tune.
+- **The DFT geometry is not the potential's minimum.** Its force
+  constants are taken there anyway, to match the DFT rows. The parse
+  warns above 0.05 eV/Å of residual force. `--mlip-relax` says how far
+  the potential's minimum is.
+- **Validating on the training data.** Fine-tuning on the
+  `--displace-within` statics and then validating on them proves nothing.
+  Keep the validation runs out of `spec ir mlip-data`. With
+  `<model>.training.yaml` next to the model, `mlip-validate` checks this by
+  hash and fails the gate on any overlap.
+- **One charge state per potential.** A potential cannot tell v_Cd(0)
+  from v_Cd(−2) with the same atoms. Training data mixing charge states
+  is refused, and a model with its training record is refused on another
+  charge state. A foundation model has no record, so nothing checks it.
+- **ISPIN = 1 energies of VASP 6.6.0.** On one build they are wrong
+  (Known issues, above): the 64-atom CdTe statics in `tests/data` report a
+  total energy of +409.1 eV. A potential trained on them learns the
+  error, so `spec ir mlip-data` refuses them. The forces are right, but
+  the training uses energies too.
+- **The licence travels with the weights.** A model fine-tuned from
+  MACE-OMAT-0 or a multihead MACE model is under the Academic Software
+  License, not MIT ([`licence.md`](licence.md)). The model record keeps
+  the licence; a file it does not know is `unknown`.
+
 ## Potential alignment on a charged supercell
 
 Every VASP calculation fixes its own electrostatic zero. Two supercells
