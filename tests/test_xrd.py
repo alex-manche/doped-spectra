@@ -174,12 +174,15 @@ def _outcar(path, stress, *, ispin=2, encut=450.0, volume=2241.12, version="6.6.
 def test_the_elastic_dipole_and_its_refusals(tmp_path):
     bulk = _outcar(tmp_path / "bulk_OUTCAR", [1.0, 1.0, 1.0, 0, 0, 0])
     defect = _outcar(tmp_path / "defect_OUTCAR", [-9.0, -9.0, -11.0, 0.5, 0, 0])
-    with pytest.raises(ValueError, match="has not been measured"):
-        xrd.elastic_dipole(defect, bulk)
+    assert xrd.VASP_STRESS_SIGN == -1  # measured: studies/2026-10-15_xrd_stress_sign/
+    measured, record = xrd.elastic_dipole(defect, bulk)
+    assert record["stress_sign"] == -1 and record["stress_sign_from"] == "VASP_STRESS_SIGN"
+    with pytest.raises(ValueError, match="must be"):
+        xrd.elastic_dipole(defect, bulk, stress_sign=0)
     dipole, record = xrd.elastic_dipole(defect, bulk, stress_sign=-1)
     printed = np.array([[-10.0, 0.5, 0.0], [0.5, -10.0, 0.0], [0.0, 0.0, -12.0]])
     assert dipole == pytest.approx(2241.12 * printed * xrd.KBAR_TO_EV_PER_A3, rel=1e-12)
-    assert record["stress_sign_from"] == "given"
+    assert record["stress_sign_from"] == "given" and np.array_equal(dipole, measured)
     with pytest.raises(ValueError, match="differ in"):
         xrd.elastic_dipole(_outcar(tmp_path / "d2", [0] * 6, encut=500.0), bulk, stress_sign=-1)
     with pytest.raises(ValueError, match="ISPIN = 1 run of VASP 6.6.0"):
@@ -292,7 +295,7 @@ def test_spec_xrd_end_to_end(tmp_path, capsys):
                                                         "dirs": {0: "vCd0"}}}}))
     run = ["xrd", "sample", "--bulk-structure", str(tmp_path / "bulk.vasp"), "--bulk-supercell", str(tmp_path / "bulk_sc"),
            "--defects", str(defects), "--elastic", "53.5", "36.7", "19.9", "--output-dir", str(tmp_path / "s")]
-    assert cli.main(run) == 1  # the sign of VASP's stress is not measured yet
+    assert cli.main(run) == 0  # the measured sign, xrd.VASP_STRESS_SIGN
     assert cli.main([*run, "--vasp-stress-sign", "-1", "--resolution", "0.01"]) == 0
     printed = capsys.readouterr().out
     assert "delta a / a = -" in printed and "below the resolution" in printed

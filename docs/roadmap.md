@@ -358,10 +358,11 @@ Moved here from the README so the README itself stays a one-page overview.
     the elastic dipole (Clouet et al.) and the excess amplitudes at the
     bulk's reflections, with peak shifts against a resolution the user
     gives.
-    - **Still to do**: measure the sign of VASP's printed stress
-      (`studies/2026-10-15_xrd_stress_sign/`, prepared), then quote
-      v_Cd(0)'s dipole; check the elastic-moduli reader on a real
-      IBRION = 6 OUTCAR.
+    - **Done 2026-10-17**: the sign of VASP's printed stress, measured
+      (VASP prints pressure); CdTe's elastic constants and v_Cd(0)'s
+      dipole at Γ (`studies/2026-10-15_xrd_stress_sign/`).
+    - **Still to do**: a test on the real sign and IBRION = 6 OUTCARs;
+      v_Cd(0) at 2×2×2.
     - **Then**: Bruneval, Varvenne, Crocombette & Clouet's correction for
       the pressure of charged cells (PRB 91, 024107 (2015)), since doped's
       fractions often make a charged state the majority; diffuse (Huang)

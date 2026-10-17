@@ -2100,7 +2100,7 @@ def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
     elastic.add_argument("--no-strain", action="store_true",
                          help="Leave the lattice unstrained: only the amplitudes change (recorded)")
     sample_stage.add_argument("--vasp-stress-sign", type=int, choices=(-1, 1), default=None,
-                              help="The measured sign of VASP's printed stress (xrd.measure_stress_sign); recorded")
+                              help="Override the sign of VASP's printed stress (default -1, measured: VASP prints pressure; xrd.VASP_STRESS_SIGN); recorded")
     sample_stage.add_argument("--allow-charged", action="store_true",
                               help="Use charged cells' stress, whose pressure is not uniquely defined; recorded")
     sample_stage.add_argument("--resolution", type=float, default=None,

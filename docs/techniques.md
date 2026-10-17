@@ -1126,7 +1126,7 @@ such.
 ```bash
 spec xrd pattern --structure CdTe_conventional.cif --wavelength CuKa --two-theta 10 90
 spec xrd sample --bulk-structure CdTe_conventional.cif --bulk-supercell bulk/relax --defects defects.yaml \
-    --elastic-outcar elastic/OUTCAR --vasp-stress-sign SIGN --resolution 0.005   # SIGN: as measured, below
+    --elastic-outcar elastic/OUTCAR --resolution 0.005
 spec xrd plot --input sample_xrd.json
 ```
 
@@ -1156,12 +1156,14 @@ N_X the mean strain is ε̄_ij = Σ_X N_X S_ijkl P_kl^X; in a cubic host,
   have the same cell; anything else is refused.
 - **ISPIN = 1 runs of this VASP 6.6.0 build are refused.** Their stress is
   wrong: every CdTe fixture here prints about 2,144 kB (214 GPa).
-- **The sign of VASP's printed stress is not assumed.** It is measured:
-  pressure must rise on compression, so the compressed of two cells prints
-  the larger mean if VASP prints pressure (`xrd.measure_stress_sign`). No
-  output here can measure it, so `studies/2026-10-15_xrd_stress_sign/`
-  is prepared to. Until it has run, `--vasp-stress-sign` must be given, and
-  it is recorded.
+- **The sign of VASP's printed stress is measured, not assumed.**
+  Pressure must rise on compression, so the compressed of two cells prints
+  the larger mean if VASP prints pressure (`xrd.measure_stress_sign`). On
+  VASP 6.6.0 at ISPIN = 2 it does: primitive CdTe at 0.99 a0 against
+  1.01 a0 (`studies/2026-10-15_xrd_stress_sign/`, run 2026-10-17). At
+  a0 the print, +13.27 kB, agrees with −dE/dV from the three energies,
+  +14.58 kB. So `xrd.VASP_STRESS_SIGN` is −1; `--vasp-stress-sign`
+  overrides it, recorded.
 - Elastic constants are given (`--elastic C11 C12 C44`, cubic) or read
   from a VASP IBRION = 6, ISIF = 3 OUTCAR ("TOTAL ELASTIC MODULI", whose
   rows VASP orders XX YY ZZ XY YZ ZX; they are put in Voigt order). Cubic
@@ -1197,8 +1199,23 @@ zooms on the strongest reflection wide enough that a relative change of
 
 **What it costs**: nothing beyond the fixed-cell relaxations doped already
 runs, the bulk supercell with their settings, and one IBRION = 6 run of the
-primitive cell for the elastic constants. The sign measurement is 2–4
-core-h (`studies/2026-10-15_xrd_stress_sign/`).
+primitive cell for the elastic constants. The sign measurement cost
+2–4 core-h (estimate; `studies/2026-10-15_xrd_stress_sign/`).
+
+**Measured on CdTe** (same runs; PBE, ENCUT 450 eV, ISPIN = 2, the
+fixtures' a0 = 6.5434 Å):
+
+| quantity | value |
+|---|---|
+| C11, C12, C44 (GPa), IBRION = 6 | 52.5, 35.8, 19.2 |
+| B (GPa), from the C's / from E(V) | 41.4 / 41.8 |
+
+These are at the fixtures' a0, where the cell is under +13 kB, not at
+PBE's own lattice parameter. No experimental comparison is quoted here.
+
+v_Cd(0), 63 atoms at Γ against the 64-atom bulk at Γ: Tr P = −14.79 eV,
+relaxation volume −19.11 Å³, δa/a = −6.4 × 10⁻⁷ at 10¹⁷ cm⁻³. Γ only, as
+the relaxation was run; the 2×2×2 pair (stage 2) is not run.
 
 **Checked on known answers** (`tests/test_xrd.py`): pymatgen's X-ray and
 neutron patterns; a pristine supercell gives n F_prim at the bulk's
@@ -1209,8 +1226,7 @@ the cubic relaxation volume; the dipole, its refusals and the sign
 measurement on synthetic OUTCARs; the elastic-moduli reader; and `spec xrd`
 end to end.
 
-**Not done**: the stress sign is not yet measured, so no real dipole is
-quoted; the elastic-moduli reader has not met a real IBRION = 6 OUTCAR;
-diffuse scattering; anomalous dispersion; Bruneval's correction for charged
+**Not done**: no test reads the real sign or IBRION = 6 OUTCARs yet (they
+are on BlueBEAR); v_Cd(0)'s dipole is Γ only; diffuse scattering; anomalous dispersion; Bruneval's correction for charged
 cells.
 

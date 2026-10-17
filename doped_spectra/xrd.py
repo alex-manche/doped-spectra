@@ -43,11 +43,13 @@ delta a / a = N DeltaV / 3 with DeltaV = Tr P / (3B). Elastic constants
 are given, or read from a VASP IBRION = 6, ISIF = 3 OUTCAR ("TOTAL
 ELASTIC MODULI"). The bulk modulus alone is used only for a cubic host.
 
-The sign of VASP's printed stress is **not assumed**: ``VASP_STRESS_SIGN``
-stays ``None`` until it is measured on real ISPIN = 2 output
-(``measure_stress_sign``: pressure must rise on compression;
-``studies/2026-10-15_xrd_stress_sign/``). Until then the OUTCAR route
-needs ``stress_sign`` given, recorded. Every ISPIN = 1 stress of the VASP
+The sign of VASP's printed stress is **measured, not assumed**
+(``measure_stress_sign``: pressure must rise on compression). On VASP
+6.6.0, ISPIN = 2, primitive CdTe at 0.99 and 1.01 a0 printed a larger mean
+for the compressed cell, so VASP prints pressure and ``VASP_STRESS_SIGN``
+is -1 (``studies/2026-10-15_xrd_stress_sign/``, BlueBEAR job 57845878;
+at a0 the print, +13.27 kB, agrees with -dE/dV, +14.58 kB). ``stress_sign``
+overrides it, recorded. Every ISPIN = 1 stress of the VASP
 6.6.0 build in ``docs/pitfalls.md`` is wrong (2,144 kB on 64-atom CdTe), so
 those runs are refused.
 
@@ -107,9 +109,8 @@ __all__ = [
 KBAR_TO_EV_PER_A3 = 1e8 / 1.602176634e11
 
 #: Standard (tensile-positive) stress = VASP_STRESS_SIGN x VASP's printed
-#: "in kB" stress. ``None`` until measured on real output (module
-#: docstring, part 2a).
-VASP_STRESS_SIGN: int | None = None
+#: "in kB" stress. Measured: VASP prints pressure (module docstring, part 2a).
+VASP_STRESS_SIGN: int | None = -1
 
 _XRD_REASON = ("Its reflections are mapped onto the bulk's through M, so the bulk structure must be the cell "
                "the defect supercell was built from, or one that tiles it without rotation.")
@@ -447,14 +448,13 @@ def elastic_dipole(
     stresses of a fixed-cell defect relaxation and the bulk supercell with
     the same settings (module docstring, part 2a). ``stress_sign``: the
     measured sign of VASP's printed stress (default ``VASP_STRESS_SIGN``,
-    refused while that is unmeasured). A charged cell is refused unless
+    -1, measured). A charged cell is refused unless
     ``allow_charged``."""
     sign = VASP_STRESS_SIGN if stress_sign is None else int(stress_sign)
     if sign not in (1, -1):
         raise ValueError(
-            "The sign of VASP's printed stress has not been measured on real output yet (xrd.py, part 2a): "
-            "measure it (xrd.measure_stress_sign; studies/2026-10-15_xrd_stress_sign/) and pass "
-            "stress_sign= (CLI --vasp-stress-sign), which is recorded."
+            f"stress_sign must be +1 or -1, not {stress_sign!r} (xrd.measure_stress_sign; VASP 6.6.0 "
+            "prints pressure, so -1: studies/2026-10-15_xrd_stress_sign/)"
         )
     if charge != 0 and not allow_charged:
         raise ValueError(

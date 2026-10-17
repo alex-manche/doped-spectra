@@ -493,8 +493,9 @@ What it cannot see:
   refuses such runs; the difference of two of them is not to be trusted
   either.
 - **Which way VASP prints stress** decides the sign of every lattice shift.
-  It is measured, not read (`xrd.measure_stress_sign`), and until the
-  prepared measurement runs it must be given.
+  It is measured, not read (`xrd.measure_stress_sign`): VASP 6.6.0 prints
+  pressure, compressive positive, so the standard stress is −1 times the
+  print (`xrd.VASP_STRESS_SIGN`).
 
 ## Potential alignment on a charged supercell
 
