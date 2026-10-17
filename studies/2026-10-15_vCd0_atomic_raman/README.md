@@ -86,14 +86,18 @@ geometry with model data, against a reference made from the model.
 
 ```bash
 python generate.py --check-against /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonopy_disp.yaml   # writes runs/ and dirs.txt
-export POTCAR_SOURCE=/rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/bulk/_IR/born_charges/POTCAR   # any Cd+Te POTCAR, Cd first
 sbatch --array=1-98 job.sh            # stage 1; then --array=99-158, then 159-170
 python compare.py --full-fd /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR
 ```
 
 `job.sh` is `../2026-10-15_eps_displacement_noise/job.sh` (copied here):
-it refuses to run outside `studies/`, refuses an INCAR without
-ISPIN = 2, copies the POTCAR on BlueBEAR and checks its species. Nothing
+it refuses to run outside `studies/` and refuses an INCAR without
+ISPIN = 2. It builds the POTCAR on BlueBEAR, where it stays, from
+`/rds/homes/m/manchea/POT/PBE/potpaw_PBE.54`. `POTCAR_SOURCE` overrides
+that, as a library or one file; pass it with
+`sbatch --export=ALL,POTCAR_SOURCE=...`, as sbatch may not pass on the login
+shell's variables. Any POTCAR but the fixtures' (PAW_PBE Cd 06Sep2000, Te
+08Apr2002) is refused. Nothing
 is written into the full run's directory: `compare.py` reads it through
 symlinks. `runs/` and `dirs.txt` are not in git: `generate.py` writes
 them. The `born_charges/` directories `generate.py` also writes are not in

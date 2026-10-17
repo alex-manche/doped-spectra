@@ -47,7 +47,7 @@ refuses this cell, as it should: the relaxation moved two second-shell Cd
 
 ```bash
 python generate.py                     # done; rerun on BlueBEAR after the atomic-Raman generate.py
-sbatch --array=1-50 job.sh             # with POTCAR_SOURCE set
+sbatch --array=1-50 job.sh
 spec ir mlip-data --output data --rattled runs/rattled/rattle-*/vasprun.xml --hold-out 0.2
 
 # once, on a login node: compute nodes may have no internet
@@ -59,8 +59,13 @@ python check.py --model vCd0_0.model --fixture ../../tests/data/CdTe_vCd0_IR_nea
 
 `job.sh` runs VASP 6.6.0 from the project's container
 (`fornax_oneapi_6.6.0.sif`; `CONTAINER_PATH` overrides it). It refuses to run
-outside `studies/`, refuses an INCAR that is
-not ISPIN = 2, and copies the POTCAR on BlueBEAR, where it stays.
+outside `studies/` and refuses an INCAR that is not ISPIN = 2.
+It builds the POTCAR on BlueBEAR, where it stays, from
+`/rds/homes/m/manchea/POT/PBE/potpaw_PBE.54`. `POTCAR_SOURCE` overrides
+that, as a library or one file; pass it with
+`sbatch --export=ALL,POTCAR_SOURCE=...`, as sbatch may not pass on the login
+shell's variables. Any POTCAR but the fixtures' (PAW_PBE Cd 06Sep2000, Te
+08Apr2002) is refused.
 `finetune.sh` refuses outside `studies/` too. Its header asks for one
 of BlueBEAR's A100-80GB GPUs (`--qos=bbgpu`, `--gres=gpu:a100_80:1`); set
 `--account` to a project with GPU access. It copies the training manifest next to the model

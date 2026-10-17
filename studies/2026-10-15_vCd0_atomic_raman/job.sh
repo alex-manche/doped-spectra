@@ -1,7 +1,7 @@
 #!/bin/bash
 # One VASP run per line of dirs.txt, as a Slurm array: sbatch --array=1-$(wc -l < dirs.txt) job.sh
-# Prepared, not submitted. Submit from this folder, on BlueBEAR, after
-# setting POTCAR_SOURCE (README.md); VASP runs from the 6.6.0 container.
+# Prepared, not submitted. Submit from this folder, on BlueBEAR (README.md):
+# VASP runs from the 6.6.0 container, the POTCARs come from potpaw_PBE.54.
 #SBATCH --job-name=vcd0-eps
 #SBATCH --ntasks=24
 #SBATCH --time=06:00:00
@@ -16,8 +16,11 @@ case "$HERE" in
     *) echo "refusing to run outside studies/: $HERE" >&2; exit 2 ;;
 esac
 
-: "${POTCAR_SOURCE:?set POTCAR_SOURCE to a Cd+Te POTCAR on BlueBEAR (Cd first, as in the POSCARs)}"
 : "${SLURM_ARRAY_TASK_ID:?submit as an array: sbatch --array=1-N job.sh}"
+# A POTCAR library with a folder per element, or one POTCAR file. sbatch may not
+# pass the login shell's variables on: override with sbatch --export=ALL,POTCAR_SOURCE=...
+POTCAR_SOURCE="${POTCAR_SOURCE:-/rds/homes/m/manchea/POT/PBE/potpaw_PBE.54}"
+[[ -e "$POTCAR_SOURCE" ]] || { echo "no POTCAR library or file at $POTCAR_SOURCE" >&2; exit 2; }
 # The VASP 6.6.0 container the CdTe and NFPP runs use; CONTAINER_PATH overrides it.
 CONTAINER_PATH="${CONTAINER_PATH:-/rds/projects/s/scanlodo-nexgenna/containers/fornax_oneapi_6.6.0.sif}"
 [[ -f "$CONTAINER_PATH" ]] || { echo "no container at $CONTAINER_PATH" >&2; exit 2; }
@@ -29,13 +32,32 @@ cd "$DIR"
 grep -q "ISPIN = 2" INCAR || { echo "$DIR/INCAR is not ISPIN = 2 (docs/pitfalls.md, 'Known issues')" >&2; exit 2; }
 [[ -f vasprun.xml ]] && { echo "$DIR has already run; not overwriting" >&2; exit 0; }
 
-# Copied here, on BlueBEAR, by the job, and never moved off it.
-cp "$POTCAR_SOURCE" POTCAR
+# Made here, on BlueBEAR, by the job, and never moved off it: from a library,
+# one folder per species, in the POSCAR's order.
 SPECIES="$(sed -n 6p POSCAR | xargs)"
+if [[ -d "$POTCAR_SOURCE" ]]; then
+    : > POTCAR
+    for element in $SPECIES; do
+        [[ -f "$POTCAR_SOURCE/$element/POTCAR" ]] || { echo "no $POTCAR_SOURCE/$element/POTCAR" >&2; exit 2; }
+        cat "$POTCAR_SOURCE/$element/POTCAR" >> POTCAR
+    done
+else
+    cp "$POTCAR_SOURCE" POTCAR
+fi
 TITLES="$(grep TITEL POTCAR | awk '{print $4}' | sed 's/_.*//' | xargs)"
 [[ "$SPECIES" == "$TITLES" ]] || { echo "POTCAR species ($TITLES) do not match POSCAR ($SPECIES)" >&2; exit 2; }
+# The POTCARs every CdTe fixture was run with (tests/data/CdTe_*OUTCAR): each
+# run here is compared with them or starts from their geometry.
+while read -r titel; do
+    case "$titel" in
+        "PAW_PBE Cd 06Sep2000"|"PAW_PBE Te 08Apr2002") ;;
+        *) echo "POTCAR is $titel, not the fixtures' PAW_PBE Cd 06Sep2000 / Te 08Apr2002" >&2; exit 2 ;;
+    esac
+done < <(grep TITEL POTCAR | awk '{print $3, $4, $5}')
+grep TITEL POTCAR | sed "s|^|$DIR: |"  # which POTCARs, in the Slurm log
 
-if lscpu | grep -q "avx512"; then ARCH=avx512; else ARCH=avx2; fi
+# No pipe: under pipefail, grep -q can stop lscpu with SIGPIPE and pick avx2.
+if [[ "$(lscpu)" == *avx512* ]]; then ARCH=avx512; else ARCH=avx2; fi
 VASP_EXE="/opt/vasp.6.6.0/$ARCH/bin/$(cat binary.txt)"
 if ! singularity exec --bind /rds:/rds "$CONTAINER_PATH" test -x "$VASP_EXE"; then
     # vasp_gam is only faster than vasp_std at Gamma; the result is the same.
@@ -43,6 +65,8 @@ if ! singularity exec --bind /rds:/rds "$CONTAINER_PATH" test -x "$VASP_EXE"; th
     VASP_EXE="/opt/vasp.6.6.0/$ARCH/bin/vasp_std"
 fi
 
-module purge
+# Host modules off, as in the project's own VASP script. VASP and its MPI are
+# the container's, so a failure here is not fatal; set -u is paused for Lmod.
+if command -v module > /dev/null; then set +u; module purge || true; set -u; fi
 singularity exec --bind /rds:/rds "$CONTAINER_PATH" mpirun -n "${SLURM_NTASKS}" "$VASP_EXE" > vasp.out 2>&1
 echo "VASP done: $(date)"

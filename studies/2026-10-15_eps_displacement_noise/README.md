@@ -58,15 +58,20 @@ for the 8 tight runs; the 8 at 1e-6 take fewer SCF steps, about 7 each; the
 ```bash
 # the inputs: runs/ and dirs.txt, regenerated exactly from tests/data
 python generate.py
-export POTCAR_SOURCE=/rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/bulk/_IR/born_charges/POTCAR   # any Cd+Te POTCAR, Cd first
 sbatch --array=1-$(wc -l < dirs.txt) job.sh
 # afterwards
 python analyse.py
 ```
 
-`job.sh` refuses to run outside a `studies/` directory, refuses an INCAR
-without ISPIN = 2, copies the POTCAR on BlueBEAR and checks its species
-against the POSCAR. `runs/` and `dirs.txt` are not in git: `generate.py`
+`job.sh` runs VASP 6.6.0 from the project's container
+(`fornax_oneapi_6.6.0.sif`; `CONTAINER_PATH` overrides it). It refuses to run
+outside a `studies/` directory and refuses an INCAR without ISPIN = 2.
+It builds the POTCAR on BlueBEAR, where it stays, from
+`/rds/homes/m/manchea/POT/PBE/potpaw_PBE.54`. `POTCAR_SOURCE` overrides
+that, as a library or one file; pass it with
+`sbatch --export=ALL,POTCAR_SOURCE=...`, as sbatch may not pass on the login
+shell's variables. Any POTCAR but the fixtures' (PAW_PBE Cd 06Sep2000, Te
+08Apr2002) is refused. `runs/` and `dirs.txt` are not in git: `generate.py`
 writes them.
 
 ## Afterwards

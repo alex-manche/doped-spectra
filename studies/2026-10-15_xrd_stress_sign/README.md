@@ -59,15 +59,19 @@ convention: it recovered the sign and the bulk modulus.
 
 ```bash
 python generate.py                       # done; writes runs/ and dirs.txt
-export POTCAR_SOURCE=/rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/bulk/_IR/born_charges/POTCAR   # any Cd+Te POTCAR, Cd first
 sbatch --array=1-6 job.sh                # stage 1; --array=7-8 for stage 2
 python analyse.py                        # exits 1 on a fail
 ```
 
 `job.sh` runs VASP 6.6.0 from the project's container
 (`fornax_oneapi_6.6.0.sif`; `CONTAINER_PATH` overrides it). It refuses to run
-outside `studies/`, refuses an INCAR that is not
-ISPIN = 2, and copies the POTCAR on BlueBEAR, where it stays.
+outside `studies/` and refuses an INCAR that is not ISPIN = 2.
+It builds the POTCAR on BlueBEAR, where it stays, from
+`/rds/homes/m/manchea/POT/PBE/potpaw_PBE.54`. `POTCAR_SOURCE` overrides
+that, as a library or one file; pass it with
+`sbatch --export=ALL,POTCAR_SOURCE=...`, as sbatch may not pass on the login
+shell's variables. Any POTCAR but the fixtures' (PAW_PBE Cd 06Sep2000, Te
+08Apr2002) is refused.
 
 ## Cost
 
