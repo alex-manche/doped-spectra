@@ -455,7 +455,8 @@ def test_generate_ir_calculation_layout(cdte, tmp_path):
     # Default kpoints is Gamma-only 1x1x1 -> vasp_gam for both steps (see
     # vasp_binary.py).
     assert manifest["provenance"]["displacements_vasp_binary"] == "vasp_gam"
-    assert manifest["provenance"]["born_charges_vasp_binary"] == "vasp_gam"
+    # ...except LEPSILON, which vasp_gam refuses (BlueBEAR job 57850579).
+    assert manifest["provenance"]["born_charges_vasp_binary"] == "vasp_std"
 
 
 def test_generate_ir_calculation_accepts_potcar_already_at_born_dir(cdte, tmp_path):

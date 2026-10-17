@@ -93,8 +93,8 @@ def test_generate_raman_calculation_manifest_schema(cdte, small_modes, tmp_path)
     assert prov["cell_volume_ang3"] == pytest.approx(cdte.volume)
     assert "normal_coordinate_convention" in prov and prov["normal_coordinate_convention"]
     assert isinstance(prov["poscar_sha256"], str) and len(prov["poscar_sha256"]) == 64
-    # Default kpoints is Gamma-only 1x1x1 -> vasp_gam (see vasp_binary.py).
-    assert prov["vasp_binary"] == "vasp_gam"
+    # Default kpoints is Gamma-only 1x1x1, but the INCAR sets LEPSILON.
+    assert prov["vasp_binary"] == "vasp_std"  # LEPSILON: vasp_gam refuses it (BlueBEAR job 57850579)
 
     # Reproducibility: every mode is accounted for, filtered ones included,
     # each with a stated (if generic, for a custom mode_filter) reason.

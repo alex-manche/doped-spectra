@@ -95,6 +95,14 @@ found, at submission time, instead of being re-derived from the tag
 table on a Friday afternoon. (`LSOSHIFT`, the spin-orbit contribution to
 a shielding, similarly requires `vasp_ncl`.)
 
+**`LEPSILON` also needs `vasp_std`.** VASP 6.6.0's `vasp_gam` refuses it:
+"some linear response routines require a complex shift to obtain stable
+convergence" (its error message). Until 2026-10-17 this package sent
+Γ-only Born-charge and dielectric runs to `vasp_gam`; 98 prepared
+atomic-Raman runs and 16 dielectric runs failed in 20 s on BlueBEAR (job
+57850579). It now sends them to `vasp_std`. `LCALCEPS` is not
+refused by `vasp_gam`: four such runs were past 1.5 h when this was written.
+
 **The trade-off, if `vasp_gam` really is wanted:**
 `nmr_shielding_incar(relativistic="none")` (or `--incar LZORA=False`)
 restores exactly the pre-6.6.0 inputs, and with them the `vasp_gam`

@@ -132,7 +132,8 @@ warns if the k-mesh in use resolves to a single Gamma point too — see
 `vasp_binary.vasp_binary_for(kpoints, incar)` returns `"vasp_gam"` for a
 single Gamma-centered k-point (~2x faster, ~half the memory of `vasp_std`
 at that same point — real-valued vs. complex wavefunctions), `"vasp_ncl"`
-if `LSORBIT`/`LNONCOLLINEAR` is set, else `"vasp_std"`; every technique's
+if `LSORBIT`/`LNONCOLLINEAR` is set, `"vasp_std"` at Gamma when `LZORA`
+or `LEPSILON` is set (`vasp_gam` refuses both), else `"vasp_std"`; every technique's
 `generate_*_calculation` records the result as `vasp_binary` in its own
 manifest (`ir_manifest.yaml`'s two steps get one each) so a submission
 script can read it straight out rather than defaulting to `vasp_std`

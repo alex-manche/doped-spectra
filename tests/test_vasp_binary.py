@@ -46,3 +46,12 @@ def test_vasp_binary_for_plain_dict_incar():
 
 def test_vasp_binary_for_none_incar_no_error():
     assert vasp_binary_for(Kpoints.gamma_automatic((1, 1, 1)), None) == "vasp_gam"
+
+
+def test_lepsilon_moves_gamma_only_to_vasp_std():
+    """vasp_gam refuses LEPSILON (VASP 6.6.0, BlueBEAR job 57850579): a
+    Gamma-only Born-charge or dielectric run needs vasp_std."""
+    gamma = Kpoints.gamma_automatic((1, 1, 1))
+    assert vasp_binary_for(gamma, Incar({"LEPSILON": True})) == "vasp_std"
+    assert vasp_binary_for(gamma, {"LEPSILON": False}) == "vasp_gam"
+    assert vasp_binary_for(gamma, Incar({"LEPSILON": True, "LSORBIT": True})) == "vasp_ncl"
