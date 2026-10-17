@@ -86,8 +86,7 @@ geometry with model data, against a reference made from the model.
 
 ```bash
 python generate.py --check-against /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonopy_disp.yaml   # writes runs/ and dirs.txt
-export POTCAR_SOURCE=<the v_Cd(0) runs' POTCAR, Cd then Te>
-export VASP_MODULE=<the VASP 6.6.0 module>
+export POTCAR_SOURCE=/rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/bulk/_IR/born_charges/POTCAR   # any Cd+Te POTCAR, Cd first
 sbatch --array=1-98 job.sh            # stage 1; then --array=99-158, then 159-170
 python compare.py --full-fd /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR
 ```

@@ -58,8 +58,7 @@ for the 8 tight runs; the 8 at 1e-6 take fewer SCF steps, about 7 each; the
 ```bash
 # the inputs: runs/ and dirs.txt, regenerated exactly from tests/data
 python generate.py
-export POTCAR_SOURCE=/path/on/bluebear/to/the/Cd_Te/POTCAR   # Cd then Te, as the fixtures
-export VASP_MODULE=<the VASP 6.6.0 module>
+export POTCAR_SOURCE=/rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/bulk/_IR/born_charges/POTCAR   # any Cd+Te POTCAR, Cd first
 sbatch --array=1-$(wc -l < dirs.txt) job.sh
 # afterwards
 python analyse.py

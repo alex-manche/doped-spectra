@@ -47,7 +47,7 @@ refuses this cell, as it should: the relaxation moved two second-shell Cd
 
 ```bash
 python generate.py                     # done; rerun on BlueBEAR after the atomic-Raman generate.py
-sbatch --array=1-50 job.sh             # POTCAR_SOURCE and VASP_MODULE set
+sbatch --array=1-50 job.sh             # with POTCAR_SOURCE set
 spec ir mlip-data --output data --rattled runs/rattled/rattle-*/vasprun.xml --hold-out 0.2
 
 # once, on a login node: compute nodes may have no internet
@@ -57,7 +57,9 @@ sbatch finetune.sh                     # MACE_ENV and FOUNDATION_MODEL set; writ
 python check.py --model vCd0_0.model --fixture ../../tests/data/CdTe_vCd0_IR_near --also mace-mpa-0
 ```
 
-`job.sh` refuses to run outside `studies/`, refuses an INCAR that is
+`job.sh` runs VASP 6.6.0 from the project's container
+(`fornax_oneapi_6.6.0.sif`; `CONTAINER_PATH` overrides it). It refuses to run
+outside `studies/`, refuses an INCAR that is
 not ISPIN = 2, and copies the POTCAR on BlueBEAR, where it stays.
 `finetune.sh` refuses outside `studies/` too. Its header asks for one
 of BlueBEAR's A100-80GB GPUs (`--qos=bbgpu`, `--gres=gpu:a100_80:1`); set
