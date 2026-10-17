@@ -66,6 +66,13 @@ that, as a library or one file; pass it with
 `sbatch --export=ALL,POTCAR_SOURCE=...`, as sbatch may not pass on the login
 shell's variables. Any POTCAR but the fixtures' (PAW_PBE Cd 06Sep2000, Te
 08Apr2002) is refused.
+**Three runs diverged** in the first submission (2026-10-17, job 57850663):
+`rattle-016`, `rattle-041` and `rattle-046` failed after about 30 min with
+"BRMIX: very serious problems" and then "Call to ZHEGV failed". They are
+rerun with `ALGO = All` added to their INCAR, which changes the SCF
+minimiser and not the converged state. ALGO is not among the settings
+`spec ir mlip-data` compares, so the 50 runs stay one training set.
+
 `finetune.sh` refuses outside `studies/` too. Its header asks for one
 of BlueBEAR's A100-80GB GPUs (`--qos=bbgpu`, `--gres=gpu:a100_80:1`); set
 `--account` to a project with GPU access. It copies the training manifest next to the model

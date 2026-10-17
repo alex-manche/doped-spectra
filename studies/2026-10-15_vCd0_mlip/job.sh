@@ -31,7 +31,8 @@ DIR="$(sed -n "${SLURM_ARRAY_TASK_ID}p" dirs.txt)"
 cd "$DIR"
 
 grep -q "ISPIN = 2" INCAR || { echo "$DIR/INCAR is not ISPIN = 2 (docs/pitfalls.md, 'Known issues')" >&2; exit 2; }
-[[ -f vasprun.xml ]] && { echo "$DIR has already run; not overwriting" >&2; exit 0; }
+# Finished runs only: VASP writes vasprun.xml as it starts, so a failed run has one too.
+grep -qs "General timing" OUTCAR && { echo "$DIR has finished; not overwriting" >&2; exit 0; }
 
 # Made here, on BlueBEAR, by the job, and never moved off it: from a library,
 # one folder per species, in the POSCAR's order.
@@ -75,7 +76,7 @@ if command -v module > /dev/null; then set +u; module purge || true; set -u; fi
 export I_MPI_HYDRA_BOOTSTRAP=fork
 if ! singularity exec --bind /rds:/rds "$CONTAINER_PATH" mpirun -n "${SLURM_NTASKS}" "$VASP_EXE" > vasp.out 2>&1; then
     echo "VASP failed in $DIR; the end of its vasp.out:" >&2
-    tail -n 15 vasp.out >&2
+    grep -v '^ *1$' vasp.out | tail -n 25 >&2  # without the ranks' padding lines
     exit 1
 fi
 echo "VASP done: $(date)"
