@@ -3,6 +3,7 @@
 # Prepared, not submitted. Submit from this folder, on BlueBEAR (README.md):
 # VASP runs from the 6.6.0 container, the POTCARs come from potpaw_PBE.54.
 #SBATCH --job-name=vcd0-rattle
+#SBATCH --nodes=1
 #SBATCH --ntasks=24
 #SBATCH --time=03:00:00
 # #SBATCH --account=<your-account>
@@ -68,5 +69,13 @@ fi
 # Host modules off, as in the project's own VASP script. VASP and its MPI are
 # the container's, so a failure here is not fatal; set -u is paused for Lmod.
 if command -v module > /dev/null; then set +u; module purge || true; set -u; fi
-singularity exec --bind /rds:/rds "$CONTAINER_PATH" mpirun -n "${SLURM_NTASKS}" "$VASP_EXE" > vasp.out 2>&1
+# One node, so Intel MPI starts its ranks by fork. Its default under Slurm is
+# srun, which the container does not have ("unable to run bstrap_proxy",
+# job 57844706).
+export I_MPI_HYDRA_BOOTSTRAP=fork
+if ! singularity exec --bind /rds:/rds "$CONTAINER_PATH" mpirun -n "${SLURM_NTASKS}" "$VASP_EXE" > vasp.out 2>&1; then
+    echo "VASP failed in $DIR; the end of its vasp.out:" >&2
+    tail -n 15 vasp.out >&2
+    exit 1
+fi
 echo "VASP done: $(date)"
