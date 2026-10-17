@@ -338,6 +338,69 @@ want to reproduce a specific figure). Any subset of techniques works —
 --structure vCd0_CONTCAR --output-dir out` on XPS alone is exactly as
 valid as running all seven at once.
 
+### 3.5 What a real sample would show
+
+A 63-atom cell holds one vacancy in 2,241 Å³: 4.5×10²⁰ cm⁻³. A grown crystal has far
+fewer. `spec sample` takes each defect's calculations, one per charge
+state, and its concentration, and adds them to the bulk:
+
+```yaml
+# defects.yaml: paths are relative to this file
+doped:
+  thermodynamics: CdTe_thermo.json.gz
+  chempot_limit: CdTe-Te
+  annealing_temperature: 873
+defects:
+  v_Cd:
+    dirs: {0: vCd0/ir, -1: vCd-1/ir, -2: vCd-2/ir}
+```
+
+```bash
+spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
+    --detection-limit 0.01 --output-dir vCd/sample
+spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
+    --scan annealing_temperature 600 700 800 900 --output-dir vCd/sample
+```
+
+It prints each defect's concentration and charge-state fractions, the
+chance that two defects' perturbed regions overlap, and, for each window
+where the defects change the spectrum, how much relative to the bulk.
+Whether that is visible is your measurement's to say: give its detection
+limit, or nothing is called visible. `spec report --defects defects.yaml`
+adds the same to the report, with `dirs: {ir: {0: ...}, xps: {0: ...}}`
+naming each technique.
+[`techniques.md`](techniques.md#spectra-at-real-defect-concentrations)
+has what each technique's excess is, the IR formula and its limits.
+
+### 3.6 Diffraction: does the lattice move?
+
+```bash
+spec xrd pattern --structure CdTe_conventional.cif --wavelength CuKa --two-theta 10 90
+```
+
+draws bulk CdTe's powder pattern (`--probe neutron` for neutrons). For the
+defects, each charge state's directory in the defects file is its
+fixed-cell relaxation (CONTCAR and OUTCAR), and `--bulk-supercell` the
+pristine supercell run with the same settings:
+
+```bash
+spec xrd sample --bulk-structure CdTe_conventional.cif --bulk-supercell bulk/relax \
+    --defects defects.yaml --elastic-outcar elastic/OUTCAR \
+    --resolution 0.005 --output-dir vCd/xrd
+spec xrd plot --input vCd/xrd/sample_xrd.json
+```
+
+It prints δa/a and the shift of the strongest reflections. `--resolution`
+is your diffractometer's; nothing is called visible without it.
+`elastic/OUTCAR` is an IBRION = 6, ISIF = 3 run of the primitive cell
+(`--elastic C11 C12 C44` takes cubic constants instead). Two things to
+know first: VASP prints stress as pressure, measured in
+`studies/2026-10-15_xrd_stress_sign/` and built in (`--vasp-stress-sign`
+overrides it), and charged states are refused unless `--allow-charged`, because a charged cell's pressure is
+not uniquely defined.
+[`techniques.md`](techniques.md#xrd-the-average-crystal-not-the-supercell)
+has the formulas and what is left out.
+
 ## 4. XAS: the FEFF backend, and why it's worth installing
 
 XAS is the one technique here with **two backends**, and they are not two

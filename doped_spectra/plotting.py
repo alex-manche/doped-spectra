@@ -145,6 +145,7 @@ _XLABELS = {
     # plot_tas switches this to wavelength itself when asked, the same
     # per-call choice the photoemission functions make.
     "tas": "Photon energy (eV)",
+    "xrd": r"2$\theta$ (°)",
 }
 # This used to silently drift from core.SpectrumKind (it once had "pl" but
 # was missing "optical", while SpectrumKind had "optical" but was missing
@@ -2084,4 +2085,153 @@ def plot_tas_kinetics(
     ax.set_xlabel("Pump-probe delay (s)")
     ax.set_ylabel(r"$\Delta\alpha$ (normalised)" if normalise else r"$\Delta\alpha$ (cm$^{-1}$)")
     _legend(ax, n_entries=len(energies))
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_sample_spectrum(
+    result,
+    xlim: tuple[float, float] | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """A spectrum at real defect concentrations (``sample.SampleSpectrum``):
+    above, the sample against the bulk at their absolute size; below, each
+    defect and charge state's contribution, which at real concentrations
+    is too small to see on the first scale. Nothing is normalised.
+
+    Parameters
+    ----------
+    result
+        ``sample.sample_spectrum`` or ``sample.sample_from_file``.
+    xlim, colormap, ax, style_file, filename
+        As ``plot_comparison``; with ``ax`` given, only the upper panel is
+        drawn, on it.
+    """
+    bulk, sample = result.bulk, result.sample
+    units = (bulk.metadata or {}).get("intensity_units")
+    if units:
+        for plain, tex in (("^-1", "$^{-1}$"), ("^-3", "$^{-3}$"), ("^3", "$^{3}$"), ("^2", "$^{2}$")):
+            units = units.replace(plain, tex)
+    ylabel = "Intensity" + (f" ({units})" if units else "")
+    if ax is None:
+        figure, (ax, below) = plt.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": (2, 1)})
+    else:
+        below = None
+    _, colors = bulk_defect_colors(max(len(result.contributions), 1) + 1, colormap)
+    ax.plot(bulk.positions, bulk.intensities, color=MUTED_COLOR, lw=1.2, zorder=2, label="bulk")
+    ax.plot(sample.positions, sample.intensities, color=colors[0], lw=1.5, zorder=3, label="sample")
+    ax.set_ylabel(ylabel)
+    _legend(ax, n_entries=2)
+    if below is not None:
+        below.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
+        for (label, part), color in zip(result.contributions.items(), colors[1:]):
+            below.plot(part.positions, part.intensities, color=color, lw=1.2, zorder=3, label=_label(label))
+        below.set_ylabel("Defects" + (f" ({units})" if units else ""))
+        below.set_xlabel(_XLABELS[sample.kind])
+        _legend(below, n_entries=len(result.contributions))
+    else:
+        ax.set_xlabel(_XLABELS[sample.kind])
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_sample_scan(
+    points,
+    parameter: str,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """The defect signal against a condition (``sample.scan``): for each
+    point, the largest change the defects make anywhere in the spectrum,
+    relative to the bulk's largest value, on a log scale. Chemical-
+    potential limits are categories, in the order given.
+
+    Parameters
+    ----------
+    points
+        ``[(value, SampleSpectrum), ...]`` from ``sample.scan``.
+    parameter
+        ``annealing_temperature``, ``chempot_limit`` or ``dark_fermi_level``.
+    """
+    labels = {"annealing_temperature": "Annealing temperature (K)", "chempot_limit": "Chemical-potential limit",
+              "dark_fermi_level": "Fermi level (eV above the VBM)"}
+    if not points:
+        raise ValueError("No scan points given")
+    if ax is None:
+        _, ax = plt.subplots()
+    categorical = parameter == "chempot_limit"
+    x = np.arange(len(points)) if categorical else np.array([float(v) for v, _ in points])
+    signal = [float(np.abs(r.defect_signal).max() / max(np.abs(r.bulk.intensities).max(), 1e-300)) for _, r in points]
+    _, colors = bulk_defect_colors(1, colormap)
+    ax.plot(x, signal, marker="o", color=colors[0], lw=1.5, zorder=3)
+    ax.set_yscale("log")
+    if categorical:
+        ax.set_xticks(x, [str(v) for v, _ in points])
+    ax.set_xlabel(labels.get(parameter, parameter))
+    ax.set_ylabel("Defect signal / bulk maximum")
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_xrd(
+    pattern: Spectrum,
+    bulk: Spectrum | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """A powder pattern (``xrd.powder_pattern`` or ``xrd.sample_pattern``)
+    as sticks, relative to the strongest line. With ``bulk``, the bulk
+    beside it and a second panel zoomed on the bulk's strongest reflection,
+    wide enough that a relative lattice change of 1e-4 shows: four times
+    2 tan(theta) 1e-4 either side, or four times the shift if larger. The
+    shift is printed in that panel, not left to the eye. A defect
+    supercell's pattern carries its warning as the title."""
+    reference = bulk if bulk is not None else pattern
+    scale = float(np.max(reference.intensities)) or 1.0
+    _, colors = bulk_defect_colors(2, colormap)
+    if ax is None:
+        if bulk is not None:
+            _, (ax, zoom) = plt.subplots(1, 2, gridspec_kw={"width_ratios": (3, 1)})
+        else:
+            _, ax = plt.subplots()
+            zoom = None
+    else:
+        zoom = None
+    if bulk is not None:
+        ax.vlines(bulk.positions, 0, bulk.intensities / scale, color=MUTED_COLOR, lw=2.0, zorder=2, label="bulk")
+    ax.vlines(pattern.positions, 0, pattern.intensities / scale, color=colors[0], lw=1.0, zorder=3,
+              label="sample" if bulk is not None else None)
+    ax.set_xlabel(_XLABELS["xrd"])
+    ax.set_ylabel("Intensity (strongest bulk line = 1)" if bulk is not None else "Intensity (strongest = 1)")
+    warning = (pattern.metadata or {}).get("warning")
+    if warning:
+        ax.set_title(warning.split(":")[0], color="#C0392B", fontsize="small")
+    if bulk is not None:
+        _legend(ax, n_entries=2)
+    if zoom is not None:
+        k = int(np.argmax(bulk.intensities))
+        centre = float(bulk.positions[k])
+        near = int(np.argmin(np.abs(pattern.positions - centre)))
+        shift = float(pattern.positions[near] - centre)
+        theta = np.radians(centre / 2.0)
+        minimum = float(np.degrees(2.0 * np.tan(theta) * 1e-4))
+        half = 4.0 * max(abs(shift), minimum)
+        zoom.vlines([centre], 0, [1.0], color=MUTED_COLOR, lw=2.0, zorder=2)
+        zoom.vlines([pattern.positions[near]], 0, [pattern.intensities[near] / scale], color=colors[0], lw=1.0,
+                    zorder=3)
+        zoom.set_xlim(centre - half, centre + half)
+        zoom.set_xlabel(_XLABELS["xrd"])
+        label = (bulk.labels or [""] * len(bulk.positions))[k]
+        zoom.set_title(f"{label}: {shift:+.2e}°", fontsize="small")
+        zoom.ticklabel_format(axis="x", useOffset=False)
+        zoom.tick_params(axis="x", labelrotation=45)
     return ax

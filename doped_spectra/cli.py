@@ -1628,9 +1628,12 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup, structure)
 
 
-def _filler_from_args(args: argparse.Namespace):
+def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True):
     """The hybrid-Hessian filler ``--fill`` asks for (``hessian.py``), or
-    ``None`` for the clamped partial Hessian."""
+    ``None`` for the clamped partial Hessian. ``directory_check``: refuse a
+    filler for a directory that is not a ``--displace-within`` one (off for
+    ``spec sample``, whose defects' directories it applies to where they
+    are)."""
     from . import ir
     from .hessian import BulkFiller
 
@@ -1643,7 +1646,7 @@ def _filler_from_args(args: argparse.Namespace):
     if fill == "clamped":
         return None
     directory = getattr(args, "dir", None) or getattr(args, "ir_dir", None)
-    if not ir.is_partial_hessian_directory(directory):
+    if directory_check and not ir.is_partial_hessian_directory(directory):
         raise CLIError(
             f"--fill {fill} completes a 'spec ir setup --displace-within' calculation, and "
             f"{directory} is not one: it has the force constants of every atom already"
@@ -1930,6 +1933,395 @@ def _cmd_ir_mlip_validate(args: argparse.Namespace) -> int:
     elif settings:
         print(f"  settings against the training data: {settings['status']}")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# xrd: powder diffraction, and the average crystal at real concentrations
+# ---------------------------------------------------------------------------
+
+
+def _debye_waller(items) -> dict:
+    out = {}
+    for item in items or []:
+        element, _, value = item.partition("=")
+        try:
+            out[element] = float(value)
+        except ValueError:
+            raise CLIError(f"--debye-waller {item!r}: expected ELEMENT=B (A^2)") from None
+    return out
+
+
+def _cmd_xrd_pattern(args: argparse.Namespace) -> int:
+    from . import xrd
+    from .hessian import supercell_matrix
+
+    structure = _read_structure(args.structure)
+    defect = None
+    if args.bulk_structure:
+        bulk = _read_structure(args.bulk_structure)
+        try:
+            matrix = supercell_matrix(structure.lattice, bulk.lattice)
+        except ValueError:
+            matrix = None
+        if matrix is not None:
+            cells = int(round(abs(np.linalg.det(matrix))))
+            defect = structure.composition != bulk.composition * cells
+    if defect and not args.defect_supercell:
+        raise CLIError(
+            f"{args.structure} is a defect supercell of {args.bulk_structure} (its composition is not {cells} bulk "
+            "cells'). Its pattern is not a sample's: the superlattice reflections come from the periodic order of "
+            "defects that no real sample has. For a sample at real concentrations use 'spec xrd sample'; "
+            "--defect-supercell draws this cell's pattern anyway, labelled as such."
+        )
+    pattern = xrd.powder_pattern(
+        structure, wavelength=args.wavelength, two_theta_range=tuple(args.two_theta), probe=args.probe,
+        debye_waller=_debye_waller(args.debye_waller), defect_supercell=bool(args.defect_supercell),
+        metadata={"structure_file": str(args.structure)},
+    )
+    output = args.output or f"{Path(args.structure).stem}_{args.probe}_pattern.json"
+    _write_spectrum_json(pattern, output)
+    print(f"Wrote {output}: {pattern.positions.size} reflections, {args.two_theta[0]:g}-{args.two_theta[1]:g} deg")
+    if args.defect_supercell:
+        print(f"  {pattern.metadata['warning']}")
+    order = np.argsort(pattern.intensities)[::-1][:5]
+    for k in sorted(order, key=lambda k: pattern.positions[k]):
+        print(f"  {pattern.positions[k]:8.3f} deg  {pattern.labels[k]:<12} "
+              f"{pattern.intensities[k] / pattern.intensities.max():.3f}")
+    return 0
+
+
+def _cmd_xrd_sample(args: argparse.Namespace) -> int:
+    from . import defects_file, sample, xrd
+
+    try:
+        file = defects_file.read_defects_file(args.defects, defect_keys=sample.SAMPLE_DEFECT_KEYS,
+                                              top_level_keys=sample.SAMPLE_TOP_LEVEL_KEYS)
+        for name in file.defects:
+            sample.technique_dirs(file, name, "xrd")
+    except defects_file.DefectsFileError as exc:
+        raise CLIError(str(exc)) from None
+    if args.elastic:
+        elastic = xrd.cubic_elastic_constants(*args.elastic)
+    elif args.elastic_outcar:
+        elastic = xrd.read_elastic_moduli(args.elastic_outcar)
+    else:
+        elastic = None
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    patterned, reference, record = xrd.sample_from_defects_file(
+        _read_structure(args.bulk_structure), args.bulk_supercell, file, elastic_gpa=elastic,
+        stress_sign=args.vasp_stress_sign, allow_charged=args.allow_charged, temperature=args.temperature,
+        max_dropped=args.max_dropped, wavelength=args.wavelength, two_theta_range=tuple(args.two_theta),
+        probe=args.probe, debye_waller=_debye_waller(args.debye_waller), resolution_deg=args.resolution,
+    )
+    _write_spectrum_json(patterned, output / "sample_xrd.json")
+    _write_spectrum_json(reference, output / "bulk_xrd.json")
+    print(f"Wrote {output / 'sample_xrd.json'} and bulk_xrd.json")
+    for label, part in record["per_charge_state"].items():
+        print(f"  {label}: {part['superlattice_reflections_dropped']} superlattice reflections of its cell dropped"
+              + (f"; relaxation volume {part['relaxation_volume_A3']:+.3g} A^3" if "relaxation_volume_A3" in part
+                 else ""))
+    if record["delta_a_over_a"] is not None:
+        print(f"  delta a / a = {record['delta_a_over_a']:+.3e}  ({record['lattice_strain_from']})")
+    else:
+        print(f"  mean strain {record['mean_strain']}  ({record['lattice_strain_from']})")
+    for row in record["strongest_reflections"]:
+        verdict = "" if row["visible"] is None else ("  visible" if row["visible"] else "  below the resolution")
+        print(f"  ({' '.join(str(i) for i in row['hkl'])}) at {row['two_theta_deg']:.3f} deg: shift "
+              f"{row['shift_deg']:+.2e} deg, intensity {row['relative_intensity_change']:+.2e}{verdict}")
+    if record["resolution_note"]:
+        print(f"  ({record['resolution_note']})")
+    return 0
+
+
+def _cmd_xrd_plot(args: argparse.Namespace) -> int:
+    from . import plotting
+    from .core import Spectrum
+
+    pattern = _read_spectrum_json(args.input)
+    bulk = _read_spectrum_json(args.bulk) if args.bulk else None
+    stored = (pattern.metadata or {}).get("bulk_pattern")
+    if bulk is None and stored:
+        bulk = Spectrum(positions=np.array(stored["positions"]), intensities=np.array(stored["intensities"]),
+                        kind="xrd", units="deg", is_stick=True, labels=stored.get("labels"))
+    output = args.output or str(Path(args.input).with_suffix(".png"))
+    plotting.plot_xrd(pattern, bulk=bulk, filename=output)
+    print(f"Wrote {output}")
+    if bulk is not None:
+        k = int(np.argmax(bulk.intensities))
+        near = int(np.argmin(np.abs(pattern.positions - bulk.positions[k])))
+        shift = float(pattern.positions[near] - bulk.positions[k])
+        theta = np.radians(bulk.positions[k] / 2.0)
+        print(f"  strongest reflection {(bulk.labels or [''])[k]} at {bulk.positions[k]:.4f} deg: shift {shift:+.3e} deg "
+              f"(relative lattice change {-np.radians(shift) / (2 * np.tan(theta)):+.2e})")
+    return 0
+
+
+def _add_xrd_pattern_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--wavelength", default="CuKa", help="A, or a name: CuKa (default), MoKa, CuKa1, ...")
+    parser.add_argument("--two-theta", type=float, nargs=2, default=(10.0, 90.0), metavar=("MIN", "MAX"))
+    parser.add_argument("--probe", choices=("xray", "neutron"), default="xray")
+    parser.add_argument("--debye-waller", action="append", default=None, metavar="ELEMENT=B",
+                        help="Debye-Waller B (A^2), exp(-B s^2) with s = sin(theta)/lambda (repeatable)")
+
+
+def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
+    parser = techniques.add_parser(
+        "xrd", help="X-ray (or neutron) powder diffraction, and the average crystal at real defect concentrations",
+    )
+    stages = parser.add_subparsers(dest="stage", required=True)
+
+    pattern = stages.add_parser("pattern", help="The powder pattern of a crystal structure")
+    pattern.add_argument("--structure", required=True)
+    pattern.add_argument("--bulk-structure", default=None,
+                         help="The host, to recognise a defect supercell of it, whose pattern is refused")
+    pattern.add_argument("--defect-supercell", action="store_true",
+                         help="Draw a defect supercell's pattern anyway, labelled as not a sample's")
+    pattern.add_argument("--output", default=None, help="Spectrum JSON to write")
+    _add_xrd_pattern_args(pattern)
+    pattern.set_defaults(func=_cmd_xrd_pattern)
+
+    sample_stage = stages.add_parser(
+        "sample", help="The pattern of the host with its defects at real concentrations: lattice shift (elastic "
+                       "dipoles) and amplitudes, to first order in N",
+    )
+    sample_stage.add_argument("--bulk-structure", required=True, help="The host's crystal (primitive or conventional)")
+    sample_stage.add_argument("--bulk-supercell", required=True,
+                              help="The pristine supercell's fixed-cell run (OUTCAR), with the defects' settings")
+    sample_stage.add_argument(
+        "--defects", required=True, metavar="FILE",
+        help="The shared --defects file; per defect dirs: {q: DIR} (or {xrd: {q: DIR}}), each a fixed-cell "
+             "relaxation with its CONTCAR and OUTCAR",
+    )
+    elastic = sample_stage.add_mutually_exclusive_group(required=True)
+    elastic.add_argument("--elastic", type=float, nargs=3, metavar=("C11", "C12", "C44"),
+                         help="Cubic elastic constants, GPa")
+    elastic.add_argument("--elastic-outcar", default=None, help="A VASP IBRION = 6, ISIF = 3 OUTCAR of the host")
+    elastic.add_argument("--no-strain", action="store_true",
+                         help="Leave the lattice unstrained: only the amplitudes change (recorded)")
+    sample_stage.add_argument("--vasp-stress-sign", type=int, choices=(-1, 1), default=None,
+                              help="Override the sign of VASP's printed stress (default -1, measured: VASP prints pressure; xrd.VASP_STRESS_SIGN); recorded")
+    sample_stage.add_argument("--allow-charged", action="store_true",
+                              help="Use charged cells' stress, whose pressure is not uniquely defined; recorded")
+    sample_stage.add_argument("--resolution", type=float, default=None,
+                              help="Your instrument's resolution in 2theta, degrees; none is built in")
+    sample_stage.add_argument("--temperature", type=float, default=300.0)
+    sample_stage.add_argument("--max-dropped", type=float, default=None)
+    sample_stage.add_argument("--output-dir", default=".")
+    _add_xrd_pattern_args(sample_stage)
+    sample_stage.set_defaults(func=_cmd_xrd_sample)
+
+    plot = stages.add_parser("plot", help="Plot a pattern, or a sample's against its bulk with a zoom on the "
+                                          "strongest reflection")
+    plot.add_argument("--input", required=True)
+    plot.add_argument("--bulk", default=None, help="A bulk pattern JSON (a sample's carries its own)")
+    plot.add_argument("--output", default=None)
+    _add_figure_style_args(plot)
+    plot.set_defaults(func=_cmd_xrd_plot)
+
+
+# ---------------------------------------------------------------------------
+# sample: spectra at real defect concentrations
+# ---------------------------------------------------------------------------
+
+#: Which ``spec sample`` flags each technique takes; the rest are refused.
+_SAMPLE_FLAGS = {
+    "optical": {"component"},
+    "ir": {"linewidth", "refractive_index", "fill"},
+    "raman": {"linewidth", "fill", "bulk_tensors"},
+    "photoemission": set(),
+    "nmr": {"linewidth", "species", "radius"},
+    "xps": {"linewidth", "species", "level", "radius"},
+    "xas": {"radius"},
+}
+_SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refractive-index", "fill": "--fill",
+                      "bulk_tensors": "--bulk-tensors", "species": "--species", "level": "--level",
+                      "radius": "--radius", "component": "--component"}
+
+
+def _sample_options(args: argparse.Namespace) -> dict:
+    """The builder options of ``--technique`` from the flags, refusing
+    flags that belong to another technique and missing ones it needs."""
+    technique = args.technique
+    allowed = _SAMPLE_FLAGS[technique]
+    given = {key for key in _SAMPLE_FLAG_NAMES
+             if getattr(args, key, None) not in (None, False, "clamped") and not (key == "component" and
+                                                                                  args.component == "isotropic")}
+    stray = sorted(given - allowed)
+    if stray:
+        raise CLIError(f"{', '.join(_SAMPLE_FLAG_NAMES[k] for k in stray)} do not apply to --technique {technique}")
+    needed = {"ir": ["linewidth"], "raman": ["linewidth"], "nmr": ["linewidth", "species"],
+              "xps": ["linewidth", "species", "level"]}.get(technique, [])
+    missing = [_SAMPLE_FLAG_NAMES[k] for k in needed if getattr(args, k, None) is None]
+    if missing:
+        raise CLIError(f"--technique {technique} needs {', '.join(missing)}")
+    options: dict = {"perturbed_radius": args.perturbed_radius}
+    if technique in ("ir", "raman"):
+        options["linewidth_cm1"] = args.linewidth
+        options["fill"] = _filler_from_args(args, directory_check=False)
+    if technique == "ir":
+        options["refractive_index"] = args.refractive_index
+    if technique == "raman" and args.bulk_tensors:
+        options["bulk_tensors"] = args.bulk_tensors
+    if technique in ("nmr", "xps"):
+        options.update(species=args.species, linewidth=args.linewidth, radius=args.radius or 6.0)
+    if technique == "xps":
+        options["level"] = args.level
+    if technique == "xas":
+        options["radius"] = args.radius or 6.0
+    if technique == "optical":
+        options["component"] = args.component
+    if technique in ("nmr", "xps", "xas"):
+        options.pop("perturbed_radius")  # their R is the perturbed radius
+    return options
+
+
+def _scan_values(scan: list[str]) -> tuple[str, list]:
+    from .sample import SCAN_PARAMETERS
+
+    parameter, raw = scan[0], scan[1:]
+    if parameter not in SCAN_PARAMETERS:
+        raise CLIError(f"--scan {parameter}? The conditions are {', '.join(SCAN_PARAMETERS)}")
+    if not raw:
+        raise CLIError(f"--scan {parameter} needs values")
+    if parameter == "chempot_limit":
+        return parameter, raw
+    try:
+        return parameter, [float(v) for v in raw]
+    except ValueError as exc:
+        raise CLIError(f"--scan {parameter}: {exc}") from None
+
+
+def _cmd_sample(args: argparse.Namespace) -> int:
+    from . import defects_file, plotting, sample
+
+    if args.technique in sample.NOT_A_SAMPLE_SUM:
+        raise CLIError(sample.NOT_A_SAMPLE_SUM[args.technique])
+    options = _sample_options(args)
+    try:
+        file = defects_file.read_defects_file(args.defects, defect_keys=sample.SAMPLE_DEFECT_KEYS,
+                                              top_level_keys=sample.SAMPLE_TOP_LEVEL_KEYS)
+        for name in file.defects:
+            sample.technique_dirs(file, name, args.technique)
+    except defects_file.DefectsFileError as exc:
+        raise CLIError(str(exc)) from None
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    technique = args.technique
+    if args.scan:
+        parameter, values = _scan_values(args.scan)
+        points = sample.scan(technique, args.bulk, file, parameter, values, temperature=args.temperature,
+                             max_dropped=args.max_dropped, options=options)
+        rows = []
+        for value, result in points:
+            signal = float(np.abs(result.defect_signal).max())
+            rows.append({"value": value, "defect_signal": signal,
+                         "relative_to_bulk_maximum": signal / max(float(np.abs(result.bulk.intensities).max()), 1e-300),
+                         "defects": {name: {k: d[k] for k in ("defect_concentration_cm-3", "fractions", "fermi_level_eV")}
+                                     for name, d in result.checks["defects"].items()},
+                         "overlap_probability": result.checks["overlap_probability"]})
+            _write_spectrum_json(result.sample, output / f"sample_{technique}_{parameter}_{value}.json")
+        (output / f"scan_{technique}_{parameter}.json").write_text(json.dumps(
+            {"technique": technique, "parameter": parameter, "points": rows}, indent=1, default=_json_default))
+        figure = output / f"scan_{technique}_{parameter}.png"
+        plotting.plot_sample_scan(points, parameter, filename=str(figure))
+        print(f"Scanned {parameter} over {len(values)} values: wrote {figure} and scan_{technique}_{parameter}.json")
+        for row in rows:
+            print(f"  {row['value']}: defect signal {row['relative_to_bulk_maximum']:.3g} of the bulk's maximum")
+        return 0
+
+    result = sample.sample_from_file(technique, args.bulk, file, temperature=args.temperature,
+                                     max_dropped=args.max_dropped, options=options)
+    table = sample.visibility_table(result, detection_limit=args.detection_limit,
+                                    absolute_detection_limit=args.absolute_detection_limit, threshold=args.threshold)
+    result.sample.metadata["visibility"] = table
+    _write_spectrum_json(result.sample, output / f"sample_{technique}.json")
+    _write_spectrum_json(result.bulk, output / f"bulk_{technique}.json")
+    parts = output / f"contributions_{technique}"
+    parts.mkdir(exist_ok=True)
+    for label, part in result.contributions.items():
+        safe = label.replace(", q = ", "_q").replace("+", "p").replace("-", "m").replace(" ", "_")
+        _write_spectrum_json(part, parts / f"{safe}.json")
+    (output / f"visibility_{technique}.md").write_text(_visibility_markdown(technique, result, table))
+    figure = output / f"sample_{technique}.png"
+    plotting.plot_sample_spectrum(result, filename=str(figure))
+    print(f"Wrote {output / f'sample_{technique}.json'}, {figure} and visibility_{technique}.md")
+    for name, record in result.checks["defects"].items():
+        fractions = ", ".join(f"q = {q}: {f:.3g}" for q, f in record["fractions"].items())
+        print(f"  {name}: {record['defect_concentration_cm-3']:.3g} cm^-3 ({record['concentration_from']}); {fractions}")
+    print(f"  probability that a defect has another within its perturbed region: "
+          f"{result.checks['overlap_probability']:.2g}")
+    for row in table["rows"]:
+        verdict = "" if row["visible"] is None else ("; visible" if row["visible"] else "; not visible")
+        print(f"  {row['xmin']:.4g}-{row['xmax']:.4g} {result.sample.units}: defects {row['relative_to_bulk']:.3g} "
+              f"of the bulk{verdict}")
+    if table["note"]:
+        print(f"  ({table['note']})")
+    return 0
+
+
+def _visibility_markdown(technique: str, result, table: dict) -> str:
+    units = result.sample.units
+    lines = [f"# {technique}: where the defects show", "",
+             f"Windows from the {table['windows_from']} (threshold {table['threshold']:g}); "
+             + (table["note"] or (f"detection limit {table['detection_limit']:g} of the bulk"
+                                  if table["detection_limit"] is not None else
+                                  f"detection limit {table['absolute_detection_limit']:g} "
+                                  f"{table['intensity_units'] or ''}")) + ".", "",
+             f"| window ({units}) | defect signal | bulk | defects / bulk | visible |", "|---|---|---|---|---|"]
+    for row in table["rows"]:
+        visible = "—" if row["visible"] is None else ("yes" if row["visible"] else "no")
+        lines.append(f"| {row['xmin']:.4g}–{row['xmax']:.4g} | {row['defect_signal']:.3g} | {row['bulk']:.3g} | "
+                     f"{row['relative_to_bulk']:.3g} | {visible} |")
+    if not table["rows"]:
+        lines.append("| no window above the threshold | | | | |")
+    return "\n".join(lines) + "\n"
+
+
+def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
+    from .sample import TECHNIQUES
+
+    parser = subparsers.add_parser(
+        "sample",
+        help="A spectrum at real defect concentrations: the bulk plus each defect and charge state at its "
+             "concentration (docs/techniques.md)",
+    )
+    parser.add_argument("--technique", required=True, choices=(*TECHNIQUES, "pl", "tas"))
+    parser.add_argument("--bulk", required=True, help="The bulk calculation of that technique")
+    parser.add_argument(
+        "--defects", required=True, metavar="FILE",
+        help="The --defects file of 'spec tas defect' (YAML/JSON): per defect a concentration or a doped block, "
+             "and dirs: {q: DIR} (or dirs: {technique: {q: DIR}}); paths relative to the file",
+    )
+    parser.add_argument("--temperature", type=float, default=300.0, help="Measurement temperature, K")
+    parser.add_argument("--max-dropped", type=float, default=None,
+                        help="How much of a defect may sit in charge states with no directory before it is refused "
+                             "(default 1e-3; recorded)")
+    parser.add_argument("--linewidth", type=float, default=None,
+                        help="IR, Raman (cm^-1), NMR (ppm), XPS (eV): FWHM of every line, Lorentzian")
+    parser.add_argument("--refractive-index", type=float, default=None,
+                        help="IR: the host's refractive index at these wavenumbers (default sqrt(eps_inf); recorded)")
+    parser.add_argument("--species", default=None, help="NMR, XPS: the element observed")
+    parser.add_argument("--level", default=None, help="XPS: the core level, e.g. 3d")
+    parser.add_argument("--radius", type=float, default=None,
+                        help="NMR, XPS, XAS: the sites within R of the defect are its own (A, default 6)")
+    parser.add_argument("--perturbed-radius", type=float, default=None,
+                        help="For the overlap check: the radius each defect perturbs (A; default half its "
+                             "supercell's smallest width, or --radius)")
+    parser.add_argument("--component", default="isotropic", help="UV-Vis: the dielectric component")
+    parser.add_argument("--bulk-tensors", default=None, help="Raman, atomic route: the bulk's tensors (as raman parse)")
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--detection-limit", type=float, default=None,
+                        help="Smallest change a measurement resolves, as a fraction of the bulk in each window")
+    limits.add_argument("--absolute-detection-limit", type=float, default=None,
+                        help="Smallest change a measurement resolves, in the spectrum's own units")
+    parser.add_argument("--threshold", type=float, default=0.05, help="Window threshold (windows.interesting_windows)")
+    parser.add_argument("--scan", nargs="+", default=None, metavar="CONDITION VALUE",
+                        help="annealing_temperature T1 T2 ..., chempot_limit L1 L2 ..., or dark_fermi_level E1 E2 ...")
+    parser.add_argument("--output-dir", default=".")
+    _add_fill_args(parser)
+    _add_figure_style_args(parser)
+    parser.set_defaults(func=_cmd_sample)
 
 
 # ---------------------------------------------------------------------------
@@ -3980,111 +4372,54 @@ _SINGLE_DEFECT_FLAGS = (
 )
 _DEFECT_FILE_KEYS = {"concentration", "dark_charge", "transition_levels", "doped_name", "cross_sections",
                      "electron_capture", "hole_capture", "light_populations"}
-_DOPED_FILE_KEYS = {"thermodynamics", "chempot_limit", "annealing_temperature", "bulk_dos", "gap_tolerance"}
 
 
 def _defects_file(args: argparse.Namespace, host, *, kinetics: bool) -> SimpleNamespace:
     """Several defect species from --defects FILE (YAML or JSON), resolved
     as the single-defect flags resolve one: their dark states, cross-
     sections and capture coefficients, sharing one dark Fermi level.
-    Paths in the file are relative to it."""
-    import yaml
-
-    from . import srh, tas
+    Paths in the file are relative to it. The file is read by
+    ``defects_file``, the loader ``spec sample`` shares."""
+    from . import defects_file, srh, tas
 
     stray = [flag for flag, attr in _SINGLE_DEFECT_FLAGS if getattr(args, attr, None) not in (None, [])]
     if stray:
         raise CLIError(f"--defects describes every defect, so {', '.join(stray)} do not go with it")
-    path = Path(args.defects)
-    data = yaml.safe_load(path.read_text())
-    if not isinstance(data, dict) or not isinstance(data.get("defects"), dict) or not data["defects"]:
-        raise CLIError(f"{path}: expected a mapping with a 'defects' mapping of name: settings")
-    extra = set(data) - {"defects", "dark_fermi_level", "doped"}
-    if extra:
-        raise CLIError(f"{path}: unknown key(s) {sorted(extra)}; expected defects, dark_fermi_level, doped")
-    base = path.parent
-
-    def charges(mapping, what, name, convert=float):
-        try:
-            return {int(q): convert(v) for q, v in (mapping or {}).items()}
-        except (TypeError, ValueError) as exc:
-            raise CLIError(f"{path}: {name}'s {what} must map charge states to values: {exc}") from None
-
-    doped = data.get("doped")
-    dark_fermi_level = None if data.get("dark_fermi_level") is None else float(data["dark_fermi_level"])
-    thermo = None
-    if doped is not None:
-        if not isinstance(doped, dict) or "thermodynamics" not in doped:
-            raise CLIError(f"{path}: 'doped' needs at least 'thermodynamics', the DefectThermodynamics JSON")
-        extra = set(doped) - _DOPED_FILE_KEYS
-        if extra:
-            raise CLIError(f"{path}: unknown key(s) under 'doped': {sorted(extra)}")
-        from . import from_doped
-
-        thermo = from_doped._load_thermodynamics(base / doped["thermodynamics"])
+    try:
+        file = defects_file.read_defects_file(args.defects, defect_keys=_DEFECT_FILE_KEYS)
+    except defects_file.DefectsFileError as exc:
+        raise CLIError(str(exc)) from None
+    path = file.path
 
     species, cross_sections, light, records = [], {}, {}, {}
     any_capture = any_light = False
     fermi_levels = set()
-    for name, settings in data["defects"].items():
-        name = str(name)
-        settings = settings or {}
-        extra = set(settings) - _DEFECT_FILE_KEYS
-        if extra:
-            raise CLIError(f"{path}: unknown key(s) for {name}: {sorted(extra)}; expected {sorted(_DEFECT_FILE_KEYS)}")
-        cross = charges(settings.get("cross_sections"), "cross_sections", name, convert=lambda v: _read_spectrum_json(base / v))
-        if not cross:
-            raise CLIError(f"{path}: {name} needs cross_sections")
-        electron_capture = charges(settings.get("electron_capture"), "electron_capture", name)
-        hole_capture = charges(settings.get("hole_capture"), "hole_capture", name)
-        light_populations = charges(settings.get("light_populations"), "light_populations", name)
-        capture = bool(electron_capture or hole_capture)
-        if kinetics and light_populations:
-            raise CLIError(f"{path}: {name}: light_populations are for 'tas defect'; the kinetics compute them")
-        if capture and light_populations:
-            raise CLIError(f"{path}: {name} has both capture coefficients and light_populations")
-        any_capture |= capture
-        any_light |= not capture
-        links = set(electron_capture) | {q + 1 for q in hole_capture}
-        concentration = settings.get("concentration")
-        concentration = None if concentration is None else float(concentration)
-        if thermo is not None:
-            from . import from_doped
-
-            if "dark_charge" in settings or "transition_levels" in settings:
-                raise CLIError(f"{path}: with 'doped', {name}'s dark state comes from doped: "
-                               "drop its dark_charge and transition_levels")
-            state = from_doped.dark_defect_state(
-                thermo, str(settings.get("doped_name", name)), temperature=args.temperature,
-                fermi_level=dark_fermi_level, annealing_temperature=doped.get("annealing_temperature"),
-                limit=doped.get("chempot_limit"),
-                bulk_dos=None if doped.get("bulk_dos") is None else str(base / doped["bulk_dos"]),
-            )
-            tolerance = doped.get("gap_tolerance", from_doped.HOST_GAP_TOLERANCE_EV)
-            mismatch = state.check_host_gap(host.band_gap_eV, tolerance=float(tolerance))
-            state = state.restricted_to(links | {q - 1 for q in links} if capture else set(cross))
-            dark = state.populations
+    for name, settings in file.defects.items():
+        try:
+            cross = file.charges(settings.get("cross_sections"), "cross_sections", name,
+                                 convert=lambda v: _read_spectrum_json(file.resolve_path(v)))
+            if not cross:
+                raise CLIError(f"{path}: {name} needs cross_sections")
+            electron_capture = file.charges(settings.get("electron_capture"), "electron_capture", name)
+            hole_capture = file.charges(settings.get("hole_capture"), "hole_capture", name)
+            light_populations = file.charges(settings.get("light_populations"), "light_populations", name)
+            capture = bool(electron_capture or hole_capture)
+            if kinetics and light_populations:
+                raise CLIError(f"{path}: {name}: light_populations are for 'tas defect'; the kinetics compute them")
+            if capture and light_populations:
+                raise CLIError(f"{path}: {name} has both capture coefficients and light_populations")
+            any_capture |= capture
+            any_light |= not capture
+            links = set(electron_capture) | {q + 1 for q in hole_capture}
+            keep = (links | {q - 1 for q in links} if capture else set(cross)) if file.thermo is not None else None
+            state = file.dark_state(name, temperature=args.temperature, keep=keep,
+                                    links=links if capture else None, host_band_gap_eV=host.band_gap_eV)
+        except defects_file.DefectsFileError as exc:
+            raise CLIError(str(exc)) from None
+        dark, concentration = state.dark, state.concentration_cm3
+        if state.source == "doped":
             fermi_levels.add(round(state.fermi_level_eV, 12))
-            if concentration is None:
-                concentration = state.defect_concentration_cm3
-            records[name] = {**state.summary(), "host_band_gap_eV": host.band_gap_eV,
-                             "band_gap_mismatch_eV": mismatch}
-        elif dark_fermi_level is not None:
-            levels = charges(settings.get("transition_levels"), "transition_levels", name)
-            if "dark_charge" in settings:
-                raise CLIError(f"{path}: with dark_fermi_level, {name}'s dark state comes from its "
-                               "transition_levels: drop its dark_charge")
-            if not levels or (capture and set(levels) != links):
-                raise CLIError(f"{path}: with dark_fermi_level, {name} needs transition_levels "
-                               "for each link of its chain")
-            dark = srh.equilibrium_populations(levels, dark_fermi_level, args.temperature)
-        else:
-            if "dark_charge" not in settings:
-                raise CLIError(f"{path}: {name} needs a dark_charge (or give the file a dark_fermi_level "
-                               "and transition_levels, or a 'doped' block)")
-            dark = int(settings["dark_charge"])
-        if concentration is None:
-            raise CLIError(f"{path}: {name} needs a concentration (doped gives none without chemical potentials)")
+            records[name] = state.record
         if kinetics and not capture:
             raise CLIError(f"{path}: {name} needs electron_capture and hole_capture: the kinetics follow "
                            "its populations from them")
@@ -4094,7 +4429,8 @@ def _defects_file(args: argparse.Namespace, host, *, kinetics: bool) -> SimpleNa
     if any_capture and any_light:
         raise CLIError(f"{path}: either every defect has capture coefficients (their shared SRH steady "
                        "state) or none does (light_populations), not a mixture: the defects share the carriers")
-    if thermo is not None:
+    dark_fermi_level = file.dark_fermi_level
+    if file.thermo is not None:
         if len(fermi_levels) > 1:  # pragma: no cover - one thermodynamics gives one Fermi level
             raise CLIError(f"{path}: doped gave the defects different Fermi levels: {sorted(fermi_levels)}")
         dark_fermi_level = fermi_levels.pop()
@@ -4749,16 +5085,21 @@ def _cmd_report(args: argparse.Namespace) -> int:
             f"--defect {unusable_bulk[0]}=DIR, or drop the --bulk"
         )
     structure = _read_structure(args.structure) if args.structure else None
+    defects, sample_options, limits = _report_sample_args(args)
 
     result = analyse_defect(
         bulk_dirs or None, defect_dirs, args.defect_frac_coords, args.output_dir,
         structure=structure, reference_radius=args.reference_radius, threshold=args.threshold,
-        max_zooms=args.max_zooms,
+        max_zooms=args.max_zooms, defects=defects, sample_options=sample_options, detection_limits=limits,
+        temperature=args.temperature,
     )
 
     for kind in sorted(result["techniques"]):
         entry = result["techniques"][kind]
         print(f"{kind}: {len(entry['windows'])} window(s) -- {entry['figures'][0]}")
+        if "sample" in entry:
+            print(f"  at real concentrations: {entry['sample']['figure']}, "
+                  f"{len(entry['sample']['visibility']['rows'])} window(s) in summary.md")
         for i, window in enumerate(entry["windows"], start=1):
             _vprint(
                 args,
@@ -4794,6 +5135,43 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_sample_args(args: argparse.Namespace):
+    """``(defects file, {kind: options}, {kind: detection limit})`` from
+    ``spec report --defects ... --sample-option ... --detection-limit``."""
+    from . import defects_file, sample
+
+    options: dict[str, dict] = {}
+    limits: dict[str, float] = {}
+    if not args.defects:
+        if args.sample_option or args.detection_limit:
+            raise CLIError("--sample-option and --detection-limit go with --defects")
+        return None, None, None
+    try:
+        file = defects_file.read_defects_file(args.defects, defect_keys=sample.SAMPLE_DEFECT_KEYS,
+                                              top_level_keys=sample.SAMPLE_TOP_LEVEL_KEYS)
+        sample.dirs_by_technique(file)
+    except defects_file.DefectsFileError as exc:
+        raise CLIError(str(exc)) from None
+    for item in args.sample_option or []:
+        key, _, value = item.partition("=")
+        kind, _, option = key.partition(".")
+        if not value or not option or kind not in sample.TECHNIQUES:
+            raise CLIError(f"--sample-option {item!r}: expected TECHNIQUE.KEY=VALUE, TECHNIQUE one of "
+                           f"{', '.join(sample.TECHNIQUES)}")
+        option = {"linewidth": "linewidth_cm1"}.get(option, option) if kind in ("ir", "raman") else option
+        try:
+            options.setdefault(kind, {})[option] = float(value)
+        except ValueError:
+            options.setdefault(kind, {})[option] = value
+    for item in args.detection_limit or []:
+        kind, _, value = item.partition("=")
+        try:
+            limits[kind] = float(value)
+        except ValueError:
+            raise CLIError(f"--detection-limit {item!r}: expected TECHNIQUE=FRACTION") from None
+    return file, options, limits
+
+
 def _add_report_parser(subparsers: argparse._SubParsersAction) -> None:
     report = subparsers.add_parser("report", help="Automated bulk-vs-defect analysis across every available technique")
     report.add_argument(
@@ -4807,6 +5185,18 @@ def _add_report_parser(subparsers: argparse._SubParsersAction) -> None:
     report.add_argument("--reference-radius", type=float, default=6.0)
     report.add_argument("--threshold", type=float, default=0.05)
     report.add_argument("--max-zooms", type=int, default=None)
+    report.add_argument(
+        "--defects", default=None, metavar="FILE",
+        help="A --defects file whose dirs name their techniques (dirs: {ir: {0: DIR}}): each such technique "
+             "also gets its spectrum at those concentrations and a visibility table in summary.md",
+    )
+    report.add_argument("--temperature", type=float, default=300.0, help="With --defects: measurement temperature, K")
+    report.add_argument("--sample-option", action="append", default=None, metavar="TECHNIQUE.KEY=VALUE",
+                        help="With --defects: an option of that technique's sample spectrum, e.g. ir.linewidth=4, "
+                             "xps.species=Te, xps.level=3d (repeatable)")
+    report.add_argument("--detection-limit", action="append", default=None, metavar="TECHNIQUE=FRACTION",
+                        help="With --defects: the smallest change the measurement resolves, relative to the bulk "
+                             "(repeatable); without one nothing is called visible")
     report.add_argument("--verbose", action="store_true")
     # `report` writes figures too, so the same flags apply -- and the
     # transparent default reaches them either way, via styled_plot.
@@ -5006,6 +5396,7 @@ _TECHNIQUE_BUILDERS = (
     _add_photoemission_parser,
     _add_tas_parser,
     _add_pl_parser,
+    _add_xrd_parser,
 )
 
 
@@ -5063,6 +5454,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_manifest_stages(subparsers)
 
     _add_report_parser(subparsers)
+    _add_sample_parser(subparsers)
     _add_info_parser(subparsers)
     _add_list_parser(subparsers)
     _add_warning_flag_everywhere(parser)

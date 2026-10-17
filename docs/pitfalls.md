@@ -95,6 +95,14 @@ found, at submission time, instead of being re-derived from the tag
 table on a Friday afternoon. (`LSOSHIFT`, the spin-orbit contribution to
 a shielding, similarly requires `vasp_ncl`.)
 
+**`LEPSILON` also needs `vasp_std`.** VASP 6.6.0's `vasp_gam` refuses it:
+"some linear response routines require a complex shift to obtain stable
+convergence" (its error message). Until 2026-10-17 this package sent
+Γ-only Born-charge and dielectric runs to `vasp_gam`; 98 prepared
+atomic-Raman runs and 16 dielectric runs failed in 20 s on BlueBEAR (job
+57850579). It now sends them to `vasp_std`. `LCALCEPS` is not
+refused by `vasp_gam`: four such runs were past 1.5 h when this was written.
+
 **The trade-off, if `vasp_gam` really is wanted:**
 `nmr_shielding_incar(relativistic="none")` (or `--incar LZORA=False`)
 restores exactly the pre-6.6.0 inputs, and with them the `vasp_gam`
@@ -443,6 +451,59 @@ Most of what goes wrong gives a spectrum that looks normal.
   MACE-OMAT-0 or a multihead MACE model is under the Academic Software
   License, not MIT ([`licence.md`](licence.md)). The model record keeps
   the licence; a file it does not know is `unknown`.
+
+## A sample spectrum is a sum of independent defects
+
+`spec sample` adds each defect's excess at its concentration
+([`techniques.md`](techniques.md#spectra-at-real-defect-concentrations)).
+What it cannot see:
+
+- **A supercell result past its own concentration.** Above one defect per
+  supercell volume the sample is denser than the calculation; that is
+  refused. Below it, the excess is the dilute-limit slope only if the
+  supercell is in the linear regime, which two supercell sizes
+  (`larger_dirs`) test. IR at Γ is the hard case: two cells sample the
+  host's dispersion at different wavevectors.
+- **Defects that meet.** The sum treats each defect as alone. When the
+  perturbed regions overlap (probability above 0.05) it warns; pairs and
+  complexes are other defects, with calculations of their own.
+- **The wrong configuration.** doped may hold a metastable configuration
+  of a charge state within a few kT of the ground state. The file must say
+  which one each spectrum is; doped's configurations listed as separate
+  defects (CdTe's `Te_i_Td_Te2.83_a` and `_b`) are not caught, and each
+  needs its own entry.
+- **The host absorbing everything.** Inside the reststrahlen band bulk
+  CdTe absorbs 4.6×10⁴ cm⁻¹ at the TO line; a dilute defect's change there is
+  not a transmission measurement at all. The visibility table reports the
+  ratio; whether it can be measured is the detection limit's to say, and
+  none is assumed.
+- **A concentration given twice.** A `concentration` in the file beats
+  doped's for that defect; both are recorded.
+- **NMR shifts between two cells.** Each cell adds its own G=0 constant to
+  every shielding. Against a separate bulk the two need not agree: 369 ppm
+  apart for bulk CdTe and v_Cd(0) here. The sample records the offset;
+  shifts within one cell (internal referencing) do not carry it.
+
+## Diffraction from a defect supercell, and the stress of a charged one
+
+- **A defect supercell's pattern is not a sample's.** Its superlattice
+  reflections come from a periodic array of defects at 10²⁰ cm⁻³; a real
+  sample has neither the order nor the density. `spec xrd pattern` refuses
+  one when `--bulk-structure` shows it is one; without that it cannot
+  tell, so give it.
+- **The stress of a charged cell is not a pressure.** It depends on the
+  compensating background (Bruneval et al., PRB 91, 024107 (2015)), so the
+  elastic dipole of a charged defect is refused by default. doped often
+  puts most of a defect in a charged state, so `--allow-charged` is needed
+  more often than it is safe; the record says so.
+- **An ISPIN = 1 stress of the VASP 6.6.0 build is wrong.** Every CdTe
+  fixture here prints about 2,144 kB at ISPIN = 1. The elastic dipole
+  refuses such runs; the difference of two of them is not to be trusted
+  either.
+- **Which way VASP prints stress** decides the sign of every lattice shift.
+  It is measured, not read (`xrd.measure_stress_sign`): VASP 6.6.0 prints
+  pressure, compressive positive, so the standard stress is −1 times the
+  print (`xrd.VASP_STRESS_SIGN`).
 
 ## Potential alignment on a charged supercell
 

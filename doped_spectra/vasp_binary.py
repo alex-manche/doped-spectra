@@ -90,6 +90,12 @@ def vasp_binary_with_reason(
                 "LZORA is set, which 'requires use of vasp_std' (VASP wiki), "
                 "so a single Gamma point does not qualify for vasp_gam here",
             )
+        if incar is not None and bool(incar.get("LEPSILON")):
+            return (
+                "vasp_std",
+                "LEPSILON is set, and VASP 6.6.0's vasp_gam refuses it: 'some linear "
+                "response routines require a complex shift' (its error message)",
+            )
         return "vasp_gam", "single Gamma-centred k-point, collinear"
     return "vasp_std", "k-point sampling beyond a single Gamma point"
 
@@ -104,7 +110,9 @@ def vasp_binary_for(kpoints: Kpoints, incar: Incar | dict | None = None) -> str:
       calculation needs ``vasp_ncl`` even at a single Gamma point).
     - ``"vasp_std"`` if ``incar`` sets ``LZORA`` -- overriding the
       Gamma-only case below, since that tag "requires use of vasp_std"
-      (its wiki page) whatever the k-mesh.
+      (its wiki page) whatever the k-mesh -- or ``LEPSILON``, which
+      vasp_gam refuses (VASP 6.6.0's error message: linear response needs
+      a complex shift; BlueBEAR job 57850579, 2026-10-17).
     - ``"vasp_gam"`` if ``kpoints`` is a single Gamma-centered k-point
       (``is_single_gamma_kpoint``) -- see the module docstring for the
       speed/memory case for actually using it rather than just defaulting

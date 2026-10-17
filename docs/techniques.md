@@ -132,7 +132,8 @@ warns if the k-mesh in use resolves to a single Gamma point too — see
 `vasp_binary.vasp_binary_for(kpoints, incar)` returns `"vasp_gam"` for a
 single Gamma-centered k-point (~2x faster, ~half the memory of `vasp_std`
 at that same point — real-valued vs. complex wavefunctions), `"vasp_ncl"`
-if `LSORBIT`/`LNONCOLLINEAR` is set, else `"vasp_std"`; every technique's
+if `LSORBIT`/`LNONCOLLINEAR` is set, `"vasp_std"` at Gamma when `LZORA`
+or `LEPSILON` is set (`vasp_gam` refuses both), else `"vasp_std"`; every technique's
 `generate_*_calculation` records the result as `vasp_binary` in its own
 manifest (`ir_manifest.yaml`'s two steps get one each) so a submission
 script can read it straight out rather than defaulting to `vasp_std`
@@ -945,4 +946,289 @@ With a `doped:` block (`thermodynamics`, `chempot_limit`,
 `dark_fermi_level`, every defect's dark state and concentration come from
 doped, at one Fermi level. Every defect has capture coefficients (their
 shared SRH steady state) or none does (`light_populations`, for `tas
-defect` only).
+defect` only). The file is read by `defects_file.py`, which `spec sample`
+shares (next section). It refuses a key it would not use: `transition_levels`
+with neither `dark_fermi_level` nor a `doped:` block, and `doped_name`
+without a `doped:` block.
+
+## Spectra at real defect concentrations
+
+A defect supercell holds one defect: 63-atom CdTe holds 4.5×10²⁰ cm⁻³.
+Quenched from 873 K at the Te-rich limit, doped puts v_Cd at 2.9×10¹⁵
+cm⁻³ (`tests/data/CdTe_doped_thermo`). `spec sample` turns per-defect
+results into what such a sample shows (`sample.py`):
+
+  S_sample = S_bulk + Σ_X Σ_q N_X f_{X,q} ΔS_{X,q}
+
+- N_X is the concentration of defect X (cm⁻³), f_{X,q} the fraction of it
+  in charge state q.
+- ΔS_{X,q} is the **per-defect excess**: the defect supercell's spectrum
+  minus the bulk's for the same volume, per defect, in physical units. It
+  is the dilute-limit slope, as `optical.absorption_cross_section` is for
+  UV-Vis (previous sections).
+
+```bash
+spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
+    --fill bulk --bulk-fc bulk/ir --detection-limit 0.01
+spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
+    --fill bulk --bulk-fc bulk/ir --scan annealing_temperature 600 700 800 900
+```
+
+**The defects file** is `spec tas defect`'s, with a directory per charge
+state:
+
+```yaml
+doped:
+  thermodynamics: CdTe_thermo.json.gz
+  chempot_limit: CdTe-Te
+  annealing_temperature: 873        # quenched; leave out for equilibrium
+defects:
+  v_Cd:
+    dirs: {0: vCd0/ir, -1: vCd-1/ir, -2: vCd-2/ir}
+  Te_Cd:
+    concentration: 1.0e16           # overrides doped's, recorded
+    dirs: {2: TeCd+2/ir, 1: TeCd+1/ir, 0: TeCd0/ir}
+```
+
+- Concentrations and fractions come from `from_doped.dark_defect_state`:
+  in equilibrium, or quenched from `annealing_temperature`, at a
+  chemical-potential limit, at a given (`dark_fermi_level`) or solved
+  Fermi level. doped's documentation calls the quenched ("frozen defect")
+  approach the more valid default when an annealing temperature is known.
+- Without doped, `concentration` with `dark_charge`, or `dark_fermi_level`
+  with `transition_levels`, as for TAS.
+- A charge state with no directory is dropped if it holds no more than
+  `--max-dropped` of the defect (default 10⁻³), and refused otherwise.
+- Other keys: `configurations: {q: doped entry}`, `defect_frac_coords`,
+  `alignment: {q: eV}` (XPS, XAS), and `larger_dirs` with a top-level
+  `larger_bulk` for a second supercell size. Over several techniques
+  (`spec report`), `dirs: {ir: {0: DIR}, xps: {0: DIR}}`.
+
+**What ΔS is, technique by technique:**
+
+| technique | ΔS per defect | S_bulk |
+|---|---|---|
+| UV-Vis | `absorption_cross_section`, cm² | α, cm⁻¹ |
+| IR | each mode's integrated absorption on a Lorentzian, defect cell less bulk, cm² | α, cm⁻¹ |
+| Raman | activity relative to the bulk's strongest line, per volume | relative |
+| photoemission | weighted PDOS from `compare_bulk_defect_pdos`, defect cell less bulk | per cm³ |
+| NMR, XPS | the sites within R moved from the bulk's line to their own shifts | the bulk line, area one |
+| XAS | the absorbers within R, their spectra less the bulk's | per absorber |
+
+- **Raman** gives relative intensities only. An absolute cross-section
+  needs the laser frequency and resonance.
+- **NMR, XPS, XAS** are site-resolved: the fraction of nuclei or absorbers
+  a defect affects is N n_R / n_species, recorded. Sites beyond R are
+  taken as the bulk's; one shifted by more than half a linewidth is
+  warned about. A charged XPS or XAS cell needs its alignment, as the
+  parses refuse one without.
+- **NMR across two cells** carries the difference of their G=0 terms in
+  every shift. On the real CdTe pair in `tests/data` it is 369.2 ppm
+  (821.8 in the bulk, 452.7 in v_Cd(0)), recorded as
+  `g0_offset_in_shifts_ppm`. In that v_Cd(0) cell, Te 5.4 Å from the
+  vacancy is shifted by 10⁴ ppm too, so R = 5.1 Å (the four nearest Te)
+  leaves part of the cell's response out, and the warning says so.
+- **TAS** at real concentrations already is `spec tas defect --defects`,
+  with the same file: it needs the host and the pump. **PL** is not a sum
+  over defects: concentration scales its intensity, not its shape. `spec
+  sample` refuses both, and says so.
+- **IR or Raman from a `--displace-within` run** needs a filler: with the
+  clamped partial Hessian's few modes, "the cell less the bulk" means
+  nothing, and it is refused.
+
+**IR in absolute units.** One damped oscillator per mode, in a medium of
+index n (SI):
+
+  ∫ α dν̃ = N |z_m|² e² / (12 n c² ε₀ u)
+
+with z_m = Σ_a Z*_a·X_m,a in e/√amu, as `ionic_dielectric_tensor` takes
+it, for a randomly oriented or cubic sample. It follows from the
+oscillator sum rule, ∫ ω ε″ dω = πA/2 whatever the damping, with
+A = N|z_m|²e²/(3ε₀u) and α = ωε″/(nc). Two tests hold it: its static
+limit, Σ A_m/ω_m², is the orientation average of `ionic_dielectric_tensor`
+to 10⁻¹²; and integrating α of the full oscillator model, κ from √ε, gives
+it to 0.2%. n is the host's at those wavenumbers, by default √ε∞ of the
+bulk's Born-charge run, recorded. Two limits:
+
+- inside the host's reststrahlen band the bulk itself absorbs
+  10⁴–10⁵ cm⁻¹ (CdTe's TO line: 4.6×10⁴ cm⁻¹ at its peak with a 3 cm⁻¹
+  linewidth, in the tests), so a dilute-perturbation transmission picture
+  does not apply there;
+- the Lorentz local-field factor is not included.
+
+**Checks, in the metadata:**
+
+- N_X V_cell > 1 is refused: the sample would be more concentrated than
+  the supercell, and its result extrapolated.
+- The defects are independent only while their perturbed regions do not
+  overlap. The probability that a defect has another within its region,
+  P = 1 − exp(−Σ_X N_X V_R,X), is recorded and warned about above 0.05: the
+  sum leaves out what the defects do to each other, a term of that order.
+  V_R is the sphere of `--perturbed-radius`, by default half the defect
+  supercell's smallest width, since the calculation says nothing past it
+  (the site radius R for NMR, XPS, XAS).
+- A charge state with several configurations in doped within 3 kT of the
+  lowest (each holding at least e⁻³, 5%, of it) is refused unless
+  `configurations` names the one its spectrum is. At the annealing
+  temperature for a quenched sample. doped also lists some configurations
+  as defects of their own (CdTe's `Te_i_Td_Te2.83_a` and `_b`); those are
+  not detected, and each is a defect in the file.
+- Two supercell sizes: the larger's excess is built too and the largest
+  difference recorded, relative to it. For IR at Γ the two are different
+  samplings of the dispersion, so expect them to differ.
+
+**Outputs:** the sample spectrum, the bulk, each defect and charge state's
+contribution, a figure, and a visibility table. Its windows are
+`windows.interesting_windows` of the sample against the bulk; at real
+concentrations none may pass the 5% threshold, and the windows are then
+the supercell's own, which the table says. In each: the defect signal, the
+bulk, their ratio. "Visible" only against `--detection-limit` (relative to
+the bulk) or `--absolute-detection-limit`, which the user gives: none is
+built in. `--scan` repeats the sum over annealing temperatures,
+chemical-potential limits or Fermi levels, with the excesses built once,
+and draws the defect signal against the condition.
+
+**In the report:** `spec report --defects FILE` adds, for each technique
+the file has directories for, its sample figure and table to
+`summary.md`. The linewidth defaults to the report's own broadening and
+R to `--reference-radius`, both recorded; `--sample-option
+TECHNIQUE.KEY=VALUE` sets either, and the species and level of NMR and
+XPS. The report's IR sample cannot take a filler: give it full
+finite-displacement or DFPT runs.
+
+**Checked on known answers** (`tests/test_sample.py`): N → 0 gives the
+bulk; the excess is linear in N; a defect split into two identical halves
+gives the same spectrum, and a negligible species changes nothing; the IR
+formula against the oscillator model and `ionic_dielectric_tensor`; on a
+spring network, a stiffened bond only moves IR intensity between modes,
+as the sum rule says it must; the NMR site fraction on synthetic shifts;
+Raman against the bulk's strongest line; concentrations and fractions
+against doped's own `get_fermi_level_and_concentrations` on
+`tests/data/CdTe_doped_thermo`, to 10⁻⁶; the NMR route on the real bulk
+and v_Cd(0) shieldings; and each refusal.
+
+**Not done:** EXAFS (the site-resolved pattern of XAS, on χ(k)); a
+visibility table or scan for TAS; Raman absolute cross-sections; the local
+field; and any check on real defect data, which waits for the prepared
+runs of package A.
+
+## XRD: the average crystal, not the supercell
+
+A powder pattern is easy to compute. Making it say something about dilute
+defects is the work: at 10¹⁶–10¹⁹ cm⁻³ the Bragg intensities barely
+change, and what a diffractometer can see is the lattice parameter moving.
+So `xrd.py` gives that shift, against a resolution you supply, a clear
+place. **The pattern of a defect supercell is not a sample's**: its
+superlattice reflections come from the periodic order of defects that a
+real sample does not have. `spec xrd pattern` refuses one it can recognise
+(give `--bulk-structure`), and `--defect-supercell` draws it labelled as
+such.
+
+```bash
+spec xrd pattern --structure CdTe_conventional.cif --wavelength CuKa --two-theta 10 90
+spec xrd sample --bulk-structure CdTe_conventional.cif --bulk-supercell bulk/relax --defects defects.yaml \
+    --elastic-outcar elastic/OUTCAR --resolution 0.005
+spec xrd plot --input sample_xrd.json
+```
+
+**Patterns and structure factors.** `structure_factors` returns complex
+F_hkl, vectorised, with pymatgen's atomic scattering parameters,
+occupancies, Debye–Waller factor exp(−B s²) with s = sin θ/λ, and its
+Lorentz-polarisation factor. Neutrons take pymatgen's coherent scattering
+lengths. Bulk CdTe reproduces `XRDCalculator().get_pattern(structure,
+scaled=False)` and `NDCalculator` to 10⁻¹¹, with and without Debye–Waller
+factors and partial occupancy, and a hexagonal cell gets the same
+four-index families. The indices are those of the cell given: pass the
+conventional cell for conventional labels. Not included: anomalous
+dispersion (f′, f″), which matters near an absorption edge of an element
+in the sample; absorption; extinction; preferred orientation; and the
+neutron lengths are pymatgen's real ones, so an absorbing nucleus such as
+Cd is not treated as one.
+
+**The lattice parameter, from the elastic dipole** (Clouet, Varvenne &
+Jourdan, arXiv:1802.04062, Eq. 33). A fixed-cell relaxation leaves a
+residual stress, and P_ij = −V (σ_ij^defect − σ_ij^bulk), the bulk being the
+same supercell with the same settings so that the Pulay stress cancels.
+The relaxation volume tensor is ΔV_ij = S_ijkl P_kl, and at concentrations
+N_X the mean strain is ε̄_ij = Σ_X N_X S_ijkl P_kl^X; in a cubic host,
+δa/a = N ΔV/3 with ΔV = Tr P/(3B).
+
+- The two runs must match in ENCUT, PREC, ISPIN, functional and U, and
+  have the same cell; anything else is refused.
+- **ISPIN = 1 runs of this VASP 6.6.0 build are refused.** Their stress is
+  wrong: every CdTe fixture here prints about 2,144 kB (214 GPa).
+- **The sign of VASP's printed stress is measured, not assumed.**
+  Pressure must rise on compression, so the compressed of two cells prints
+  the larger mean if VASP prints pressure (`xrd.measure_stress_sign`). On
+  VASP 6.6.0 at ISPIN = 2 it does: primitive CdTe at 0.99 a0 against
+  1.01 a0 (`studies/2026-10-15_xrd_stress_sign/`, run 2026-10-17). At
+  a0 the print, +13.27 kB, agrees with −dE/dV from the three energies,
+  +14.58 kB. So `xrd.VASP_STRESS_SIGN` is −1; `--vasp-stress-sign`
+  overrides it, recorded.
+- Elastic constants are given (`--elastic C11 C12 C44`, cubic) or read
+  from a VASP IBRION = 6, ISIF = 3 OUTCAR ("TOTAL ELASTIC MODULI", whose
+  rows VASP orders XX YY ZZ XY YZ ZX; they are put in Voigt order). Cubic
+  constants for a non-cubic host are warned about: that is an isotropic
+  approximation. `--no-strain` leaves the lattice alone and keeps the
+  amplitudes.
+
+**Charged defects.** The pressure of a charged periodic cell is not
+uniquely defined (Bruneval, Varvenne, Crocombette & Clouet, PRB 91,
+024107 (2015)), so neither is its elastic dipole. q ≠ 0 is refused unless
+`--allow-charged`, which records the caveat. **This matters often**:
+doped's fractions frequently make a charged state the majority. On the
+CdTe fixture, v_Cd quenched from 873 K at the Te-rich limit is 96.5%
+neutral (E_F = 0.33 eV), but at E_F = 0.40 eV 88% of it is v_Cd(−2).
+Bruneval's correction is on the roadmap.
+
+**Static displacements and occupancy, to first order in N.**
+ΔF_X(G) = F_defect cell(G) − F_bulk cell(G) at the bulk's reciprocal-lattice
+points only, after aligning the defect cell onto the tiled bulk (its
+origin may be anywhere). The supercell matrix comes from the two cells; a
+non-integer one is refused. The defect cell's superlattice reflections are
+dropped and counted (6,876 within 90° for a 64-atom CdTe cell with Cu Kα).
+Per bulk cell, F(G) = F_bulk(G) + Σ_X N_X V_bulk ΔF_X(G). For an unrelaxed
+vacancy this is exactly a fractional-occupancy model, to 10⁻¹². **Diffuse
+(Huang) scattering is not included**, nor terms beyond first order in N.
+
+**Peak shifts.** Δ(2θ) = −2 tan θ ε_G, ε_G the strain along G. `spec xrd
+sample` prints δa/a and Δ(2θ) for the five strongest reflections, and calls
+a shift visible only against `--resolution`, which you give; no
+instrument number is built in. `spec xrd plot` overlays sample and bulk,
+zooms on the strongest reflection wide enough that a relative change of
+10⁻⁴ shows, and prints the shift.
+
+**What it costs**: nothing beyond the fixed-cell relaxations doped already
+runs, the bulk supercell with their settings, and one IBRION = 6 run of the
+primitive cell for the elastic constants. The sign measurement cost
+2–4 core-h (estimate; `studies/2026-10-15_xrd_stress_sign/`).
+
+**Measured on CdTe** (same runs; PBE, ENCUT 450 eV, ISPIN = 2, the
+fixtures' a0 = 6.5434 Å):
+
+| quantity | value |
+|---|---|
+| C11, C12, C44 (GPa), IBRION = 6 | 52.5, 35.8, 19.2 |
+| B (GPa), from the C's / from E(V) | 41.4 / 41.8 |
+
+These are at the fixtures' a0, where the cell is under +13 kB, not at
+PBE's own lattice parameter. No experimental comparison is quoted here.
+
+v_Cd(0), 63 atoms at Γ against the 64-atom bulk at Γ: Tr P = −14.79 eV,
+relaxation volume −19.11 Å³, δa/a = −6.4 × 10⁻⁷ at 10¹⁷ cm⁻³. Γ only, as
+the relaxation was run; the 2×2×2 pair (stage 2) is not run.
+
+**Checked on known answers** (`tests/test_xrd.py`): pymatgen's X-ray and
+neutron patterns; a pristine supercell gives n F_prim at the bulk's
+reflections and zero at the others; the unrelaxed-vacancy identity, also
+with the cell's origin moved; the shift formula against the exact Bragg
+angles of strained cells (isotropic, uniaxial, shear); Vegard linearity;
+the cubic relaxation volume; the dipole, its refusals and the sign
+measurement on synthetic OUTCARs and on the real CdTe pair; the
+elastic-moduli reader, on the real IBRION = 6 OUTCAR; and `spec xrd`
+end to end.
+
+**Not done**: v_Cd(0)'s dipole is Γ only, and its OUTCARs are not
+fixtures; diffuse scattering; anomalous dispersion; Bruneval's correction for charged
+cells.
+
