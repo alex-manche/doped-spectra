@@ -4,6 +4,8 @@ defect."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
@@ -205,6 +207,28 @@ def test_the_stress_sign_is_measured_from_a_compressed_and_an_expanded_cell(tmp_
                                    _outcar(tmp_path / "l2", [14.0] * 3 + [0] * 3, volume=71.0))["sign"] == 1
     with pytest.raises(ValueError, match="smaller volume"):
         xrd.measure_stress_sign(large, small)
+
+
+_DATA = Path(__file__).parent / "data"
+
+
+def test_vasp_660_prints_pressure_on_real_cdte():
+    """The measurement behind VASP_STRESS_SIGN: primitive CdTe at 0.99 and
+    1.01 of the fixtures' a0, VASP 6.6.0, ISPIN = 2, ENCUT 450
+    (studies/2026-10-15_xrd_stress_sign/, BlueBEAR job 57845878)."""
+    measured = xrd.measure_stress_sign(_DATA / "CdTe_sign_a0.99_ISPIN2_OUTCAR", _DATA / "CdTe_sign_a1.01_ISPIN2_OUTCAR")
+    assert measured["sign"] == xrd.VASP_STRESS_SIGN == -1
+    assert measured["printed_mean_kB"] == pytest.approx({"compressed": 26.72136, "expanded": 1.65212}, abs=1e-5)
+    assert measured["volumes_A3"] == {"compressed": 67.96, "expanded": 72.16}
+    assert measured["settings"]["ISPIN"] == "2" and measured["settings"]["VASP"] == "6.6.0"
+
+
+def test_the_elastic_moduli_of_real_cdte():
+    """IBRION = 6, ISIF = 3 on primitive CdTe, same runs: VASP's table in
+    kBar, read into GPa in Voigt order; cubic to the printed digits."""
+    c = xrd.read_elastic_moduli(_DATA / "CdTe_elastic_IBRION6_ISPIN2_OUTCAR.gz")
+    assert c == pytest.approx(xrd.cubic_elastic_constants(52.50389, 35.77432, 19.15895), abs=1e-6)
+    assert (c[0, 0] + 2 * c[0, 1]) / 3 == pytest.approx(41.35, abs=0.01)  # B, GPa
 
 
 def test_elastic_moduli_are_read_and_put_in_voigt_order(tmp_path):

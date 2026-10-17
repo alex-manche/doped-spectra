@@ -1223,10 +1223,11 @@ reflections and zero at the others; the unrelaxed-vacancy identity, also
 with the cell's origin moved; the shift formula against the exact Bragg
 angles of strained cells (isotropic, uniaxial, shear); Vegard linearity;
 the cubic relaxation volume; the dipole, its refusals and the sign
-measurement on synthetic OUTCARs; the elastic-moduli reader; and `spec xrd`
+measurement on synthetic OUTCARs and on the real CdTe pair; the
+elastic-moduli reader, on the real IBRION = 6 OUTCAR; and `spec xrd`
 end to end.
 
-**Not done**: no test reads the real sign or IBRION = 6 OUTCARs yet (they
-are on BlueBEAR); v_Cd(0)'s dipole is Γ only; diffuse scattering; anomalous dispersion; Bruneval's correction for charged
+**Not done**: v_Cd(0)'s dipole is Γ only, and its OUTCARs are not
+fixtures; diffuse scattering; anomalous dispersion; Bruneval's correction for charged
 cells.
 

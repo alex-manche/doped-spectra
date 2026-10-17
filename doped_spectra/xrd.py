@@ -105,6 +105,14 @@ __all__ = [
     "sample_from_defects_file",
 ]
 
+def _read_text(path) -> str:
+    """A text file, gzipped or not (an OUTCAR may be stored as .gz)."""
+    from monty.io import zopen
+
+    with zopen(str(path), "rb") as handle:
+        return handle.read().decode(errors="replace")
+
+
 #: One kbar in eV/A^3: 1e8 Pa over 160.2176634 GPa.
 KBAR_TO_EV_PER_A3 = 1e8 / 1.602176634e11
 
@@ -377,7 +385,7 @@ def structure_factor_excess(
 def read_outcar_stress(path) -> np.ndarray:
     """The last "in kB" stress of a VASP OUTCAR, as printed (XX YY ZZ XY YZ
     ZX), as a symmetric 3x3 in kB, VASP's own sign."""
-    lines = [line for line in Path(path).read_text(errors="replace").splitlines() if line.strip().startswith("in kB")]
+    lines = [line for line in _read_text(path).splitlines() if line.strip().startswith("in kB")]
     if not lines:
         raise ValueError(f"{path}: no 'in kB' stress (was ISIF >= 1?)")
     xx, yy, zz, xy, yz, zx = (float(v) for v in lines[-1].split()[2:8])
@@ -392,7 +400,7 @@ def outcar_settings(path) -> dict:
     parameter echo, with the VASP version and the cell volume."""
     import re
 
-    text = Path(path).read_text(errors="replace")
+    text = _read_text(path)
     settings: dict = {}
     for tag in _SETTING_TAGS:
         match = re.search(rf"^\s*{tag}\s*=\s*(\S+)", text, flags=re.MULTILINE)
@@ -487,7 +495,7 @@ def read_elastic_moduli(path) -> np.ndarray:
     """The 6x6 elastic tensor (GPa, Voigt order xx yy zz yz xz xy) from a VASP
     IBRION = 6, ISIF = 3 OUTCAR's "TOTAL ELASTIC MODULI (kBar)" table,
     whose rows and columns VASP orders XX YY ZZ XY YZ ZX."""
-    lines = Path(path).read_text(errors="replace").splitlines()
+    lines = _read_text(path).splitlines()
     starts = [k for k, line in enumerate(lines) if "TOTAL ELASTIC MODULI" in line]
     if not starts:
         raise ValueError(f"{path}: no 'TOTAL ELASTIC MODULI' (an IBRION = 6, ISIF = 3 run prints it)")
