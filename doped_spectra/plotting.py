@@ -145,6 +145,7 @@ _XLABELS = {
     # plot_tas switches this to wavelength itself when asked, the same
     # per-call choice the photoemission functions make.
     "tas": "Photon energy (eV)",
+    "xrd": r"2$\theta$ (°)",
 }
 # This used to silently drift from core.SpectrumKind (it once had "pl" but
 # was missing "optical", while SpectrumKind had "optical" but was missing
@@ -2175,4 +2176,62 @@ def plot_sample_scan(
         ax.set_xticks(x, [str(v) for v, _ in points])
     ax.set_xlabel(labels.get(parameter, parameter))
     ax.set_ylabel("Defect signal / bulk maximum")
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_xrd(
+    pattern: Spectrum,
+    bulk: Spectrum | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """A powder pattern (``xrd.powder_pattern`` or ``xrd.sample_pattern``)
+    as sticks, relative to the strongest line. With ``bulk``, the bulk
+    beside it and a second panel zoomed on the bulk's strongest reflection,
+    wide enough that a relative lattice change of 1e-4 shows: four times
+    2 tan(theta) 1e-4 either side, or four times the shift if larger. The
+    shift is printed in that panel, not left to the eye. A defect
+    supercell's pattern carries its warning as the title."""
+    reference = bulk if bulk is not None else pattern
+    scale = float(np.max(reference.intensities)) or 1.0
+    _, colors = bulk_defect_colors(2, colormap)
+    if ax is None:
+        if bulk is not None:
+            _, (ax, zoom) = plt.subplots(1, 2, gridspec_kw={"width_ratios": (3, 1)})
+        else:
+            _, ax = plt.subplots()
+            zoom = None
+    else:
+        zoom = None
+    if bulk is not None:
+        ax.vlines(bulk.positions, 0, bulk.intensities / scale, color=MUTED_COLOR, lw=2.0, zorder=2, label="bulk")
+    ax.vlines(pattern.positions, 0, pattern.intensities / scale, color=colors[0], lw=1.0, zorder=3,
+              label="sample" if bulk is not None else None)
+    ax.set_xlabel(_XLABELS["xrd"])
+    ax.set_ylabel("Intensity (strongest bulk line = 1)" if bulk is not None else "Intensity (strongest = 1)")
+    warning = (pattern.metadata or {}).get("warning")
+    if warning:
+        ax.set_title(warning.split(":")[0], color="#C0392B", fontsize="small")
+    if bulk is not None:
+        _legend(ax, n_entries=2)
+    if zoom is not None:
+        k = int(np.argmax(bulk.intensities))
+        centre = float(bulk.positions[k])
+        near = int(np.argmin(np.abs(pattern.positions - centre)))
+        shift = float(pattern.positions[near] - centre)
+        theta = np.radians(centre / 2.0)
+        minimum = float(np.degrees(2.0 * np.tan(theta) * 1e-4))
+        half = 4.0 * max(abs(shift), minimum)
+        zoom.vlines([centre], 0, [1.0], color=MUTED_COLOR, lw=2.0, zorder=2)
+        zoom.vlines([pattern.positions[near]], 0, [pattern.intensities[near] / scale], color=colors[0], lw=1.0,
+                    zorder=3)
+        zoom.set_xlim(centre - half, centre + half)
+        zoom.set_xlabel(_XLABELS["xrd"])
+        label = (bulk.labels or [""] * len(bulk.positions))[k]
+        zoom.set_title(f"{label}: {shift:+.2e}°", fontsize="small")
+        zoom.ticklabel_format(axis="x", useOffset=False)
+        zoom.tick_params(axis="x", labelrotation=45)
     return ax

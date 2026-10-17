@@ -1936,6 +1936,191 @@ def _cmd_ir_mlip_validate(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# xrd: powder diffraction, and the average crystal at real concentrations
+# ---------------------------------------------------------------------------
+
+
+def _debye_waller(items) -> dict:
+    out = {}
+    for item in items or []:
+        element, _, value = item.partition("=")
+        try:
+            out[element] = float(value)
+        except ValueError:
+            raise CLIError(f"--debye-waller {item!r}: expected ELEMENT=B (A^2)") from None
+    return out
+
+
+def _cmd_xrd_pattern(args: argparse.Namespace) -> int:
+    from . import xrd
+    from .hessian import supercell_matrix
+
+    structure = _read_structure(args.structure)
+    defect = None
+    if args.bulk_structure:
+        bulk = _read_structure(args.bulk_structure)
+        try:
+            matrix = supercell_matrix(structure.lattice, bulk.lattice)
+        except ValueError:
+            matrix = None
+        if matrix is not None:
+            cells = int(round(abs(np.linalg.det(matrix))))
+            defect = structure.composition != bulk.composition * cells
+    if defect and not args.defect_supercell:
+        raise CLIError(
+            f"{args.structure} is a defect supercell of {args.bulk_structure} (its composition is not {cells} bulk "
+            "cells'). Its pattern is not a sample's: the superlattice reflections come from the periodic order of "
+            "defects that no real sample has. For a sample at real concentrations use 'spec xrd sample'; "
+            "--defect-supercell draws this cell's pattern anyway, labelled as such."
+        )
+    pattern = xrd.powder_pattern(
+        structure, wavelength=args.wavelength, two_theta_range=tuple(args.two_theta), probe=args.probe,
+        debye_waller=_debye_waller(args.debye_waller), defect_supercell=bool(args.defect_supercell),
+        metadata={"structure_file": str(args.structure)},
+    )
+    output = args.output or f"{Path(args.structure).stem}_{args.probe}_pattern.json"
+    _write_spectrum_json(pattern, output)
+    print(f"Wrote {output}: {pattern.positions.size} reflections, {args.two_theta[0]:g}-{args.two_theta[1]:g} deg")
+    if args.defect_supercell:
+        print(f"  {pattern.metadata['warning']}")
+    order = np.argsort(pattern.intensities)[::-1][:5]
+    for k in sorted(order, key=lambda k: pattern.positions[k]):
+        print(f"  {pattern.positions[k]:8.3f} deg  {pattern.labels[k]:<12} "
+              f"{pattern.intensities[k] / pattern.intensities.max():.3f}")
+    return 0
+
+
+def _cmd_xrd_sample(args: argparse.Namespace) -> int:
+    from . import defects_file, sample, xrd
+
+    try:
+        file = defects_file.read_defects_file(args.defects, defect_keys=sample.SAMPLE_DEFECT_KEYS,
+                                              top_level_keys=sample.SAMPLE_TOP_LEVEL_KEYS)
+        for name in file.defects:
+            sample.technique_dirs(file, name, "xrd")
+    except defects_file.DefectsFileError as exc:
+        raise CLIError(str(exc)) from None
+    if args.elastic:
+        elastic = xrd.cubic_elastic_constants(*args.elastic)
+    elif args.elastic_outcar:
+        elastic = xrd.read_elastic_moduli(args.elastic_outcar)
+    else:
+        elastic = None
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    patterned, reference, record = xrd.sample_from_defects_file(
+        _read_structure(args.bulk_structure), args.bulk_supercell, file, elastic_gpa=elastic,
+        stress_sign=args.vasp_stress_sign, allow_charged=args.allow_charged, temperature=args.temperature,
+        max_dropped=args.max_dropped, wavelength=args.wavelength, two_theta_range=tuple(args.two_theta),
+        probe=args.probe, debye_waller=_debye_waller(args.debye_waller), resolution_deg=args.resolution,
+    )
+    _write_spectrum_json(patterned, output / "sample_xrd.json")
+    _write_spectrum_json(reference, output / "bulk_xrd.json")
+    print(f"Wrote {output / 'sample_xrd.json'} and bulk_xrd.json")
+    for label, part in record["per_charge_state"].items():
+        print(f"  {label}: {part['superlattice_reflections_dropped']} superlattice reflections of its cell dropped"
+              + (f"; relaxation volume {part['relaxation_volume_A3']:+.3g} A^3" if "relaxation_volume_A3" in part
+                 else ""))
+    if record["delta_a_over_a"] is not None:
+        print(f"  delta a / a = {record['delta_a_over_a']:+.3e}  ({record['lattice_strain_from']})")
+    else:
+        print(f"  mean strain {record['mean_strain']}  ({record['lattice_strain_from']})")
+    for row in record["strongest_reflections"]:
+        verdict = "" if row["visible"] is None else ("  visible" if row["visible"] else "  below the resolution")
+        print(f"  ({' '.join(str(i) for i in row['hkl'])}) at {row['two_theta_deg']:.3f} deg: shift "
+              f"{row['shift_deg']:+.2e} deg, intensity {row['relative_intensity_change']:+.2e}{verdict}")
+    if record["resolution_note"]:
+        print(f"  ({record['resolution_note']})")
+    return 0
+
+
+def _cmd_xrd_plot(args: argparse.Namespace) -> int:
+    from . import plotting
+    from .core import Spectrum
+
+    pattern = _read_spectrum_json(args.input)
+    bulk = _read_spectrum_json(args.bulk) if args.bulk else None
+    stored = (pattern.metadata or {}).get("bulk_pattern")
+    if bulk is None and stored:
+        bulk = Spectrum(positions=np.array(stored["positions"]), intensities=np.array(stored["intensities"]),
+                        kind="xrd", units="deg", is_stick=True, labels=stored.get("labels"))
+    output = args.output or str(Path(args.input).with_suffix(".png"))
+    plotting.plot_xrd(pattern, bulk=bulk, filename=output)
+    print(f"Wrote {output}")
+    if bulk is not None:
+        k = int(np.argmax(bulk.intensities))
+        near = int(np.argmin(np.abs(pattern.positions - bulk.positions[k])))
+        shift = float(pattern.positions[near] - bulk.positions[k])
+        theta = np.radians(bulk.positions[k] / 2.0)
+        print(f"  strongest reflection {(bulk.labels or [''])[k]} at {bulk.positions[k]:.4f} deg: shift {shift:+.3e} deg "
+              f"(relative lattice change {-np.radians(shift) / (2 * np.tan(theta)):+.2e})")
+    return 0
+
+
+def _add_xrd_pattern_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--wavelength", default="CuKa", help="A, or a name: CuKa (default), MoKa, CuKa1, ...")
+    parser.add_argument("--two-theta", type=float, nargs=2, default=(10.0, 90.0), metavar=("MIN", "MAX"))
+    parser.add_argument("--probe", choices=("xray", "neutron"), default="xray")
+    parser.add_argument("--debye-waller", action="append", default=None, metavar="ELEMENT=B",
+                        help="Debye-Waller B (A^2), exp(-B s^2) with s = sin(theta)/lambda (repeatable)")
+
+
+def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
+    parser = techniques.add_parser(
+        "xrd", help="X-ray (or neutron) powder diffraction, and the average crystal at real defect concentrations",
+    )
+    stages = parser.add_subparsers(dest="stage", required=True)
+
+    pattern = stages.add_parser("pattern", help="The powder pattern of a crystal structure")
+    pattern.add_argument("--structure", required=True)
+    pattern.add_argument("--bulk-structure", default=None,
+                         help="The host, to recognise a defect supercell of it, whose pattern is refused")
+    pattern.add_argument("--defect-supercell", action="store_true",
+                         help="Draw a defect supercell's pattern anyway, labelled as not a sample's")
+    pattern.add_argument("--output", default=None, help="Spectrum JSON to write")
+    _add_xrd_pattern_args(pattern)
+    pattern.set_defaults(func=_cmd_xrd_pattern)
+
+    sample_stage = stages.add_parser(
+        "sample", help="The pattern of the host with its defects at real concentrations: lattice shift (elastic "
+                       "dipoles) and amplitudes, to first order in N",
+    )
+    sample_stage.add_argument("--bulk-structure", required=True, help="The host's crystal (primitive or conventional)")
+    sample_stage.add_argument("--bulk-supercell", required=True,
+                              help="The pristine supercell's fixed-cell run (OUTCAR), with the defects' settings")
+    sample_stage.add_argument(
+        "--defects", required=True, metavar="FILE",
+        help="The shared --defects file; per defect dirs: {q: DIR} (or {xrd: {q: DIR}}), each a fixed-cell "
+             "relaxation with its CONTCAR and OUTCAR",
+    )
+    elastic = sample_stage.add_mutually_exclusive_group(required=True)
+    elastic.add_argument("--elastic", type=float, nargs=3, metavar=("C11", "C12", "C44"),
+                         help="Cubic elastic constants, GPa")
+    elastic.add_argument("--elastic-outcar", default=None, help="A VASP IBRION = 6, ISIF = 3 OUTCAR of the host")
+    elastic.add_argument("--no-strain", action="store_true",
+                         help="Leave the lattice unstrained: only the amplitudes change (recorded)")
+    sample_stage.add_argument("--vasp-stress-sign", type=int, choices=(-1, 1), default=None,
+                              help="Override the sign of VASP's printed stress (default -1, measured: VASP prints pressure; xrd.VASP_STRESS_SIGN); recorded")
+    sample_stage.add_argument("--allow-charged", action="store_true",
+                              help="Use charged cells' stress, whose pressure is not uniquely defined; recorded")
+    sample_stage.add_argument("--resolution", type=float, default=None,
+                              help="Your instrument's resolution in 2theta, degrees; none is built in")
+    sample_stage.add_argument("--temperature", type=float, default=300.0)
+    sample_stage.add_argument("--max-dropped", type=float, default=None)
+    sample_stage.add_argument("--output-dir", default=".")
+    _add_xrd_pattern_args(sample_stage)
+    sample_stage.set_defaults(func=_cmd_xrd_sample)
+
+    plot = stages.add_parser("plot", help="Plot a pattern, or a sample's against its bulk with a zoom on the "
+                                          "strongest reflection")
+    plot.add_argument("--input", required=True)
+    plot.add_argument("--bulk", default=None, help="A bulk pattern JSON (a sample's carries its own)")
+    plot.add_argument("--output", default=None)
+    _add_figure_style_args(plot)
+    plot.set_defaults(func=_cmd_xrd_plot)
+
+
+# ---------------------------------------------------------------------------
 # sample: spectra at real defect concentrations
 # ---------------------------------------------------------------------------
 
@@ -5211,6 +5396,7 @@ _TECHNIQUE_BUILDERS = (
     _add_photoemission_parser,
     _add_tas_parser,
     _add_pl_parser,
+    _add_xrd_parser,
 )
 
 

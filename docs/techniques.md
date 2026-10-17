@@ -132,7 +132,8 @@ warns if the k-mesh in use resolves to a single Gamma point too — see
 `vasp_binary.vasp_binary_for(kpoints, incar)` returns `"vasp_gam"` for a
 single Gamma-centered k-point (~2x faster, ~half the memory of `vasp_std`
 at that same point — real-valued vs. complex wavefunctions), `"vasp_ncl"`
-if `LSORBIT`/`LNONCOLLINEAR` is set, else `"vasp_std"`; every technique's
+if `LSORBIT`/`LNONCOLLINEAR` is set, `"vasp_std"` at Gamma when `LZORA`
+or `LEPSILON` is set (`vasp_gam` refuses both), else `"vasp_std"`; every technique's
 `generate_*_calculation` records the result as `vasp_binary` in its own
 manifest (`ir_manifest.yaml`'s two steps get one each) so a submission
 script can read it straight out rather than defaulting to `vasp_std`
@@ -1110,4 +1111,124 @@ and v_Cd(0) shieldings; and each refusal.
 visibility table or scan for TAS; Raman absolute cross-sections; the local
 field; and any check on real defect data, which waits for the prepared
 runs of package A.
+
+## XRD: the average crystal, not the supercell
+
+A powder pattern is easy to compute. Making it say something about dilute
+defects is the work: at 10¹⁶–10¹⁹ cm⁻³ the Bragg intensities barely
+change, and what a diffractometer can see is the lattice parameter moving.
+So `xrd.py` gives that shift, against a resolution you supply, a clear
+place. **The pattern of a defect supercell is not a sample's**: its
+superlattice reflections come from the periodic order of defects that a
+real sample does not have. `spec xrd pattern` refuses one it can recognise
+(give `--bulk-structure`), and `--defect-supercell` draws it labelled as
+such.
+
+```bash
+spec xrd pattern --structure CdTe_conventional.cif --wavelength CuKa --two-theta 10 90
+spec xrd sample --bulk-structure CdTe_conventional.cif --bulk-supercell bulk/relax --defects defects.yaml \
+    --elastic-outcar elastic/OUTCAR --resolution 0.005
+spec xrd plot --input sample_xrd.json
+```
+
+**Patterns and structure factors.** `structure_factors` returns complex
+F_hkl, vectorised, with pymatgen's atomic scattering parameters,
+occupancies, Debye–Waller factor exp(−B s²) with s = sin θ/λ, and its
+Lorentz-polarisation factor. Neutrons take pymatgen's coherent scattering
+lengths. Bulk CdTe reproduces `XRDCalculator().get_pattern(structure,
+scaled=False)` and `NDCalculator` to 10⁻¹¹, with and without Debye–Waller
+factors and partial occupancy, and a hexagonal cell gets the same
+four-index families. The indices are those of the cell given: pass the
+conventional cell for conventional labels. Not included: anomalous
+dispersion (f′, f″), which matters near an absorption edge of an element
+in the sample; absorption; extinction; preferred orientation; and the
+neutron lengths are pymatgen's real ones, so an absorbing nucleus such as
+Cd is not treated as one.
+
+**The lattice parameter, from the elastic dipole** (Clouet, Varvenne &
+Jourdan, arXiv:1802.04062, Eq. 33). A fixed-cell relaxation leaves a
+residual stress, and P_ij = −V (σ_ij^defect − σ_ij^bulk), the bulk being the
+same supercell with the same settings so that the Pulay stress cancels.
+The relaxation volume tensor is ΔV_ij = S_ijkl P_kl, and at concentrations
+N_X the mean strain is ε̄_ij = Σ_X N_X S_ijkl P_kl^X; in a cubic host,
+δa/a = N ΔV/3 with ΔV = Tr P/(3B).
+
+- The two runs must match in ENCUT, PREC, ISPIN, functional and U, and
+  have the same cell; anything else is refused.
+- **ISPIN = 1 runs of this VASP 6.6.0 build are refused.** Their stress is
+  wrong: every CdTe fixture here prints about 2,144 kB (214 GPa).
+- **The sign of VASP's printed stress is measured, not assumed.**
+  Pressure must rise on compression, so the compressed of two cells prints
+  the larger mean if VASP prints pressure (`xrd.measure_stress_sign`). On
+  VASP 6.6.0 at ISPIN = 2 it does: primitive CdTe at 0.99 a0 against
+  1.01 a0 (`studies/2026-10-15_xrd_stress_sign/`, run 2026-10-17). At
+  a0 the print, +13.27 kB, agrees with −dE/dV from the three energies,
+  +14.58 kB. So `xrd.VASP_STRESS_SIGN` is −1; `--vasp-stress-sign`
+  overrides it, recorded.
+- Elastic constants are given (`--elastic C11 C12 C44`, cubic) or read
+  from a VASP IBRION = 6, ISIF = 3 OUTCAR ("TOTAL ELASTIC MODULI", whose
+  rows VASP orders XX YY ZZ XY YZ ZX; they are put in Voigt order). Cubic
+  constants for a non-cubic host are warned about: that is an isotropic
+  approximation. `--no-strain` leaves the lattice alone and keeps the
+  amplitudes.
+
+**Charged defects.** The pressure of a charged periodic cell is not
+uniquely defined (Bruneval, Varvenne, Crocombette & Clouet, PRB 91,
+024107 (2015)), so neither is its elastic dipole. q ≠ 0 is refused unless
+`--allow-charged`, which records the caveat. **This matters often**:
+doped's fractions frequently make a charged state the majority. On the
+CdTe fixture, v_Cd quenched from 873 K at the Te-rich limit is 96.5%
+neutral (E_F = 0.33 eV), but at E_F = 0.40 eV 88% of it is v_Cd(−2).
+Bruneval's correction is on the roadmap.
+
+**Static displacements and occupancy, to first order in N.**
+ΔF_X(G) = F_defect cell(G) − F_bulk cell(G) at the bulk's reciprocal-lattice
+points only, after aligning the defect cell onto the tiled bulk (its
+origin may be anywhere). The supercell matrix comes from the two cells; a
+non-integer one is refused. The defect cell's superlattice reflections are
+dropped and counted (6,876 within 90° for a 64-atom CdTe cell with Cu Kα).
+Per bulk cell, F(G) = F_bulk(G) + Σ_X N_X V_bulk ΔF_X(G). For an unrelaxed
+vacancy this is exactly a fractional-occupancy model, to 10⁻¹². **Diffuse
+(Huang) scattering is not included**, nor terms beyond first order in N.
+
+**Peak shifts.** Δ(2θ) = −2 tan θ ε_G, ε_G the strain along G. `spec xrd
+sample` prints δa/a and Δ(2θ) for the five strongest reflections, and calls
+a shift visible only against `--resolution`, which you give; no
+instrument number is built in. `spec xrd plot` overlays sample and bulk,
+zooms on the strongest reflection wide enough that a relative change of
+10⁻⁴ shows, and prints the shift.
+
+**What it costs**: nothing beyond the fixed-cell relaxations doped already
+runs, the bulk supercell with their settings, and one IBRION = 6 run of the
+primitive cell for the elastic constants. The sign measurement cost
+2–4 core-h (estimate; `studies/2026-10-15_xrd_stress_sign/`).
+
+**Measured on CdTe** (same runs; PBE, ENCUT 450 eV, ISPIN = 2, the
+fixtures' a0 = 6.5434 Å):
+
+| quantity | value |
+|---|---|
+| C11, C12, C44 (GPa), IBRION = 6 | 52.5, 35.8, 19.2 |
+| B (GPa), from the C's / from E(V) | 41.4 / 41.8 |
+
+These are at the fixtures' a0, where the cell is under +13 kB, not at
+PBE's own lattice parameter. No experimental comparison is quoted here.
+
+v_Cd(0), 63 atoms at Γ against the 64-atom bulk at Γ: Tr P = −14.79 eV,
+relaxation volume −19.11 Å³, δa/a = −6.4 × 10⁻⁷ at 10¹⁷ cm⁻³. Γ only, as
+the relaxation was run; the 2×2×2 pair (stage 2) is not run.
+
+**Checked on known answers** (`tests/test_xrd.py`): pymatgen's X-ray and
+neutron patterns; a pristine supercell gives n F_prim at the bulk's
+reflections and zero at the others; the unrelaxed-vacancy identity, also
+with the cell's origin moved; the shift formula against the exact Bragg
+angles of strained cells (isotropic, uniaxial, shear); Vegard linearity;
+the cubic relaxation volume; the dipole, its refusals and the sign
+measurement on synthetic OUTCARs and on the real CdTe pair; the
+elastic-moduli reader, on the real IBRION = 6 OUTCAR; and `spec xrd`
+end to end.
+
+**Not done**: v_Cd(0)'s dipole is Γ only, and its OUTCARs are not
+fixtures; diffuse scattering; anomalous dispersion; Bruneval's correction for charged
+cells.
 
