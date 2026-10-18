@@ -308,10 +308,11 @@ Moved here from the README so the README itself stays a one-page overview.
         (`docs/techniques.md`).
       - Checked on real output (2026-10-18): LEPSILON's noise is far
         below the signal at 0.01 Å; LCALCEPS's is not. On v_Cd(0) at
-        R = 5.1 Å the route **fails**: the dimer line 19% low, 36% low
-        against the strongest host line, and the sum rule 50% off.
-      - **Still to do**: R = 5.5 and 6 Å (72 runs), or find what the
-        boundary between DFT and bulk tensors loses.
+        R = 6 Å the route passes on the strong lines (the dimer over the
+        strongest host line 4% from per-mode); 5.1 and 5.5 Å fail. The
+        weak lines are off by factors and the sum rule by 47%.
+      - **Still to do**: find why the tensors within R and the bulk ones
+        do not sum to zero.
     - **A potential for the far field.** *Done*: `backends/mlip.py`, the
       `mlip` engine (forces only, for IR and Raman), `--fill mlip --model`
       on `spec ir parse`, `spec raman setup` and `spec raman parse`, `spec

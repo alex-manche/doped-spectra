@@ -838,29 +838,37 @@ the dimer's among them, are within 2%, but the sum rule warns (17.4% at
 13% off. The atoms bonded to the two displaced Cd are not bulk-like
 either. So the sum rule is worth reading before the weak lines are.
 
-**On real v_Cd(0) output, at R = 5.1 Å: it fails**
-(`studies/2026-10-15_vCd0_atomic_raman/`, 2026-10-18). DFT tensors from
-96 LEPSILON runs within 5.1 Å, bulk tensors outside, the modes of the full
-378-static run, against the 9 per-mode lines:
+**On real v_Cd(0) output** (`studies/2026-10-15_vCd0_atomic_raman/`,
+2026-10-18). DFT tensors from LEPSILON runs within R, bulk tensors
+outside, the modes of the full 378-static run, against the 9 per-mode
+lines. Each cell is the atomic route's intensity over the per-mode one:
 
-| mode (cm⁻¹) | per-mode | atomic | ratio |
-|---|---|---|---|
-| 32.34 | 108.3 | 237.3 | 2.19 |
-| 42.96 | 78.1 | 50.8 | 0.65 |
-| 60.29 | 70.3 | 85.4 | 1.22 |
-| 102.28 | 26.1 | 0.001 | 0.00 |
-| 111.12 | 242.8 | 307.3 | 1.27 |
-| 122.42 | 7.1 | 2.0 | 0.28 |
-| 123.88 | 26.6 | 41.3 | 1.56 |
-| 124.58 | 0.03 | 1.8 | 58 |
-| 153.58 (dimer) | 2,334 | 1,879 | 0.81 |
+| mode (cm⁻¹) | per-mode | R = 5.1 Å | 5.5 Å | 6 Å |
+|---|---|---|---|---|
+| 32.34 | 108.3 | 2.19 | 1.68 | 0.80 |
+| 42.96 | 78.1 | 0.65 | 0.66 | 0.72 |
+| 60.29 | 70.3 | 1.22 | 1.09 | 1.12 |
+| 102.28 | 26.1 | 0.00 | 0.005 | 0.045 |
+| 111.12 | 242.8 | 1.27 | 0.71 | 0.92 |
+| 122.42 | 7.1 | 0.28 | 0.16 | 0.19 |
+| 123.88 | 26.6 | 1.56 | 1.06 | 0.96 |
+| 124.58 | 0.03 | 58 | 18 | 10 |
+| 153.58 (dimer) | 2,334 | 0.81 | 0.85 | 0.96 |
+| dimer / strongest other (9.61) | | 6.11 | 10.86 | 10.03 |
+| sum rule | | 50% | 86% | 47% |
+| verdict | | FAIL | FAIL (top three differ) | **PASS** |
 
-- The dimer over the strongest other line is 6.1, against 9.6; the pass
-  criterion was 10%. The sum rule misses by 50%.
+- **At 6 Å it passes the criterion set before the run**: the dimer over
+  the strongest other line within 10% (4% here), the top three in order.
+  168 runs, against 18 for the 9 lines per mode.
+- That criterion tests the strong lines only. The weak ones are still off
+  by factors (102 cm⁻¹ at 5%, 124.6 cm⁻¹ ten times too strong), and the
+  convergence is not monotonic: 5.5 Å fails.
+- **The sum rule misses by 47% at 6 Å**, where the bond-polarisability
+  model gave 8%. The tensors within R and the bulk ones outside do not
+  cancel as they should; why is not found. Read a real spectrum's weak
+  lines with that in mind.
 - Noise does not explain it: these runs are at 0.01 Å and EDIFF = 1e-8.
-- The model above predicted the strong lines within 2% at 5.1 Å and a
-  17% sum rule. The real boundary between DFT and bulk tensors costs more.
-- R = 5.5 and 6 Å (72 more runs) are not run.
 
 ## Sorting Raman-candidate modes by frequency is not enough
 
