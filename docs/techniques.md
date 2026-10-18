@@ -891,8 +891,24 @@ the vacancy's change D = T_DFT − T_bulk to each DFT atom's tensor:
   rule. The cumulative change swings between −1.5 and +3.4 times what it
   must reach, shell by shell, instead of converging.
 - In a 13.1 Å cell, an atom 6 Å from the vacancy is nearly halfway to the
-  vacancy's next image. The electronic reason, perhaps the defect state
-  spread over the whole cell, is not checked.
+  vacancy's next image.
+- **The runs are consistent.** Atoms the vacancy makes equivalent get
+  equal tensors (the four Te at 5.3–5.4 Å: 0.177 Å⁻¹ each), and the
+  dimer line comes out at 0.955 of its per-mode intensity. An overall
+  scale error would show there, squared.
+- **Ruled out:**
+  - **A defect state:** the vacancy cell is closed-shell, its gap 0.704 eV
+    against the bulk's 0.668, ε∞ 8.53 against 8.72, and no partly
+    occupied state.
+  - **One tensor added to every far atom,** signed by its charge or not: it
+    explains 3–5% of the changes beyond 4 Å.
+  - **The relaxation of each atom:** atoms 0.05–0.06 Å off their bulk sites
+    change by 1.4 to 2.6 times the bulk tensor.
+- Not ruled out: a long-range electrostatic coupling. A displaced atom's
+  dipole (its Born charge times u) polarises the highly polarisable
+  dimer, whose tensors are 7.8 times the bulk's. That would be site
+  specific, and in a periodic cell it would hardly decay. It is a
+  hypothesis, not tested.
 - **What it means for the 6 Å pass**: the dimer line rests on the dimer
   Te, which are inside R and DFT. The weak lines, made of motion further
   out, take the wrong bulk tensors, which is why they are off by factors.
