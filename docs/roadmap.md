@@ -311,8 +311,12 @@ Moved here from the README so the README itself stays a one-page overview.
         R = 6 Å the route passes on the strong lines (the dimer over the
         strongest host line 4% from per-mode); 5.1 and 5.5 Å fail. The
         weak lines are off by factors and the sum rule by 47%.
-      - **Still to do**: find why the tensors within R and the bulk ones
-        do not sum to zero.
+      - Why the sum rule fails (`sum_rule.py`): the vacancy changes the
+        Raman tensor of every atom of the 63-atom cell by 1.7–2.7 times
+        the bulk's even at 5.7 Å, so the bulk tensors outside R are wrong
+        at any R inside it. The bulk tensors themselves are right.
+      - **Still to do**: the atomic route in a cell large enough for
+        bulk-like atoms, or DFT tensors for every atom of this one.
     - **A potential for the far field.** *Done*: `backends/mlip.py`, the
       `mlip` engine (forces only, for IR and Raman), `--fill mlip --model`
       on `spec ir parse`, `spec raman setup` and `spec raman parse`, `spec

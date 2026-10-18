@@ -120,3 +120,11 @@ the weak lines are off by factors.
 
 The first submission (job 57850579) failed in 20 s: `vasp_gam` refuses
 LEPSILON. The rerun used `vasp_std`.
+
+`sum_rule.py` (run 2026-10-18) found why the sum rule fails. The bulk
+tensors are right: 0.85% over their own cell, and their norm (0.101 Å⁻¹)
+matches the noise study's independent measurement. But every DFT atom's
+tensor differs from its site's bulk tensor by 1.4–2.6 times the bulk's,
+out to 5.66 Å, without decaying. In this 63-atom cell no atom is
+bulk-like, so the bulk tensors outside R are wrong at any R
+(`docs/techniques.md`).

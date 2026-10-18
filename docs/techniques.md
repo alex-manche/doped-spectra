@@ -865,10 +865,39 @@ lines. Each cell is the atomic route's intensity over the per-mode one:
   by factors (102 cm⁻¹ at 5%, 124.6 cm⁻¹ ten times too strong), and the
   convergence is not monotonic: 5.5 Å fails.
 - **The sum rule misses by 47% at 6 Å**, where the bond-polarisability
-  model gave 8%. The tensors within R and the bulk ones outside do not
-  cancel as they should; why is not found. Read a real spectrum's weak
-  lines with that in mind.
-- Noise does not explain it: these runs are at 0.01 Å and EDIFF = 1e-8.
+  model gave 8%. Noise does not explain it: these runs are at 0.01 Å and
+  EDIFF = 1e-8.
+
+**Why: in this 63-atom cell no atom is bulk-like**
+(`studies/2026-10-15_vCd0_atomic_raman/sum_rule.py`). With each atom
+outside R on its site's bulk tensor, the residual splits exactly into the
+bulk tensors summed over every site (minus the missing Cd's tensor) and
+the vacancy's change D = T_DFT − T_bulk to each DFT atom's tensor:
+
+- **The bulk tensors are right.** They sum to 0.85% over their own cell.
+  Their norm, 0.101 Å⁻¹, is √6 times the 0.04123 Å⁻¹ the noise study
+  measured independently in the same cell.
+- **The vacancy changes every DFT atom's tensor, and the change does not
+  decay with distance:**
+
+  | atoms | distance (Å) | \|T_DFT\| / \|T_bulk\| |
+  |---|---|---|
+  | the four Te around the vacancy (two form the dimer) | 2.1–2.6 | 6.8–7.7 |
+  | second-shell Cd | 4.5–5.1 | 1.9–3.6 |
+  | Te | 5.3–5.7 | 1.7–2.7 |
+
+- So the 35 atoms outside 6 Å cannot be bulk-like either. Their bulk
+  tensors are wrong by as much, and no R inside this cell closes the sum
+  rule. The cumulative change swings between −1.5 and +3.4 times what it
+  must reach, shell by shell, instead of converging.
+- In a 13.1 Å cell, an atom 6 Å from the vacancy is nearly halfway to the
+  vacancy's next image. The electronic reason, perhaps the defect state
+  spread over the whole cell, is not checked.
+- **What it means for the 6 Å pass**: the dimer line rests on the dimer
+  Te, which are inside R and DFT. The weak lines, made of motion further
+  out, take the wrong bulk tensors, which is why they are off by factors.
+  For this cell, correct weak lines need DFT tensors for all 63 atoms
+  (210 more LEPSILON runs), or a larger cell.
 
 ## Sorting Raman-candidate modes by frequency is not enough
 
