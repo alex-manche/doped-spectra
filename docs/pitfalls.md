@@ -100,8 +100,7 @@ a shielding, similarly requires `vasp_ncl`.)
 convergence" (its error message). Until 2026-10-17 this package sent
 Γ-only Born-charge and dielectric runs to `vasp_gam`; 98 prepared
 atomic-Raman runs and 16 dielectric runs failed in 20 s on BlueBEAR (job
-57850579). It now sends them to `vasp_std`. `LCALCEPS` is not
-refused by `vasp_gam`: four such runs were past 1.5 h when this was written.
+57850579). It now sends them to `vasp_std`. `vasp_gam` does run `LCALCEPS`.
 
 **The trade-off, if `vasp_gam` really is wanted:**
 `nmr_shielding_incar(relativistic="none")` (or `--incar LZORA=False`)
@@ -775,7 +774,10 @@ valid, only the level of theory differs.
 is the hybrid-compatible route to the Born charges: several times the cost
 of one DFPT run, which is affordable for IR's single `born_charges/`
 calculation — the displacements need no dielectric response at all — and
-usually prohibitive for Raman's 6N of them. Otherwise re-relax with the
+usually prohibitive for Raman's 6N of them. **For Raman, LCALCEPS at
+small displacements is mostly noise**: on 64-atom CdTe at 0.01 and 0.02 Å
+its dε/du had a signal-to-noise of 1.1 and 3.4, against 2,400 for
+LEPSILON, and came out 7% lower (`docs/techniques.md`). Otherwise re-relax with the
 functional you intend to probe with, and report both.
 
 **The reverse direction — a hybrid probe on a semilocal structure — is not

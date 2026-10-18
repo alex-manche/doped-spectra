@@ -102,3 +102,15 @@ is written into the full run's directory: `compare.py` reads it through
 symlinks. `runs/` and `dirs.txt` are not in git: `generate.py` writes
 them. The `born_charges/` directories `generate.py` also writes are not in
 `dirs.txt`: Raman does not need them.
+
+## Result (stage 1, run 2026-10-18 on BlueBEAR)
+
+`compare.py` at R = 5.1 Å: **FAIL**. The dimer over the strongest other
+line is 6.11, against the reference's 9.61; the top three lines are in
+the same order. The dimer line is 0.805 of its per-mode intensity, and
+the sum rule misses by 50.3%. Line by line, and what it means, is in
+`docs/techniques.md` ("On real v_Cd(0) output"). R = 3 Å is refused, as
+expected. Stages 2 and 3 (R = 5.5 and 6 Å, lines 99–170) are not run.
+
+The first submission (job 57850579) failed in 20 s: `vasp_gam` refuses
+LEPSILON. The rerun used `vasp_std`.

@@ -79,3 +79,16 @@ writes them.
 Set the `--with-epsilon` default distance and EDIFF from the verdict
 (`ir.generate_ir_calculation`, `docs/techniques.md`), and keep the twenty
 eps tensors as a small fixture under `tests/data/` with their provenance.
+
+## Result (run 2026-10-18 on BlueBEAR, jobs 57850494 and resubmission)
+
+`analyse.py`: LEPSILON at EDIFF = 1e-8 gives dε_yz/du_x = 0.04123 Å⁻¹ at
+every u, with signal-to-noise 550 at 0.005 Å, 2,420 at 0.01 Å, 1,130 at
+0.02 Å and 4,330 at 0.04 Å. EDIFF = 1e-6 agrees to 1% at 0.005 Å
+(signal-to-noise 84). LCALCEPS is 7% lower and noisy: signal-to-noise 1.1
+at 0.01 Å and 3.4 at 0.02 Å. The first LEPSILON submission failed:
+`vasp_gam` refuses LEPSILON (`docs/pitfalls.md`). The LCALCEPS runs used
+`vasp_gam`, the LEPSILON reruns `vasp_std`.
+
+The package default stays 0.01 Å at EDIFF = 1e-8. The eps tensors are not
+yet kept as a fixture.

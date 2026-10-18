@@ -54,7 +54,12 @@ spec ir mlip-data --output data --rattled runs/rattled/rattle-*/vasprun.xml --ho
 python -c "from mace.calculators.foundations_models import download_mace_mp_checkpoint as d; print(d('medium-mpa-0'))"
 sbatch finetune.sh                     # MACE_ENV and FOUNDATION_MODEL set; writes vCd0_0.model
 
-python check.py --model vCd0_0.model --fixture ../../tests/data/CdTe_vCd0_IR_near --also mace-mpa-0
+# the full run's reference, once (doped needed; tests/data/CdTe_vCd0_IR_near is in git since 2026-10-18)
+python ../../scripts/vCd0_hybrid_hessian/extract_fixture.py --fd-dir /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR
+
+# on a GPU node: a model trained on a GPU loads only there
+srun --qos=bbgpu --gres=gpu:a100_80:1 --ntasks=1 --cpus-per-task=8 --time=01:00:00 \
+    python check.py --model vCd0_0.model --fixture ../../tests/data/CdTe_vCd0_IR_near --also mace-mpa-0 --device cuda
 ```
 
 `job.sh` runs VASP 6.6.0 from the project's container
@@ -138,3 +143,22 @@ the weight at 3 Å; the exact potential passed every check.
   `force_constant_asymmetry` in `check.json`.
 - **Large residual forces at the DFT geometry**: the potential's minimum
   is elsewhere. The relaxation diagnostic says how far.
+
+## Result (run 2026-10-18 on BlueBEAR)
+
+Fine-tuning on one A100: force RMSE 0.6 meV/Å on the training set, 0.7 on
+validation and on the 10 held-out statics. `check.py` (`check.json`, at
+R = 5.1 Å, the largest stage run): **FAIL**.
+
+- The fine-tuned model passes the gate. MACE-MPA-0 fails it (frequency
+  mean and largest error, lowest overlap, force RMSE).
+- Dimer stretch: 153.56 cm⁻¹ at 3 Å and 153.57 at 5.1 Å, against the full
+  153.58. Translations at zero.
+- Dimer weight: 0.771 at 3 Å and 0.864 at 5.1 Å, against the full 0.891;
+  the tolerance was 0.02. MACE-MPA-0 gives 0.630 and 0.859, the bulk
+  filler 0.895 at 5.1 Å.
+
+`docs/techniques.md` ("Fine-tuned on v_Cd(0)") has what it means. Three
+rattled statics diverged first and were rerun with ALGO = All (above).
+MACE-MPA-0 was downloaded into the project space, not `~/.cache`: the
+home quota on BlueBEAR is too small for it next to pip's cache.

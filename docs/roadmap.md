@@ -287,10 +287,9 @@ Moved here from the README so the README itself stays a one-page overview.
       - Checked on known answers: bulk CdTe embedded into itself, for any
         R; spring networks with a stiffened bond or a vacancy, from the
         same cell and from a smaller one.
-      - **Still to check on a real defect**: v_Cd(0)'s Te–Te dimer stretch
-        at 153.6 cm⁻¹ and the IR spectrum against R for each filler,
-        against the full 378-static set on BlueBEAR
-        (`scripts/vCd0_hybrid_hessian/` extracts the fixture).
+      - Checked on the real v_Cd(0) (2026-10-18): with the bulk filler the
+        dimer stretch is within 0.05 cm⁻¹ of the full 378-static result
+        from R = 5.1 Å; the IR spectrum is not converged by 6 Å.
     - **Raman for every mode from the same displacement runs.** *Done*:
       `atomic_raman.py`, `spec ir setup --with-epsilon`, `spec raman parse
       --ir-dir [--bulk-tensors] [--modes-from] [--projection]`. LEPSILON or
@@ -307,10 +306,12 @@ Moved here from the README so the README itself stays a one-page overview.
       - It is not cheaper than per-mode Raman for a few modes: six
         dielectric runs per displaced atom against two per mode
         (`docs/techniques.md`).
-      - **Still to check on real output**: the noise against the
-        displacement size, which sets the default
-        (`studies/2026-10-15_eps_displacement_noise/`), and the 9 per-mode
-        v_Cd(0) lines (`studies/2026-10-15_vCd0_atomic_raman/`).
+      - Checked on real output (2026-10-18): LEPSILON's noise is far
+        below the signal at 0.01 Å; LCALCEPS's is not. On v_Cd(0) at
+        R = 5.1 Å the route **fails**: the dimer line 19% low, 36% low
+        against the strongest host line, and the sum rule 50% off.
+      - **Still to do**: R = 5.5 and 6 Å (72 runs), or find what the
+        boundary between DFT and bulk tensors loses.
     - **A potential for the far field.** *Done*: `backends/mlip.py`, the
       `mlip` engine (forces only, for IR and Raman), `--fill mlip --model`
       on `spec ir parse`, `spec raman setup` and `spec raman parse`, `spec
@@ -328,9 +329,11 @@ Moved here from the README so the README itself stays a one-page overview.
         guard passes it 200 times inside its tolerance; relaxed on its
         own, it opens v_Cd(0)'s dimer from 2.83 to 4.10 Å
         (`docs/techniques.md`).
-      - **Still to run**: fine-tuning, MatterSim (Python ≥ 3.12), and the
-        v_Cd(0) check (`studies/2026-10-15_vCd0_mlip/`, a GPU job for
-        BlueBEAR's A100s).
+      - Fine-tuned on v_Cd(0) (2026-10-18): the gate passes and the dimer
+        stretch is right, but the dimer's weight is 0.12 low at 3 Å, so
+        the check **fails**. The bulk filler is closer where it applies.
+      - **Still to do**: training data beyond the defect's rattles;
+        MatterSim (Python ≥ 3.12).
     - **ML dielectric response** (MACE-Field, arXiv:2508.17870): a spike,
       `docs/notes/ml_dielectric_spike.md`.
 15. **Spectra at real defect concentrations.** *Done*: `sample.py`,
