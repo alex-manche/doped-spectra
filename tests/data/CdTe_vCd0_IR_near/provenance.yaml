@@ -1,0 +1,565 @@
+extracted: '2026-10-18T11:00:38+00:00'
+extracted_by: scripts/vCd0_hybrid_hessian/extract_fixture.py at commit 2f32dff4daf443bdfdd57a92db1605ee4a7d440b
+source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR
+vasp:
+  program: vasp
+  version: 6.6.0
+  subversion: 06Mar2026 (build Mar 23 2026 15:18:43) complex                        parallel
+  platform: LinuxIFC
+  date: 2026 08 12
+  time: 09:51:28
+incar_displacements:
+  PREC: Accurate
+  ALGO: Normal
+  ADDGRID: T
+  ISPIN: '2'
+  NELM: '200'
+  NELMDL: '-8'
+  IBRION: '-1'
+  EDIFF: '0.00000001'
+  NSW: '0'
+  ENCUT: '450.00000000'
+  LREAL: F
+  ISMEAR: '0'
+  SIGMA: '0.01000000'
+  LWAVE: F
+  LCHARG: F
+  LASPH: T
+kpoints_displacements: 'Automatic kpoint scheme
+
+  0
+
+  Gamma
+
+  1 1 1
+
+  '
+phonopy_disp_yaml_sha256: b560bb397cda33bc45ef3d7349190692f222aa4eb73baad3e4248e04a0118a5b
+born_charges_source:
+  path: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/born_charges/vasprun.xml
+  sha256: 5d153c638898f76fa7a412c913e8e615735b470560a680ba6581b7b4719a7bf1
+vacancy:
+  frac_coords:
+  - 0.5
+  - 0.5
+  - 0.5
+  from: 'doped get_defect_type_site_idxs_and_unrelaxed_structure against /rds/projects/s/scanlodo-nexgenna/doped-spectra/tests/data/CdTe_bulk_IR:
+    the missing Cd at bulk site 7'
+radius_ang: 6.0
+statics_kept:
+  phonon_displacements/disp-001:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-067/vasprun.xml
+    sha256: d8dfc1408e8da25bfc645348cd7a8aec70e0412abbb390b465a0359da2f247f7
+  phonon_displacements/disp-002:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-068/vasprun.xml
+    sha256: d69f8400d79d69d1eb3c65d93781c820704d0a63cb43bf37f94d9698f03c5d5d
+  phonon_displacements/disp-003:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-069/vasprun.xml
+    sha256: 45cbeb12b9adcc7da1e6893abe771fdb0f1b24b6a86df0154c28172583807a26
+  phonon_displacements/disp-004:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-070/vasprun.xml
+    sha256: 0b83cffab59ce7899be737926c2db8fe6aec44e5c603547860bfb82ffc16c431
+  phonon_displacements/disp-005:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-071/vasprun.xml
+    sha256: 1ae04c2dcb7a8c99a1fcdf9aa0ef2d82cd0064ec49ef14099db5617f8f27a196
+  phonon_displacements/disp-006:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-072/vasprun.xml
+    sha256: 9e46a6b06b7b87eb153b78332a43d4c097feb2b75612ea46ace4fb0920f2c73b
+  phonon_displacements/disp-007:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-073/vasprun.xml
+    sha256: 5c16f41f03ec3aabc91788622b6b000611bf0026514c763f430d27ae474a77a3
+  phonon_displacements/disp-008:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-074/vasprun.xml
+    sha256: b8dff120dc00c4e50b045936b44cdecfb9cbf32912d3bf3058f39ec73dafb065
+  phonon_displacements/disp-009:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-075/vasprun.xml
+    sha256: 05e8e9fc0e7e81c6e397c8052cc6b9375b909c35c500f4681761f4858e856ada
+  phonon_displacements/disp-010:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-076/vasprun.xml
+    sha256: 6d679502b9bfc24ffd0c584576ee51c7082067d028dc14bc09b82f74df0f9370
+  phonon_displacements/disp-011:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-077/vasprun.xml
+    sha256: f021397c8a80fdd73ae2aef71542705a21a8ead5b5b4a8d19b00f9f70c3f97b0
+  phonon_displacements/disp-012:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-078/vasprun.xml
+    sha256: b6f3172e439b0b6348ea4df4ba38f2b5a627340bc4c57fc42a33c39f85aa8d02
+  phonon_displacements/disp-013:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-079/vasprun.xml
+    sha256: c5c226d59aa11b004eda5fce19eac0671ff19515add576b7d4c77882b122c3a4
+  phonon_displacements/disp-014:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-080/vasprun.xml
+    sha256: 4621798d540308c29cb8729fad0fe034dd25b4317455f087bb94e1e2b3b0ebaa
+  phonon_displacements/disp-015:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-081/vasprun.xml
+    sha256: 18679390a6b394d4aebb820165480f0b9020b8cb806ca11ec874720dd593932b
+  phonon_displacements/disp-016:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-082/vasprun.xml
+    sha256: 5db784786064434985531cc2c7f789668bad6e489382575bd69f20ed3614c1f3
+  phonon_displacements/disp-017:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-083/vasprun.xml
+    sha256: 79c53993e754d990931ceaef9a92e8e3206f1a2b425a042e3afaca01f848e951
+  phonon_displacements/disp-018:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-084/vasprun.xml
+    sha256: c51c77f820112bdd0c11abdb6c4ac165434ffea32bb905034b57a5eb48bf5297
+  phonon_displacements/disp-019:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-085/vasprun.xml
+    sha256: 716301caac8fe3bcb56bdaafea8ba35731b028ab6c5d5ae8d0045653025635f7
+  phonon_displacements/disp-020:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-086/vasprun.xml
+    sha256: 1d5bffee09a47867aae52a254694c8f2fd27f905c5c9a83db00e98138c360b04
+  phonon_displacements/disp-021:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-087/vasprun.xml
+    sha256: c5f010f4ac811744bab6023fbec5f2b64b47979127d4caf9b8ff46b02c501416
+  phonon_displacements/disp-022:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-088/vasprun.xml
+    sha256: 7b3e6edd3476ae897867fc7251154f5e128586ac470e358052675c2ac62b528a
+  phonon_displacements/disp-023:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-089/vasprun.xml
+    sha256: 3f97b98584b72fefdc9bded104d555f8ef6cd4f23f517a8c2a88ac4521ab5a81
+  phonon_displacements/disp-024:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-090/vasprun.xml
+    sha256: 49014d9163ba4d9f5d4d36278b81fefa0b28ac8236385249e0dcb003a5b3df7c
+  phonon_displacements/disp-025:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-103/vasprun.xml
+    sha256: 3f4c62d989ece8d8b67a793d8775cb5ad3be7bac0b59d5afc2a62d914615ac41
+  phonon_displacements/disp-026:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-104/vasprun.xml
+    sha256: b78735c4816102da73dffbaabc547403b5cddfa8121966dcce39f3bc3b1d9752
+  phonon_displacements/disp-027:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-105/vasprun.xml
+    sha256: 86f7dcf28587ae7c4dd31a876ff910cf69a9e88b66670fb2b7dba7259d39e83e
+  phonon_displacements/disp-028:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-106/vasprun.xml
+    sha256: 9bc3a47d77c7e2b21ee29ca83be39b091b7a6d70ff242c47aecff7d8ed3e4ace
+  phonon_displacements/disp-029:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-107/vasprun.xml
+    sha256: 5fc07e8f10924e66d7b104386fcf2ecc4290d1724c7ea099e631eac92f7f561d
+  phonon_displacements/disp-030:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-108/vasprun.xml
+    sha256: 3e7d1ff837f5042271233210aa4e9c0556b1dc630f2cc2cbdd5ba4b65b7e7ac7
+  phonon_displacements/disp-031:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-109/vasprun.xml
+    sha256: 916f2e7d92c71856b25162def1ad10c9afb83990f3c1421c35d6b12e61749884
+  phonon_displacements/disp-032:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-110/vasprun.xml
+    sha256: f5734e0201aeb38a64c1ceca8d8c0382355cc308a0f4e9201ed5696f1790121c
+  phonon_displacements/disp-033:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-111/vasprun.xml
+    sha256: 22b1e1ee2ee5f19ebd64d4a57c100d95027ecdcc4d7cbcb02deb30b3ea87f3bd
+  phonon_displacements/disp-034:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-112/vasprun.xml
+    sha256: fb2353bbcd77520198b8b9e3643ea26b223c2d1076a8440b1e1f01987ccc083a
+  phonon_displacements/disp-035:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-113/vasprun.xml
+    sha256: cda08358bded3e9753d66bb942b6f01784cb773afd907010faf44cf2a970947a
+  phonon_displacements/disp-036:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-114/vasprun.xml
+    sha256: 426ca3a2e7dbc50576078e7ef640004480db7f4a4e91e44f9564c75c85eea023
+  phonon_displacements/disp-037:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-127/vasprun.xml
+    sha256: a54c944f1b87dfd2348183309a1309cda813800c1c14f17168e6c6f87b26e4a8
+  phonon_displacements/disp-038:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-128/vasprun.xml
+    sha256: 703224a63768d6793bad5fa4792ec1411d6067c29adb7910410679de844243d6
+  phonon_displacements/disp-039:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-129/vasprun.xml
+    sha256: f99ed1ecf45aae4e780af14ddf6d62dd42b96c1565291115ce486ccfc9a8d582
+  phonon_displacements/disp-040:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-130/vasprun.xml
+    sha256: 5c406b0788f4f7017de10cf1465ca9ce2782ac9e2eacc8d9738252affe05a94b
+  phonon_displacements/disp-041:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-131/vasprun.xml
+    sha256: e89784affaf7977dcc6eeb807365393fa1a7e8087159f2f3e675c9ce672e76e3
+  phonon_displacements/disp-042:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-132/vasprun.xml
+    sha256: 4b47b738dd5abb94d5a2ec550eb6870e8162b054cb04ac1cfffb2b23fcb53b67
+  phonon_displacements/disp-043:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-133/vasprun.xml
+    sha256: b4dbffb1b99e3cc2c59d9df13523af212b76dfc303846f6b63fadcbf4f867881
+  phonon_displacements/disp-044:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-134/vasprun.xml
+    sha256: a4c4dec24419c74d34a619e05d36c326732c3a8919d489f881c454ba46d45931
+  phonon_displacements/disp-045:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-135/vasprun.xml
+    sha256: 6e670bbf6f488c8caf2912b1b97c623d8fb5a3e6c324318346eef8c846b7c3d7
+  phonon_displacements/disp-046:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-136/vasprun.xml
+    sha256: 5ce05ece206637899f1f875306994fb59f932d0fed383b40002b763dc3f78cbf
+  phonon_displacements/disp-047:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-137/vasprun.xml
+    sha256: 578070be2aa32aee4e42fa8f9637b3c13e60207444f4eb91db86feb31ee8df55
+  phonon_displacements/disp-048:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-138/vasprun.xml
+    sha256: 7f95e1ec79c61501badbefcb80647c326bb74589fe238cf7b31911711386b479
+  phonon_displacements/disp-049:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-145/vasprun.xml
+    sha256: 03a180a61b48b588a776f5f985af1023e099ac12feab14a76ea8ade605d76a94
+  phonon_displacements/disp-050:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-146/vasprun.xml
+    sha256: 17bda595b51764178a210ff91bef5f4f4fbc91d4716448f9becf853e517d3d84
+  phonon_displacements/disp-051:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-147/vasprun.xml
+    sha256: a6579d125a12d0aec47968c9abd82aaa35e121cab411cfbb42a74f6cefa56567
+  phonon_displacements/disp-052:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-148/vasprun.xml
+    sha256: a6c4608face5e8c0747ca83239c4fe185fea3da2494120bcaa3775c6c1f35881
+  phonon_displacements/disp-053:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-149/vasprun.xml
+    sha256: 5710557ffe362694d9cdbfde75d0e6e0846a40b4eb76fd0c93d493e26014f08d
+  phonon_displacements/disp-054:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-150/vasprun.xml
+    sha256: ed83b1bb5b43a2e74525fdffb66813be2fcc381f13ec7ec781a300c78831654d
+  phonon_displacements/disp-055:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-157/vasprun.xml
+    sha256: 8773606cb95c1a3dd7bf9b2249f44790e4dc17368d0e5fcf19dda485b788a106
+  phonon_displacements/disp-056:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-158/vasprun.xml
+    sha256: 4cd7aeaa0f3eaceb4383326313d79592fb5fc56075fb5d4c49a1aa940c6c5725
+  phonon_displacements/disp-057:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-159/vasprun.xml
+    sha256: 3e3a2ae69d9e38314cfe74cbb1351142e54f27b7bebdb0d6137fc805c7c86279
+  phonon_displacements/disp-058:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-160/vasprun.xml
+    sha256: c3fe9521a8b6feca3f822a8855a2c0e52559b2450db71d75c0e60fd1f671a7d1
+  phonon_displacements/disp-059:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-161/vasprun.xml
+    sha256: e33592f9d6d698f60bee6019e33682f083555875d03c165b8780bbf4c459197a
+  phonon_displacements/disp-060:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-162/vasprun.xml
+    sha256: f6e30627c81a30c61a3b54e5314ecdb456180ced050c37ed8c3757dedf41584e
+  phonon_displacements/disp-061:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-169/vasprun.xml
+    sha256: 562d41404001ec51cdf9a332568935a56b49f888f20d8392698fc6a1f866ef19
+  phonon_displacements/disp-062:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-170/vasprun.xml
+    sha256: b895ae94403e38b8452000a6e8bf5ad1baa3b0e4199d865408e01353f8b93481
+  phonon_displacements/disp-063:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-171/vasprun.xml
+    sha256: 50c826c9f964dc1edacab0d3e74a27e8b578843eb3e788f8ed35d8398d94d336
+  phonon_displacements/disp-064:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-172/vasprun.xml
+    sha256: 3a495a957ad8b821149aa18e9fadfb9f14dc39a140d031bea1e6c7c4b8f42e2c
+  phonon_displacements/disp-065:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-173/vasprun.xml
+    sha256: 58d9402840a1cfab3030641c120fcae1642b80c2fc1e26b9a691edfff1da50fb
+  phonon_displacements/disp-066:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-174/vasprun.xml
+    sha256: 99c66eeb29f5981d91e575d222751b7da21b2310b913ea1b995d797d8e3cb06d
+  phonon_displacements/disp-067:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-181/vasprun.xml
+    sha256: 2803232d3f099acf6133d263eb054d4e6f802e0943afc8dca22df74678b95eff
+  phonon_displacements/disp-068:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-182/vasprun.xml
+    sha256: 59e51267e96fb6c288873d4615cf87c1a6fe7315b7668139c40ec34c41241ac5
+  phonon_displacements/disp-069:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-183/vasprun.xml
+    sha256: d2d5656d1f9d9119cc040db6d91b747761fcd5249ebad865e56d3ef274350d5c
+  phonon_displacements/disp-070:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-184/vasprun.xml
+    sha256: 08a0dc61bc500a3d07474b7fe579eea8104c38c6fe02abe4a159d00e1734d66c
+  phonon_displacements/disp-071:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-185/vasprun.xml
+    sha256: a39ce3738bbda5ace9789b529e5cfbdaccf9c25d5cd506777311836343c3fd04
+  phonon_displacements/disp-072:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-186/vasprun.xml
+    sha256: 58605759782b3f162aa0fc41d6c40ea33c71c00fc4060c6a3803b41ed50abfef
+  phonon_displacements/disp-073:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-199/vasprun.xml
+    sha256: c43d27ddf46baf6e14d40c97321917c73c58cc44701a5c63dcfa9b08d9e44e8d
+  phonon_displacements/disp-074:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-200/vasprun.xml
+    sha256: d9a8c01419744190193c5c74a237e9b644fe8413f8d664087ceacd1fecf3150e
+  phonon_displacements/disp-075:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-201/vasprun.xml
+    sha256: 7747156bedd361971509ec2bad01990fc3c8b4c448e19d00f4fb8249cbf65699
+  phonon_displacements/disp-076:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-202/vasprun.xml
+    sha256: 176489b703e38e10b3074b68d89841b4cf7b1cc2f19725e9ff927d68f649e9df
+  phonon_displacements/disp-077:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-203/vasprun.xml
+    sha256: 6cba26898600680c261c63c3ea0c77d78da73c1dfd325fde301afbdafaf94170
+  phonon_displacements/disp-078:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-204/vasprun.xml
+    sha256: 504ab9767d5468e1aa5ba29594bbe9255280c3ea326e7017fe997967d29f9217
+  phonon_displacements/disp-079:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-211/vasprun.xml
+    sha256: 8947d4c0d5a87d408e303a4576f70e4c701524d78a724aa94ab8e93c22ad8759
+  phonon_displacements/disp-080:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-212/vasprun.xml
+    sha256: d9aad621bb17e8c202d59cd816c43226b2bac2b3b09ababa61a0a9570702586f
+  phonon_displacements/disp-081:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-213/vasprun.xml
+    sha256: ec5dc13836d55bb7023faa56ff84dc616013b98ded3aee2b1cbc8187b889179e
+  phonon_displacements/disp-082:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-214/vasprun.xml
+    sha256: c39a9dd66c7edbeafde561574df50f866644733893bd6155c0d991a85934aafa
+  phonon_displacements/disp-083:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-215/vasprun.xml
+    sha256: e0dfd92860a22b555e4764bf6f1bf9e51c577aefe2496075f01f9ff610f97625
+  phonon_displacements/disp-084:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-216/vasprun.xml
+    sha256: 418470e4b60de25552fa7582f9d591fdc9540b68b121f8e4d0e6dccd8dfd41fb
+  phonon_displacements/disp-085:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-223/vasprun.xml
+    sha256: 6b2e51f34404de3570ffd7e746ee78a1ad8f1ec83d72361349410dcadf8372cb
+  phonon_displacements/disp-086:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-224/vasprun.xml
+    sha256: 60e7fdff8dfde203749bf8f64c84f8ea4baef184bfe3af36c62e75cf46d240db
+  phonon_displacements/disp-087:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-225/vasprun.xml
+    sha256: 9076f581846fc213fff1e32f6b82a7283135fea961e64912a0dec18b2bb4c5c6
+  phonon_displacements/disp-088:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-226/vasprun.xml
+    sha256: 404cc83ff65c5deb586a48aab823e0deb3063e03a149ff016b71562a045ed83b
+  phonon_displacements/disp-089:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-227/vasprun.xml
+    sha256: 70c354f80b140fe9896073a0a765584d96b45a9c6beefece308f01d23fb3d947
+  phonon_displacements/disp-090:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-228/vasprun.xml
+    sha256: 7603e4e37d62349676c2163c5c4c6227cf67636508902548ea7700958d06c045
+  phonon_displacements/disp-091:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-229/vasprun.xml
+    sha256: c866d85f2f6f50995ae0528d6ea559ceed9ccf07aee6c35e9b69b9461e61d896
+  phonon_displacements/disp-092:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-230/vasprun.xml
+    sha256: 16b38d72458df24f7e55b1665272221dfea406a7eff7de768a07da5aea51a1eb
+  phonon_displacements/disp-093:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-231/vasprun.xml
+    sha256: db730a118334fa2e81acb436cdf3be87ca53131c50c0f9c6afd6e34bcee13eb7
+  phonon_displacements/disp-094:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-232/vasprun.xml
+    sha256: 5ddf4b907b33f9237df48d8fc5677e6737b7e60bda17c6d3d13e447882391ab6
+  phonon_displacements/disp-095:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-233/vasprun.xml
+    sha256: 52350427c288bf4de6c4cc3d002d5c4bb4ccbdbbe22e4c87f2c2ae4d98a8f185
+  phonon_displacements/disp-096:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-234/vasprun.xml
+    sha256: 7fca26cc2235fad183d83f348a942bdec4b5816e0a53b2a8c840d943b516d1a3
+  phonon_displacements/disp-097:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-241/vasprun.xml
+    sha256: 971766121131195e8fb2ffd59aeed8c67e3c7104be2280876cf7a13b5e83e82f
+  phonon_displacements/disp-098:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-242/vasprun.xml
+    sha256: 7b4b28e319672e8c682df5b1849364f0e6139effb7a6bafdb27f91189d34dc9b
+  phonon_displacements/disp-099:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-243/vasprun.xml
+    sha256: 374af9fd4d971fe4220484ea36aaa8de3b6e7c2a81bde6a9cd6064153478af97
+  phonon_displacements/disp-100:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-244/vasprun.xml
+    sha256: 28447ef5521eb89d5ec3c82f99f13e5bdd12bca850da97fc3ccc659bc7a101ae
+  phonon_displacements/disp-101:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-245/vasprun.xml
+    sha256: 94cc45e8eda655bcd8b688ea8de488fbd809e043b4a543aa75b68066482cbd51
+  phonon_displacements/disp-102:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-246/vasprun.xml
+    sha256: 68e01ff0fbbee75b27ec33b4030546b7ad52a437f71d5fd5274517d93edbfd12
+  phonon_displacements/disp-103:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-259/vasprun.xml
+    sha256: b75a874d3efcb226827af8c9a320aff0f67fe05e6bfb9c88cce2f02ef4b46104
+  phonon_displacements/disp-104:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-260/vasprun.xml
+    sha256: a9fc4fcd8f97bc28d0751a5037f9c4607600954e23044ec237e6023a0e513770
+  phonon_displacements/disp-105:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-261/vasprun.xml
+    sha256: 90da5903569ccb43e0f761f1520e86b99a6c5691ddb67679c2820f6e1cf04c5a
+  phonon_displacements/disp-106:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-262/vasprun.xml
+    sha256: 606dd9cb63aef60bf64e3942df91535b2eb5bbf660c9465358a3483155947187
+  phonon_displacements/disp-107:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-263/vasprun.xml
+    sha256: d9f5f4e6037f149886b20533a72c0c21252218979812470f00997eec5ea60a53
+  phonon_displacements/disp-108:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-264/vasprun.xml
+    sha256: ced52ac781e71f8346fa87a633545ade9f65c2ef5b7d45a87e5a83c31657a0bc
+  phonon_displacements/disp-109:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-265/vasprun.xml
+    sha256: 8f629b8214ba19efc91f17fb83f295f4ce265ded7194837d08b628b35d8c2515
+  phonon_displacements/disp-110:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-266/vasprun.xml
+    sha256: 5f1e84740aa7b59b9f03e5591a1f5b7391be2862d0df9905a9aa0053e9a240a8
+  phonon_displacements/disp-111:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-267/vasprun.xml
+    sha256: 39f7691488e875c2b4972c1643065fde406726382228cbd0bd5c4ee30a5e61d2
+  phonon_displacements/disp-112:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-268/vasprun.xml
+    sha256: 32169e209eaf5eb3de2927116f470ae70ed69f0cbcb6f1129217001d18761dea
+  phonon_displacements/disp-113:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-269/vasprun.xml
+    sha256: f9f5863bf5418df95e1eb6caa7262eb9dda335636bd4415b52dbe61b4688eacb
+  phonon_displacements/disp-114:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-270/vasprun.xml
+    sha256: ab287db85cea19e393a59bb6abb7f53ec7a26504bcd85c75eeb62e37133e2b79
+  phonon_displacements/disp-115:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-277/vasprun.xml
+    sha256: 8b7b82194e1529eca35350c5ff90d5c8bf443d197910e33442264ae230fc26e9
+  phonon_displacements/disp-116:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-278/vasprun.xml
+    sha256: cbc27def6b41cc61c6132f396015a10c013b948f5fb26cca53882076859e283e
+  phonon_displacements/disp-117:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-279/vasprun.xml
+    sha256: 048ab6568a279946cce63442fd458914595b8fbd874eca75b57f053d3808b09d
+  phonon_displacements/disp-118:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-280/vasprun.xml
+    sha256: ed6ce22dd1d633023306cc51ab576e0e37c00f24f2b243334103a7c23dd3f53b
+  phonon_displacements/disp-119:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-281/vasprun.xml
+    sha256: 3c9ef3047eca59525ba8df92484c7b568c38fbf8bc6cc05e50bcefdfa98e4e65
+  phonon_displacements/disp-120:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-282/vasprun.xml
+    sha256: c38febdee4b6f48d2314a8851f319d5a762e4066c56eaf6a7b20e26fb8cd94c4
+  phonon_displacements/disp-121:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-289/vasprun.xml
+    sha256: 37b93fe7a1ea21b9f5537d1c32ddee5aa346da611c8fc73fe5db5bc50c2a20d2
+  phonon_displacements/disp-122:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-290/vasprun.xml
+    sha256: 500960c9bd53dd15ad6e236a981cbd59904301e7378642986b268729499ba8a9
+  phonon_displacements/disp-123:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-291/vasprun.xml
+    sha256: 3ca24508b847fb7b54f07ce915210a1a1a6255dc605d0b12de905f41c0d94410
+  phonon_displacements/disp-124:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-292/vasprun.xml
+    sha256: 10587eabf5df5a4b27d1521c977a187a8b6e3932a5baa304289b0b1897d8d4f3
+  phonon_displacements/disp-125:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-293/vasprun.xml
+    sha256: 33127462ead50a8afc2629db4d7aec639346e18a21787fefdf8be7e5a6b34ad3
+  phonon_displacements/disp-126:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-294/vasprun.xml
+    sha256: a7ed8d7a601553f6457653e825dfac6c7dc251580b8e2fa7e148bb812ffb8364
+  phonon_displacements/disp-127:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-295/vasprun.xml
+    sha256: 49796d36d89fb7dc5468892ca44210e4b13be8f3cae55a86734b99a426f9cdcc
+  phonon_displacements/disp-128:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-296/vasprun.xml
+    sha256: 2b5ba633784f20d1a42e787d12ab02386d31b7987b6f6bc27604e29d87a73c5b
+  phonon_displacements/disp-129:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-297/vasprun.xml
+    sha256: 7f108a7166f216a47718ab24d4ebf1fcaaa6f2b89047271ae8bdf72b32e0c3c6
+  phonon_displacements/disp-130:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-298/vasprun.xml
+    sha256: 0b95384c6557068f0c66da8cbe1babe933ccf402c149a65ca7964fd130d03330
+  phonon_displacements/disp-131:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-299/vasprun.xml
+    sha256: 6798c198ca891bc38e26805009e25e688bc66d49eae8634034c410ad4f3c4e20
+  phonon_displacements/disp-132:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-300/vasprun.xml
+    sha256: 235e8b774e8d35ff8ff656e6997b99a614f0b71d32c2582bcde6b10f50c708f1
+  phonon_displacements/disp-133:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-301/vasprun.xml
+    sha256: 0c94ba154928c054e48751b62ac6da84ae94d03dfdb323b3f2214db62df38640
+  phonon_displacements/disp-134:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-302/vasprun.xml
+    sha256: 4fb0fe25179fee8de3c655c22eb972c1a4a5e533f3798521d77ebddebce0e3b9
+  phonon_displacements/disp-135:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-303/vasprun.xml
+    sha256: ab4768787bc2bb0c80e20ece822b7f7c2c7feba468cb94ffa504dcd9c91fb732
+  phonon_displacements/disp-136:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-304/vasprun.xml
+    sha256: 89b7f140837112c26354795746685759f57c4e26ab904ab0615e84fcaad718d4
+  phonon_displacements/disp-137:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-305/vasprun.xml
+    sha256: 06a64b343c80bb1f959e0f2adc5cda59408a29f68f3f8e99211be37acc02bc9e
+  phonon_displacements/disp-138:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-306/vasprun.xml
+    sha256: 745cd10eed14272eab305031d27e5d31a12b3c1a1995605e6e890dad862ac1c0
+  phonon_displacements/disp-139:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-325/vasprun.xml
+    sha256: ff36b319a18918f37d0e717a4fbc25a7dfc018cfc5ecbb62a5d922ec1fec8fdf
+  phonon_displacements/disp-140:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-326/vasprun.xml
+    sha256: 07031a2e637f93e3c6a728cda90168996a0d53ccde7afc30690c21ac588d71e5
+  phonon_displacements/disp-141:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-327/vasprun.xml
+    sha256: 0d3337f046fb6b95a3a7e021dcc489533ed863e56d1bf29d93558e9876a4bd04
+  phonon_displacements/disp-142:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-328/vasprun.xml
+    sha256: 4f59daaa3f6b9481d2e509895fa88821c7246903850ee2421661ed8d014167b6
+  phonon_displacements/disp-143:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-329/vasprun.xml
+    sha256: a434cc2160b9d84b6066bf796737d3472181bd58cbd080c0520c9ebe2acfe0f6
+  phonon_displacements/disp-144:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-330/vasprun.xml
+    sha256: 3da5de8e32be79108b99a20595350277c580382f1c128d12c5ed8cfe1f84293f
+  phonon_displacements/disp-145:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-331/vasprun.xml
+    sha256: 0570c335333f3d063543ba4952bb39c2d3a246d6f7e1e70f71ef625399d76cf5
+  phonon_displacements/disp-146:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-332/vasprun.xml
+    sha256: 74093bb1742dfaf3269be29d35e3fd0fea0f823b5bdfd22ad6030a3e8c1e8edd
+  phonon_displacements/disp-147:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-333/vasprun.xml
+    sha256: 7a5202f71aa337ccff9e5a49536011d74781d7bea68d438bcdea7cedee5f4d53
+  phonon_displacements/disp-148:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-334/vasprun.xml
+    sha256: 21d83e0bad3779d8cc988c174ef5d67f5997358a19c5caca86d6ac818ecfe825
+  phonon_displacements/disp-149:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-335/vasprun.xml
+    sha256: 045cbc4530fd3995408c1643ff896b66e3ab27e2f6c334c761dfe09dbaa6a410
+  phonon_displacements/disp-150:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-336/vasprun.xml
+    sha256: 3e3969efc614b19aec9cb144518ff78a940713af6bd2335231074937e04c001c
+  phonon_displacements/disp-151:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-337/vasprun.xml
+    sha256: 1c19213ee3c7487cc83418fdb705be2bbb3830fbb3dbddb609423f0fe9347327
+  phonon_displacements/disp-152:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-338/vasprun.xml
+    sha256: 1b4e0e17dfeb25fae888157d062163d868125eb1b35da41e8669e00a231f49cc
+  phonon_displacements/disp-153:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-339/vasprun.xml
+    sha256: a0e8a64f47216a7db4106f1fbe9f7040364cb43f58fa3f44b71d225225e73750
+  phonon_displacements/disp-154:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-340/vasprun.xml
+    sha256: fd84aacd8cca75438dd19e29e9169383e8cd4f8a403cc4545029bf5301546069
+  phonon_displacements/disp-155:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-341/vasprun.xml
+    sha256: 21df1f3488747101ee4f9db1ddfd17e28775c3d0ab1ed5de75036a6d6864f971
+  phonon_displacements/disp-156:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-342/vasprun.xml
+    sha256: 7b80368767b816a9104132e6f15b72502f94471065671ab0688cded38ecea617
+  phonon_displacements/disp-157:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-343/vasprun.xml
+    sha256: 82905df1a91c0a8a6a0b2c556f9478a8313ae77774dacd71142a55042f1d8c34
+  phonon_displacements/disp-158:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-344/vasprun.xml
+    sha256: 2c6b2fc2e31e297abb3bccbf691bebaa6672959c2e2ad51d8780aba52fc06ac7
+  phonon_displacements/disp-159:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-345/vasprun.xml
+    sha256: 0ccef862bea55933574fe5725b54e5d5cca2c848fd903aa109f9c1670d579ff5
+  phonon_displacements/disp-160:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-346/vasprun.xml
+    sha256: 8ae7f6c61fbd8c818e8feb5e6132f4bc6094c2897ffce80aaa3271afefdeefa1
+  phonon_displacements/disp-161:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-347/vasprun.xml
+    sha256: cc6db9723dbbeca58a638bbd31741cb4660cf99056ee845ecb007cad4cd922f0
+  phonon_displacements/disp-162:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-348/vasprun.xml
+    sha256: 0f19fd3837c27fdcc9671c061ccfdb5af68d35c66f6ffe23bba0c11850d06d62
+  phonon_displacements/disp-163:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-355/vasprun.xml
+    sha256: 2c085733c7bc342569d3c2631e9d1b573b7e3dc20a38d3214b3bfb12da00fcbd
+  phonon_displacements/disp-164:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-356/vasprun.xml
+    sha256: 6991584068793a0239227551be9f174e5c3430501cecc59f96531bc48fc667d2
+  phonon_displacements/disp-165:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-357/vasprun.xml
+    sha256: 9586f03f35d0e02a5911f01e8d3108809f5425f6f213b2820bb4466f83c36328
+  phonon_displacements/disp-166:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-358/vasprun.xml
+    sha256: e2b4ab4b4c3092be7351f342d52b1ad4e5894e549acfed39e54c9c83309a2b32
+  phonon_displacements/disp-167:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-359/vasprun.xml
+    sha256: b9bab5f9c2c9af622c0f4c9679d5d63c7ceb4c34591aff24ffd3f2cda84fd852
+  phonon_displacements/disp-168:
+    source: /rds/projects/s/scanlodo-nexgenna/cdte_ir/pbe/v_Cd_0/_IR/phonon_displacements/disp-360/vasprun.xml
+    sha256: 70682f1fb99ba4fb34c4f3b5c1767341ed866b536dc34f625e4d57e5400a787f
+timing_per_static:
+  n: 378
+  core_h_median: 1.73471
+  core_h_min: 1.5400666666666667
+  core_h_max: 2.8310799999999996
+  cores:
+  - 24
+timing_born_charges:
+  cores: 12
+  elapsed_s: 3792.73
+  core_h: 12.642433333333335
+  scf_steps: 118
