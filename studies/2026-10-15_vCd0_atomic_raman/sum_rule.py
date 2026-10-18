@@ -18,7 +18,11 @@ when the D_a of the atoms within R add up to that. This prints:
   compare.py measures it;
 - shell by shell, how much of the missing Cd's tensor the D_a have made up
   so far (the cumulative sum projected onto it: 1 is complete);
-- atom by atom, how far each DFT tensor is from its site's bulk tensor.
+- atom by atom, how far each DFT tensor is from its site's bulk tensor;
+- whether, beyond the first shell, the changes are one tensor C with the
+  sign of each atom's charge (D_a = q_a C, q = +1 for Cd and -1 for Te), or
+  one tensor whatever the species (D_a = C): the share of the changes each
+  explains, and the sum rule if the atoms outside R take B_a + q_a C.
 
     python sum_rule.py                  # writes sum_rule.json
 
@@ -49,6 +53,10 @@ from doped_spectra.hessian import DefectRegion, map_onto_bulk  # noqa: E402
 
 #: Wide enough that the dimer Te, about 0.9 A from their bulk sites, map.
 MATCH_TOLERANCE_ANG = 1.5
+
+#: Beyond the vacancy's four Te (2.1-2.6 A): the atoms the uniform-term
+#: test fits.
+FAR_FROM_ANG = 4.0
 
 
 def _norm(tensor: np.ndarray) -> float:
@@ -113,6 +121,22 @@ def decompose(source: Path, bulk, radius: float, scratch: Path) -> dict:
             "made_up": float(np.sum(running * target) / np.sum(target * target)) if _norm(target) else None,
             "left_over_relative": _norm(running - target) / largest,
         })
+    far = [a for a in atoms if distance(a) > FAR_FROM_ANG]
+    uniform = {}
+    if len(far) >= 2 and sum(_norm(change[a]) ** 2 for a in far) > 0:
+        charge = {a: (1.0 if structure[a].specie.symbol == "Cd" else -1.0) for a in range(len(structure))}
+        total_d2 = sum(_norm(change[a]) ** 2 for a in far)
+        signed = sum(charge[a] * change[a] for a in far) / len(far)
+        same = sum(change[a] for a in far) / len(far)
+        outside = [a for a in range(len(structure)) if not known[a]]
+        uniform = {
+            "atoms": len(far),
+            "explained_by_charge_signed": 1 - sum(_norm(change[a] - charge[a] * signed) ** 2 for a in far) / total_d2,
+            "explained_by_same_tensor": 1 - sum(_norm(change[a] - same) ** 2 for a in far) / total_d2,
+            "sum_rule_with_charge_signed": _norm(total + sum(charge[a] * signed for a in outside)) / largest,
+            "sum_rule_with_same_tensor": _norm(total + len(outside) * same) / largest,
+            "c_norm_over_bulk": _norm(signed) / _norm(on_site[far[0]]),
+        }
     return {
         "radius_ang": radius,
         "largest": largest,
@@ -121,6 +145,7 @@ def decompose(source: Path, bulk, radius: float, scratch: Path) -> dict:
         "relative_sum_of_changes": _norm(change.sum(axis=0)) / largest,
         "identity_error": _norm(total - (all_sites + change.sum(axis=0))) / largest,
         "atoms": cumulative,
+        "uniform_term": uniform,
     }
 
 
@@ -151,6 +176,13 @@ def main() -> int:
                 print(f"  {a['atom']:4d}  {a['species']:>7}  {a['distance_ang']:7.3f}  {a['dft_norm']:8.4g}  "
                       f"{a['bulk_norm']:8.4g}  {a['change_over_bulk']:11.3f}  {a['made_up']:7.3f}  "
                       f"{a['left_over_relative']:8.1%}")
+            u = r["uniform_term"]
+            if u:
+                print(f"  beyond {FAR_FROM_ANG:g} A ({u['atoms']} atoms): one tensor signed by charge explains "
+                      f"{u['explained_by_charge_signed']:.0%} of the changes (|C| = {u['c_norm_over_bulk']:.2f} "
+                      f"|T_bulk|), one tensor for all {u['explained_by_same_tensor']:.0%}")
+                print(f"  sum rule if the atoms outside R take B + qC: {u['sum_rule_with_charge_signed']:.1%}; "
+                      f"B + C: {u['sum_rule_with_same_tensor']:.1%}")
     args.output.write_text(json.dumps(record, indent=1))
     print(f"\nwrote {args.output}")
     return 0
