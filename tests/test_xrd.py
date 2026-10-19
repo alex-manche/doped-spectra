@@ -411,3 +411,33 @@ def test_spec_xrd_reads_a_full_elastic_tensor(tmp_path):
     (tmp_path / "bad.json").write_text(json.dumps(unstable.tolist()))
     with pytest.raises(CLIError, match="positive definite"):
         _read_elastic_tensor(tmp_path / "bad.json")
+
+
+def test_a_sample_holds_each_defect_in_every_orientation(tmp_path):
+    """Averaged over the host's point group, an anisotropic relaxation
+    volume keeps its trace and loses what the host's symmetry forbids: in
+    cubic CdTe it becomes isotropic, in an orthorhombic host diagonal; so
+    symmetry-equivalent reflections shift alike."""
+    cubic = Structure.from_spacegroup("F-43m", Lattice.cubic(6.5434), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]])
+    volume = np.array([[-12.0, 3.0, 1.0], [3.0, -5.0, 2.0], [1.0, 2.0, -9.0]])
+    average, record = xrd.orientation_average(volume, cubic)
+    assert average == pytest.approx(np.eye(3) * np.trace(volume) / 3, abs=1e-12)
+    assert record["point_group"] == "-43m" and record["operations"] == 24
+
+    ortho = Structure(Lattice.orthorhombic(5.0, 6.0, 7.0), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    average, record = xrd.orientation_average(volume, ortho)
+    assert average == pytest.approx(np.diag(np.diag(volume)), abs=1e-12)
+    assert record["point_group"] == "mmm"
+
+    contribution = [{"label": "d", "concentration_cm3": 1e20, "excess": None, "relaxation_volume": volume}]
+    _, _, sample = xrd.sample_pattern(ortho, contribution, two_theta_range=(10, 80))
+    _, _, single = xrd.sample_pattern(ortho, contribution, two_theta_range=(10, 80), average_orientations=False)
+    assert np.allclose(np.array(sample["mean_strain"]) - np.diag(np.diag(sample["mean_strain"])), 0)
+    assert np.trace(sample["mean_strain"]) == pytest.approx(np.trace(single["mean_strain"]), rel=1e-12)
+    lam = xrd.wavelength_of("CuKa")
+    _, plus = xrd.peak_shifts(ortho.lattice, [(1, 1, 0)], np.array(sample["mean_strain"]), lam)
+    _, minus = xrd.peak_shifts(ortho.lattice, [(1, -1, 0)], np.array(sample["mean_strain"]), lam)
+    assert plus[0] == pytest.approx(minus[0], rel=1e-12)
+    _, plus1 = xrd.peak_shifts(ortho.lattice, [(1, 1, 0)], np.array(single["mean_strain"]), lam)
+    _, minus1 = xrd.peak_shifts(ortho.lattice, [(1, -1, 0)], np.array(single["mean_strain"]), lam)
+    assert abs(plus1[0] - minus1[0]) > 1e-4  # the one orientation splits them

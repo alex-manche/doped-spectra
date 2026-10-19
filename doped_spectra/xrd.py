@@ -101,6 +101,7 @@ __all__ = [
     "voigt_strain_tensor",
     "cubic_elastic_constants",
     "relaxation_volume_tensor",
+    "orientation_average",
     "mean_strain",
     "peak_shifts",
     "sample_pattern",
@@ -614,6 +615,22 @@ def relaxation_volume_tensor(dipole: np.ndarray, elastic_gpa: np.ndarray) -> np.
     return np.array([[e[0], e[5] / 2, e[4] / 2], [e[5] / 2, e[1], e[3] / 2], [e[4] / 2, e[3] / 2, e[2]]])
 
 
+def orientation_average(tensor: np.ndarray, bulk, symprec: float = 0.1) -> tuple[np.ndarray, dict]:
+    """A rank-2 tensor (a defect's relaxation volume or elastic dipole)
+    averaged over the host's point-group rotations, (1/|G|) sum R T R^T: a
+    sample holds the defect in every orientation its site allows, equally
+    if nothing poles it. The trace is kept; in an orthorhombic host the
+    shear parts vanish. Returns the average and the point group used."""
+    from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+    analyzer = SpacegroupAnalyzer(bulk, symprec=symprec)
+    rotations = [op.rotation_matrix for op in analyzer.get_point_group_operations(cartesian=True)]
+    tensor = np.asarray(tensor, dtype=float)
+    average = sum(r @ tensor @ r.T for r in rotations) / len(rotations)
+    return average, {"point_group": analyzer.get_point_group_symbol(), "operations": len(rotations),
+                     "symprec": symprec}
+
+
 def mean_strain(terms) -> np.ndarray:
     """eps_ij = sum_X N_X DeltaV_ij^X: ``terms`` is ``[(N in cm^-3, DeltaV
     in A^3), ...]``, one per defect and charge state (with its fraction
@@ -677,6 +694,7 @@ def sample_pattern(
     resolution_deg: float | None = None,
     strongest: int = 5,
     metadata: dict | None = None,
+    average_orientations: bool = True,
 ) -> tuple[Spectrum, Spectrum, dict]:
     """The pattern of the bulk with dilute defects, to first order in N
     (module docstring, part 2), the bulk's own, and the record.
@@ -687,11 +705,24 @@ def sample_pattern(
     (DeltaV in A^3, or None)``}``. The lattice takes the mean strain
     sum N DeltaV; the amplitudes, per bulk cell, F_bulk + N V_bulk DeltaF.
     The shifts of the ``strongest`` reflections go against
-    ``resolution_deg``, which the user gives; none is built in."""
+    ``resolution_deg``, which the user gives; none is built in. With
+    ``average_orientations`` (the default) each relaxation volume is
+    averaged over the host's point group first (``orientation_average``):
+    one supercell holds the defect in one orientation, a sample in all of
+    them. The excess amplitudes are not averaged: they are the supercell's
+    orientation's."""
     lam = wavelength_of(wavelength)
     hkl, g = reflections(bulk.lattice, lam, two_theta_range)
-    strain = mean_strain([(c["concentration_cm3"], c["relaxation_volume"]) for c in contributions
-                          if c.get("relaxation_volume") is not None])
+    averaging = None
+    terms = []
+    for c in contributions:
+        if c.get("relaxation_volume") is None:
+            continue
+        volume = np.asarray(c["relaxation_volume"], dtype=float)
+        if average_orientations:
+            volume, averaging = orientation_average(volume, bulk)
+        terms.append((c["concentration_cm3"], volume))
+    strain = mean_strain(terms)
     strained = _strained(bulk, strain)
     amplitude = structure_factors(strained, hkl, probe=probe, debye_waller=debye_waller)
     for c in contributions:
@@ -725,6 +756,8 @@ def sample_pattern(
     cubic = _crystal_system(bulk) == "cubic"
     record = {
         "mean_strain": strain.tolist(),
+        "orientation_average": averaging if average_orientations else "off: each defect in its supercell's orientation",
+        "excess_amplitudes": "of the supercell's orientation, not averaged over the host's point group",
         "delta_a_over_a": float(np.trace(strain) / 3.0) if cubic else None,
         "strongest_reflections": rows,
         "resolution_deg": resolution_deg,
