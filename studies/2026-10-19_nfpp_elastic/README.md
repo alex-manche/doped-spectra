@@ -1,4 +1,4 @@
-# The elastic tensor of NFPP (prepared, not submitted)
+# The elastic tensor of NFPP (run 2026-10-19)
 
 ## What
 
@@ -29,10 +29,10 @@ IBRION = 6 run the two add to its total to 10⁻¹⁵
 C_ij = dσ_i/dε_j by central differences, the stress sign as measured
 (VASP prints pressure, `xrd.VASP_STRESS_SIGN`).
 
-The DFPT cell is not at zero stress at these settings: it prints +41, +71
-and +75 kB (relaxed at ENCUT 520 eV, run at 400). The constant offset
-cancels in the differences. The tensor is that of this cell, as the
-ionic table is.
+The DFPT cell is not at zero stress at these settings: it was relaxed at
+ENCUT 520 eV and is run at 400, so a Pulay stress remains (below). The
+constant offset cancels in the differences. The tensor is that of this
+cell, as the ionic table is.
 
 ## Pass criterion (`analyse.py`)
 
@@ -64,3 +64,30 @@ About 650–1,500 core-h, *an estimate*. A 104-atom static at these
 settings took 98 core-h (`michael_archive/pyrophosphate/Host/relax/static`:
 4,909 s on 72 cores, 94 SCF steps to EDIFF 1e-6); 13 runs from scratch at
 EDIFF 1e-7 are the upper end. The DFPT run itself took 9,860 core-h.
+
+## Result (job 58012453, 2026-10-19)
+
+`analyse.py`: **PASS**. Positive definite (eigenvalues 29.8–200.6 GPa),
+asymmetric by 0.5% before symmetrising. In GPa, Voigt order xx yy zz yz
+xz xy (`elastic_tensor.json`):
+
+| | clamped ion | ionic (DFPT) | total |
+|---|---|---|---|
+| C11, C22, C33 | 232.7, 273.7, 257.9 | −155.6, −154.5, −119.0 | 77.1, 119.2, 138.9 |
+| C12, C13, C23 | 64.5, 89.6, 60.5 | −25.0, −52.1, −13.6 | 39.5, 37.4, 46.9 |
+| C44, C55, C66 | 76.3, 106.8, 84.5 | −40.4, −70.5, −54.7 | 35.9, 36.4, 29.8 |
+
+(clamped off-diagonals averaged over the pair before the ionic part is
+added; the record has both.) Bulk modulus 64.7 GPa (Voigt), 60.1 GPa
+(Reuss). The ions relax away half to two thirds of the clamped stiffness.
+
+- **Unstrained stress**: −45.7, −46.0, −46.3 kB, isotropic. That is the
+  Pulay stress of ENCUT 400 eV on a cell relaxed at 520 eV
+  (`Host/relax` prints 0.2 kB at 520). The `electronic_U` DFPT run of the
+  same cell and settings prints the same, −45.65, −46.01, −46.31 kB. The
+  `ionic` run's only stress line reads +41.1, +71.4, +75.5 kB instead;
+  why is not known.
+- **The ionic table's uncertainty**: `electronic_U` prints its own, 1–2%
+  from `ionic`'s (−157.1 against −155.6 GPa for xx). The `ionic` one is
+  used.
+- **Cost**: 946 core-h, 2,567–4,086 s on 72 cores per run.
