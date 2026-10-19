@@ -1,0 +1,41 @@
+defects:
+  v_Na_C1_O2.29O2.31_-1:
+    concentration: 3.718029483684268e+19
+    dark_charge: -1
+    dirs:
+      -1: /rds/projects/s/scanlodo-nexgenna/michael_archive/pyrophosphate/Nb/Nb/SnB/Defects/Defect_calcs_final/v_Na_C1_O2.29O2.31_-1
+  v_Na_C1_O2.29O2.40_-1:
+    concentration: 5.538950961164113e+19
+    dark_charge: -1
+    dirs:
+      -1: /rds/projects/s/scanlodo-nexgenna/michael_archive/pyrophosphate/Nb/Nb/SnB/Defects/Defect_calcs_final/v_Na_C1_O2.29O2.40_-1
+  v_Na_C1_O2.37_-1:
+    concentration: 1.9620866977740636e+18
+    dark_charge: -1
+    dirs:
+      -1: /rds/projects/s/scanlodo-nexgenna/michael_archive/pyrophosphate/Nb/Nb/SnB/Defects/Defect_calcs_final/v_Na_C1_O2.37_-1
+  v_Na_C1_O2.38_-1:
+    concentration: 7.061181282696779e+19
+    dark_charge: -1
+    dirs:
+      -1: /rds/projects/s/scanlodo-nexgenna/michael_archive/pyrophosphate/Nb/Nb/SnB/Defects/Defect_calcs_final/v_Na_C1_O2.38_-1
+  Nb_Fe_C1_O2.04_+2:
+    concentration: 3.665815307467604e+18
+    dark_charge: 2
+    dirs:
+      2: /rds/projects/s/scanlodo-nexgenna/michael_archive/pyrophosphate/Nb/Nb/SnB/Defects/Defect_calcs_final/Nb_Fe_C1_O2.04_+2
+  Nb_Fe_C1_O2.04_+1:
+    concentration: 1.4554350757014294e+20
+    dark_charge: 1
+    dirs:
+      1: /rds/projects/s/scanlodo-nexgenna/michael_archive/pyrophosphate/Nb/Nb/SnB/Defects/Defect_calcs_final/Nb_Fe_C1_O2.04_+1
+  Nb_Fe_C1_O2.05O2.16_+1:
+    concentration: 7.189441025046781e+17
+    dark_charge: 1
+    dirs:
+      1: /rds/projects/s/scanlodo-nexgenna/michael_archive/pyrophosphate/Nb/Nb/SnB/Defects/Defect_calcs_final/Nb_Fe_C1_O2.05O2.16_+1
+  Nb_Fe_C1_O2.05O2.18_+1:
+    concentration: 1.1549935159618288e+19
+    dark_charge: 1
+    dirs:
+      1: /rds/projects/s/scanlodo-nexgenna/michael_archive/pyrophosphate/Nb/Nb/SnB/Defects/Defect_calcs_final/Nb_Fe_C1_O2.05O2.18_+1

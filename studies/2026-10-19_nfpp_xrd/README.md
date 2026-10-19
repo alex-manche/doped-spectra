@@ -40,3 +40,46 @@ sbatch job.sh
 ## Cost
 
 One core, minutes.
+
+## Result (job 58024085, 2026-10-19)
+
+The host cell folds to Na16 O60 P16 Fe12, 18.0002 × 10.6062 × 6.4875 Å,
+point group mm2 (symprec 0.1). Each relaxation volume is averaged over its
+4 rotations (`xrd.orientation_average`); before that fix (job 58022465)
+the supercells' single orientations gave shear strains near 10⁻³ and
+split (6 2 0) from (6 −2 0) by up to 0.06°. The defects files are kept
+here (`defects_*.yaml`).
+
+Mean strain along a, b, c (×10⁻⁴), and the shifts of the strongest
+reflections (Cu Kα):
+
+| sample | ε_a | ε_b | ε_c | ΔV/V | (0 4 0), 33.81° | (6 2 0), 34.34° | (0 2 2), 32.35° |
+|---|---|---|---|---|---|---|---|
+| Ti, reducing | −10.5 | +3.8 | +1.4 | −5.3 | −0.013° | +0.025° | −0.007° |
+| Ti, oxidising | −13.2 | −3.5 | −5.7 | −22.4 | +0.012° | +0.039° | +0.017° |
+| Nb, reducing | −3.9 | +4.1 | +7.0 | +7.1 | −0.014° | +0.007° | −0.021° |
+| Nb, oxidising | −29.0 | +10.4 | −8.6 | −27.1 | −0.036° | +0.069° | +0.011° |
+| Mo, reducing | −5.5 | +3.5 | +6.7 | +4.7 | −0.012° | +0.012° | −0.019° |
+| Mo, oxidising | −9.3 | −2.8 | +0.2 | −11.9 | +0.010° | +0.027° | +0.002° |
+
+Relaxation volumes of the single defects (Å³, before averaging, which
+keeps the trace):
+
+| defect | 0 | +1 | +2 | −1 |
+|---|---|---|---|---|
+| Ti_Fe (three sites) | +4.5 | −19 to −23 | −40 | |
+| Nb_Fe | | −11 to −15 | −31 to −42 | |
+| Mo_Fe | +13.9 | −12 to −18 | | |
+| v_Na (four configurations) | −0.6 to −6.0 | | | +17 to +24 |
+
+- Every defect's relaxation volume moves by about 20–30 Å³ per unit of
+  charge, in the direction of its charge. Whether that is physics or the
+  charged-cell ambiguity is not known. If it is a per-charge artefact the
+  same for every defect, it cancels in these charge-balanced samples to
+  first order; that is not tested.
+- No resolution was given, so nothing is called visible. For scale: the
+  largest shift is 0.07°.
+- The caveats above stand: charged cells, and an elastic tensor from a
+  cell 6 GPa away (the shifts likely too large, by an unmeasured amount).
+- Not included: the excess amplitudes' orientation average, diffuse
+  scattering, and anything beyond first order in N.
