@@ -5,9 +5,10 @@ and limit, from ../2026-10-19_nfpp_concentrations/out/fixed_anneal_*.csv.
 Every (defect, charge) above MIN_CM3 becomes its own entry, with its
 concentration, its charge as dark_charge, and its fixed-cell relaxation as
 dirs: the defect_path doped recorded for that entry in the thermodynamics
-the concentrations came from (the dopant's own file for the dopant;
-Mo's for the vacancies, which is the copy concentrations.py used). What is
-dropped below MIN_CM3 is printed.
+the concentrations came from: the dopant's own file for the dopant, and
+for the vacancies the last of Ti's, Nb's and Mo's files that has the
+entry, as concentrations.py merged them. What is dropped below MIN_CM3 is
+printed.
 
     python make_defects.py      # writes defects_<dopant>_<limit>.yaml and bulk_cell.vasp
 
@@ -76,6 +77,9 @@ def host_cell():
 def main() -> int:
     host_cell()
     paths = {d: defect_paths(d) for d in DOPANTS}
+    intrinsic = {}
+    for d in DOPANTS:  # concentrations.py's order: the last file with a name wins
+        intrinsic.update({k: v for k, v in paths[d].items() if k.startswith("v_")})
     for dopant in DOPANTS:
         for limit in LIMITS:
             rows = list(csv.DictReader(open(CSV / f"fixed_anneal_{dopant}_{limit}.csv")))
@@ -88,7 +92,7 @@ def main() -> int:
                     dropped += conc
                     continue
                 key = f"{name}_{charge:+d}" if charge else f"{name}_0"
-                source = paths[dopant] if name.startswith(dopant) else paths["Mo"]
+                source = paths[dopant] if name.startswith(dopant) else intrinsic
                 if key not in source:
                     sys.exit(f"no defect_path for {key} in the thermodynamics: refusing to guess a directory")
                 directory = Path(source[key])
