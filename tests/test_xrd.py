@@ -4,6 +4,8 @@ defect."""
 
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 
 import numpy as np
@@ -327,3 +329,85 @@ def test_spec_xrd_end_to_end(tmp_path, capsys):
                      "--output", str(tmp_path / "s" / "sample.png")]) == 0
     assert "relative lattice change -" in capsys.readouterr().out
     assert (tmp_path / "s" / "sample.png").exists()
+
+
+def test_vasp_total_elastic_moduli_are_the_clamped_ion_ones_plus_the_ionic_contribution():
+    """The sum elastic_tensor_from_strains makes, as VASP makes it: on the real
+    CdTe IBRION = 6 run, its symmetrised clamped-ion table plus its ionic
+    relaxation table is its total."""
+    path = _DATA / "CdTe_elastic_IBRION6_ISPIN2_OUTCAR.gz"
+    clamped = xrd.read_elastic_moduli(path, "SYMMETRIZED ELASTIC MODULI")
+    ionic = xrd.read_elastic_moduli(path, "ELASTIC MODULI CONTR FROM IONIC RELAXATION")
+    assert clamped + ionic == pytest.approx(xrd.read_elastic_moduli(path), abs=1e-12)
+    assert ionic[3, 3] == pytest.approx(-17.67197, abs=1e-5)  # GPa: the ions soften C44 from 36.8 to 19.2
+
+
+def _strained_runs(tmp_path, elastic, delta, sigma0, **settings):
+    """OUTCARs of statics strained +/- delta along each Voigt component, for
+    a crystal of elastic tensor ``elastic`` (GPa) under ``sigma0`` (GPa,
+    Voigt, tensile positive), printed as VASP prints: pressure, in kB, XX YY
+    ZZ XY YZ ZX."""
+    runs = {}
+    for j in range(6):
+        for sign in (1, -1):
+            strain = np.zeros(6)
+            strain[j] = sign * delta
+            s = sigma0 + elastic @ strain
+            printed = -10.0 * np.array([s[0], s[1], s[2], s[5], s[3], s[4]])
+            runs[(j, sign)] = _outcar(tmp_path / f"run_{j}_{sign}", printed, **settings)
+    return runs
+
+
+def test_the_elastic_tensor_from_strained_statics(tmp_path):
+    """Central differences of the standard stress give back an orthorhombic
+    tensor with every coupling distinct, and the ionic table adds on."""
+    rng = np.random.default_rng(1)
+    elastic = np.zeros((6, 6))
+    elastic[:3, :3] = [[120.0, 40.0, 35.0], [40.0, 105.0, 30.0], [35.0, 30.0, 90.0]]
+    elastic[3, 3], elastic[4, 4], elastic[5, 5] = 41.0, 33.0, 52.0
+    sigma0 = rng.normal(scale=0.5, size=6)  # a residual stress cancels
+    runs = _strained_runs(tmp_path, elastic, 0.01, sigma0)
+    tensor, record = xrd.elastic_tensor_from_strains(runs, 0.01)
+    assert tensor == pytest.approx(elastic, abs=1e-6)
+    assert record["positive_definite"] and record["asymmetry_before_symmetrising"] < 1e-8
+
+    ionic = np.diag([-15.0, -14.0, -12.0, -4.0, -7.0, -5.5])
+    vasp_order = ionic[np.ix_([0, 1, 2, 5, 3, 4], [0, 1, 2, 5, 3, 4])] * 10.0  # GPa -> kBar, XX YY ZZ XY YZ ZX
+    labels = ["XX", "YY", "ZZ", "XY", "YZ", "ZX"]
+    (tmp_path / "ionic").write_text("\n".join(
+        [" ELASTIC MODULI CONTR FROM IONIC RELAXATION (kBar)", " Direction    XX  YY  ZZ  XY  YZ  ZX", " " + "-" * 40]
+        + [f" {labels[k]}  " + " ".join(f"{v:.4f}" for v in vasp_order[k]) for k in range(6)]) + "\n")
+    total, record = xrd.elastic_tensor_from_strains(runs, 0.01, ionic_outcar=tmp_path / "ionic")
+    assert total == pytest.approx(elastic + ionic, abs=1e-6)
+    assert np.array(record["clamped_gpa"]) == pytest.approx(elastic, abs=1e-6)
+
+    runs[(2, -1)] = _outcar(tmp_path / "other", [0] * 6, encut=500.0)
+    with pytest.raises(ValueError, match="differ in"):
+        xrd.elastic_tensor_from_strains(runs, 0.01)
+    del runs[(2, -1)]
+    with pytest.raises(ValueError, match=r"\(2, -1\)"):
+        xrd.elastic_tensor_from_strains(runs, 0.01)
+
+
+def test_a_voigt_strain_moves_the_lattice_as_its_tensor_says():
+    lattice = np.diag([6.0, 9.0, 12.0])
+    stretched = xrd.strained_lattice(lattice, 1, 0.01)
+    assert stretched == pytest.approx(np.diag([6.0, 9.09, 12.0]))
+    sheared = xrd.strained_lattice(lattice, 3, 0.02)  # yz, engineering: eps_yz = 0.01
+    assert sheared[1] == pytest.approx([0.0, 9.0, 0.09]) and sheared[2] == pytest.approx([0.0, 0.12, 12.0])
+    assert xrd.voigt_strain_tensor(5, 0.02)[0, 1] == pytest.approx(0.01)
+
+
+def test_spec_xrd_reads_a_full_elastic_tensor(tmp_path):
+    from doped_spectra.cli import CLIError, _read_elastic_tensor
+
+    tensor = np.diag([100.0, 90.0, 80.0, 30.0, 25.0, 20.0])
+    (tmp_path / "c.json").write_text(json.dumps({"elastic_gpa": tensor.tolist()}))
+    assert _read_elastic_tensor(tmp_path / "c.json") == pytest.approx(tensor)
+    (tmp_path / "bare.json").write_text(json.dumps(tensor.tolist()))
+    assert _read_elastic_tensor(tmp_path / "bare.json") == pytest.approx(tensor)
+    unstable = tensor.copy()
+    unstable[0, 0] = -5.0
+    (tmp_path / "bad.json").write_text(json.dumps(unstable.tolist()))
+    with pytest.raises(CLIError, match="positive definite"):
+        _read_elastic_tensor(tmp_path / "bad.json")
