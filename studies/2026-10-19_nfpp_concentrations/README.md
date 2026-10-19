@@ -55,3 +55,35 @@ At equilibrium with these chemical potentials, no dopant reaches the
 samples' x = 0.05: the most soluble, Ti at the reducing limit, reaches
 3.4% of it. v_Na is 2.8 × 10²⁰ cm⁻³ at the oxidising limit. The CSVs are in
 `out/` on BlueBEAR.
+
+## Result with each dopant fixed at x = 0.05 (2026-10-19)
+
+The samples are made at x = 0.05, far beyond the equilibrium solubility
+above. Each dopant's total is fixed at 1.615 × 10²⁰ cm⁻³ (doped's
+`fixed_defects`, through py-sc-fermi 2.2.2), split over the three Fe sites
+by their equilibrium shares at the same limit. py-sc-fermi refused
+degeneracies of 0.9999999999999999 that doped had scaled to 1, so the
+script rounds those up and refuses anything genuinely below 1 (12 and 24
+rounded, none refused).
+
+**`--fixed`, as doped 3.2.1 does it (job 58018273)**: the dopant is fixed
+after the anneal only. The vacancies are then frozen as if it were absent
+at 873 K, nothing compensates it, and at the reducing limit every dopant
+comes out neutral with E_F at 2.4–2.6 eV. That is an artefact of where the
+dopant enters.
+
+**`--fixed-anneal`, the dopant present at 873 K too (job 58019882)**:
+
+| dopant | limit | E_F (eV) | dominant state (share) | v_Na (cm⁻³) |
+|---|---|---|---|---|
+| Ti | reducing | 1.89 | +1 on all three sites (61 / 29 / 10%) | 1.6 × 10²⁰ |
+| Ti | oxidising | 0.49 | +1 (73 / 20 / 7%) | 4.4 × 10²⁰ |
+| Nb | reducing | 1.27 | +1 on O2.04 90%, O2.05O2.18 7%; +2 on O2.04 2% | 1.7 × 10²⁰ |
+| Nb | oxidising | 0.52 | +2 on O2.04 96%, O2.05O2.18 4% | 5.9 × 10²⁰ |
+| Mo | reducing | 1.88 | +1 on all three sites (38 / 37 / 25%) | 1.6 × 10²⁰ |
+| Mo | oxidising | 0.50 | +1 (38 / 37 / 25%) | 4.3 × 10²⁰ |
+
+Na vacancies compensate the dopants: at the reducing limit one per
+dopant. This is doped's procedure with one change, written in
+`concentrations.py`; it uses doped's private `_generate_defect_system` and
+`_fix_defect_concentrations`, so a doped upgrade may need it updated.

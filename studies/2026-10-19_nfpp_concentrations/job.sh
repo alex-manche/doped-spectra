@@ -8,4 +8,6 @@
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:?submit with sbatch from this folder}"
-/rds/homes/m/manchea/miniconda3/envs/toolbox/bin/python concentrations.py
+# py-sc-fermi (for --fixed) is installed on its own, outside the toolbox env.
+export PYTHONPATH=/rds/projects/s/scanlodo-nexgenna/venvs/py-sc-fermi${PYTHONPATH:+:$PYTHONPATH}
+/rds/homes/m/manchea/miniconda3/envs/toolbox/bin/python concentrations.py "$@"

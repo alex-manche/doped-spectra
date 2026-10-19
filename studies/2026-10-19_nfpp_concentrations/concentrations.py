@@ -9,7 +9,21 @@ equilibrium (no concentration fixed). Writes one CSV per dopant and limit,
 per charge state, and prints each dopant's charge-state fractions and its
 total against the samples' x = 0.05 per formula unit.
 
-    python concentrations.py      # on a compute node: the files need ~10 GB
+    python concentrations.py           # equilibrium, as doped_figs.py
+    python concentrations.py --fixed   # each dopant's total fixed at x = 0.05
+    python concentrations.py --fixed-anneal   # ... and present during the anneal too
+
+With --fixed, each dopant's total is fixed at x = 0.05 (doped's
+fixed_defects, through py-sc-fermi), split over the three Fe sites by
+their shares at equilibrium at the same limit (Boltzmann weights at the
+annealing temperature); its charge states, the vacancies and E_F then
+follow. doped 3.2.1 applies fixed_defects after the anneal only, so the
+vacancies are frozen as if the dopant were absent at 873 K. --fixed-anneal
+is doped's own anneal-then-quench (FermiSolver._generate_annealed_defect_system)
+with that one change: the dopant totals are fixed at 873 K as well, the
+vacancies' totals frozen there, and at 300 K the dopants' charge states
+re-equilibrate with their totals fixed. Run on a compute node: the files
+need ~10 GB.
 """
 
 from __future__ import annotations
@@ -19,6 +33,8 @@ import warnings
 from pathlib import Path
 
 warnings.simplefilter("ignore")
+
+import sys  # noqa: E402
 
 from monty.serialization import loadfn  # noqa: E402
 from pymatgen.core import Structure  # noqa: E402
@@ -54,7 +70,54 @@ def chempots():
     return m
 
 
+ROUNDED: list[float] = []
+
+
+def tolerate_round_off() -> None:
+    """doped scales each degeneracy it hands py-sc-fermi to be >= 1, but the
+    ratio can land at 1 - 1e-16, which py-sc-fermi 2.2.2 refuses. Round a
+    degeneracy within 1e-6 of 1 up to 1 and record it; refuse anything
+    genuinely below 1."""
+    from py_sc_fermi.defect_charge_state import DefectChargeState
+
+    original = DefectChargeState.__init__
+
+    def init(self, charge, degeneracy=1, *args, **kwargs):
+        if degeneracy < 1 and degeneracy > 1 - 1e-6:
+            ROUNDED.append(float(degeneracy))
+            degeneracy = 1.0
+        elif degeneracy < 1:
+            raise ValueError(f"degeneracy {degeneracy!r} of a charge-{charge} state is below 1, not round-off")
+        original(self, charge, degeneracy, *args, **kwargs)
+
+    DefectChargeState.__init__ = init
+
+
+def anneal_with_dopant(solver, single, el_refs, pinned, dopant):
+    """doped's anneal-then-quench, the dopant totals fixed at both
+    temperatures. Returns (E_F, {name: {charge: cm^-3}}) at the quench."""
+    hot = solver._generate_defect_system(single_chempot_dict=single, el_refs=el_refs,
+                                         temperature=T_ANN, fixed_defects=pinned)
+    frozen = {name: conc for name, conc in hot.concentration_dict().items()
+              if name not in ("Fermi Energy", "n0", "p0", "Dopant") and not name.startswith(f"{dopant}_Fe")}
+    cold = solver._generate_defect_system(single_chempot_dict=single, el_refs=el_refs, temperature=T_ANN)
+    for species in cold.defect_species:
+        if species.name in frozen:
+            species.fix_concentration(frozen[species.name] / 1e24 * cold.volume)
+    solver._fix_defect_concentrations(cold, pinned)
+    cold.temperature = T_Q
+    result = cold.concentration_dict(decomposed=True)
+    return float(cold.concentration_dict()["Fermi Energy"]), result
+
+
+def site(name) -> str:
+    """A defect entry's name without its charge state."""
+    return str(name).rsplit("_", 1)[0] if str(name).rsplit("_", 1)[-1].lstrip("+-").isdigit() else str(name)
+
+
 def main() -> None:
+    anneal = "--fixed-anneal" in sys.argv[1:]
+    fixed = anneal or "--fixed" in sys.argv[1:]
     OUT.mkdir(exist_ok=True)
     m = chempots()
     lims, ER = m["limits_wrt_el_refs"], m["elemental_refs"]
@@ -77,13 +140,37 @@ def main() -> None:
     for X in DOP:
         td = DefectThermodynamics(intr + dop[X], chempots=m, vbm=vbm, band_gap=gap)
         fs = FermiSolver(**kw(FermiSolver.__init__, defect_thermodynamics=td, bulk_dos=str(DOS), chempots=m, el_refs=ER))
+        if fixed:
+            if "fixed_defects" not in inspect.signature(fs.scan_temperature).parameters:
+                sys.exit("this doped's scan_temperature takes no fixed_defects: refusing to fall back to equilibrium")
+            tolerate_round_off()
+            fixed_solver = FermiSolver(**kw(FermiSolver.__init__, defect_thermodynamics=td, bulk_dos=str(DOS),
+                                            chempots=m, el_refs=ER, backend="py-sc-fermi"))
         for tag, lim in (("reducing", red), ("oxidising", ox)):
-            df = fs.scan_temperature(**kw(fs.scan_temperature, annealing_temperature_range=[T_ANN],
-                                          quenched_temperature_range=[T_Q], chempots=lims[lim], el_refs=ER,
-                                          per_charge=True)).reset_index()
-            df.to_csv(OUT / f"{X}_{tag}.csv", index=False)
+            settings = dict(annealing_temperature_range=[T_ANN], quenched_temperature_range=[T_Q],
+                            chempots=lims[lim], el_refs=ER, per_charge=True)
+            df = fs.scan_temperature(**kw(fs.scan_temperature, **settings)).reset_index()
             dcol = next(c for c in df.columns if "defect" in str(c).lower())
             ccol = next(c for c in df.columns if "concentration" in str(c).lower())
+            if fixed:
+                mine = df[df[dcol].astype(str).str.startswith(f"{X}_Fe")]
+                shares = mine.groupby(mine[dcol].map(site))[ccol].sum()
+                shares = shares / shares.sum()
+                pinned = {name: float(target * share) for name, share in shares.items()}
+                print(f"\n{X}, {tag}: fixing " + ", ".join(f"{k} {v:.3e}" for k, v in pinned.items()))
+                if anneal:
+                    e_f, decomposed = anneal_with_dopant(fixed_solver, lims[lim], ER, pinned, X)
+                    import pandas as pd
+
+                    df = pd.DataFrame([{"Defect": name, "Charge": q, "Concentration (cm^-3)": c, "Fermi Level": e_f}
+                                       for name, charges in decomposed.items() if isinstance(charges, dict)
+                                       for q, c in charges.items()])
+                else:
+                    df = fixed_solver.scan_temperature(**settings, fixed_defects=pinned).reset_index()
+                dcol = next(c for c in df.columns if "defect" in str(c).lower())
+                ccol = next(c for c in df.columns if "concentration" in str(c).lower())
+            prefix = "fixed_anneal_" if anneal else "fixed_" if fixed else ""
+            df.to_csv(OUT / f"{prefix}{X}_{tag}.csv", index=False)
             qcol = next((c for c in df.columns if "charge" in str(c).lower()), None)
             fcol = next(c for c in df.columns if "fermi" in str(c).lower())
             mine = df[df[dcol].astype(str).str.startswith(f"{X}_Fe")]
@@ -102,3 +189,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    if ROUNDED:
+        print(f"\n{len(ROUNDED)} degeneracies within 1e-6 below 1 rounded up to 1 "
+              f"(smallest {min(ROUNDED)!r})")
