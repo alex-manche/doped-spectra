@@ -91,3 +91,31 @@ added; the record has both.) Bulk modulus 64.7 GPa (Voigt), 60.1 GPa
   from `ionic`'s (−157.1 against −155.6 GPa for xx). The `ionic` one is
   used.
 - **Cost**: 946 core-h, 2,567–4,086 s on 72 cores per run.
+
+## Stage 2, on the defects' host cell (prepared, not submitted)
+
+The tensor above is for the DFPT run's cell: 18.39 × 10.77 × 6.60 Å,
+1308.17 Å³, relaxed at 520 eV, printing −46 kB at 400 eV. The defect
+calculations use 18.00 × 10.61 × 6.49 Å, 1238.56 Å³, which prints +11 to
++15 kB (`../2026-10-19_nfpp_xrd/bulk_cell.vasp`). That is 5.3% less volume
+and about 6 GPa apart, so the defects' host is likely stiffer.
+
+`--stage host` repeats the 13 statics on that cell, its atoms regrouped
+into the DFPT run's species order (Na O P Fe) so the INCAR's MAGMOM and U
+and the POTCAR line up. The dry run gave the host cell back, atom for
+atom.
+
+- **What it measures**: the clamped-ion tensor at the defects' own
+  lattice, and, against stage 1, how much the lattice changes it.
+- **What it does not**: the ionic part is still the DFPT cell's. A
+  consistent ionic part needs the DFPT run repeated on this cell (about
+  9,900 core-h, as the first took). `elastic_tensor_host.json` records
+  `ionic_from_another_cell`.
+- **Pass criterion**: as stage 1, written before any number.
+- **Cost**: about 950 core-h, as stage 1 took.
+
+```bash
+python generate.py --stage host
+sbatch --array=1-13 job.sh dirs_host.txt
+python analyse.py --stage host
+```

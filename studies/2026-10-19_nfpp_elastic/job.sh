@@ -27,8 +27,10 @@ POTCAR_SOURCE="${POTCAR_SOURCE:-/rds/projects/s/scanlodo-nexgenna/pyrophosphate/
 CONTAINER_PATH="${CONTAINER_PATH:-/rds/projects/s/scanlodo-nexgenna/containers/fornax_oneapi_6.6.0.sif}"
 [[ -f "$CONTAINER_PATH" ]] || { echo "no container at $CONTAINER_PATH" >&2; exit 2; }
 
-DIR="$(sed -n "${SLURM_ARRAY_TASK_ID}p" dirs.txt)"
-[[ -n "$DIR" && -d "$DIR" ]] || { echo "no directory on line $SLURM_ARRAY_TASK_ID of dirs.txt" >&2; exit 2; }
+# dirs.txt, or the file given: sbatch --array=1-13 job.sh dirs_host.txt
+DIRS_FILE="${1:-dirs.txt}"
+DIR="$(sed -n "${SLURM_ARRAY_TASK_ID}p" "$DIRS_FILE")"
+[[ -n "$DIR" && -d "$DIR" ]] || { echo "no directory on line $SLURM_ARRAY_TASK_ID of $DIRS_FILE" >&2; exit 2; }
 cd "$DIR"
 
 grep -q "ISPIN = 2" INCAR || { echo "$DIR/INCAR is not ISPIN = 2 (docs/pitfalls.md, 'Known issues')" >&2; exit 2; }

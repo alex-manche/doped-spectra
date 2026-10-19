@@ -3,7 +3,9 @@
 from the strained statics, plus the DFPT run's ionic contribution, written
 to elastic_tensor.json for 'spec xrd sample --elastic-tensor'.
 
-    python analyse.py           # exits 1 on a fail
+    python analyse.py               # exits 1 on a fail
+    python analyse.py --stage host  # the host cell's runs: elastic_tensor_host.json,
+                                    # and its clamped tensor against the DFPT cell's
 """
 
 from __future__ import annotations
@@ -26,7 +28,9 @@ MAX_ASYMMETRY = 0.05
 
 
 def main() -> int:
-    plan = yaml.safe_load((HERE / "strains.yaml").read_text())
+    host = "--stage" in sys.argv and sys.argv[sys.argv.index("--stage") + 1] == "host"
+    suffix = "_host" if host else ""
+    plan = yaml.safe_load((HERE / f"strains{suffix}.yaml").read_text())
     outcars = {}
     for run in plan["runs"]:
         path = HERE / run["dir"] / "OUTCAR"
@@ -48,15 +52,21 @@ def main() -> int:
     print(f"eigenvalues {np.round(record['eigenvalues_gpa'], 1)} GPa; asymmetry before symmetrising "
           f"{record['asymmetry_before_symmetrising']:.1%}")
     print(f"bulk modulus: Voigt {voigt_b:.1f} GPa, Reuss {reuss_b:.1f} GPa")
-    e0 = HERE / "runs" / "e0" / "OUTCAR"
+    e0 = HERE / f"runs{suffix}" / "e0" / "OUTCAR"
     print(f"unstrained stress (printed, kB): {np.round(np.diag(xrd.read_outcar_stress(e0)), 2)}")
 
     passed = record["positive_definite"] and record["asymmetry_before_symmetrising"] <= MAX_ASYMMETRY
-    (HERE / "elastic_tensor.json").write_text(json.dumps({
+    if host and (HERE / "elastic_tensor.json").exists():
+        other = np.array(json.loads((HERE / "elastic_tensor.json").read_text())["clamped_gpa"])
+        print("clamped tensor, host cell minus DFPT cell (GPa):\n", clamped - other)
+        print(f"clamped bulk modulus (Voigt): host {clamped[:3, :3].sum() / 9:.1f} GPa, "
+              f"DFPT cell {other[:3, :3].sum() / 9:.1f} GPa")
+    (HERE / f"elastic_tensor{suffix}.json").write_text(json.dumps({
         "elastic_gpa": tensor.tolist(), "voigt_order": ["xx", "yy", "zz", "yz", "xz", "xy"],
         "bulk_modulus_gpa": {"voigt": voigt_b, "reuss": reuss_b}, **record,
-        "runs": str(HERE / "runs"), "passed": passed}, indent=1))
-    print(f"wrote {HERE / 'elastic_tensor.json'}")
+        "runs": str(HERE / f"runs{suffix}"), "stage": plan.get("stage", "dfpt"),
+        "ionic_from_another_cell": host, "passed": passed}, indent=1))
+    print(f"wrote {HERE / f'elastic_tensor{suffix}.json'}")
     print("PASS" if passed else "FAIL")
     return 0 if passed else 1
 
