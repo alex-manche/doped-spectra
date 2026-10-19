@@ -904,11 +904,32 @@ the vacancy's change D = T_DFT − T_bulk to each DFT atom's tensor:
     explains 3–5% of the changes beyond 4 Å.
   - **The relaxation of each atom:** atoms 0.05–0.06 Å off their bulk sites
     change by 1.4 to 2.6 times the bulk tensor.
-- Not ruled out: a long-range electrostatic coupling. A displaced atom's
-  dipole (its Born charge times u) polarises the highly polarisable
-  dimer, whose tensors are 7.8 times the bulk's. That would be site
-  specific, and in a periodic cell it would hardly decay. It is a
-  hypothesis, not tested.
+- **The change decays, but not to bulk within the cell**
+  (`studies/2026-10-18_vCd0_far_atom_tensors/`, 2026-10-19). The two
+  atoms furthest from the vacancy, 12 more LEPSILON runs:
+
+  | atom | distance (Å) | \|T − T_bulk\| / \|T_bulk\| |
+  |---|---|---|
+  | Te, 5.3–5.7 Å (the R = 6 Å runs) | 5.3–5.7 | 1.4–2.6 |
+  | Te 51 | 8.56 | 0.48 |
+  | Cd 0 | 11.28, equidistant from the vacancy and its image | 0.44 |
+
+  The criterion, written before the runs, called below 0.2 bulk-like and
+  above 0.5 not: both are in between.
+- **The change is in what cubic symmetry forbids.** The defect cell is mm2,
+  the dimer along [1̄1̄0], the twofold axis along z. For Te 51 the bulk
+  components of the x and y displacements are kept to 1% (0.0408 against
+  0.0412 Å⁻¹). The change is in the z displacement, which now moves ε_xx,
+  ε_yy and ε_zz, and in components zero in the bulk. So the far change is
+  the defect's lowered symmetry felt across the cell, not each atom's
+  local geometry. A long-range coupling to the dimer, which is 7.8 times
+  as polarisable, fits; it is not proven.
+- **For this cell**: the bulk tensors outside R are wrong by 45% even at
+  the furthest atom, so no R closes the sum rule. The strong lines,
+  carried by atoms inside R, are reliable. For the weak lines, per-mode
+  Raman (2 runs per line) is cheaper than DFT tensors for all 63 atoms
+  (198 more runs). Whether a larger cell reaches bulk-like atoms is not
+  known.
 - **What it means for the 6 Å pass**: the dimer line rests on the dimer
   Te, which are inside R and DFT. The weak lines, made of motion further
   out, take the wrong bulk tensors, which is why they are off by factors.

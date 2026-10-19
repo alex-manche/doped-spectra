@@ -315,8 +315,11 @@ Moved here from the README so the README itself stays a one-page overview.
         Raman tensor of every atom of the 63-atom cell by 1.7–2.7 times
         the bulk's even at 5.7 Å, so the bulk tensors outside R are wrong
         at any R inside it. The bulk tensors themselves are right.
-      - **Still to do**: the atomic route in a cell large enough for
-        bulk-like atoms, or DFT tensors for every atom of this one.
+      - The two furthest atoms (8.6 and 11.3 Å) are still 44–48% off the
+        bulk tensor: the change decays but not to bulk within a 63-atom
+        cell, and it sits in components cubic symmetry forbids.
+      - **Still to do**: whether a larger cell reaches bulk-like atoms.
+        Until then, use per-mode Raman for weak lines in small cells.
     - **A potential for the far field.** *Done*: `backends/mlip.py`, the
       `mlip` engine (forces only, for IR and Raman), `--fill mlip --model`
       on `spec ir parse`, `spec raman setup` and `spec raman parse`, `spec

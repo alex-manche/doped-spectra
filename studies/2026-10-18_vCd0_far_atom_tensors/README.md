@@ -1,4 +1,4 @@
-# Are the atoms furthest from v_Cd(0) bulk-like in their Raman tensors? (prepared, not submitted)
+# Are the atoms furthest from v_Cd(0) bulk-like in their Raman tensors? (run 2026-10-19)
 
 ## What
 
@@ -68,3 +68,19 @@ writes them.
 12 runs, 62–125 core-h, *an estimate*: 5.2 core-h for a 64-atom CdTe
 LEPSILON at ISPIN = 1 (`tests/data/CdTe_bulk_IR/born_charges/OUTCAR`),
 taken to double at ISPIN = 2.
+
+## Result (run 2026-10-19 on BlueBEAR)
+
+`analyse.py`: **in between** for both atoms.
+
+| atom | distance (Å) | \|T\| | \|T − T_bulk\| / \|T_bulk\| | signal-to-noise |
+|---|---|---|---|---|
+| Cd 0 | 11.28 | 0.0774 | 0.436 | 33 |
+| Te 51 | 8.56 | 0.1054 | 0.477 | 64 |
+
+The change from the bulk tensor falls from 1.4–2.6 at 5.3–5.7 Å to 0.44–0.48
+here, so it decays, but not to bulk-like within this cell. For Te 51, the
+bulk components of the x and y displacements are within 1% (0.0408
+against 0.0412 Å⁻¹). The change is in the z displacement (the cell's
+twofold axis; it is mm2, the dimer along [1̄1̄0]) and in components cubic
+symmetry forbids. What it means is in `docs/techniques.md`.
