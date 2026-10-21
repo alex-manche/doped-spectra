@@ -1628,6 +1628,29 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup, structure)
 
 
+def _provider_from_args(args: argparse.Namespace):
+    """The force provider ``--backend nep`` takes force constants from.
+
+    Deliberately routed through ``mlip.load_model``, which knows every way
+    a model can be named: a GPUMD ``nep.txt`` (recognised by its own
+    header), a MACE checkpoint, a name from ``KNOWN_MODELS``, or
+    ``module:function``. So ``--backend nep`` is the *route* -- the whole
+    cell's force constants from a model rather than from VASP -- and not a
+    restriction to NEP models; MACE through the same route is a legitimate
+    and sometimes useful thing to ask for. The record travels with the
+    provider so the spectrum's provenance names what produced it.
+    """
+    from .backends._providers import AseForceProvider
+    from .backends.mlip import load_model
+
+    if not args.model:
+        raise CLIError(f"--backend {args.backend} needs --model")
+    calculator, record = load_model(args.model, device=getattr(args, "device", "cpu"))
+    provider = AseForceProvider(calculator, name=record.get("name"))
+    provider.record = record
+    return provider
+
+
 def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True):
     """The hybrid-Hessian filler ``--fill`` asks for (``hessian.py``), or
     ``None`` for the clamped partial Hessian. ``directory_check``: refuse a
@@ -1640,9 +1663,14 @@ def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True)
     fill = getattr(args, "fill", "clamped") or "clamped"
     if fill != "bulk" and (args.bulk_fc or args.cutoff is not None):
         raise CLIError("--bulk-fc and --cutoff belong to --fill bulk")
-    mlip_flags = args.model or args.mlip_validation or args.mlip_relax or args.no_conservative_check
+    backend = getattr(args, "backend", "vasp") or "vasp"
+    mlip_flags = args.mlip_validation or args.mlip_relax or args.no_conservative_check
     if fill != "mlip" and mlip_flags:
-        raise CLIError("--model, --mlip-validation, --mlip-relax and --no-conservative-check belong to --fill mlip")
+        raise CLIError("--mlip-validation, --mlip-relax and --no-conservative-check belong to --fill mlip")
+    # --model is shared: the potential a filler uses outside R, or the model
+    # --backend nep takes the whole cell's force constants from.
+    if fill != "mlip" and backend == "vasp" and args.model:
+        raise CLIError("--model belongs to --fill mlip or --backend nep")
     if fill == "clamped":
         return None
     directory = getattr(args, "dir", None) or getattr(args, "ir_dir", None)
@@ -1709,9 +1737,12 @@ def _print_hybrid_summary(provenance: dict) -> None:
 def _cmd_ir_parse(args: argparse.Namespace) -> int:
     from . import ir
 
+    backend = getattr(args, "backend", "vasp") or "vasp"
+    filler = _filler_from_args(args, directory_check=backend == "vasp")
     spectrum = ir.gamma_point_ir_spectrum(
         args.dir, drop_below_cm1=args.drop_below, nac=args.nac, born_from=args.born_from,
-        check_eps_ion=not args.no_eps_ion_check, fill=_filler_from_args(args),
+        check_eps_ion=not args.no_eps_ion_check, fill=filler,
+        backend=backend, provider=_provider_from_args(args) if backend != "vasp" else None,
     )
     output = args.output or str(Path(args.dir) / "ir_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -1746,7 +1777,16 @@ def _add_fill_args(parser: argparse.ArgumentParser) -> None:
              "mattersim-v1-5m, ...), a MACE model file, or module:function returning an ASE "
              "calculator. Its name, version, weights hash and licence are recorded",
     )
-    parser.add_argument("--device", default="cpu", help="--fill mlip: where the potential runs (cpu, cuda)")
+    parser.add_argument(
+        "--backend", choices=("vasp", "nep"), default="vasp",
+        help="Where the force constants come from. 'vasp' (default): this directory's own "
+             "finite-displacement or DFPT output. 'nep': the whole cell's force constants from "
+             "--model instead, which is what makes a 208-atom cell affordable (6N force calls in "
+             "seconds rather than 1,248 statics). Born charges still come from DFT either way. "
+             "An alternative to --fill, not a companion: --fill completes the atoms a "
+             "--displace-within run left out, --backend nep replaces all of them"
+    )
+    parser.add_argument("--device", default="cpu", help="--fill mlip or --backend nep: where the model runs (cpu, cuda)")
     parser.add_argument(
         "--mlip-validation", default=None, metavar="FILE",
         help="--fill mlip: the record 'spec ir mlip-validate' wrote for this model. Only a passing "
@@ -2407,6 +2447,11 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
 def _cmd_raman_parse(args: argparse.Namespace) -> int:
     from . import raman
 
+    backend = getattr(args, "backend", "vasp") or "vasp"
+    if backend != "vasp":
+        return _raman_parse_from_tensor_model(args, backend)
+    if args.tensor_model:
+        raise CLIError("--tensor-model belongs to --backend nep")
     if bool(args.dir) == bool(args.ir_dir):
         raise CLIError(
             "give --dir (a 'spec raman setup' directory, per-mode Raman) or --ir-dir (a "
@@ -2422,6 +2467,70 @@ def _cmd_raman_parse(args: argparse.Namespace) -> int:
     output = args.output or str(Path(args.dir) / "raman_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output} ({spectrum.positions.size} modes)")
+    return 0
+
+
+def _raman_parse_from_tensor_model(args: argparse.Namespace, backend: str) -> int:
+    """``spec raman parse --backend nep``: eps at the +/-Q displacements from
+    a rank-2 TNEP model instead of two LEPSILON runs per mode.
+
+    The modes still come from an IR calculation (``--ir-dir``), DFT's by
+    default. Give ``--model`` as well and they come from the potential for
+    the whole cell, which is the fully model-driven route; leaving it out
+    pairs DFT modes with a model susceptibility, which is the useful
+    intermediate and the one to validate first.
+    """
+    from . import ir, raman
+    from .backends.nep import load_nep_model
+
+    if not args.ir_dir:
+        raise CLIError(
+            f"--backend {backend} needs --ir-dir: the IR calculation whose cell and modes the "
+            "Raman tensors are computed for"
+        )
+    if args.dir:
+        raise CLIError(f"--dir is a 'spec raman setup' directory of LEPSILON runs, which "
+                       f"--backend {backend} replaces; give --ir-dir alone")
+    if args.projection or args.bulk_tensors:
+        raise CLIError(
+            f"--projection and --bulk-tensors describe the atoms a DFT eps run did not cover; "
+            f"--backend {backend} evaluates every displaced cell with the model instead"
+        )
+    if not args.tensor_model:
+        raise CLIError(
+            f"--backend {backend} needs --tensor-model: the rank-2 TNEP model that gives eps. "
+            "--model, if given, is the potential the modes come from -- a NEP model declares "
+            "one role, so these are two files"
+        )
+
+    tensor_provider, tensor_record = load_nep_model(args.tensor_model)
+    modes_dir = args.modes_from or args.ir_dir
+    if args.model:
+        provider = _provider_from_args(args)
+        freqs, vectors, mode_metadata = ir.gamma_modes(
+            modes_dir, backend=backend, provider=provider
+        )
+    else:
+        freqs, vectors, mode_metadata = ir.gamma_modes(modes_dir)
+    structure = ir.mode_cell(modes_dir)
+
+    # The same frequency/localisation filter 'spec raman setup' builds, from
+    # the same flags: a model being cheap is a reason to afford more modes,
+    # not a reason to stop recording which were chosen and why.
+    args.__eigendisplacements__ = vectors
+    mode_filter, mode_filter_description = _build_mode_filter(args, structure)
+
+    spectrum = raman.tensor_raman_spectrum(
+        structure, freqs, vectors, tensor_provider, step=args.parse_step,
+        mode_filter=mode_filter, mode_filter_description=mode_filter_description,
+        metadata={"backend": backend, "modes_from": str(modes_dir), **mode_metadata},
+    )
+    output = args.output or str(Path(args.ir_dir) / "raman_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output} ({spectrum.positions.size} modes)")
+    print(f"  eps from {tensor_record['name']} ({tensor_record['model_type']}, "
+          f"{tensor_record['weights_sha256'][:12]})")
+    print(f"  modes from {mode_metadata['mode_source']} ({modes_dir})")
     return 0
 
 
@@ -2524,6 +2633,24 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
         help="With --projection: the captured weight below which a mode is not described (default 0.8)",
     )
     _add_fill_args(parse)
+    parse.add_argument(
+        "--tensor-model", default=None, metavar="PATH",
+        help="--backend nep: the rank-2 TNEP model (nep.in's model_type 2) that gives eps at each "
+             "+/-Q displacement, in place of two LEPSILON runs per mode. A separate file from "
+             "--model on purpose: a NEP model declares one role in its own header, so the "
+             "potential that gives the modes and the susceptibility model that gives eps are "
+             "always two models (backends/nep.py)",
+    )
+    parse.add_argument(
+        "--step", type=float, default=0.01, dest="parse_step",
+        help="--backend nep: the normal-coordinate displacement for the central difference "
+             "(the same meaning as 'spec raman setup --step')",
+    )
+    parse.add_argument("--freq-min", type=float, default=None, help="--backend nep: minimum mode frequency to include (cm^-1)")
+    parse.add_argument("--freq-max", type=float, default=None, help="--backend nep: maximum mode frequency to include (cm^-1)")
+    parse.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="--backend nep: defect site (fractional) for the localisation cut")
+    parse.add_argument("--localization-radius", type=float, default=5.0, help="--backend nep: radius (Angstrom) defining 'near the defect' for the localisation cut")
+    parse.add_argument("--min-weight", type=float, default=0.3, help="--backend nep: minimum localization_ratio to include a mode (needs --defect-frac-coords)")
     parse.add_argument("--structure", default=None, help="Undisplaced structure, for a POSCAR-hash integrity check")
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/raman_spectrum.json)")
     parse.add_argument(
@@ -5291,6 +5418,13 @@ def _cmd_info(args: argparse.Namespace) -> int:
 
     print("Interatomic potentials for '--fill mlip' (optional; 'mlip' extra or pip install mattersim):")
     for line in mlip_status():
+        print(f"  {line}")
+    print()
+    from .backends.nep import nep_status
+
+    print("GPUMD's neuroevolution potentials, NEP and TNEP (optional; 'nep' extra, and")
+    print("GPUMD's own CUDA binaries for training and MD -- see backends/nep.py):")
+    for line in nep_status():
         print(f"  {line}")
     print()
     print("Implemented backend capabilities (setup and parse):")

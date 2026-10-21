@@ -352,6 +352,10 @@ def test_the_cli_parses_validates_and_writes_training_data(tmp_path, capsys):
     assert cli.main(["ir", "parse", "--dir", str(out), "--fill", "mlip"]) == 2
     assert "--fill mlip needs --model" in capsys.readouterr().err
     assert cli.main(["ir", "parse", "--dir", str(out), *model]) == 2
+    # --model alone is still refused; its message now names both flags it can
+    # belong to, since --backend nep takes a model too (backends/nep.py).
+    assert "--model belongs to --fill mlip or --backend nep" in capsys.readouterr().err
+    assert cli.main(["ir", "parse", "--dir", str(out), "--mlip-relax"]) == 2
     assert "belong to --fill mlip" in capsys.readouterr().err
 
     runs = tmp_path / "runs"

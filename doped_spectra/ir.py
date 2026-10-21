@@ -116,6 +116,7 @@ __all__ = [
     "parse_dfpt_force_constants",
     "ionic_dielectric_tensor",
     "gamma_modes",
+    "nep_phonon",
     "EPS_ION_TOLERANCE",
     "is_partial_hessian_directory",
     "partial_hessian_modes",
@@ -1340,7 +1341,85 @@ def _born_and_epsilon(directory: Path) -> tuple[np.ndarray, np.ndarray]:
     return parse_born_charges(directory)
 
 
-def gamma_modes(ir_dir: str | Path, fill=None) -> tuple[np.ndarray, np.ndarray, dict]:
+def nep_phonon(
+    ir_dir: str | Path | None,
+    provider,
+    structure: Structure | None = None,
+    backend: str = "nep",
+    fill=None,
+    distance: float = 0.01,
+) -> tuple["Phonopy", dict]:
+    """The Phonopy object whose force constants come from a model rather
+    than from VASP, and the record a spectrum built on it carries.
+
+    The cell is ``structure`` if given, otherwise ``mode_cell(ir_dir)`` --
+    defaulting to the DFT calculation's own cell on purpose, because the
+    comparison this backend exists to make is only meaningful on the same
+    atoms in the same order: the model's modes against the DFT modes of
+    *that* cell, and the model's modes against the DFT Born charges of that
+    cell.
+
+    What this does and does not replace
+    -----------------------------------
+    Force constants only. Born charges still come from DFT -- from the
+    directory's own ``born_charges/``, or from a donor through
+    ``gamma_point_ir_spectrum(born_from=...)`` for a charged cell. A NEP
+    potential model has no dielectric response at all; a qNEP one does
+    carry Born charges, and ``NEPForceProvider.born_charges`` exposes them,
+    but using them is a separate choice and not what ``--backend nep``
+    does today.
+
+    ``fill`` is refused: a filler completes the part of a Hessian that DFT
+    did not cover, and here the model covers all of it.
+    """
+    if fill is not None and getattr(fill, "name", fill) != "clamped":
+        raise ValueError(
+            f"fill={fill!r} and backend={backend!r} are alternatives, not a pair: a filler "
+            "completes the atoms a displace_within calculation left out, while this backend "
+            "computes the force constants of every atom from the model. Use --fill nep for "
+            "the hybrid (DFT rows near the defect, the model outside), or --backend nep for "
+            "the whole cell."
+        )
+    if provider is None:
+        raise ValueError(f"backend={backend!r} needs a force provider (CLI: --model)")
+
+    if structure is None:
+        if ir_dir is None:
+            raise ValueError(
+                f"backend={backend!r} needs either a directory to take the cell from or an "
+                "explicit structure"
+            )
+        structure = mode_cell(ir_dir)
+
+    from .backends.nep import whole_cell_force_constants
+
+    force_constants, record = whole_cell_force_constants(provider, structure, distance=distance)
+    phonon = _phonon_with_force_constants(structure, force_constants)
+    _warn_if_imaginary(phonon, Path(ir_dir) if ir_dir else Path("."), f"{backend} force constants")
+
+    model = getattr(provider, "record", None)
+    return phonon, {
+        "mode_source": backend,
+        "backend": backend,
+        backend: {
+            **record,
+            "model": model,
+            "cell_from": "structure=" if ir_dir is None else str(ir_dir),
+            "note": (
+                "force constants of the whole cell from the model; Born charges still from "
+                "DFT (ir.nep_phonon)"
+            ),
+        },
+    }
+
+
+def gamma_modes(
+    ir_dir: str | Path,
+    fill=None,
+    backend: str = "vasp",
+    provider=None,
+    structure: Structure | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict]:
     """``(frequencies_cm1, eigendisplacements, provenance)`` at Gamma, from
     whichever kind of IR calculation ``ir_dir`` holds: a
     ``generate_ir_calculation`` root (Phonopy finite displacements, or a
@@ -1351,8 +1430,19 @@ def gamma_modes(ir_dir: str | Path, fill=None) -> tuple[np.ndarray, np.ndarray, 
     ``fill`` (a ``displace_within`` calculation only): what describes the
     atoms outside R. ``None`` or ``"clamped"`` keeps them fixed (the
     partial Hessian); a ``hessian.BulkFiller`` or ``hessian.MLIPFiller``
-    builds a hybrid Hessian of the whole cell (see ``hessian.py``)."""
+    builds a hybrid Hessian of the whole cell (see ``hessian.py``).
+
+    ``backend`` (``"vasp"`` by default, which is every existing caller)
+    chooses where the force constants come from: ``"nep"`` takes them from
+    ``provider`` for the whole cell instead of from the directory's VASP
+    output (``nep_phonon``). The Born charges are not this function's
+    business either way."""
     ir_dir = Path(ir_dir)
+    if backend != "vasp":
+        phonon, provenance = nep_phonon(ir_dir, provider, structure=structure,
+                                        backend=backend, fill=fill)
+        freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
+        return freqs_cm1, eigendisplacements, provenance
     if is_partial_hessian_directory(ir_dir):
         from .hessian import resolve_filler
 
@@ -1842,6 +1932,10 @@ def gamma_point_ir_spectrum(
     born_from: str | Path | None = None,
     check_eps_ion: bool = True,
     fill=None,
+    backend: str = "vasp",
+    provider=None,
+    structure: Structure | None = None,
+    backend_options: dict | None = None,
 ) -> Spectrum:
     """End-to-end IR post-processing of a completed ``generate_ir_calculation``
     directory: parse forces -> force constants -> Gamma-point frequencies and
@@ -1977,7 +2071,20 @@ def gamma_point_ir_spectrum(
     """
     output_dir = Path(output_dir)
     partial_modes = None
-    if is_partial_hessian_directory(output_dir):
+    if backend != "vasp":
+        # The whole cell's force constants come from the model; the Born
+        # charges below still come from DFT, which is the point of the
+        # split (see nep_phonon's docstring).
+        if nac:
+            raise ValueError(
+                "nac=True needs force constants carrying the dipole-dipole tail, which an "
+                "interatomic potential does not have (hessian.py, part 5). Leave nac at its "
+                "default for a --backend nep spectrum."
+            )
+        phonon, mode_metadata = nep_phonon(output_dir, provider, structure=structure,
+                                          backend=backend, fill=fill, **(backend_options or {}))
+        cell = phonon.supercell
+    elif is_partial_hessian_directory(output_dir):
         from .hessian import nac_refusal, resolve_filler
 
         filler = resolve_filler(fill)
@@ -2143,6 +2250,42 @@ def gamma_point_ir_spectrum(
                 if check_eps_ion:
                     raise ValueError(check["message"])
                 check["status"] = "failed, overridden (check_eps_ion=False)"
+                warnings.warn(check["message"], stacklevel=2)
+            mode_metadata["eps_ion_check"] = check
+    elif backend != "vasp":
+        # The same rebuild, on model modes, wherever VASP printed an
+        # eps_ion to compare against -- which is the point of running it
+        # here: eps_ion is dominated by the low-frequency IR-active modes,
+        # so it is the sharpest single number available on whether the
+        # model got them right, and it costs nothing once the modes exist.
+        #
+        # It *measures* rather than refuses, and that difference is
+        # deliberate. For a DFPT run above, a mismatch means the modes and
+        # the Born charges come from different calculations -- a broken
+        # parse, worth refusing. Here the modes come from the model and the
+        # Born charges from DFT by design, so a mismatch is the model's
+        # error, which is the thing we are trying to find out. Refusing
+        # would hide the measurement behind an exception.
+        vasp_eps_ion, _ = _vasp_ionic_dielectric(output_dir)
+        if vasp_eps_ion is None:
+            mode_metadata["eps_ion_check"] = {
+                "status": f"skipped: {output_dir} printed no eps_ion to compare against "
+                          "(only a VASP second-derivative run does)"
+            }
+        elif born_from is not None:
+            mode_metadata["eps_ion_check"] = {"status": "skipped: Born charges borrowed (born_from)"}
+        else:
+            recomputed = ionic_dielectric_tensor(
+                freqs_cm1, eigendisplacements, born, phonopy_to_pmg(cell).volume,
+            )
+            check = _eps_ion_check(output_dir, recomputed)
+            check["measures"] = (
+                f"the {backend} modes against this run's own DFT eps_ion, with its DFT Born "
+                "charges; a disagreement is the model's error, not an inconsistent parse, so "
+                "it is recorded and warned about rather than refused"
+            )
+            if check["status"] == "failed":
+                check["status"] = f"failed: the {backend} modes disagree with DFT's eps_ion"
                 warnings.warn(check["message"], stacklevel=2)
             mode_metadata["eps_ion_check"] = check
 

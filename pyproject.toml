@@ -198,6 +198,34 @@ magres = ["ase>=3.22"]
 # NOT in "all": torch is heavy, and the tests use a harmonic ASE calculator,
 # so CI needs none of it.
 mlip = ["mace-torch>=0.3.10"]
+# calorine: the NEP/TNEP route (GPUMD's neuroevolution potentials) for IR and
+# Raman -- NEP for forces, TNEP for the dielectric tensor (Xu et al., JCTC 20,
+# 3273 (2024); Rosander et al., PRB 111, 064107 (2025)). This is the Python
+# side only: writing nep.in and the training sets, reading loss.out/
+# polarizability.out, and evaluating a trained model on a CPU through
+# calorine's own CPUNEP. Training a model and running MD need GPUMD's own
+# `nep` and `gpumd` binaries, which are CUDA and are NOT a pip dependency --
+# calorine finds them through CALORINE_NEP_COMMAND/CALORINE_GPUMD_COMMAND
+# (calorine/env.py), the names used here rather than new ones.
+# IMPORTANT (licence): calorine is **MPL-2.0**, not MIT -- weaker copyleft
+# than Galore's GPL v3 and comparable to ASE's LGPL, and like both it is
+# imported at call time, never vendored or redistributed, so doped-spectra
+# itself stays MIT. GPUMD, whose binaries and whose NEP89 weights this route
+# can use, is **LGPL-3-or-later** by its own source headers (it ships no
+# LICENSE file, so GitHub reports none). See docs/licence.md.
+# >=4.0 is not conservatism: 4.0 is the version read and checked directly,
+# it is the first release whose `nep/tensor_conventions.py` pins the
+# reduced-6 component order of nep's own output files (which is NOT ASE
+# Voigt), and only NEP4 models load at all (`_require_nep4`) -- the NEP3
+# models published with Rosander et al. do not.
+# Unlike every other extra here, calorine publishes no wheels: it builds a
+# pybind11 C++ extension from source, so installing it needs a C++ compiler.
+# Its own dependencies are light (ase, numpy, pandas, scikit-learn, scipy --
+# no torch, unlike "mlip" above).
+# Deliberately NOT in "all", for the compiler requirement rather than weight:
+# the tests inject ASE calculators and a fake tensor provider, so CI needs
+# none of it.
+nep = ["calorine>=4.0"]
 # Convenience extra for the canonical "everything" install this project's
 # README points at (full test matrix, every optional dependency) -- one
 # name to remember instead of listing every extra by hand, and the single

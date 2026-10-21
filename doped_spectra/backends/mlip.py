@@ -232,6 +232,19 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64") -> tuple[
         record["weights_sha256"] = _sha256(path) if path else "not recorded: the file was not located"
         return calculator, record
 
+    # A NEP model is a path that exists too, so it has to be recognised
+    # *before* the MACE branch below: otherwise a nep.txt is handed to
+    # MACECalculator, which fails on it for reasons that say nothing about
+    # what went wrong. Recognised by the header's own first token, which is
+    # what calorine reads, rather than by the filename -- a trained model
+    # is routinely not called "nep.txt".
+    if Path(spec).exists() and _is_nep_model(Path(spec)):
+        from .nep import load_nep_model
+
+        provider, record = load_nep_model(spec)
+        record.update(device=device, dtype="float64: CPUNEP evaluates in double")
+        return provider.as_calculator(), record
+
     if Path(spec).exists():
         mace = _import("mace.calculators", "mace-torch", spec)
         calculator = mace.MACECalculator(model_paths=str(spec), device=device, default_dtype=dtype)
@@ -256,6 +269,23 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64") -> tuple[
         f"model={spec!r} is not a known name ({', '.join(KNOWN_MODELS)}), a model file, or "
         "'module:function' returning an ASE calculator"
     )
+
+
+def _is_nep_model(path: Path) -> bool:
+    """Whether ``path`` is a GPUMD NEP model file, by its first token.
+
+    GPUMD's own marker: the first line of a nep.txt begins ``nep`` followed
+    by the version and the role (``nep4``, ``nep4_zbl``, ``nep4_dipole``,
+    ``nep4_zbl_charge2``, ...). Cheap and content-based, so it does not
+    depend on calorine being installed or on what the file is called -- and
+    a binary MACE checkpoint fails it on the first read rather than by
+    exception.
+    """
+    try:
+        with path.open("rb") as handle:
+            return handle.read(3) == b"nep"
+    except OSError:  # pragma: no cover -- a path that exists but cannot be read
+        return False
 
 
 def _import(module: str, package: str, spec: str):
