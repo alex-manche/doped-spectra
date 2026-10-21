@@ -1,0 +1,125 @@
+{
+ "model": {
+  "name": "nep89_model:nep89",
+  "device": "cpu",
+  "dtype": "float64",
+  "loaded_with": "nep89_model:nep89(device, dtype)",
+  "version": null,
+  "weights_sha256": "not recorded: a factory",
+  "licence": "unknown"
+ },
+ "cell": "tests/data/CdTe_bulk_IR, 64 atoms",
+ "guard": {
+  "float64, 64 atoms": {
+   "force_constant_asymmetry_ev_per_ang2": 5.3402825610282534e-05,
+   "energy_gradient_discrepancy_ev_per_ang": 1.630818295433878e-06
+  },
+  "float64, 216 atoms": {
+   "force_constant_asymmetry_ev_per_ang2": 4.663523465309183e-05,
+   "energy_gradient_discrepancy_ev_per_ang": 4.185225354669253e-06
+  },
+  "float32, 64 atoms": {
+   "force_constant_asymmetry_ev_per_ang2": 5.3402825610282534e-05,
+   "energy_gradient_discrepancy_ev_per_ang": 1.630818295433878e-06
+  },
+  "float32, 216 atoms": {
+   "force_constant_asymmetry_ev_per_ang2": 4.663523465309183e-05,
+   "energy_gradient_discrepancy_ev_per_ang": 4.185225354669253e-06
+  }
+ },
+ "seconds_per_force_call": {
+  "device": "cpu",
+  "atoms": 64,
+  "median": 0.004013846999441739
+ },
+ "dft": {
+  "highest_cm1": 157.30973824398706,
+  "near_139_cm1": 139.28628274622625
+ },
+ "potential_alone": {
+  "mean_abs_cm1": 3.3761024158287123,
+  "max_abs_cm1": 6.756687487497942,
+  "highest_cm1": 151.21865593502483,
+  "highest_dft_cm1": 157.30973824398706,
+  "near_dft_139_cm1": 140.18778121755378,
+  "dft_139_cm1": 139.28628274622625,
+  "acoustic_cm1": [
+   -0.0,
+   -0.0,
+   0.0
+  ]
+ },
+ "float32_modes_against_float64_max_cm1": 0.0,
+ "hybrid": {
+  "3": {
+   "mean_abs_cm1": 2.7642574906869,
+   "max_abs_cm1": 6.472875935780436,
+   "highest_cm1": 152.7026062618628,
+   "highest_dft_cm1": 157.30973824398706,
+   "near_dft_139_cm1": 140.24070984434428,
+   "dft_139_cm1": 139.28628274622625,
+   "acoustic_cm1": [
+    -0.0,
+    -0.0,
+    0.0
+   ],
+   "displaced": 5,
+   "force_calls": 355,
+   "force_constant_asymmetry": 2.0999770585666003e-05,
+   "residual_force_max_ev_per_ang": 1.2217442523234753e-14
+  },
+  "5": {
+   "mean_abs_cm1": 2.8377108723472575,
+   "max_abs_cm1": 7.380167759076585,
+   "highest_cm1": 153.38599700576677,
+   "highest_dft_cm1": 157.30973824398706,
+   "near_dft_139_cm1": 139.12231457793123,
+   "dft_139_cm1": 139.28628274622625,
+   "acoustic_cm1": [
+    -0.0,
+    0.0,
+    0.0
+   ],
+   "displaced": 17,
+   "force_calls": 283,
+   "force_constant_asymmetry": 1.96673738201811e-05,
+   "residual_force_max_ev_per_ang": 1.2217442523234753e-14
+  }
+ },
+ "gate_3_ang": {
+  "frequency_mae_cm1": 2.5493137167841056,
+  "frequency_max_cm1": 6.2487152203279805,
+  "overlap_median": 0.99975104075704,
+  "overlap_min": 0.0,
+  "force_rmse_ev_per_ang": 0.0004838952120040956,
+  "checks": {
+   "frequency_mae_cm1": false,
+   "frequency_max_cm1": false,
+   "overlap_median": true,
+   "overlap_min": false,
+   "force_rmse_ev_per_ang": true
+  },
+  "validated": false
+ },
+ "vCd0": {
+  "dimer_atoms": [
+   55,
+   37
+  ],
+  "residual_force_max_ev_per_ang": 0.540515764349362,
+  "residual_force_max_outside_5.1_ang_ev_per_ang": 0.22466688570645071,
+  "residual_force_atom": 55,
+  "residual_force_on_dimer_ev_per_ang": [
+   0.540515764349362,
+   0.5404447594921944
+  ],
+  "relaxation": {
+   "converged": true,
+   "steps": 49,
+   "largest_move_ang": 0.7589695187879776,
+   "atom_moved_most": 55
+  },
+  "dimer_length_dft_ang": 2.829445274996164,
+  "dimer_length_relaxed_ang": 4.340900030089974
+ }
+}
