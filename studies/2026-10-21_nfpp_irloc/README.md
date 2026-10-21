@@ -52,10 +52,19 @@ could not have:
 
 ## What `prepare.py` does
 
-- **Copies the displacement inputs into this folder's `runs/`.**
-  `michael_archive` stays strictly read-only; every file this work produces
-  lands here, which is where the rest of `studies/` puts its output
-  too.
+- **Copies the displacement inputs and the manifests into this folder's
+  `runs/`.** `michael_archive` stays strictly read-only; every file this
+  work produces lands here, which is where the rest of `studies/` puts
+  its output too. The manifests travel too, and `partial_hessian.yaml` is
+  the one that matters: without it `ir.is_partial_hessian_directory` does
+  not recognise the copy as an IR calculation at all and `spec ir parse`
+  refuses it. It names its displacement directories relatively, so it
+  needs no rewriting.
+
+  Re-running is safe against a live Slurm array: an input file that is
+  already there is left alone, since VASP reads its INCAR and POSCAR from
+  the directory it is running in and the content would be identical
+  anyway.
 - **Writes a Born-charge donor at the neutral electron count**, per
   `ir.py`'s own recipe for a charged cell: this cell's POSCAR, single
   point, no relaxation, NELECT at the neutral count — then
@@ -173,11 +182,27 @@ both, in the same POTCAR family).
 
 ```bash
 cd /rds/projects/s/scanlodo-nexgenna/doped-spectra
-git pull
+git checkout feat/nep-backend && git pull
 cd studies/2026-10-21_nfpp_irloc
 python prepare.py                       # writes runs/, dirs.txt, sources.yaml
 sbatch --array=1-$(wc -l < dirs.txt) job.sh
 ```
+
+Stay on this branch while the array is queued or running: `job.sh` and this
+README are tracked here and nowhere else, so switching away deletes them
+from the working tree. Slurm spools the batch script at submission, so a
+running array survives it, but a resubmission needs the file back.
+
+Then, per dopant -- `--dir` is the run directory itself, the one holding
+`phonon_displacements/` and `partial_hessian.yaml`, not the
+`phonon_displacements/` folder inside it:
+
+```bash
+spec ir parse --dir runs/Nb --born-from runs/Nb/born_from --output nb_ir.json
+```
+
+It warns that borrowed Born charges are an approximation. That is correct
+for a +1 cell and is the donor doing its job, not a problem with the run.
 
 `prepare.py` needs the `toolbox` env (pymatgen, and `doped_spectra` for
 `neutral_nelect`). It is read-only against `michael_archive`.

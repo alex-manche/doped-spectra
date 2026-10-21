@@ -305,6 +305,18 @@ def prepare(output: Path, only: list[str] | None = None) -> dict:
                 "belong to."
             )
 
+        # The manifests, so the copy is a *parseable* IR calculation and not
+        # just a pile of inputs. `partial_hessian.yaml` is the one that
+        # matters: without it `ir.is_partial_hessian_directory` does not
+        # recognise the directory at all and `spec ir parse` refuses it. It
+        # names its displacement directories relatively
+        # ("phonon_displacements/disp-001"), so it travels with the copy
+        # unchanged; none of the three holds an absolute path.
+        for name in ("partial_hessian.yaml", "ir_manifest.yaml", "doped_provenance.yaml"):
+            source_yaml = irloc / name
+            if source_yaml.exists():
+                shutil.copy(source_yaml, runs / dopant / name)
+
         # The displacement statics: inputs copied, nothing rewritten.
         displacements = sorted((irloc / "phonon_displacements").glob("disp-*"))
         if not displacements:
@@ -313,7 +325,13 @@ def prepare(output: Path, only: list[str] | None = None) -> dict:
             target = runs / dopant / "phonon_displacements" / displacement.name
             target.mkdir(parents=True, exist_ok=True)
             for name in ("INCAR", "KPOINTS", "POSCAR"):
-                shutil.copy(displacement / name, target / name)
+                # Never overwrite an input that is already there: this has to
+                # be safe to re-run against a live Slurm array, and VASP reads
+                # its INCAR and POSCAR from the directory it is running in.
+                # The content is identical anyway -- it comes from the same
+                # source -- so there is nothing to gain by rewriting it.
+                if not (target / name).exists():
+                    shutil.copy(displacement / name, target / name)
             lines.append(f"{target.relative_to(output)}\t{potcar.relative_to(output)}")
 
         # The Born-charge donor: this cell, at the neutral electron count.
