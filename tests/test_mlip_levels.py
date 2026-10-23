@@ -87,6 +87,16 @@ def test_a_multi_head_model_needs_its_head_and_a_one_head_model_refuses_one():
         load_model("_harmonic:harmonic_factory", head="omat_pbe")
 
 
+def test_a_downloaded_file_keeps_its_models_heads(tmp_path):
+    """On a cluster the weights are downloaded by hand; a file under the
+    published name is that model, and a multi-head one still needs its head
+    (refused before MACE is imported)."""
+    weights = tmp_path / "mace-mh-1.model"
+    weights.write_bytes(b"not a real model")
+    with pytest.raises(ValueError, match="mace-mh-1's file, a multi-head model"):
+        load_model(str(weights))
+
+
 def test_the_filler_refuses_another_level_unless_the_difference_is_accepted():
     structure = _cubic(3)
     fc = _springs(structure)

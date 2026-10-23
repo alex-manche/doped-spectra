@@ -306,6 +306,13 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64", head: str
         return calculator, record
 
     if Path(spec).exists():
+        known_as = _known_by_file_name(Path(spec))
+        heads = KNOWN_MODELS[known_as].get("heads") if known_as else None
+        if heads is not None and head not in heads:
+            raise ValueError(
+                f"{spec} is {known_as}'s file, a multi-head model: pick a head with head= (CLI "
+                f"--model-head), one of {', '.join(heads)} (backends/mlip.py, part 1b)."
+            )
         mace = _import("mace.calculators", "mace-torch", spec)
         extra = {"head": head} if head is not None else {}
         calculator = mace.MACECalculator(model_paths=str(spec), device=device, default_dtype=dtype, **extra)
@@ -315,6 +322,10 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64", head: str
                       licence="unknown: a fine-tuned model inherits its foundation model's")
         sidecar = Path(f"{spec}.training.yaml")
         record["training_level"] = None
+        if known_as:
+            known = KNOWN_MODELS[known_as]
+            record.update(recognised_as=f"{known_as}, by its file name", licence=known["licence"],
+                          training_level=heads[head] if heads is not None else known.get("level"))
         if sidecar.exists():
             import yaml
 
@@ -335,6 +346,17 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64", head: str
         f"model={spec!r} is not a known name ({', '.join(KNOWN_MODELS)}), a model file, or "
         "'module:function' returning an ASE calculator"
     )
+
+
+def _known_by_file_name(path: Path) -> str | None:
+    """The KNOWN_MODELS name whose published file this is, by file name: a
+    model downloaded by hand (on a cluster whose home directory has no room
+    for MACE's cache) keeps its heads and level. A fine-tuned model has its
+    own name, and its training record instead."""
+    for name, known in KNOWN_MODELS.items():
+        if str(known.get("model", "")).startswith("http") and Path(known["model"]).name == path.name:
+            return name
+    return None
 
 
 # ---------------------------------------------------------------------------
