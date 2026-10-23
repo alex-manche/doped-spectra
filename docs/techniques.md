@@ -566,6 +566,41 @@ CPU), against the real CdTe force constants of `tests/data/CdTe_bulk_IR`
   v_Cd(0) check (`studies/2026-10-15_vCd0_mlip/`, with a GPU job for
   BlueBEAR's A100s).
 
+### Which model, which head, and which level of theory
+
+`--model` takes a name, a MACE model file or `module:function`; `spec info`
+lists the names with the level each was fitted to. MACE's multi-head
+models, `mace-mh-0` and `mace-mh-1`, need `--model-head`: `omat_pbe`,
+`matpes_r2scan` or `omol`. Their release notes name no default, so none is
+assumed.
+
+The hybrid Hessian joins the model's force constants to the DFT rows at R,
+so the two should be one energy surface. The levels, from the datasets'
+methods sections:
+
+| model, or head | fitted to |
+|---|---|
+| MACE-MP-0, MACE-MPA-0 (MPtrj; sAlex not checked) | PBE+U, the Materials Project's U |
+| MACE-OMAT-0, MH `omat_pbe` (OMat24, Sec. 4.2) | PBE+U, the Materials Project's U (MPRelaxSet) |
+| MACE-MATPES-PBE-0 (MatPES, Table S6) | PBE, no U |
+| MACE-MATPES-R2SCAN-0, MH `matpes_r2scan` | r2SCAN, no U |
+| MatterSim, MH `omol` | not known here |
+
+The parse reads the DFT runs' functional and per-element U from their
+INCAR (or vasprun.xml), and refuses a model fitted to another one unless
+`--allow-level-mismatch` is given, which records the difference. A model
+of unknown level is recorded as not checked. `spec ir mlip-validate`
+records the comparison and measures what it does.
+
+On NFPP (PBE+U, U(Fe) = 4.0 eV) every named model differs: the
+Materials Project's U(Fe) is 5.3 eV, and an r2SCAN head also changes the
+functional. That is what the gate is for. A model can score well against
+its own functional's phonons and still sit on another energy surface from
+the DFT it is joined to.
+
+The heads of a multi-head model share their weights, so a validation
+record applies to its head only.
+
 ### What it costs
 
 | step | v_Cd(0), 63 atoms, R = 5.1 Å | NFPP, 208 atoms, R = 4 Å |

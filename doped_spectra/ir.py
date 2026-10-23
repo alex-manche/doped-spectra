@@ -751,7 +751,20 @@ def _partial_hessian_rows(output_dir: Path, vasprun_name: str = "vasprun.xml"):
         n_calcs=len(data["displacements"]),
         poscar_sha256=provenance.get("poscar_sha256"),
         charge=_run_charge_or_none(vaspruns[0]),
+        level=_run_level_or_none(vaspruns[0]),
     )
+
+
+def _run_level_or_none(vasprun: Path) -> dict | None:
+    """The displacement runs' functional and U (``backends.mlip.run_level``),
+    or ``None`` where neither the INCAR nor vasprun.xml's echo of it can be
+    read: then the mlip filler records the level as not checked."""
+    from .backends.mlip import run_level
+
+    try:
+        return run_level(vasprun)
+    except Exception:  # noqa: BLE001 -- provenance for the mlip level check, never a precondition
+        return None
 
 
 def _run_charge_or_none(vasprun: Path) -> int | None:

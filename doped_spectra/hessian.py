@@ -237,6 +237,7 @@ class DisplacementRows(DefectRegion):
     n_calcs: int
     poscar_sha256: str | None = None
     charge: int | None = None
+    level: dict | None = None  # the runs' functional and U (backends.mlip.run_level)
 
 
 class ClampedFiller:
@@ -820,7 +821,10 @@ class MLIPFiller:
     potential, as a diagnostic of how far the DFT geometry is from its
     minimum. ``validation``: the record ``backends.mlip.validate_model``
     returned for this model; only a passing one marks the spectrum
-    ``validated``.
+    ``validated``. ``allow_level_mismatch``: accept a model fitted to
+    another level of theory than the DFT rows (another functional, another
+    U), and record the difference; otherwise it is refused
+    (``backends/mlip.py``, part 1b).
     """
 
     calculator: Any
@@ -829,6 +833,7 @@ class MLIPFiller:
     check: bool = True
     relax: bool = False
     validation: dict | None = None
+    allow_level_mismatch: bool = False
     name: ClassVar[str] = "mlip"
 
     def force_constants(self, rows: DisplacementRows) -> tuple[np.ndarray, dict, None]:
@@ -837,7 +842,13 @@ class MLIPFiller:
         at the undisplaced geometry for the residual forces."""
         from pymatgen.io.ase import AseAtomsAdaptor
 
-        from .backends.mlip import RESIDUAL_FORCE_WARN_EV_PER_ANG, check_conservative, relax_diagnostic
+        from .backends.mlip import (
+            RESIDUAL_FORCE_WARN_EV_PER_ANG,
+            check_conservative,
+            compare_levels,
+            level_refusal,
+            relax_diagnostic,
+        )
 
         if self.distance <= 0:
             raise ValueError(f"distance must be positive, got {self.distance}")
@@ -849,6 +860,12 @@ class MLIPFiller:
                 f"{rows.charge:+d}. A potential has no notion of charge: train one per charge state."
             )
         structure = rows.structure
+        levels = compare_levels(model, rows.level, sorted({site.specie.symbol for site in structure}))
+        refusal = level_refusal(levels)
+        if refusal and not self.allow_level_mismatch:
+            raise ValueError(refusal)
+        if refusal:
+            levels = {**levels, "accepted": "allow_level_mismatch=True"}
         guard = (check_conservative(self.calculator, structure) if self.check
                  else {"status": "skipped (check=False, CLI --no-conservative-check)"})
         atoms = AseAtomsAdaptor.get_atoms(structure)
@@ -903,6 +920,7 @@ class MLIPFiller:
             "residual_force_rms_ev_per_ang": float(np.sqrt(np.mean(residual_norms**2))),
             "conservative_check": guard,
             "force_constant_asymmetry": asymmetry,
+            "training_level": levels,
         }
         if self.relax:
             record["relaxation_diagnostic"] = relax_diagnostic(self.calculator, structure)
@@ -922,6 +940,8 @@ def _validation_record(validation: dict | None, model: dict) -> dict:
     same = validated_model.get("weights_sha256") == model.get("weights_sha256")
     if not (len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)):
         same = same and validated_model.get("name") == model.get("name")
+    # The heads of a multi-head model share their weights.
+    same = same and validated_model.get("head") == model.get("head")
     if not same:
         return {"validated": False, "validation": {
             **validation, "note": "this validation is for other weights than the model in use"}}
