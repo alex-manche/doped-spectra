@@ -95,6 +95,11 @@ def test_a_downloaded_file_keeps_its_models_heads(tmp_path):
     weights.write_bytes(b"not a real model")
     with pytest.raises(ValueError, match="mace-mh-1's file, a multi-head model"):
         load_model(str(weights))
+    from doped_spectra.backends.mlip import _known_by_file_name
+
+    assert _known_by_file_name(Path("mace-mpa-0-medium.model")) == "mace-mpa-0"  # named by mace_mp's short name
+    assert _known_by_file_name(Path("MACE-matpes-r2scan-omat-ft.model")) == "mace-matpes-r2scan-0"
+    assert _known_by_file_name(Path("my-fine-tuned.model")) is None
 
 
 def test_the_filler_refuses_another_level_unless_the_difference_is_accepted():

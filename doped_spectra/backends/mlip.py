@@ -184,11 +184,11 @@ _FOUNDATIONS = "https://github.com/ACEsuit/mace-foundations/releases/download"
 #: where older mace-torch releases do not know the name. Anything else is
 #: allowed, by path or ``module:function``.
 KNOWN_MODELS: dict[str, dict] = {
-    "mace-mp-0-small": {"loader": "mace_mp", "model": "small", "licence": "MIT", "level": _MP_PBE_U},
-    "mace-mp-0-medium": {"loader": "mace_mp", "model": "medium", "licence": "MIT", "level": _MP_PBE_U},
-    "mace-mp-0-large": {"loader": "mace_mp", "model": "large", "licence": "MIT", "level": _MP_PBE_U},
-    "mace-mpa-0": {"loader": "mace_mp", "model": "medium-mpa-0", "licence": "MIT", "level": _MP_PBE_U},
-    "mace-omat-0": {"loader": "mace_mp", "model": "medium-omat-0", "licence": _ASL, "level": _MP_PBE_U},
+    "mace-mp-0-small": {"loader": "mace_mp", "model": "small", "licence": "MIT", "level": _MP_PBE_U, "file": "2023-12-10-mace-128-L0_energy_epoch-249.model"},
+    "mace-mp-0-medium": {"loader": "mace_mp", "model": "medium", "licence": "MIT", "level": _MP_PBE_U, "file": "2023-12-03-mace-128-L1_epoch-199.model"},
+    "mace-mp-0-large": {"loader": "mace_mp", "model": "large", "licence": "MIT", "level": _MP_PBE_U, "file": "MACE_MPtrj_2022.9.model"},
+    "mace-mpa-0": {"loader": "mace_mp", "model": "medium-mpa-0", "licence": "MIT", "level": _MP_PBE_U, "file": "mace-mpa-0-medium.model"},
+    "mace-omat-0": {"loader": "mace_mp", "model": "medium-omat-0", "licence": _ASL, "level": _MP_PBE_U, "file": "mace-omat-0-medium.model"},
     "mace-matpes-pbe-0": {"loader": "mace_mp", "licence": _ASL, "level": _PBE,
                           "model": f"{_FOUNDATIONS}/mace_matpes_0/MACE-matpes-pbe-omat-ft.model"},
     "mace-matpes-r2scan-0": {"loader": "mace_mp", "licence": _ASL, "level": _R2SCAN,
@@ -354,7 +354,9 @@ def _known_by_file_name(path: Path) -> str | None:
     for MACE's cache) keeps its heads and level. A fine-tuned model has its
     own name, and its training record instead."""
     for name, known in KNOWN_MODELS.items():
-        if str(known.get("model", "")).startswith("http") and Path(known["model"]).name == path.name:
+        published = known.get("file") or (Path(known["model"]).name if str(known.get("model", "")).startswith("http")
+                                          else None)
+        if published == path.name:
             return name
     return None
 
