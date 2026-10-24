@@ -1,0 +1,7 @@
+SYSTEM = synthetic: two-stage optical, stage 1 (ground state)
+ALGO = All
+EDIFF = 1E-06
+ISMEAR = 0
+SIGMA = 0.05
+NELM = 12
+LWAVE = .TRUE.

@@ -1,0 +1,57 @@
+ vasp.6.6.0 06Mar2026 (build Mar 23 2026 15:18:43) complex
+
+ INCAR:
+   ALGO = Normal
+   EDIFF = 1e-08
+   NELM = 4
+
+
+   NELM   =      4;   NELMIN=  2; NELMDL= -5     # of ELM steps
+   EDIFF  = 0.1E-07   stopping-criterion for ELM
+   EDIFFG = 0.1E-06   stopping-criterion for IOM
+
+   IALGO  =     38    algorithm
+
+
+--------------------------------------- Iteration      1(   1)  ---------------------------------------
+
+
+      LOOP:  cpu time      9.4345: real time      9.5138
+
+ eigenvalue-minimisations  :   384
+ total energy-change (2. order) : 0.5324812E+03  ( 0.1253097E+04)
+ number of electron     576.0000022 magnetization 
+
+
+--------------------------------------- Iteration      1(   2)  ---------------------------------------
+
+
+      LOOP:  cpu time      9.4345: real time      9.5138
+
+ eigenvalue-minimisations  :   384
+ total energy-change (2. order) :-0.1233638E+03  (-0.1102311E+03)
+ number of electron     576.0000022 magnetization 
+
+
+--------------------------------------- Iteration      1(   3)  ---------------------------------------
+
+
+      LOOP:  cpu time      9.4345: real time      9.5138
+
+ eigenvalue-minimisations  :   384
+ total energy-change (2. order) :-0.2388739E-01  (-0.2310283E-01)
+ number of electron     576.0000022 magnetization 
+
+
+--------------------------------------- Iteration      1(   4)  ---------------------------------------
+
+
+      LOOP:  cpu time      9.4345: real time      9.5138
+
+ eigenvalue-minimisations  :   384
+ total energy-change (2. order) :-0.2111000E-02  (-0.1912337E-02)
+ number of electron     576.0000022 magnetization 
+
+
+------------------------ aborting loop EDIFF was not reached (unconverged)  ----------------------------
+
