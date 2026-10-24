@@ -101,6 +101,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ._convergence import scf_gate
 from .core import Spectrum, lorentzian
 
 __all__ = [
@@ -1047,27 +1048,32 @@ def _on_grid(spectrum: Spectrum, grid: np.ndarray, zero_outside: bool) -> Spectr
                     labels=None, metadata=dict(spectrum.metadata))
 
 
-def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = None) -> tuple[Spectrum, dict]:
+def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = None,
+                   allow_unconverged: bool = False) -> tuple[Spectrum, dict]:
     """The bulk spectrum and ``{defect: {q: dS}}`` for every defect and
     charge state the file gives a directory for, on one grid: for lines
     (IR, Raman, NMR, XPS) the union of their ranges, for continuous
     spectra (UV-Vis, photoemission, XAS) the range all of them cover. A
     second supercell size (``larger_dirs``, with ``larger_bulk``) is built
-    too, and its difference recorded."""
+    too, and its difference recorded. ``allow_unconverged``: read VASP runs
+    whose SCF stopped at NELM anyway, which every parser refuses otherwise
+    (``_convergence.py``)."""
     if technique in NOT_A_SAMPLE_SUM:
         raise ValueError(NOT_A_SAMPLE_SUM[technique])
     if technique not in TECHNIQUES:
         raise ValueError(f"no sample spectrum for {technique!r}; the techniques are {', '.join(TECHNIQUES)}")
     options = options or {}
     bulk_dir = Path(bulk_dir)
+    gate = scf_gate(allow_unconverged)
     built, bulks, larger = {}, [], {}
     larger_bulk = file.extra.get("larger_bulk")
     for name, settings in file.defects.items():
         alignment = file.charges(settings.get("alignment"), "alignment", name)
         frac = settings.get("defect_frac_coords")
         for charge, directory in technique_dirs(file, name, technique).items():
-            delta, bulk = _build_one(technique, directory, bulk_dir, options, charge=charge,
-                                     alignment=alignment.get(charge), defect_frac_coords=frac)
+            with gate:
+                delta, bulk = _build_one(technique, directory, bulk_dir, options, charge=charge,
+                                         alignment=alignment.get(charge), defect_frac_coords=frac)
             built.setdefault(name, {})[charge] = delta
             bulks.append(bulk)
         for charge, directory in technique_dirs(file, name, technique, key="larger_dirs").items():
@@ -1075,8 +1081,10 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
                 from .defects_file import DefectsFileError
 
                 raise DefectsFileError(f"{file.path}: larger_dirs need larger_bulk, the bulk of that supercell")
-            larger[(name, charge)] = _build_one(technique, directory, file.resolve_path(larger_bulk), options,
-                                                charge=charge, alignment=alignment.get(charge), defect_frac_coords=frac)[0]
+            with gate:
+                larger[(name, charge)] = _build_one(technique, directory, file.resolve_path(larger_bulk), options,
+                                                    charge=charge, alignment=alignment.get(charge),
+                                                    defect_frac_coords=frac)[0]
     sticks = technique in _STICKS
     if sticks:
         lo = min(float(np.min(b.positions)) for b in bulks + [d for q in built.values() for d in q.values()])
@@ -1130,12 +1138,14 @@ def dark_states(file, technique: str, *, temperature: float = 300.0, max_dropped
 
 def sample_from_file(technique: str, bulk_dir, file, *, temperature: float = 300.0, max_dropped: float | None = None,
                      options: dict | None = None, overrides: dict | None = None,
-                     built: tuple | None = None) -> SampleSpectrum:
+                     built: tuple | None = None, allow_unconverged: bool = False) -> SampleSpectrum:
     """The sample spectrum of ``technique`` for the defects in ``file``
     (module docstring): ``build_excesses``, ``dark_states``,
     ``sample_spectrum``. ``built`` reuses ``build_excesses``' result,
-    for a scan."""
-    bulk, excess = built if built is not None else build_excesses(technique, bulk_dir, file, options=options)
+    for a scan. ``allow_unconverged`` as ``build_excesses``; the runs it
+    let through are listed in the metadata."""
+    with scf_gate(allow_unconverged) as gate:
+        bulk, excess = built if built is not None else build_excesses(technique, bulk_dir, file, options=options)
     states = dark_states(file, technique, temperature=temperature, max_dropped=max_dropped, overrides=overrides)
     for name, state in states.items():
         configurations = (state.record or {}).get("configurations") or {}
@@ -1143,12 +1153,14 @@ def sample_from_file(technique: str, bulk_dir, file, *, temperature: float = 300
             if str(charge) in configurations:
                 delta.metadata["configuration"] = configurations[str(charge)]
     metadata = {"technique": technique, "bulk_dir": str(bulk_dir), "defects_file": str(file.path),
-                "temperature_K": temperature, "max_dropped": max_dropped, "conditions": overrides or {}}
+                "temperature_K": temperature, "max_dropped": max_dropped, "conditions": overrides or {},
+                **(gate.provenance() if built is None else {})}
     return sample_spectrum(bulk, {name: excess[name] for name in states}, states, metadata=metadata)
 
 
 def scan(technique: str, bulk_dir, file, parameter: str, values, *, temperature: float = 300.0,
-         max_dropped: float | None = None, options: dict | None = None) -> list[tuple]:
+         max_dropped: float | None = None, options: dict | None = None,
+         allow_unconverged: bool = False) -> list[tuple]:
     """The sample spectrum at each of ``values`` of ``parameter``
     (``annealing_temperature``, ``chempot_limit`` or ``dark_fermi_level``),
     through ``dark_defect_state`` at each point; the excesses are built
@@ -1157,6 +1169,10 @@ def scan(technique: str, bulk_dir, file, parameter: str, values, *, temperature:
         raise ValueError(f"scan over {parameter!r}? The conditions are {', '.join(SCAN_PARAMETERS)}")
     if parameter != "dark_fermi_level" and file.thermo is None:
         raise ValueError(f"a scan over {parameter} needs a 'doped' block in the defects file")
-    built = build_excesses(technique, bulk_dir, file, options=options)
-    return [(value, sample_from_file(technique, bulk_dir, file, temperature=temperature, max_dropped=max_dropped,
-                                     overrides={parameter: value}, built=built)) for value in values]
+    with scf_gate(allow_unconverged) as gate:
+        built = build_excesses(technique, bulk_dir, file, options=options)
+    samples = [(value, sample_from_file(technique, bulk_dir, file, temperature=temperature, max_dropped=max_dropped,
+                                        overrides={parameter: value}, built=built)) for value in values]
+    for _, sample in samples:
+        sample.sample.metadata.update(gate.provenance())
+    return samples

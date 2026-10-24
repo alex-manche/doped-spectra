@@ -334,3 +334,20 @@ def test_a_two_stage_optical_run_parses_and_its_stage1_is_checked(tmp_path):
     shutil.copy(SCF / "nelm_reached" / "OSZICAR", root / "OSZICAR.stage1")
     with pytest.raises(ValueError, match=r"OSZICAR\.stage1"):
         parse_optical_calculation(root)
+
+
+def test_the_cli_refuses_and_allow_unconverged_records(tmp_path, capsys):
+    pytest.importorskip("phonopy")
+    from doped_spectra import cli
+
+    root = tmp_path / "CdTe_bulk_IR"
+    shutil.copytree(REAL_IR, root)
+    _unconverged(root / "phonon_displacements" / "disp-002")
+    assert cli.main(["ir", "parse", "--dir", str(root)]) == 1
+    assert re.search(r"did not converge in 1 of 2 displacement runs", capsys.readouterr().err)
+
+    output = tmp_path / "ir.json"
+    with pytest.warns(UnconvergedScfWarning, match="disp-002"):
+        assert cli.main(["ir", "parse", "--dir", str(root), "--allow-unconverged", "--output", str(output)]) == 0
+    record = json.loads(output.read_text())["metadata"]["scf_convergence"]
+    assert record["allow_unconverged"] is True and record["unconverged"][0]["run"].endswith("disp-002")
