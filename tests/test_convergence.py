@@ -288,3 +288,49 @@ def test_training_data_drops_a_relaxations_unconverged_steps(tmp_path):
     _unconverged(static.parent)
     with pytest.raises(ValueError, match="static runs"):
         mlip_training_data(tmp_path / "bad", rattled=[static])
+
+
+def test_nmr_refuses_an_unconverged_run_and_reads_a_post_scf_step(tmp_path):
+    from doped_spectra.nmr import parse_nmr_calculation
+
+    root = tmp_path / "hyperfine"
+    root.mkdir()
+    shutil.copy(DATA / "H_one_atom_LHYPERFINE_OUTCAR", root / "OUTCAR")
+    assert parse_nmr_calculation(root).calc_type == "hyperfine"  # real, converged
+
+    _unconverged(root)
+    with pytest.raises(ValueError, match=r"(?s)NMR runs.*hyperfine: SCF ran 12 steps"):
+        parse_nmr_calculation(root)
+    with pytest.warns(UnconvergedScfWarning):
+        result = parse_nmr_calculation(root, allow_unconverged=True)
+    assert result.metadata["scf_convergence"]["unconverged"][0]["steps"] == 12
+
+    (root / "INCAR").write_text("ISTART = 1\nNELM = 1\nLHYPERFINE = .TRUE.\n")
+    (root / "OSZICAR").write_text(_oszicar([(-3.1e-02, -1.2e-03)]))
+    assert "scf_convergence" not in parse_nmr_calculation(root).metadata
+
+
+def _dielectric_outcar() -> str:
+    energies = np.linspace(0.1, 2.0, 5)
+    block = "\n".join(f"  {e:.6f}   1.000000   1.000000   1.000000   0.000000   0.000000   0.000000" for e in energies)
+    header = "    E(ev)      X         Y         Z         XY        YZ        ZX\n"
+    rule = "------------------------------------------------------\n"
+    return (" vasp.6.6.0 complex\n"
+            " frequency dependent      IMAGINARY DIELECTRIC FUNCTION (independent particle, no local field effects)\n"
+            + rule + header + block + "\n" + rule
+            + " frequency dependent      REAL DIELECTRIC FUNCTION (independent particle, no local field effects)\n"
+            + header + block + "\n" + rule)
+
+
+def test_a_two_stage_optical_run_parses_and_its_stage1_is_checked(tmp_path):
+    from doped_spectra.optical import parse_optical_calculation
+
+    root = tmp_path / "optical"
+    shutil.copytree(SCF / "two_stage_optical", root)
+    (root / "OUTCAR").write_text(_dielectric_outcar())
+    diel = parse_optical_calculation(root)
+    assert len(diel.energies_eV) == 5 and "scf_convergence" not in diel.metadata
+
+    shutil.copy(SCF / "nelm_reached" / "OSZICAR", root / "OSZICAR.stage1")
+    with pytest.raises(ValueError, match=r"OSZICAR\.stage1"):
+        parse_optical_calculation(root)

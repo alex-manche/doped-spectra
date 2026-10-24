@@ -594,6 +594,7 @@ def parse_pathway_calculation(
     *,
     max_residual_mhz: float | None = None,
     include_core_polarisation: bool,
+    allow_unconverged: bool = False,
 ) -> dict:
     """Read every configuration, check each converged to the arrangement
     it was set up for, and solve for the pathway constants.
@@ -603,6 +604,10 @@ def parse_pathway_calculation(
     A_tot, it can be a large fraction of the coupling with the opposite
     sign, and which convention to fit is a decision about what the
     constants will be compared against.
+
+    A configuration whose SCF stopped at NELM short of EDIFF is refused, as
+    ``parse_nmr_calculation`` refuses it; ``allow_unconverged=True`` reads
+    it anyway, recorded in that configuration's result metadata.
     """
     from ._manifest import read_manifest
     from .nmr import parse_nmr_calculation
@@ -629,7 +634,8 @@ def parse_pathway_calculation(
     couplings: dict[tuple[int, int], float] = {}
     for entry in manifest["entries"]:
         result = parse_nmr_calculation(
-            root / entry["dir"], structure=structure, outcar_name=outcar_name
+            root / entry["dir"], structure=structure, outcar_name=outcar_name,
+            allow_unconverged=allow_unconverged,
         )
         if result.calc_type != "hyperfine":
             raise ValueError(
