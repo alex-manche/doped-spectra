@@ -159,6 +159,8 @@ def test_nothing_to_judge_is_read_as_before(tmp_path):
     NELM) cannot be judged; real runs always can."""
     assert scf_convergence(DATA / "CdTe_vCd-2_dNELECT_head_OUTCAR") == []
     assert require_scf_converged([tmp_path, tmp_path / "missing" / "vasprun.xml"]) == []
+    # Nor is a path that does not exist judged by its neighbours' files.
+    assert scf_convergence(SCF / "nelm_reached" / "disp-001") == []
 
 
 def test_a_refusal_lists_every_run_and_counts_past_ten(tmp_path):

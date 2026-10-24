@@ -468,11 +468,13 @@ def scf_convergence(path: str | Path) -> list[ScfCheck]:
     """What the run at ``path`` (its directory, or a file in it that a
     reader reads) says about its SCF: one ``ScfCheck`` for each earlier
     stage kept as ``*.stageN`` and one for the run itself. Empty when
-    nothing there can tell (module docstring)."""
+    nothing there can tell (module docstring), and for a path that does
+    not exist: its directory's files may belong to another run."""
     path = Path(path)
+    if not path.exists():
+        return []
     directory, preferred = (path, None) if path.is_dir() else (path.parent, path)
-    suffixes = sorted({m.group(1) for p in directory.iterdir() if (m := _STAGE_RE.match(p.name))}) \
-        if directory.is_dir() else []
+    suffixes = sorted({m.group(1) for p in directory.iterdir() if (m := _STAGE_RE.match(p.name))})
     checks = []
     for suffix in [*suffixes, ""]:
         check = _judge(directory, suffix, preferred if not suffix else None)
