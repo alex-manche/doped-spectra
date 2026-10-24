@@ -242,7 +242,7 @@ def test_training_data_writes_frames_and_refuses_mixtures(tmp_path):
     with open(one, "rb") as plain, gzip.open(f"{one}.gz", "wb") as packed:
         packed.write(plain.read())
     assert run_charge(f"{one}.gz") == 0
-    assert manifest["frames"] == {"train": 1, "test": 1, "dropped_above_max_force": 0}
+    assert manifest["frames"] == {"train": 1, "test": 1, "dropped_above_max_force": 0, "dropped_unconverged_scf": 0}
     assert manifest["keys"]["forces"] == "REF_forces" and "--forces_key=REF_forces" in manifest["train_with"]
     assert len(manifest["sources"]) == 2 and all(len(s["sha256"]) == 64 for s in manifest["sources"])
     frame = read(str(tmp_path / "out" / "train.xyz"), index=0)

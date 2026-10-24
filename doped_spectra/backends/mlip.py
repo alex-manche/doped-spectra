@@ -89,8 +89,12 @@ It refuses to mix runs whose functional, U, ENCUT, ISPIN/MAGMOM, NELECT
 (charge state) or POTCARs differ (the tags ``from_doped`` propagates, and
 its hybrid tags), and ISPIN = 1 runs of VASP 6.6.0, whose total energies
 are wrong on one build (docs/pitfalls.md: a 64-atom CdTe static there
-reports +409 eV). Energies are the free energies VASP's forces are
-derivatives of (e_fr_energy). The MACE command to fine-tune on it is in
+reports +409 eV). A static whose SCF stopped at NELM short of EDIFF is
+refused (``_convergence.py``). A relaxation's ionic steps that did are
+dropped and counted instead: their forces are noise, but the steps after
+them, which started from their wavefunctions, are often converged and good
+labels. ``allow_unconverged`` keeps both, and records them. Energies are
+the free energies VASP's forces are derivatives of (e_fr_energy). The MACE command to fine-tune on it is in
 the manifest and in docs/techniques.md.
 
 6. The validation gate
@@ -499,15 +503,18 @@ def rattled_structures(structure, count: int, amplitude: float = 0.04, seed: int
     return out
 
 
-def _frames(run, path: Path, every_step: bool, max_force: float) -> tuple[list, int]:
+def _frames(run, path: Path, every_step: bool, max_force: float, skip=frozenset()) -> tuple[list, int]:
     """ASE Atoms for a parsed vasprun.xml's ionic steps (all, or the last),
     with REF_energy, REF_forces and REF_stress; frames with any force above
-    ``max_force`` are dropped and counted."""
+    ``max_force`` are dropped and counted. Ionic steps in ``skip`` are left
+    out (and not counted here)."""
     from pymatgen.io.ase import AseAtomsAdaptor
 
     steps = run.ionic_steps if every_step else run.ionic_steps[-1:]
     frames, dropped = [], 0
     for k, step in enumerate(steps):
+        if k in skip:
+            continue
         forces = np.asarray(step["forces"], dtype=float)
         if np.linalg.norm(forces, axis=1).max() > max_force:
             dropped += 1
@@ -532,6 +539,22 @@ def _ir_vaspruns(ir_dir: Path) -> list[Path]:
     return [_force_output(d, "vasprun.xml") for d in disp + rattled]
 
 
+def _unconverged_steps(run, path: Path) -> set[int]:
+    """The ionic steps of a relaxation whose SCF stopped at NELM short of
+    EDIFF. When the SCF record does not line up with the ionic steps, the
+    run is judged whole, and refused (``_convergence.py``)."""
+    from .._convergence import require_scf_converged, scf_convergence
+
+    checks = scf_convergence(path)
+    if not checks or checks[-1].converged:
+        return set()
+    check = checks[-1]
+    if len(check.loops) != len(run.ionic_steps):
+        require_scf_converged([path], "relaxations")
+        return set()
+    return set(check.unconverged_loops)
+
+
 def mlip_training_data(
     output_dir: str | Path,
     relaxations=(),
@@ -540,6 +563,7 @@ def mlip_training_data(
     hold_out: float = 0.0,
     max_force: float = MAX_TRAINING_FORCE_EV_PER_ANG,
     seed: int = 0,
+    allow_unconverged: bool = False,
 ) -> dict:
     """Write ``train.xyz`` (and ``test.xyz`` with ``hold_out`` > 0) and
     ``mlip_data_manifest.yaml`` from DFT runs the workflow already has
@@ -548,9 +572,17 @@ def mlip_training_data(
     and further rattled-static vasprun.xml files. Refuses runs that differ
     in physics or charge state, and ISPIN = 1 runs of VASP 6.6.0. The
     held-out frames are drawn from the statics, never the relaxations,
-    whose neighbouring steps are near copies of each other."""
+    whose neighbouring steps are near copies of each other.
+
+    A static whose SCF stopped at NELM short of EDIFF is refused, and a
+    relaxation's ionic steps that did are dropped and counted
+    (``frames["dropped_unconverged_scf"]``); ``allow_unconverged=True``
+    keeps both, with a warning, and lists them under ``scf_convergence``
+    (module docstring, part 5)."""
     import yaml
     from ase.io import write
+
+    from .._convergence import require_scf_converged, scf_gate
 
     output_dir = Path(output_dir)
     sources = (
@@ -563,9 +595,12 @@ def mlip_training_data(
     missing = [str(p) for p, *_ in sources if not p.exists()]
     if missing:
         raise FileNotFoundError(f"missing vasprun.xml: {missing[:5]}{' ...' if len(missing) > 5 else ''}")
+    gate = scf_gate(allow_unconverged)
+    with gate:
+        require_scf_converged([p for p, kind, _ in sources if kind != "relaxation"], "static runs")
 
     reference, reference_path, charge = None, None, None
-    frames, statics, dropped, records = [], [], 0, []
+    frames, statics, dropped, unconverged, records = [], [], 0, 0, []
     for path, kind, every_step in sources:
         run = _vasprun(path)
         settings = _settings(run)
@@ -587,12 +622,21 @@ def mlip_training_data(
                     "potential trained on a mixture learns neither: functional, U, ENCUT, "
                     "ISPIN/MAGMOM, NELECT (the charge state) and POTCARs must all match."
                 )
-        new, lost = _frames(run, path, every_step, max_force)
+        skip: set[int] = set()
+        if kind == "relaxation":
+            with gate:
+                skip = _unconverged_steps(run, path)
+                if skip and gate.allow:
+                    require_scf_converged([path], "relaxations")  # warns, and goes into the provenance
+                    skip = set()
+        new, lost = _frames(run, path, every_step, max_force, skip)
         dropped += lost
+        unconverged += len(skip)
         for atoms in new:
             atoms.info["config_type"] = kind
         (frames if kind == "relaxation" else statics).extend(new)
         records.append({"path": str(path), "kind": kind, "frames": len(new), "dropped": lost,
+                        **({"dropped_unconverged_scf": sorted(skip)} if skip else {}),
                         "sha256": _sha256(path)})
 
     rng = np.random.default_rng(seed)
@@ -614,11 +658,13 @@ def mlip_training_data(
         "energy": "e_fr_energy (the free energy VASP's forces are derivatives of), as REF_energy",
         "keys": {"energy": "REF_energy", "forces": "REF_forces", "stress": "REF_stress"},
         "max_force_ev_per_ang": max_force,
-        "frames": {"train": len(train), "test": len(test), "dropped_above_max_force": dropped},
+        "frames": {"train": len(train), "test": len(test), "dropped_above_max_force": dropped,
+                   "dropped_unconverged_scf": unconverged},
         "hold_out": hold_out,
         "seed": seed,
         "sources": records,
         "train_with": MACE_FINETUNE_COMMAND,
+        **gate.provenance(),
     }
     (output_dir / "mlip_data_manifest.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
     return manifest
@@ -727,6 +773,7 @@ def validate_model(
     thresholds: dict | None = None,
     model: dict | None = None,
     ignore_settings=(),
+    allow_unconverged: bool = False,
 ) -> dict:
     """The validation gate (module docstring, part 6) for ``calculator`` on
     ``ir_dir``, a finished ``--displace-within`` calculation it was not
@@ -738,12 +785,16 @@ def validate_model(
     none of ``ir_dir``'s runs were in its training set and they share its
     physics settings. ``ignore_settings`` names tags whose difference is
     known to be harmless (ISPIN = 1 against ISPIN = 2 with zero moments,
-    for a non-magnetic cell); they are recorded."""
+    for a non-magnetic cell); they are recorded. A DFT displacement run
+    whose SCF stopped at NELM short of EDIFF is refused, unless
+    ``allow_unconverged=True`` (recorded; ``_convergence.py``)."""
+    from .._convergence import scf_gate
     from ..ir import _partial_hessian_rows
     from ..phonons import pmg_to_phonopy
 
     limits = {**VALIDATION_THRESHOLDS, **(thresholds or {})}
-    rows = _partial_hessian_rows(Path(ir_dir))
+    with scf_gate(allow_unconverged) as gate:
+        rows = _partial_hessian_rows(Path(ir_dir))
     displaced = list(rows.displaced)
     masses = np.asarray(pmg_to_phonopy(rows.structure).masses)[displaced]
     dft_freqs, dft_vectors = _block_modes(rows.rows[:, displaced], masses)
@@ -767,6 +818,7 @@ def validate_model(
         "model_frequencies_cm1": np.round(ml_freqs, 3).tolist(),
         "thresholds": limits,
         "model": model,
+        **gate.provenance(),
     }
     checks = {
         "frequency_mae_cm1": record["frequency_mae_cm1"] <= limits["frequency_mae_cm1"],

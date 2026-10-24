@@ -199,3 +199,92 @@ def test_an_enclosing_gate_allows_for_the_readers_inside_it():
             require_scf_converged([SCF / "nelm_reached"])
         assert inner.allow and inner.provenance()["scf_convergence"]["unconverged"]
     assert len(outer.overridden) == 1
+
+
+# ---------------------------------------------------------------------------
+# Through the readers
+# ---------------------------------------------------------------------------
+
+
+def _unconverged(run: Path) -> None:
+    shutil.copy(SCF / "nelm_reached" / "INCAR", run / "INCAR")
+    shutil.copy(SCF / "nelm_reached" / "OSZICAR", run / "OSZICAR")
+
+
+def test_finite_displacement_ir_refuses_an_unconverged_displacement(tmp_path):
+    pytest.importorskip("phonopy")
+    from doped_spectra import ir
+
+    root = tmp_path / "CdTe_bulk_IR"
+    shutil.copytree(REAL_IR, root)
+    _unconverged(root / "phonon_displacements" / "disp-001")
+    with pytest.raises(ValueError, match=r"(?s)1 of 2 displacement runs.*disp-001: SCF ran 12 steps"):
+        ir.parse_force_sets(root)
+    with pytest.raises(ValueError, match="disp-001"):
+        ir.gamma_point_ir_spectrum(root)
+
+    with pytest.warns(UnconvergedScfWarning, match="disp-001"):
+        spectrum = ir.gamma_point_ir_spectrum(root, allow_unconverged=True)
+    (run,) = spectrum.metadata["scf_convergence"]["unconverged"]
+    assert run["run"].endswith("disp-001") and run["steps"] == 12
+
+
+def test_lepsilon_born_charges_are_refused_at_nelm(tmp_path):
+    pytest.importorskip("phonopy")
+    from doped_spectra import ir
+
+    root = tmp_path / "CdTe_bulk_IR"
+    shutil.copytree(REAL_IR, root)
+    _unconverged(root / "born_charges")
+    with pytest.raises(ValueError, match=r"(?s)LEPSILON runs.*born_charges: SCF ran 12 steps"):
+        ir.parse_born_charges(root)
+    with pytest.warns(UnconvergedScfWarning):
+        born, _ = ir.parse_born_charges(root, allow_unconverged=True)
+    assert born.shape == (64, 3, 3)
+
+
+def test_a_partial_hessian_refuses_its_unconverged_displacements(tmp_path):
+    """The NFPP case: most of a displace_within array at NELM."""
+    pytest.importorskip("phonopy")
+    from doped_spectra import ir
+
+    from test_ir import _partial_dir
+
+    out, info, _, _ = _partial_dir(tmp_path, radius=3.0)
+    for directory in info["displacement_dirs"][2:]:
+        _unconverged(Path(directory))
+    with pytest.raises(ValueError, match=r"(?s)did not converge in 28 of 30 displacement runs.*and 18 more"):
+        ir.partial_hessian_modes(out)
+    with pytest.warns(UnconvergedScfWarning):
+        *_, provenance = ir.gamma_modes(out, allow_unconverged=True)
+    assert len(provenance["scf_convergence"]["unconverged"]) == 28
+
+
+def test_training_data_drops_a_relaxations_unconverged_steps(tmp_path):
+    """A relaxation's first ionic step at NELM is dropped and counted; the
+    later steps, converged, stay. allow_unconverged keeps it, recorded."""
+    pytest.importorskip("ase")
+    from doped_spectra.backends.mlip import mlip_training_data
+
+    from test_mlip import _edited_run
+
+    run = _edited_run(tmp_path, "relax")
+    text = run.read_text()
+    start, end = text.index("<calculation>"), text.index("</calculation>") + len("</calculation>")
+    run.write_text(text[:end] + ("\n " + text[start:end]) * 2 + text[end:])  # three ionic steps
+    (run.parent / "INCAR").write_text("NELM = 3\nEDIFF = 1E-06\nIBRION = 2\nNSW = 3\n")
+    (run.parent / "OSZICAR").write_text(_oszicar([(-1e-2, -1e-2)] * 3, [(-4e-7, -2e-7)], [(-4e-7, -2e-7)]))
+
+    manifest = mlip_training_data(tmp_path / "out", relaxations=[run])
+    assert manifest["frames"]["train"] == 2 and manifest["frames"]["dropped_unconverged_scf"] == 1
+    assert manifest["sources"][0]["dropped_unconverged_scf"] == [0] and "scf_convergence" not in manifest
+
+    with pytest.warns(UnconvergedScfWarning, match="relaxations"):
+        manifest = mlip_training_data(tmp_path / "kept", relaxations=[run], allow_unconverged=True)
+    assert manifest["frames"]["train"] == 3 and manifest["frames"]["dropped_unconverged_scf"] == 0
+    assert manifest["scf_convergence"]["unconverged"][0]["unconverged_loops"] == 1
+
+    static = _edited_run(tmp_path, "static")
+    _unconverged(static.parent)
+    with pytest.raises(ValueError, match="static runs"):
+        mlip_training_data(tmp_path / "bad", rattled=[static])

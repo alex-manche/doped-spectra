@@ -88,6 +88,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints
 
+from ._convergence import require_scf_converged, scf_gate
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
@@ -706,7 +707,9 @@ def _partial_hessian_rows(output_dir: Path, vasprun_name: str = "vasprun.xml"):
 
     from the central difference of the forces on each atom b when atom a
     is moved by +/- d along alpha. Every vasprun.xml holds the forces on
-    all atoms, so each row is complete."""
+    all atoms, so each row is complete. A run whose SCF stopped at NELM
+    is refused (``_convergence.py``), unless the enclosing ``scf_gate``
+    allows it."""
     from .hessian import DisplacementRows
 
     _require_phonopy()
@@ -725,6 +728,7 @@ def _partial_hessian_rows(output_dir: Path, vasprun_name: str = "vasprun.xml"):
     missing = [str(v) for v in vaspruns if not v.exists()]
     if missing:
         raise FileNotFoundError(f"Missing force output(s): {missing}")
+    require_scf_converged(vaspruns, "displacement runs")
     parsed = parse_set_of_forces(len(structure), vaspruns, verbose=False)
     if not parsed:
         raise ValueError(f"Failed to parse forces from one or more of {vaspruns}")
@@ -767,7 +771,7 @@ def _run_charge_or_none(vasprun: Path) -> int | None:
 
 
 def partial_hessian_modes(
-    output_dir: str | Path, vasprun_name: str = "vasprun.xml"
+    output_dir: str | Path, vasprun_name: str = "vasprun.xml", allow_unconverged: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, Structure, dict]:
     """``(frequencies_cm1, eigendisplacements, structure, provenance)``
     from a ``displace_within`` calculation: the modes of the partial
@@ -783,11 +787,16 @@ def partial_hessian_modes(
     applies: with the rest of the crystal clamped there are no rigid
     translations. The forces on the fixed atoms are read too, but only a
     filler can use them (``hessian.py``, ``gamma_modes(fill=...)``).
+
+    A displacement run whose SCF stopped at NELM short of EDIFF is
+    refused; ``allow_unconverged=True`` reads it anyway and records it
+    under ``scf_convergence`` (``_convergence.py``).
     """
     from scipy.constants import atomic_mass, c, e, pi
 
     output_dir = Path(output_dir)
-    rows = _partial_hessian_rows(output_dir, vasprun_name)
+    with scf_gate(allow_unconverged) as gate:
+        rows = _partial_hessian_rows(output_dir, vasprun_name)
     structure = rows.structure
     atoms = list(rows.displaced)
     n = len(atoms)
@@ -823,6 +832,7 @@ def partial_hessian_modes(
             "note": PARTIAL_HESSIAN_NOTE,
         },
         "n_displacement_calcs": rows.n_calcs,
+        **gate.provenance(),
     }
 
 
@@ -931,6 +941,7 @@ def parse_force_sets(
     vasprun_name: str = "vasprun.xml",
     phonopy_yaml: str | Path | None = None,
     write_force_sets: bool = True,
+    allow_unconverged: bool = False,
 ) -> "Phonopy":
     """Collect forces from finished displacement calculations and build the
     force constants of the (defect) supercell.
@@ -945,6 +956,11 @@ def parse_force_sets(
     parse), unless ``write_force_sets=False``: a calculation only borrowed,
     as the bulk of a hybrid Hessian is, is read and left as it was. Returns
     the ``Phonopy`` object with force constants produced.
+
+    A displacement run whose SCF stopped at NELM short of EDIFF is
+    refused: VASP exits normally then, and its forces are noise.
+    ``allow_unconverged=True`` reads it anyway, with a warning
+    (``_convergence.py``).
     """
     _require_phonopy()
     import phonopy as phonopy_module
@@ -976,6 +992,8 @@ def parse_force_sets(
     missing = [str(v) for v in vaspruns if not v.exists()]
     if missing:
         raise FileNotFoundError(f"Missing force output(s): {missing}")
+    with scf_gate(allow_unconverged):
+        require_scf_converged(vaspruns, "displacement runs")
 
     result = parse_set_of_forces(phonon.dataset["natom"], vaspruns, verbose=False)
     if not result:
@@ -1020,6 +1038,7 @@ def parse_born_charges(
     output_dir: str | Path,
     vasprun_name: str = "vasprun.xml",
     outcar_name: str = "OUTCAR",
+    allow_unconverged: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Parse the per-atom Born effective-charge tensors and the electronic
     dielectric tensor from the LEPSILON output written to
@@ -1050,12 +1069,17 @@ def parse_born_charges(
     atoms, as opposed to Phonopy's own ``BORN`` file (used for LO-TO
     non-analytic corrections), which keeps only symmetry-independent atoms.
     ``epsilon`` has shape ``(3, 3)`` (electronic/high-frequency part).
+
+    A LEPSILON run whose SCF stopped at NELM short of EDIFF is refused;
+    ``allow_unconverged=True`` reads it anyway, with a warning
+    (``_convergence.py``).
     """
-    return _read_lepsilon(
-        Path(output_dir) / "born_charges", vasprun_name, outcar_name,
-        missing_hint="run generate_ir_calculation first, or check outcar_name/"
-                     "vasprun_name if the LEPSILON output was renamed",
-    )
+    with scf_gate(allow_unconverged):
+        return _read_lepsilon(
+            Path(output_dir) / "born_charges", vasprun_name, outcar_name,
+            missing_hint="run generate_ir_calculation first, or check outcar_name/"
+                         "vasprun_name if the LEPSILON output was renamed",
+        )
 
 
 def _read_lepsilon(
@@ -1071,6 +1095,7 @@ def _read_lepsilon(
         _require_phonopy()
         from phonopy.interface.vasp import VasprunxmlExpat, get_io_module_to_decompress
 
+        require_scf_converged([vasprun_path], "LEPSILON runs")
         myio = get_io_module_to_decompress(vasprun_path)
         with myio.open(vasprun_path, "rb") as f:
             vasprun = VasprunxmlExpat(f)
@@ -1092,6 +1117,7 @@ def _read_lepsilon(
 
     from ._outcar import load_outcar_for_reading
 
+    require_scf_converged([outcar_path], "LEPSILON runs")
     outcar = load_outcar_for_reading(outcar_path)
     outcar.read_lepsilon()
     born = np.asarray(outcar.born)
@@ -1180,7 +1206,9 @@ def _warn_if_imaginary(phonon: "Phonopy", directory: Path, what: str) -> None:
         )
 
 
-def parse_dfpt_force_constants(directory: str | Path, symprec: float = 1e-5) -> "Phonopy":
+def parse_dfpt_force_constants(
+    directory: str | Path, symprec: float = 1e-5, allow_unconverged: bool = False,
+) -> "Phonopy":
     """Force constants from a finished VASP IBRION=5-8 run in
     ``directory``, as a Phonopy object of that cell (treated as its own
     unit cell, like ``parse_force_sets``'s).
@@ -1190,7 +1218,9 @@ def parse_dfpt_force_constants(directory: str | Path, symprec: float = 1e-5) -> 
     in, and converts VASP 6's THz^2 unit), or failing that the OUTCAR's
     SECOND DERIVATIVES block. The structure is the run's POSCAR. The force
     constants are symmetrised (acoustic sum rule and index permutation),
-    as the finite-displacement route's are.
+    as the finite-displacement route's are. A run whose SCF stopped at
+    NELM short of EDIFF is refused unless ``allow_unconverged=True``
+    (``_convergence.py``).
     """
     _require_phonopy()
     from phonopy import Phonopy
@@ -1204,6 +1234,8 @@ def parse_dfpt_force_constants(directory: str | Path, symprec: float = 1e-5) -> 
             "with a dynmat block nor an OUTCAR with SECOND DERIVATIVES. Is "
             "this a finished IBRION=7/8 (or 5/6) calculation?"
         )
+    with scf_gate(allow_unconverged):
+        require_scf_converged([source], "second-derivative runs")
     structure = _run_structure(directory)
     if source.name == "vasprun.xml":
         fc, _ = parse_force_constants(source)
@@ -1340,7 +1372,9 @@ def _born_and_epsilon(directory: Path) -> tuple[np.ndarray, np.ndarray]:
     return parse_born_charges(directory)
 
 
-def gamma_modes(ir_dir: str | Path, fill=None) -> tuple[np.ndarray, np.ndarray, dict]:
+def gamma_modes(
+    ir_dir: str | Path, fill=None, allow_unconverged: bool = False,
+) -> tuple[np.ndarray, np.ndarray, dict]:
     """``(frequencies_cm1, eigendisplacements, provenance)`` at Gamma, from
     whichever kind of IR calculation ``ir_dir`` holds: a
     ``generate_ir_calculation`` root (Phonopy finite displacements, or a
@@ -1351,22 +1385,28 @@ def gamma_modes(ir_dir: str | Path, fill=None) -> tuple[np.ndarray, np.ndarray, 
     ``fill`` (a ``displace_within`` calculation only): what describes the
     atoms outside R. ``None`` or ``"clamped"`` keeps them fixed (the
     partial Hessian); a ``hessian.BulkFiller`` or ``hessian.MLIPFiller``
-    builds a hybrid Hessian of the whole cell (see ``hessian.py``)."""
-    ir_dir = Path(ir_dir)
-    if is_partial_hessian_directory(ir_dir):
-        from .hessian import resolve_filler
+    builds a hybrid Hessian of the whole cell (see ``hessian.py``).
 
-        filler = resolve_filler(fill)
-        if filler.name == "clamped":
-            freqs_cm1, eigendisplacements, _, provenance = partial_hessian_modes(ir_dir)
-            return freqs_cm1, eigendisplacements, provenance
-        phonon, provenance = _hybrid_phonon(ir_dir, filler)
-        freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
-        return freqs_cm1, eigendisplacements, provenance
-    _refuse_fill_off_partial(fill, ir_dir)
-    phonon, provenance = _mode_phonon(ir_dir)
-    freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
-    return freqs_cm1, eigendisplacements, provenance
+    A run whose SCF stopped at NELM short of EDIFF is refused, the bulk
+    filler's included; ``allow_unconverged=True`` reads it anyway and
+    records it in the provenance under ``scf_convergence``
+    (``_convergence.py``)."""
+    ir_dir = Path(ir_dir)
+    with scf_gate(allow_unconverged) as gate:
+        if is_partial_hessian_directory(ir_dir):
+            from .hessian import resolve_filler
+
+            filler = resolve_filler(fill)
+            if filler.name == "clamped":
+                freqs_cm1, eigendisplacements, _, provenance = partial_hessian_modes(ir_dir)
+            else:
+                phonon, provenance = _hybrid_phonon(ir_dir, filler)
+                freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
+        else:
+            _refuse_fill_off_partial(fill, ir_dir)
+            phonon, provenance = _mode_phonon(ir_dir)
+            freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
+    return freqs_cm1, eigendisplacements, {**provenance, **gate.provenance()}
 
 
 def mode_cell(ir_dir: str | Path) -> Structure:
@@ -1483,7 +1523,7 @@ def _warn_if_born_sum_nonzero(
         "gamma_point_ir_spectrum's docstring for what that does and does "
         "not fix."
     )
-    warnings.warn(f"{where}{_BORN_SUM_WHY} {fix}", stacklevel=3)
+    warnings.warn(f"{where}{_BORN_SUM_WHY} {fix}", stacklevel=4)
 
 
 # ---------------------------------------------------------------------------
@@ -1842,6 +1882,7 @@ def gamma_point_ir_spectrum(
     born_from: str | Path | None = None,
     check_eps_ion: bool = True,
     fill=None,
+    allow_unconverged: bool = False,
 ) -> Spectrum:
     """End-to-end IR post-processing of a completed ``generate_ir_calculation``
     directory: parse forces -> force constants -> Gamma-point frequencies and
@@ -1974,8 +2015,24 @@ def gamma_point_ir_spectrum(
     ``Cd_sv`` give Z* that are not comparable, and the species-sequence
     check cannot see that (see ``_donor_potcar_titles``). None of these
     keys appear when ``born_from`` is ``None``.
+
+    Every VASP run read here (displacements, LEPSILON, a DFPT run, the
+    donor, a bulk filler's) is refused if its SCF stopped at NELM short of
+    EDIFF: VASP exits normally then, and what it printed is noise.
+    ``allow_unconverged=True`` reads them anyway, with a warning, and
+    ``metadata["scf_convergence"]`` lists the ones let through
+    (``_convergence.py``).
     """
-    output_dir = Path(output_dir)
+    with scf_gate(allow_unconverged) as gate:
+        return _gamma_point_ir_spectrum(
+            Path(output_dir), drop_below_cm1, nac, metadata, born_from, check_eps_ion, fill, gate,
+        )
+
+
+def _gamma_point_ir_spectrum(output_dir, drop_below_cm1, nac, metadata, born_from, check_eps_ion, fill,
+                             gate) -> Spectrum:
+    """``gamma_point_ir_spectrum``'s body, inside its ``scf_gate``. Its
+    warnings are raised one frame deeper, so their stacklevels count it."""
     partial_modes = None
     if is_partial_hessian_directory(output_dir):
         from .hessian import nac_refusal, resolve_filler
@@ -2026,7 +2083,7 @@ def gamma_point_ir_spectrum(
         approximation = _born_approximation_text(
             output_dir, born_from, nac, local_lepsilon
         )
-        warnings.warn(approximation, stacklevel=2)
+        warnings.warn(approximation, stacklevel=3)
         donor_metadata = {
             "born_from": str(born_from.resolve()),
             "born_from_cell": str(donor_cell_path.resolve()),
@@ -2143,7 +2200,7 @@ def gamma_point_ir_spectrum(
                 if check_eps_ion:
                     raise ValueError(check["message"])
                 check["status"] = "failed, overridden (check_eps_ion=False)"
-                warnings.warn(check["message"], stacklevel=2)
+                warnings.warn(check["message"], stacklevel=3)
             mode_metadata["eps_ion_check"] = check
 
     md = {
@@ -2152,6 +2209,7 @@ def gamma_point_ir_spectrum(
         "born_charge_sum": zstar_sum,
         "nac": nac,
         **donor_metadata,
+        **gate.provenance(),
         **(metadata or {}),
     }
     return ir_spectrum_from_arrays(
