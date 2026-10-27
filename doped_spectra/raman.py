@@ -646,6 +646,20 @@ def tensor_raman_spectrum(
         "tensor_provider": {
             "provides": list(provides),
             "model": getattr(provider, "record", None),
+            # What the provider's number is, so a normalisation error is
+            # traceable: a rank-2, dimensionless chi of this cell (intensive),
+            # converted at the provider's edge from the model's own
+            # convention (TNEP: extensive N chi unless extensive=False).
+            "response": {
+                "quantity": "chi = eps_inf - I", "rank": 2, "units": "dimensionless",
+                "convention": "intensive: per cell, as returned by provider.susceptibility",
+                "model_output_extensive": getattr(provider, "extensive", None),
+                "normalisation": ("divided by the atom count (TNEPTensorProvider, extensive=True)"
+                                  if getattr(provider, "extensive", None) else
+                                  "as returned" if getattr(provider, "extensive", None) is False else
+                                  "provider-defined (not a TNEPTensorProvider)"),
+                "validated": False,
+            },
             "note": "eps = I + chi from the model at each +/-Q displacement; "
                     "the activity tensor, the central difference and the average are "
                     "raman.py's own, unchanged",

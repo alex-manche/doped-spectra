@@ -199,12 +199,26 @@ def test_only_a_passing_validation_of_the_same_weights_marks_a_spectrum_validate
     assert model["licence"] == "unknown" and "factory" in model["weights_sha256"]
     record = validate_model(calculator, out, held_out=_held_out(structure, fc), model=model)
 
+    # Matched by name only (a factory has no weights hash): not validated,
+    # and the record says why.
     _, _, provenance = ir.gamma_modes(out, fill=MLIPFiller(calculator, model=model, validation=record))
-    assert provenance["hybrid_hessian"]["mlip"]["validated"] is True
+    mlip = provenance["hybrid_hessian"]["mlip"]
+    assert mlip["validated"] is False and mlip["validation_status"] == "identity_unverifiable"
+    assert mlip["identity"] == "name_only"
+
+    # The same bytes on both sides: validated, for the record's scope.
+    hashed = {**model, "weights_sha256": "a" * 64}
+    record = validate_model(calculator, out, held_out=_held_out(structure, fc), model=hashed)
+    assert record["scope"]["species"] == sorted({s.specie.symbol for s in structure})
+    _, _, provenance = ir.gamma_modes(out, fill=MLIPFiller(calculator, model=hashed, validation=record))
+    mlip = provenance["hybrid_hessian"]["mlip"]
+    assert mlip["validated"] is True and mlip["validation_status"] == "passed" and mlip["identity"] == "sha256"
+
     other = {**model, "weights_sha256": "0" * 64}
     _, _, provenance = ir.gamma_modes(out, fill=MLIPFiller(calculator, model=other, validation=record))
     mlip = provenance["hybrid_hessian"]["mlip"]
     assert mlip["validated"] is False and "other weights" in mlip["validation"]["note"]
+    assert mlip["validation_status"] == "different_weights"
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +361,10 @@ def test_the_cli_parses_validates_and_writes_training_data(tmp_path, capsys):
     assert "validated = True" in capsys.readouterr().out
     assert cli.main(["ir", "parse", "--dir", str(out), "--fill", "mlip", *model, "--mlip-validation",
                      str(record), "--output", str(spectrum)]) == 0
-    assert json.loads(spectrum.read_text())["metadata"]["hybrid_hessian"]["mlip"]["validated"] is True
+    # A module:function factory has no weights file to hash, so the passing
+    # record can only be matched to it by name: not called validated.
+    mlip = json.loads(spectrum.read_text())["metadata"]["hybrid_hessian"]["mlip"]
+    assert mlip["validated"] is False and mlip["validation_status"] == "identity_unverifiable"
 
     assert cli.main(["ir", "parse", "--dir", str(out), "--fill", "mlip"]) == 2
     assert "--fill mlip needs --model" in capsys.readouterr().err
@@ -356,7 +373,7 @@ def test_the_cli_parses_validates_and_writes_training_data(tmp_path, capsys):
     # belong to, since --backend nep takes a model too (backends/nep.py).
     assert "--model belongs to --fill mlip or --backend nep" in capsys.readouterr().err
     assert cli.main(["ir", "parse", "--dir", str(out), "--mlip-relax"]) == 2
-    assert "belong to --fill mlip" in capsys.readouterr().err
+    assert "--mlip-relax belongs to --fill mlip" in capsys.readouterr().err
 
     runs = tmp_path / "runs"
     for name in ("disp-001", "disp-002"):

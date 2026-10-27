@@ -47,6 +47,8 @@ References
 
 from __future__ import annotations
 
+import warnings
+
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -77,7 +79,7 @@ NEP_MODEL_ROLES: dict[str, str] = {
 #: what each one is needed for. The names are calorine's
 #: (``calorine.env.calorine_getenv``), not this package's.
 NEP_COMMAND_VARIABLES: dict[str, tuple[str, str]] = {
-    "nep": ("CALORINE_NEP_COMMAND", "training a model (spec mlip), and batch prediction"),
+    "nep": ("CALORINE_NEP_COMMAND", "training a model (outside this package: GPUMD's nep), and batch prediction"),
     "gpumd": ("CALORINE_GPUMD_COMMAND", "molecular dynamics: the finite-temperature IR and Raman path"),
 }
 
@@ -407,6 +409,7 @@ def whole_cell_force_constants(
     distance: float = 0.01,
     symmetrize: bool = True,
     restore_sum_rule: bool = True,
+    check: bool = True,
 ) -> tuple["np.ndarray", dict]:
     """``(force_constants, record)`` for every atom of ``structure``, by
     central differences on a force provider.
@@ -446,6 +449,26 @@ def whole_cell_force_constants(
       correction is recorded, then ``hessian``'s own restoration is
       applied -- the same code the hybrid Hessian uses, rather than a
       second implementation of it. ``restore_sum_rule=False`` skips it.
+
+    Both are measured on the raw finite differences, before either
+    correction, and the raw numbers are what the record keeps under
+    ``raw``; the corrections applied are listed under ``corrections``.
+
+    The same policy as the hybrid route (``hessian.MLIPFiller``)
+    ---------------------------------------------------------------
+    - **reciprocity.** The largest raw asymmetry |Phi_ij - Phi_ji^T| is
+      held to ``mlip.CONSERVATIVE_TOLERANCE_EV_PER_ANG2``, the tolerance of
+      ``check_conservative``, and refused beyond it; ``check=False`` lets
+      it through and says so. What this proves is limited: a symmetric
+      finite-difference Jacobian at one geometry is *necessary* for forces
+      that are an energy gradient, not a proof that they are one.
+    - **residual forces.** One more force call at the undisplaced geometry
+      gives the model's residual force there, warned about above
+      ``mlip.RESIDUAL_FORCE_WARN_EV_PER_ANG``: the force constants are
+      taken away from the model's own minimum.
+
+    ``n_force_calls`` stays the 6N finite-difference calls;
+    ``n_force_calls_total`` adds the residual call.
     """
     import numpy as np
     from pymatgen.io.ase import AseAtomsAdaptor
@@ -453,10 +476,14 @@ def whole_cell_force_constants(
     if distance <= 0:
         raise ValueError(f"distance must be positive, got {distance}")
 
+    from .._model_checks import finite_or_none
+    from .mlip import CONSERVATIVE_TOLERANCE_EV_PER_ANG2, RESIDUAL_FORCE_WARN_EV_PER_ANG
+
     atoms = AseAtomsAdaptor.get_atoms(structure)
     reference = np.array(atoms.get_positions(), dtype=float)
     n = len(structure)
     fc = np.zeros((n, n, 3, 3))
+    residual = np.linalg.norm(np.asarray(provider.forces(atoms), dtype=float), axis=1)
 
     # One scratch cell, positions rewritten in place: the provider keeps its
     # own working copy (``AseForceProvider._working``), so nothing here has
@@ -474,19 +501,67 @@ def whole_cell_force_constants(
     finally:
         atoms.set_positions(reference)
 
-    asymmetry = float(np.abs(fc - fc.transpose(1, 0, 3, 2)).max())
+    # The raw diagnostics, before anything is imposed.
+    antisymmetric = fc - fc.transpose(1, 0, 3, 2)
+    asymmetry = float(np.abs(antisymmetric).max())
+    relative = finite_or_none(np.linalg.norm(antisymmetric) / np.linalg.norm(fc)) if np.any(fc) else None
+    raw_sum_rule = float(np.linalg.norm(fc.sum(axis=1), axis=(1, 2)).max())
+    if not np.all(np.isfinite(fc)):
+        raise ValueError("the provider returned non-finite forces: no force constants can be taken from them")
+    reciprocity = {
+        "test": "reciprocity of the whole finite-difference Hessian: max |Phi_ij - Phi_ji^T|",
+        "proves": "necessary, not sufficient, for forces that are an energy gradient",
+        "largest_asymmetry_ev_per_ang2": asymmetry,
+        "tolerance_ev_per_ang2": CONSERVATIVE_TOLERANCE_EV_PER_ANG2,
+        "status": "passed" if asymmetry <= CONSERVATIVE_TOLERANCE_EV_PER_ANG2 else "failed",
+    }
+    if reciprocity["status"] == "failed":
+        if check:
+            raise ValueError(
+                f"The model's finite-difference force constants are not reciprocal: |Phi_ij - Phi_ji^T| reaches "
+                f"{asymmetry:.4g} eV/A^2, beyond {CONSERVATIVE_TOLERANCE_EV_PER_ANG2:g}. Its forces are not "
+                "the gradient of one energy (or the displacement is far outside the harmonic range), so "
+                "symmetrising would hide a broken Hessian. check=False (CLI --no-conservative-check) uses it "
+                "anyway and records that."
+            )
+        reciprocity["status"] = "failed, used anyway (check=False, CLI --no-conservative-check)"
+    elif not check:
+        reciprocity["status"] = "passed (check=False: it would not have been refused)"
+    largest_residual = float(residual.max()) if n else 0.0
+    if largest_residual > RESIDUAL_FORCE_WARN_EV_PER_ANG:
+        warnings.warn(
+            f"The model's forces at the supplied geometry reach {largest_residual:.3g} eV/A (atom "
+            f"{int(residual.argmax())}): the geometry is not its minimum, and the force constants are taken "
+            "away from it (backends/mlip.py, part 3).",
+            stacklevel=3,
+        )
+
+    corrections = []
     if symmetrize:
         fc = 0.5 * (fc + fc.transpose(1, 0, 3, 2))
+        corrections.append("symmetrised: Phi <- (Phi + Phi^T) / 2")
     residual_before = float(np.linalg.norm(fc.sum(axis=1), axis=(1, 2)).max())
 
     record = {
         "source": "whole_cell_force_constants",
         "n_atoms": n,
         "n_force_calls": 6 * n,
+        "n_force_calls_total": 6 * n + 1,
         "displacement_ang": distance,
         "largest_asymmetry_ev_per_ang2": asymmetry,
         "symmetrized": symmetrize,
+        # After the symmetrisation (if any), before the sum rule is restored;
+        # the raw number, before either, is under "raw".
         "acoustic_sum_rule_residual_before_ev_per_ang2": residual_before,
+        "raw": {
+            "largest_asymmetry_ev_per_ang2": asymmetry,
+            "relative_asymmetry": relative,
+            "acoustic_sum_rule_residual_ev_per_ang2": raw_sum_rule,
+        },
+        "reciprocity_check": reciprocity,
+        "residual_force_max_ev_per_ang": largest_residual,
+        "residual_force_rms_ev_per_ang": float(np.sqrt(np.mean(residual**2))) if n else 0.0,
+        "corrections": corrections,
     }
     if restore_sum_rule:
         from ..hessian import _restore_acoustic_sum_rule
@@ -496,4 +571,5 @@ def whole_cell_force_constants(
         # collapses to one population, which is correct rather than a
         # misuse -- the whole cell came from one source.
         record["acoustic_sum_rule"] = _restore_acoustic_sum_rule(fc, list(range(n)))
+        corrections.append("acoustic sum rule restored on the self-terms (hessian._restore_acoustic_sum_rule)")
     return fc, record

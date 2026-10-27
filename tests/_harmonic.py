@@ -262,3 +262,20 @@ def harmonic_factory(device: str = "cpu", dtype: str = "float64"):
     """``--model _harmonic:harmonic_factory``: a HarmonicCalculator of the
     cell and force constants in ``FACTORY_MODEL``."""
     return HarmonicCalculator(FACTORY_MODEL["structure"], FACTORY_MODEL["force_constants"])
+
+
+def exploding_factory(device: str = "cpu", dtype: str = "float64"):
+    """``--model _harmonic:exploding_factory``: fails if it is ever loaded,
+    so a test can show an invalid flag combination was refused first."""
+    raise AssertionError("the model was loaded before the options were checked")
+
+
+def with_charge_header(vasprun_text: str, nelect: float, atomtypes) -> str:
+    """``vasprun_text`` with the ``<parameters>`` NELECT and ``<atominfo>``
+    atomtypes (``[(count, element, zval), ...]``) a real run carries, in
+    front of the first ionic step: what the charge reader looks for."""
+    rows = "".join(f"<rc><c>{n}</c><c>{el}</c><c>1.0</c><c>{z}</c><c>PAW_PBE {el}</c></rc>"
+                   for n, el, z in atomtypes)
+    header = (f'<parameters><separator name="electronic"><i name="NELECT"> {nelect} </i></separator></parameters>'
+              f'<atominfo><array name="atomtypes"><set>{rows}</set></array></atominfo>')
+    return vasprun_text.replace("<calculation>", header + "<calculation>", 1)

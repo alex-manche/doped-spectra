@@ -33,13 +33,18 @@ doped-spectra <installed version>
 
 Techniques needing phonopy ('phonons' extra): ir, raman
 Techniques needing galore ('photoemission' extra): photoemission
-Always available (core dependencies only): nmr, xps, xas/xanes/exafs, optical, pl
+Core dependencies only: nmr, xps, xas/xanes/exafs, optical, tas, pl (pl needs doped>=3.2.1)
   ... but the XAS family's FEFF backend needs the external FEFF binary above
       to *run* (setup and parse do not); its VASP backend needs no extra code,
       and is currently problematic -- see docs/xas-diagnosis.md.
 
-Install everything with:  pip install -e ".[all]"
+The Python extras this checks:  pip install -e ".[all]"  (phonons, photoemission, magres,
+  notebooks, tests). Not included: mlip (mace-torch), nep (calorine), MatterSim, and the
+  external engines -- VASP, FEFF, GPAW -- which are installed and licensed separately.
 ```
+
+(Abridged: `spec info` also lists every IR/Raman route -- where its modes
+and response come from, what it needs, and what evidence exists for it.)
 
 Run this first whenever something doesn't work. It's the fastest way to
 tell "my environment is missing a dependency" from "something is

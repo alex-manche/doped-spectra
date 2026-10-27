@@ -531,6 +531,9 @@ def test_raman_from_a_provider_is_the_vasp_route_with_eps_from_the_model(tmp_pat
     assert spectrum.kind == "raman" and spectrum.units == "cm-1" and spectrum.is_stick
     assert spectrum.metadata["epsilon_source"] == "tensor_provider"
     assert spectrum.metadata["tensor_provider"]["model"]["name"] == "bond-polarisability"
+    response = spectrum.metadata["tensor_provider"]["response"]
+    assert response["rank"] == 2 and response["units"] == "dimensionless" and response["validated"] is False
+    assert response["normalisation"].startswith("provider-defined")
     assert len(spectrum.positions) == len(spectrum.metadata["mode_indices"]) > 0
 
     # The same numbers through raman.py's own array layer, with eps handed in
@@ -549,21 +552,42 @@ def test_raman_from_a_provider_is_the_vasp_route_with_eps_from_the_model(tmp_pat
         )
 
 
+def _modes_of(structure):
+    from test_atomic_raman import _springs
+
+    from doped_spectra import ir
+    from doped_spectra.phonons import gamma_eigendisplacements
+
+    return gamma_eigendisplacements(ir._phonon_with_force_constants(structure, _springs(structure)))
+
+
+def _strained_primitive():
+    """Primitive CdTe with an orthorhombic strain of 2% and 4%: the three
+    optical modes of the cubic cell (one T2 manifold) split to about 132,
+    135 and 138 cm^-1 in this spring model, so a 1 cm^-1 window can hold
+    exactly one of them."""
+    from pymatgen.core import Lattice, Structure
+    from test_atomic_raman import _primitive
+
+    cubic = _primitive()
+    return Structure(Lattice(cubic.lattice.matrix @ np.diag([1.0, 1.02, 1.04])), cubic.species, cubic.frac_coords)
+
+
 def test_raman_scales_with_the_models_susceptibility_and_keeps_the_filters(tmp_path):
     """Intensity goes as (d chi / dQ)^2, so a model 10% stronger is 21%
     brighter; and a frequency filter still selects modes, since a cheap
-    model is a reason to afford more of them, not to stop recording which."""
+    model is a reason to afford more of them, not to stop recording which.
+    On a nondegenerate cell, so that the window can actually remove modes."""
     pytest.importorskip("phonopy")
-    from test_atomic_raman import _model, _primitive, _springs
+    from test_atomic_raman import _model
 
-    from doped_spectra import ir, raman
-    from doped_spectra.phonons import gamma_eigendisplacements
+    from doped_spectra import raman
 
-    structure = _primitive()
+    structure = _strained_primitive()
     model = _model(structure)
-    freqs, vectors = gamma_eigendisplacements(
-        ir._phonon_with_force_constants(structure, _springs(structure))
-    )
+    freqs, vectors = _modes_of(structure)
+    optical = np.sort(freqs[freqs > 1.0])
+    assert len(optical) == 3 and np.min(np.diff(optical)) > 2.0  # nondegenerate, by construction
 
     base = raman.tensor_raman_spectrum(structure, freqs, vectors, _BondModelProvider(model))
     stronger = raman.tensor_raman_spectrum(
@@ -577,8 +601,45 @@ def test_raman_scales_with_the_models_susceptibility_and_keeps_the_filters(tmp_p
         mode_filter=lambda j, f: f > highest - 1.0,
         mode_filter_description="within 1 cm^-1 of the highest mode",
     )
-    assert len(filtered.metadata["mode_indices"]) < len(base.metadata["mode_indices"])
+    # The default filter is f > 0, which also keeps an acoustic mode whose
+    # numerical zero came out positive; the three optical modes are what
+    # the window acts on.
+    assert int(np.sum(base.positions > 1.0)) == 3
+    assert len(filtered.metadata["mode_indices"]) == 1
+    assert filtered.positions[0] == pytest.approx(highest)
     assert filtered.metadata["mode_filter_description"] == "within 1 cm^-1 of the highest mode"
+    # The kept mode's intensity is the same number either way: filtering
+    # selects, it does not rescale.
+    kept = base.metadata["mode_indices"].index(filtered.metadata["mode_indices"][0])
+    assert filtered.intensities[0] == pytest.approx(base.intensities[kept], rel=1e-10)
+
+
+def test_a_window_on_a_degenerate_manifold_keeps_all_of_it(tmp_path):
+    """The cubic cell's three optical modes are one T2 manifold, degenerate
+    to numerical precision. A window around that frequency keeps all three:
+    a degenerate set is one line, and dropping some of its members by index
+    would make the line's intensity depend on an arbitrary basis choice.
+    The summed intensity is basis-independent, so it is the same whichever
+    eigenvectors the solver returned."""
+    pytest.importorskip("phonopy")
+    from test_atomic_raman import _model, _primitive
+
+    from doped_spectra import raman
+
+    structure = _primitive()
+    model = _model(structure)
+    freqs, vectors = _modes_of(structure)
+    optical = freqs[freqs > 1.0]
+    assert len(optical) == 3 and np.ptp(optical) < 1e-6
+
+    highest = float(np.max(freqs))
+    windowed = raman.tensor_raman_spectrum(
+        structure, freqs, vectors, _BondModelProvider(model), mode_filter=lambda j, f: f > highest - 1.0,
+    )
+    every = raman.tensor_raman_spectrum(structure, freqs, vectors, _BondModelProvider(model))
+    assert len(windowed.metadata["mode_indices"]) == 3
+    optical_part = every.intensities[every.positions > 1.0]
+    assert windowed.intensities.sum() == pytest.approx(optical_part.sum(), rel=1e-10)
 
 
 def test_a_rank1_model_is_refused_for_raman():

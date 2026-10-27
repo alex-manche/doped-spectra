@@ -76,6 +76,14 @@ dependencies = [
     # doped's git history) -- first released in 3.2.1 (the earliest tag
     # containing that commit), not 3.0/3.1.x.
     "doped>=3.2.1",
+    # pydefect is doped's own dependency (doped 3.2.1 asks only >=0.9.9), but
+    # this package reads the eFNV corrections doped stores as pydefect
+    # objects (charge.potential_alignment_from_entry), and a JSON written
+    # with pydefect 0.10.1 -- tests/data/CdTe_vCd-2_charged_pair, stamped
+    # 0.10.1 -- does not load on 0.9.9, whose ExtendedFnvCorrection has no
+    # defect_region (checked directly, 2026-10-27). 0.10.1 is the version
+    # checked; from_doped._loadfn_with_versions names it on failure.
+    "pydefect>=0.10.1",
     # YAML manifests (raman_manifest.yaml, nmr_manifest.yaml) are a
     # package-wide persistence pattern now, used by techniques (NMR) that
     # have nothing to do with phonons -- a core dependency, not gated
