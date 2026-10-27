@@ -1092,7 +1092,7 @@ defects:
 | IR | each mode's integrated absorption on a Lorentzian, defect cell less bulk, cm² | α, cm⁻¹ |
 | Raman | activity relative to the bulk's strongest line, per volume | relative |
 | photoemission | weighted PDOS from `compare_bulk_defect_pdos`, defect cell less bulk | per cm³ |
-| NMR, XPS | the sites within R moved from the bulk's line to their own shifts | the bulk line, area one |
+| NMR, XPS | each site within R moved from its own bulk site's line to its shift; an atom the cell has not, its line taken away | the bulk's sites' lines, area one |
 | XAS | the absorbers within R, their spectra less the bulk's | per absorber |
 
 - **Raman** gives relative intensities only. An absolute cross-section
@@ -1102,6 +1102,22 @@ defects:
   taken as the bulk's; one shifted by more than half a linewidth is
   warned about. A charged XPS or XAS cell needs its alignment, as the
   parses refuse one without.
+- **NMR, XPS: each site against its own.** A host's inequivalent sites
+  of one species sit at different shifts: NFPP's 15 O sites span 1.82 eV
+  of O 1s. So the bulk's line is its sites' lines, each at its shift
+  against the species' mean over atoms, and the defect cell's atoms are
+  paired with their own bulk sites by position (`geometry.pair_sites`:
+  one to one, least total displacement, minimum image; refused for two
+  cells that are not one supercell). Each site within R moves from its
+  own bulk site's line to its shift. A bulk atom with no partner (a
+  vacancy of the species, or the site a substitution took) takes its
+  line away, and one beyond R is refused. Against one line at zero, each
+  site's shift would carry its own site's offset into the defect signal:
+  on NFPP, O 1s sites more than 8 Å from Ti_Fe sit at −0.60 to +1.25 eV
+  against the species mean, and at −0.12 to −0.05 eV against their own
+  sites. A bulk set up on its inequivalent sites reports one per group,
+  with the group's size; each atom takes its group's value, and a
+  grouping that symmetry (symprec 0.01) cannot reproduce is refused.
 - **NMR across two cells** carries the difference of their G=0 terms in
   every shift. On the real CdTe pair in `tests/data` it is 369.2 ppm
   (821.8 in the bulk, 452.7 in v_Cd(0)), recorded as
@@ -1185,12 +1201,21 @@ as the sum rule says it must; the NMR site fraction on synthetic shifts;
 Raman against the bulk's strongest line; concentrations and fractions
 against doped's own `get_fermi_level_and_concentrations` on
 `tests/data/CdTe_doped_thermo`, to 10⁻⁶; the NMR route on the real bulk
-and v_Cd(0) shieldings; and each refusal.
+and v_Cd(0) shieldings; and each refusal. On a host with two O sites, 4
+and 8, 1 eV apart (through `spec xps setup` manifests and ICORELEVEL
+OUTCARs): a defect cell whose sites all sit where their bulk sites do
+gives no excess, where one line at zero gave one; one site moved by
+0.3 eV moves exactly one atom's line from its own site; a vacancy takes
+exactly one atom's line away, at its site; and where every atom of the
+species is one site, the result is the one-line route's. `pair_sites`
+finds each atom's own site in a shuffled, relaxed cell, and the vacancy
+and the substituted site.
 
 **Not done:** EXAFS (the site-resolved pattern of XAS, on χ(k)); a
 visibility table or scan for TAS; Raman absolute cross-sections; the local
 field; and any check on real defect data, which waits for the prepared
-runs of package A.
+runs of package A. XAS still moves each absorber from the bulk's mean
+spectrum, which is wrong for a host whose absorbers are not all one site.
 
 ## XRD: the average crystal, not the supercell
 

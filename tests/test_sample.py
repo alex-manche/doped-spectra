@@ -298,6 +298,259 @@ def test_the_site_fraction_on_a_synthetic_cell_with_known_shifts():
     assert _area(grid, signal, -20, 30) == pytest.approx(0.0, abs=1e-3 * fraction)
 
 
+# ---------------------------------------------------------------------------
+# Site routes on a host with inequivalent sites: each site against its own
+# ---------------------------------------------------------------------------
+
+
+def _rocksalt_supercell():
+    from pymatgen.core import Lattice, Structure
+
+    cell = Structure(Lattice.cubic(5.64), ["Na"] * 4 + ["Cl"] * 4,
+                     [[0, 0, 0], [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5],
+                      [0.5, 0, 0], [0, 0.5, 0], [0, 0, 0.5], [0.5, 0.5, 0.5]])
+    return cell * (2, 2, 2)
+
+
+def test_pair_sites_finds_each_atoms_own_site_a_vacancy_and_a_substitution():
+    """A defect cell in another order, one Na removed, one Cl replaced by
+    Br and a neighbour relaxed 0.3 A: every Na and Cl pairs with its own
+    bulk site, and what the bulk has and the defect cell has not is the
+    vacancy, or the substituted site."""
+    from doped_spectra.geometry import pair_sites
+
+    bulk = _rocksalt_supercell()
+    vacancy, substituted, relaxed = 0, 40, 1
+    defect = bulk.copy()
+    defect.replace(substituted, "Br")
+    defect.translate_sites([relaxed], [0.3, 0.0, 0.0], frac_coords=False)
+    defect.remove_sites([vacancy])
+    order = np.random.default_rng(0).permutation(len(defect))
+    shuffled = defect.copy()
+    for new, old in enumerate(order):
+        shuffled.replace(new, defect[old].species, defect[old].frac_coords)
+    own = {new: old + 1 for new, old in enumerate(order)}  # the bulk index of each shuffled atom, but the vacancy's
+
+    na = pair_sites(shuffled, bulk, "Na")
+    assert na["removed"] == [vacancy] and na["added"] == []
+    assert all(na["partners"][i] == own[i] for i in na["partners"])
+    assert na["largest_displacement_ang"] == pytest.approx(0.3, abs=1e-9)
+    assert na["tolerance_ang"] == pytest.approx(5.64 / np.sqrt(2) / 2)
+    cl = pair_sites(shuffled, bulk, "Cl")
+    assert cl["removed"] == [substituted] and cl["added"] == []
+    assert all(cl["partners"][i] == own[i] for i in cl["partners"])
+
+
+def test_pair_sites_refuses_another_supercell():
+    from doped_spectra.geometry import pair_sites
+
+    bulk = _rocksalt_supercell()
+    other = bulk.copy()
+    other.scale_lattice(bulk.volume * 1.03)
+    with pytest.raises(ValueError, match="not the same supercell"):
+        pair_sites(other, bulk, "Na")
+
+
+def _site_rows(shifts, distances, species="O"):
+    return [{"site_index": i, "species": species, "distance_ang": d, "shift_eV": s}
+            for i, (s, d) in enumerate(zip(shifts, distances))]
+
+
+# Two inequivalent O sites 1 eV apart, 4 and 8 of them: their mean is zero.
+_OFFSETS = np.array([-2 / 3] * 4 + [1 / 3] * 8)
+_DISTANCES = [2.1] * 2 + [5.0] * 2 + [2.0] * 4 + [5.0] * 4
+_DENSITY = 1.0e22
+
+
+def _two_site_excess(shifts, *, bulk_shifts=None, removed=(), linewidth=0.02):
+    grid = np.linspace(-3.0, 3.0, 60001)
+    partners = {i: i for i in range(len(shifts))} if bulk_shifts is not None else None
+    return grid, sample.site_excess_from_rows(
+        _site_rows(shifts, _DISTANCES), value_key="shift_eV", species="O", grid=grid, linewidth=linewidth,
+        radius=3.0, species_density_cm3=_DENSITY, kind="xps", units="eV", volume_a3=1000.0,
+        bulk_shifts=bulk_shifts, partners=partners, removed=removed)
+
+
+def test_one_site_per_species_gives_what_the_one_line_route_gave():
+    """Where every atom of the species is one site (CdTe), its own site is
+    the bulk's line at zero: the result is the one-line route's."""
+    shifts = [1.0, 0.5, 0.0, 0.0, 0.2, 0.2, 0.2, 0.2, 0.0, 0.0, 0.0, 0.0]
+    grid, (one_line, bulk_one_line) = _two_site_excess(shifts)
+    _, (own, bulk_own) = _two_site_excess(shifts, bulk_shifts={i: 0.0 for i in range(12)})
+    assert np.abs(own.intensities - one_line.intensities).max() < 1e-12 * np.abs(one_line.intensities).max()
+    assert np.abs(bulk_own.intensities - bulk_one_line.intensities).max() < 1e-12
+
+
+def _line(grid, position, fwhm=0.02):
+    from doped_spectra.core import lorentzian
+
+    return lorentzian(grid, position, fwhm)
+
+
+def test_a_host_with_two_sites_and_no_defect_has_no_excess():
+    """The known answer the one-line route gets wrong: a defect cell whose
+    sites all sit where their own bulk sites do changes nothing. The
+    bulk's line is its two sites' lines, area one, centred on zero."""
+    offsets = {i: float(o) for i, o in enumerate(_OFFSETS)}
+    grid, (excess, bulk) = _two_site_excess(list(_OFFSETS), bulk_shifts=offsets)
+    assert np.abs(excess.intensities).max() == 0.0
+    expected = (4 * _line(grid, -2 / 3) + 8 * _line(grid, 1 / 3)) / 12
+    assert np.abs(bulk.intensities - expected).max() < 1e-12 * expected.max()
+    assert excess.metadata["bulk_sites"] == 12 and excess.metadata["bulk_site_spread"] == pytest.approx(1.0)
+    # The one-line route moves the 6 sites within R from zero to their own
+    # sites, and reads the far sites' own offsets as the defect's reach.
+    with pytest.warns(UserWarning, match="R leaves part of the defect out"):
+        _, (wrong, _) = _two_site_excess(list(_OFFSETS))
+    assert np.abs(wrong.intensities).max() > 0.1 / _DENSITY
+
+
+def test_a_perturbed_site_moves_one_atoms_line_from_its_own_sites_position():
+    """One of the four second sites within R moved by +0.3 eV: one atom's
+    line goes from +1/3 to +1/3 + 0.3, per defect, and nothing else
+    changes."""
+    offsets = {i: float(o) for i, o in enumerate(_OFFSETS)}
+    shifts = list(_OFFSETS)
+    shifts[4] += 0.3
+    grid, (excess, _) = _two_site_excess(shifts, bulk_shifts=offsets)
+    expected = (_line(grid, 1 / 3 + 0.3) - _line(grid, 1 / 3)) / _DENSITY
+    assert np.abs(excess.intensities - expected).max() < 1e-9 * np.abs(expected).max()
+    perturbed = [s for s in excess.metadata["sites"] if s["site_index"] == 4][0]
+    assert perturbed["shift_against_own_site"] == pytest.approx(0.3)
+    assert excess.metadata["largest_shift_beyond_radius"] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_a_vacancy_of_the_observed_species_takes_its_atoms_line_away():
+    """A first-site atom the defect cell has not (removed): the excess is
+    minus one atom's line at that site, per defect, and the other sites,
+    unchanged, add nothing."""
+    offsets = {i: float(o) for i, o in enumerate(_OFFSETS)}
+    offsets[12] = -2 / 3  # the bulk's fifth first-site atom, gone from the defect cell
+    grid = np.linspace(-3.0, 3.0, 60001)
+    excess, bulk = sample.site_excess_from_rows(
+        _site_rows(list(_OFFSETS), _DISTANCES), value_key="shift_eV", species="O", grid=grid, linewidth=0.02,
+        radius=3.0, species_density_cm3=_DENSITY, kind="xps", units="eV", volume_a3=1000.0,
+        bulk_shifts=offsets, partners={i: i for i in range(12)}, removed=[12])
+    expected = -_line(grid, -2 / 3) / _DENSITY
+    assert np.abs(excess.intensities - expected).max() < 1e-12 * np.abs(expected).max()
+    assert excess.metadata["removed_per_defect"] == 1
+
+
+def _write_core_levels(path: Path, eigenvalues) -> None:
+    """An ICORELEVEL = 1 OUTCAR, as test_cli's _write_fake_xps_outcar
+    writes one, with each atom's own 1s eigenvalue."""
+    header = (" vasp.6.4.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
+              " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
+              " IBRION =     -1\n\n"
+              f"   number of dos      NEDOS =    301   number of ions     NIONS =      {len(eigenvalues)}\n")
+    lines = [" the core state eigenenergies are"]
+    lines += [f"      {i}- 1s   {value:.4f}" for i, value in enumerate(eigenvalues, start=1)]
+    lines.append(" E-fermi :   0.1302     XC(G=0):  -7.9677    alpha+bet : -5.0607")
+    path.write_text(header + "\n".join(lines) + "\n")
+
+
+def _tetragonal_host():
+    """ABO3 in P4/mmm, 2 x 2 x 1: O on two sites, 4 apical (z = 0) and 8
+    equatorial (z = 1/2), 2.1 and 2.0 A from their Ti."""
+    from pymatgen.core import Lattice, Structure
+
+    cell = Structure(Lattice.tetragonal(4.0, 4.2), ["Ba", "Ti", "O", "O", "O"],
+                     [[0, 0, 0], [0.5, 0.5, 0.5], [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5]])
+    return cell * (2, 2, 1)
+
+
+#: The 1s eigenvalues: apical O 1 eV less bound than equatorial.
+_LEVELS = {"Ba": -1000.0, "Ti": -4900.0, "apical": -500.0, "equatorial": -501.0}
+
+
+def _apical(site) -> bool:
+    return abs((site.frac_coords[2] + 0.5) % 1.0 - 0.5) < 0.25
+
+
+def _levels_of(structure, perturbed: dict | None = None):
+    out = []
+    for i, site in enumerate(structure):
+        symbol = site.specie.symbol
+        key = symbol if symbol != "O" else ("apical" if _apical(site) else "equatorial")
+        out.append((perturbed or {}).get(i, _LEVELS[key]))
+    return out
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_the_xps_route_on_a_host_with_two_o_sites(tmp_path):
+    """End to end through 'spec xps setup' manifests and ICORELEVEL OUTCARs.
+    The bulk is set up on its inequivalent sites (O: 4 and 8); the defect
+    cell, a Ti moved off centre, on every atom. Unperturbed, the excess is
+    nothing; one equatorial O 0.3 eV more bound moves one atom's line from
+    its site's +1/3 eV; an apical O removed takes one atom's line away from
+    -2/3 eV."""
+    from doped_spectra.xps import generate_xps_calculation
+
+    bulk = _tetragonal_host()
+    bulk_dir = tmp_path / "bulk"
+    generate_xps_calculation(bulk, bulk_dir)
+    _write_core_levels(bulk_dir / "OUTCAR", _levels_of(bulk))
+    ti = next(i for i, s in enumerate(bulk) if s.specie.symbol == "Ti")
+    moved = bulk.copy()
+    moved.translate_sites([ti], [0.05, 0.03, 0.02], frac_coords=False)
+    centre = list(moved[ti].frac_coords)
+    near_o = sorted((moved.get_distance(ti, j), j) for j, s in enumerate(moved) if s.specie.symbol == "O")
+    equatorial = next(j for d, j in near_o if not _apical(moved[j]))
+    apical = next(j for d, j in near_o if _apical(moved[j]))
+    grid = np.linspace(-3.0, 3.0, 60001)
+    density = 12 / (bulk.volume * 1e-24)
+
+    def excess(name, structure, perturbed=None):
+        directory = tmp_path / name
+        generate_xps_calculation(structure, directory)
+        _write_core_levels(directory / "OUTCAR", _levels_of(structure, perturbed))
+        return sample.site_shift_excess("xps", directory, bulk_dir, grid, species="O", linewidth=0.02, radius=2.5,
+                                        level="1s", defect_frac_coords=centre, alignment_eV=0.0)
+
+    # The bulk's mean O 1s binding energy is (4 x 500 + 8 x 501) / 12: the
+    # apical line at -2/3 eV, the equatorial at +1/3.
+    unperturbed, line = excess("unperturbed", moved)
+    assert np.abs(unperturbed.intensities).max() < 1e-9 / density
+    # 4 equatorial and 1 apical: c is not doubled, so the Ti's two apical
+    # neighbours are one atom and its image.
+    assert unperturbed.metadata["sites_within_radius"] == 5 and unperturbed.metadata["bulk_sites"] == 12
+    expected = (4 * _line(grid, -2 / 3) + 8 * _line(grid, 1 / 3)) / 12
+    assert np.abs(line.intensities - expected).max() < 1e-9 * expected.max()
+
+    perturbed, _ = excess("perturbed", moved, {equatorial: -501.3})
+    expected = (_line(grid, 1 / 3 + 0.3) - _line(grid, 1 / 3)) / density
+    assert np.abs(perturbed.intensities - expected).max() < 1e-6 * np.abs(expected).max()
+
+    vacancy = moved.copy()
+    vacancy.remove_sites([apical])
+    removed, _ = excess("vacancy", vacancy)
+    expected = -_line(grid, -2 / 3) / density
+    assert np.abs(removed.intensities - expected).max() < 1e-6 * np.abs(expected).max()
+    assert removed.metadata["removed_per_defect"] == 1 and removed.metadata["added_per_defect"] == 0
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_the_xps_route_refuses_a_bulk_its_symmetry_cannot_explain(tmp_path):
+    """The bulk reports one site per symmetry group, with its multiplicity.
+    A multiplicity that is not its group's leaves the other atoms' values
+    unknown: refused, not guessed."""
+    import yaml
+
+    from doped_spectra.xps import generate_xps_calculation
+
+    bulk = _tetragonal_host()
+    generate_xps_calculation(bulk, tmp_path / "bulk")
+    _write_core_levels(tmp_path / "bulk" / "OUTCAR", _levels_of(bulk))
+    manifest = yaml.safe_load((tmp_path / "bulk" / "xps_manifest.yaml").read_text())
+    for entry in manifest["entries"]:
+        if entry["species"] == "O" and entry["multiplicity"] == 8:
+            entry["multiplicity"] = 4
+    (tmp_path / "bulk" / "xps_manifest.yaml").write_text(yaml.safe_dump(manifest))
+    with pytest.raises(ValueError, match="multiplicit"):
+        sample.site_shift_excess("xps", tmp_path / "bulk", tmp_path / "bulk", np.linspace(-3, 3, 601), species="O",
+                                 linewidth=0.02, radius=2.5, level="1s", defect_frac_coords=[0.25, 0.25, 0.5],
+                                 alignment_eV=0.0)
+
+
 def test_raman_is_relative_to_the_bulks_strongest_line():
     from doped_spectra.core import Spectrum as S
 

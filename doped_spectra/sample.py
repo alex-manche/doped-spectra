@@ -41,8 +41,11 @@ defect and V_defect of host.
 - Raman: activities relative to the bulk's strongest line per volume. No
   absolute cross-section: that needs the laser frequency and resonance.
 - Photoemission: the excess PDOS from ``compare_bulk_defect_pdos``.
-- NMR, XPS: the sites within R, each moved from the bulk's line to its
-  own; the fraction of affected nuclei is N n_R / n_species.
+- NMR, XPS: the bulk's line is its sites' lines, area one. Each site
+  within R moves from its own bulk site's line to its own shift (sites
+  paired by position, ``geometry.pair_sites``), and an atom the defect
+  cell has not (a vacancy, a substituted site) takes its line away. The
+  fraction of affected nuclei is N n_R / n_species.
 - TAS: ``tas.defects_transient_absorption`` already is the sample
   spectrum, through ``spec tas defect --defects`` and the same file.
 - PL: not applicable. Concentration scales the intensity, not the shape.
@@ -763,33 +766,45 @@ def site_shift_excess(
     charge: int = 0,
     alignment_eV: float | None = None,
 ) -> tuple[Spectrum, Spectrum]:
-    """``(dS, S_bulk)`` for NMR or XPS of ``species``, site-resolved: the
-    bulk's line at shift zero holds every such nucleus (area one), and one
-    defect moves the n_R of them within ``radius`` to their own shifts,
-    each against the bulk (``shifts_vs_distance`` with the bulk as the
-    reference). N times the recorded ``affected_per_defect_cm3`` is the
-    fraction of nuclei affected, N n_R / n_species. A charged XPS cell
-    needs ``alignment_eV``, as ``spec xps parse`` refuses one without."""
+    """``(dS, S_bulk)`` for NMR or XPS of ``species``, site-resolved. The
+    bulk's line is its ``species`` sites' lines, area one, each at its own
+    shift against the species' bulk mean (one line at zero where the sites
+    are all equivalent). One defect moves the n_R sites within ``radius``,
+    each from its own bulk site's line (``geometry.pair_sites``) to its
+    shift against the same mean; an atom the defect cell has not, a
+    vacancy or the site a substitution took, takes its line away. Against
+    the species mean alone, each site's shift would carry its own site's
+    offset, and a host with inequivalent sites (NFPP's O 1s spans 1.8 eV)
+    would show as defect signal. N times the recorded
+    ``affected_per_defect_cm3`` is the fraction of nuclei affected,
+    N n_R / n_species. A charged XPS cell needs ``alignment_eV``, as
+    ``spec xps parse`` refuses one without."""
+    from .geometry import pair_sites
+
     defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
     cells = {d: _structure_of(d) if any((d / n).exists() for n in ("POSCAR", "CONTCAR")) else None
              for d in (defect_dir, bulk_dir)}
     if technique == "nmr":
-        from .nmr import parse_nmr_calculation, shifts_vs_distance
+        from .nmr import nmr_shifts, parse_nmr_calculation, shifts_vs_distance
 
         defect = parse_nmr_calculation(defect_dir, structure=cells[defect_dir])
         bulk = parse_nmr_calculation(bulk_dir, structure=cells[bulk_dir])
         structure = defect.structure or _structure_of(defect_dir)
-        frac = defect_frac_coords if defect_frac_coords is not None else defect.metadata.get("defect_frac_coords")
-        if frac is None:
-            raise ValueError(f"{defect_dir}: where is the defect? Give defect_frac_coords in the defects file")
+        frac = _defect_position(defect, defect_frac_coords, defect_dir)
         rows = shifts_vs_distance(defect, structure, frac, reference=bulk)
+        # The bulk's own sites against its mean: a second parse, since
+        # nmr_shifts reads "reference is result" as self-referencing near a
+        # defect.
+        own = nmr_shifts(bulk, parse_nmr_calculation(bulk_dir, structure=cells[bulk_dir]))
+        bulk_values = {site.index: float(value) for site, value in zip(bulk.sites, own)}
         key, kind, units = "shift_ppm", "nmr", "ppm"
         # Each cell adds its own G=0 term to every shielding (nmr.py, "G=0
         # handling"); against an external bulk they differ, and the
         # difference sits in every shift as a constant. Recorded.
         g0_offset = _g0_constant(bulk) - _g0_constant(defect)
     elif technique == "xps":
-        from .xps import parse_xps_calculation, shifts_vs_distance
+        from .geometry import distance_table
+        from .xps import core_level_shifts, parse_xps_calculation
 
         if level is None:
             raise ValueError("XPS needs the core level (level=, CLI --level)")
@@ -802,10 +817,18 @@ def site_shift_excess(
         defect = parse_xps_calculation(defect_dir, levels=[level], structure=cells[defect_dir])
         bulk = parse_xps_calculation(bulk_dir, levels=[level], structure=cells[bulk_dir])
         structure = defect.structure or _structure_of(defect_dir)
-        frac = defect_frac_coords if defect_frac_coords is not None else defect.metadata.get("defect_frac_coords")
-        if frac is None:
-            raise ValueError(f"{defect_dir}: where is the defect? Give defect_frac_coords in the defects file")
-        rows = shifts_vs_distance(defect, structure, frac, level, reference=bulk, alignment_shift=alignment_eV or 0.0)
+        frac = _defect_position(defect, defect_frac_coords, defect_dir)
+        shifts = _per_atom(core_level_shifts(defect, bulk, level, alignment_shift=alignment_eV or 0.0),
+                           defect, structure, species, level, defect_dir)
+        rows = distance_table(structure, frac, list(shifts), [species] * len(shifts), list(shifts.values()),
+                              value_key="shift_eV")
+        with warnings.catch_warnings():
+            # "a different supercell with alignment 0": a second parse of the same one.
+            warnings.simplefilter("ignore", UserWarning)
+            own = core_level_shifts(bulk, parse_xps_calculation(bulk_dir, levels=[level], structure=cells[bulk_dir]),
+                                    level)
+        bulk_structure = bulk.structure or _structure_of(bulk_dir)
+        bulk_values = _per_atom(own, bulk, bulk_structure, species, level, bulk_dir)
         key, kind, units = "shift_eV", "xps", "eV"
     else:
         raise ValueError(f"site_shift_excess is for nmr and xps, not {technique!r}")
@@ -813,14 +836,76 @@ def site_shift_excess(
     count = sum(1 for site in bulk_structure if site.specie.symbol == species)
     if count == 0:
         raise ValueError(f"the bulk has no {species}")
+    bulk_values = {j: value for j, value in bulk_values.items() if bulk_structure[j].specie.symbol == species}
+    if len(bulk_values) != count or not all(np.isfinite(v) for v in bulk_values.values()):
+        raise ValueError(f"{bulk_dir}: not every {species} atom of the bulk has a value")
+    pairing = pair_sites(structure, bulk_structure, species)
+    for label, cell, indices in (("removed from", bulk_structure, pairing["removed"]),
+                                 ("added to", structure, pairing["added"])):
+        beyond = [i for i in indices if cell.lattice.get_distance_and_image(frac, cell[i].frac_coords)[0] > radius]
+        if beyond:
+            raise ValueError(
+                f"{defect_dir}: {len(beyond)} {species} atom(s) {label} the defect cell lie beyond R = {radius:g} A "
+                "of the defect: the defect is not where its position says, or the two cells are not one supercell"
+            )
     record = {"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir), "level": level,
-              "alignment_eV": alignment_eV, "charge": charge}
+              "alignment_eV": alignment_eV, "charge": charge,
+              "pairing": {"largest_displacement_ang": pairing["largest_displacement_ang"],
+                          "tolerance_ang": pairing["tolerance_ang"],
+                          "removed": pairing["removed"], "added": pairing["added"]}}
     if technique == "nmr":
         record["g0_offset_in_shifts_ppm"] = g0_offset
         record["validity"] = {"defect": defect.validity, "bulk": bulk.validity}
+    partners = {row["site_index"]: pairing["partners"].get(row["site_index"])
+                for row in rows if row["species"] == species}
     return site_excess_from_rows(rows, value_key=key, species=species, grid=grid, linewidth=linewidth,
                                  radius=radius, species_density_cm3=count / (bulk_structure.volume * 1e-24),
-                                 kind=kind, units=units, volume_a3=structure.volume, record=record)
+                                 kind=kind, units=units, volume_a3=structure.volume, record=record,
+                                 bulk_shifts=bulk_values, partners=partners, removed=pairing["removed"])
+
+
+def _defect_position(result, defect_frac_coords, directory):
+    frac = defect_frac_coords if defect_frac_coords is not None else result.metadata.get("defect_frac_coords")
+    if frac is None:
+        raise ValueError(f"{directory}: where is the defect? Give defect_frac_coords in the defects file")
+    return frac
+
+
+#: ``generate_xps_calculation``'s default: its manifest lists one site per
+#: group of equivalent sites at this tolerance, with the group's size.
+XPS_SYMPREC = 0.01
+
+
+def _per_atom(values: dict[int, float], result, structure, species: str, level: str, directory) -> dict[int, float]:
+    """``{atom: value}`` for every ``species`` atom of ``structure``, from
+    an XPS result's ``{site: value}`` at ``level``. A calculation set up on
+    symmetry-inequivalent sites reports one site per group of equivalent
+    ones, with the group's size as its multiplicity; each atom takes its
+    group's value. Every group (``SpacegroupAnalyzer`` at ``XPS_SYMPREC``)
+    must hold one reported site of that multiplicity, or this refuses:
+    which atoms a site stands for is then not known."""
+    reported = {s.index: s.multiplicity for s in result.sites
+                if s.level == level and str(s.species) == species and s.index in values}
+    atoms = [i for i, site in enumerate(structure) if site.specie.symbol == species]
+    if set(reported) == set(atoms):
+        return {i: float(values[i]) for i in atoms}
+    from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+    groups = SpacegroupAnalyzer(structure, symprec=XPS_SYMPREC).get_symmetrized_structure().equivalent_indices
+    out: dict[int, float] = {}
+    for group in groups:
+        if structure[group[0]].specie.symbol != species:
+            continue
+        sites = [i for i in group if i in reported]
+        if len(sites) != 1 or reported[sites[0]] != len(group):
+            raise ValueError(
+                f"{directory}: its {species} {level} sites and multiplicities "
+                f"({', '.join(f'{i}: {reported[i]}' for i in sites) or 'none'}) do not match a group of "
+                f"{len(group)} equivalent atoms at symprec {XPS_SYMPREC}, so which atoms each site stands for is "
+                "not known. Set it up on every atom, or at the symprec it was set up with."
+            )
+        out.update({i: float(values[sites[0]]) for i in group})
+    return out
 
 
 def _g0_constant(result) -> float:
@@ -844,32 +929,75 @@ def site_excess_from_rows(
     units: str,
     volume_a3: float,
     record: dict | None = None,
+    bulk_shifts: dict[int, float] | None = None,
+    partners: dict[int, int | None] | None = None,
+    removed=(),
 ) -> tuple[Spectrum, Spectrum]:
     """``(dS, S_bulk)`` from a ``shifts_vs_distance`` table referenced to
-    the bulk: the bulk's line at zero, area one, holds every nucleus of
-    ``species``; one defect moves each of its n_R within ``radius`` to its
-    own shift. dS is per defect, in cm^3: N dS added to the bulk line moves
-    the fraction N n_R / n_species of its area."""
+    the bulk's species mean. dS is per defect, in cm^3: N dS added to the
+    bulk line moves the fraction N n_R / n_species of its area.
+
+    With ``bulk_shifts`` (``{bulk atom: its shift against the same mean}``,
+    every ``species`` atom of the bulk), the bulk's line is its atoms'
+    lines, area one. Each of the n_R rows within ``radius`` moves from its
+    own bulk site's line (``partners``: ``{row site: bulk atom}``, None for
+    an atom the bulk has not) to its shift, and each bulk atom in
+    ``removed`` (no partner: a vacancy, a substituted site) takes its line
+    away. Without, the bulk is one line at zero and each row moves from
+    it: right only where every ``species`` atom of the host is one site,
+    as in CdTe."""
     near = [row for row in rows if row["species"] == species and row["distance_ang"] <= radius]
     far = [row for row in rows if row["species"] == species and row["distance_ang"] > radius]
     if not near:
         raise ValueError(f"no {species} within {radius:g} A of the defect")
+    if bulk_shifts is None:
+        offsets, own = {}, {row["site_index"]: 0.0 for row in near + far}
+        removed = ()
+    else:
+        if partners is None:
+            raise ValueError("bulk_shifts needs partners: which bulk atom each row's site is")
+        offsets = {int(j): float(v) for j, v in bulk_shifts.items()}
+        own = {row["site_index"]: (None if partners.get(row["site_index"]) is None
+                                   else offsets[partners[row["site_index"]]]) for row in near + far}
     if grid is None:
-        reach = max(abs(float(row[value_key])) for row in near)
+        reach = max([abs(float(row[value_key])) for row in near] + [abs(v) for v in offsets.values()])
         grid = _stick_grid([[-reach, reach]], linewidth)
     grid = np.asarray(grid, dtype=float)
-    line = lorentzian(grid, 0.0, linewidth)
-    moved = sum(lorentzian(grid, float(row[value_key]), linewidth) - line for row in near)
-    beyond = max((abs(float(row[value_key])) for row in far), default=0.0)
+    if offsets:
+        line = sum(lorentzian(grid, v, linewidth) for v in offsets.values()) / len(offsets)
+    else:
+        line = lorentzian(grid, 0.0, linewidth)
+    moved = np.zeros_like(grid)
+    for row in near:
+        moved += lorentzian(grid, float(row[value_key]), linewidth)
+        if own[row["site_index"]] is not None:
+            moved -= lorentzian(grid, own[row["site_index"]], linewidth)
+    for j in removed:
+        moved -= lorentzian(grid, offsets[int(j)], linewidth)
+
+    def against_own(row):
+        reference = own[row["site_index"]]
+        return float(row[value_key]) - (reference if reference is not None else 0.0)
+
+    beyond = max((abs(against_own(row)) for row in far), default=0.0)
     if beyond > linewidth / 2:
-        warnings.warn(f"a {species} site beyond R = {radius:g} A is shifted by {beyond:.3g} {units}, more than half "
-                      "the linewidth: R leaves part of the defect out.", stacklevel=2)
+        warnings.warn(f"a {species} site beyond R = {radius:g} A is shifted by {beyond:.3g} {units} from its own "
+                      "bulk site, more than half the linewidth: R leaves part of the defect out.", stacklevel=2)
     record = {
         "technique": kind.upper(), "species": species, "radius_ang": radius, "linewidth": linewidth,
         "sites_within_radius": len(near), "affected_per_defect_cm3": len(near) / species_density_cm3,
         "species_density_cm-3": species_density_cm3, "largest_shift_beyond_radius": beyond,
+        "referenced_to": "each site's own bulk site" if offsets else "one bulk line at zero",
+        "bulk_sites": len(offsets) or None,
+        "bulk_site_spread": (max(offsets.values()) - min(offsets.values())) if offsets else 0.0,
+        "removed_per_defect": len(removed),
+        "added_per_defect": sum(1 for row in near if own[row["site_index"]] is None),
         "sites": [{"site_index": int(r["site_index"]), "distance_ang": float(r["distance_ang"]),
-                   "shift": float(r[value_key])} for r in near],
+                   "shift": float(r[value_key]),
+                   "bulk_site": None if partners is None or partners.get(r["site_index"]) is None
+                   else int(partners[r["site_index"]]),
+                   "shift_against_own_site": against_own(r) if own[r["site_index"]] is not None else None}
+                  for r in near],
         **(record or {}),
     }
     excess = _excess(grid, moved / species_density_cm3, kind, units, volume_a3=volume_a3, perturbed_radius=radius,
