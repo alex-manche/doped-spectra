@@ -1,0 +1,541 @@
+"""``analyse``: the package's own IR, Raman and sample code on completed data.
+
+Nothing here computes a force constant, an intensity, a concentration or an
+alignment: it calls ``ir.gamma_point_ir_spectrum``, ``atomic_raman.
+atomic_raman_spectrum`` and ``sample.sample_from_file``, with the guards
+they carry, and records what they returned. What is new is the bookkeeping:
+staging, compact findings, artifacts with hashes, provenance.
+
+Staging: Phonopy's force-set parser writes FORCE_SETS into the directory it
+reads, so every calculation analysed is first copied (without WAVECAR, CHG*,
+WAVEDER and similar bulky files the parse never reads) into
+``<output>/staging/``. The source runs are not touched.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import shutil
+import warnings
+from pathlib import Path
+
+import numpy as np
+
+from ._schema import Result, diagnostic, to_json
+
+_STAGING_IGNORE = shutil.ignore_patterns("WAVECAR*", "CHG", "CHGCAR*", "WAVEDER*", "PROCAR*", "DOSCAR*",
+                                         "vaspout.h5", "LOCPOT*", "ELFCAR*", "AECCAR*", "FORCE_SETS")
+
+
+def sha256_file(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def require_new_output(output_dir: Path, operation: str) -> list[dict]:
+    if output_dir.exists() and any(output_dir.iterdir()):
+        return [diagnostic("OUTPUT_EXISTS", f"{output_dir} already holds files; {operation} never overwrites",
+                           field="output_dir", remedy="give a new or empty directory")]
+    return []
+
+
+class _Recorder:
+    """Collect the warnings the scientific code raises, as diagnostics,
+    inside one call -- locally, never by changing global filters."""
+
+    def __init__(self, result: Result, step: str):
+        self.result, self.step = result, step
+
+    def __enter__(self):
+        self._context = warnings.catch_warnings(record=True)
+        self.caught = self._context.__enter__()
+        warnings.simplefilter("always")
+        return self
+
+    def __exit__(self, *exc):
+        self._context.__exit__(*exc)
+        seen = set()
+        for w in self.caught:
+            text = str(w.message)
+            if text in seen or not issubclass(w.category, UserWarning):
+                continue
+            seen.add(text)
+            self.result.add(diagnostic("LIBRARY_WARNING", text, severity="warning", step=self.step,
+                                       blocks_interpretation=False, details={"category": w.category.__name__}))
+        return False
+
+
+class _Bundle:
+    """Artifacts written under the output directory, each with an id and hash."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.items: list[dict] = []
+
+    def spectrum(self, artifact_id: str, spectrum, relpath: str, description: str) -> dict:
+        path = self.root / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(to_json({"positions": spectrum.positions, "intensities": spectrum.intensities,
+                                 "kind": spectrum.kind, "units": spectrum.units, "is_stick": spectrum.is_stick,
+                                 "labels": spectrum.labels, "metadata": spectrum.metadata}, indent=None))
+        return self._add(artifact_id, relpath, "spectrum", description,
+                         {"kind": spectrum.kind, "x_units": spectrum.units, "points": int(len(spectrum.positions)),
+                          "intensity_units": (spectrum.metadata or {}).get("intensity_units")})
+
+    def file(self, artifact_id: str, relpath: str, kind: str, description: str, extra: dict | None = None) -> dict:
+        return self._add(artifact_id, relpath, kind, description, extra or {})
+
+    def _add(self, artifact_id, relpath, kind, description, extra) -> dict:
+        item = {"id": artifact_id, "path": relpath, "kind": kind, "description": description,
+                "sha256": sha256_file(self.root / relpath), **extra}
+        self.items.append(item)
+        return item
+
+
+def _stage(source: str, staging: Path, name: str) -> Path:
+    destination = staging / name
+    shutil.copytree(source, destination, ignore=_STAGING_IGNORE, symlinks=False)
+    return destination
+
+
+def _ir_summary(spectrum, reference=None, linewidth: float = 5.0) -> dict:
+    positions = np.asarray(spectrum.positions, dtype=float)
+    intensities = np.asarray(spectrum.intensities, dtype=float)
+    order = np.argsort(intensities)[::-1][:5]
+    summary = {"modes": int(len(positions)),
+               "strongest": [{"frequency_cm1": float(positions[k]), "intensity_e2_per_amu": float(intensities[k])}
+                             for k in order],
+               "highest_frequency_cm1": float(positions.max()) if len(positions) else None,
+               "total_intensity_e2_per_amu": float(intensities.sum())}
+    if reference is not None and len(reference.positions):
+        top = float(np.max(reference.positions))
+        above = [(float(f), float(i)) for f, i in zip(positions, intensities) if f > top + linewidth]
+        summary["above_reference_band"] = {
+            "rule": f"frequency > the reference's highest mode ({top:.4g} cm^-1) + one linewidth ({linewidth:g} cm^-1)",
+            "count": len(above),
+            "modes": [{"frequency_cm1": f, "intensity_e2_per_amu": i} for f, i in sorted(above)[:10]]}
+    return summary
+
+
+def _model_objects(request: dict, trusted: dict):
+    """The filler or provider the mode source asks for, loaded only from a
+    known name or the trusted configuration (plan has already refused
+    anything else)."""
+    from ..backends.mlip import KNOWN_MODELS, load_model
+
+    mode = request["mode_source"]
+    if mode["kind"] in ("dft", "bulk_fill"):
+        return None, None
+    spec = mode["model"]
+    target = trusted.get(spec, spec) if spec not in KNOWN_MODELS else spec
+    calculator, record = load_model(target)
+    record = {**record, "requested_as": spec}
+    if mode["kind"] == "mlip_fill":
+        from ..hessian import MLIPFiller
+
+        return MLIPFiller(calculator, model=record), None
+    from ..backends._providers import AseForceProvider
+
+    provider = AseForceProvider(calculator, name=record.get("name"))
+    provider.record = record
+    return None, provider
+
+
+def analyse_request(request: dict, plan: Result, output_dir, trusted: dict | None = None) -> Result:
+    """The ``analyse`` operation: ``plan`` is ``plan_request``'s result."""
+    from .. import ir, plotting
+    from ..hessian import BulkFiller
+
+    trusted = trusted or {}
+    output_dir = Path(output_dir)
+    result = Result(operation="analyse", request_id=request["request_id"], scientific_validity="conditional")
+    if "analyse" not in request["allowed_actions"]:
+        result.add(diagnostic("ACTION_NOT_ALLOWED", "allowed_actions does not include 'analyse'",
+                              field="allowed_actions", remedy="add 'analyse' to allowed_actions"))
+        result.status = "blocked"
+        return result
+    result.extend(require_new_output(output_dir, "analyse"))
+    result.extend(plan.errors + plan.missing_inputs + plan.warnings)
+    if plan.status in ("blocked", "unsupported") or result.blocked:
+        result.status = "blocked" if plan.status != "unsupported" else "unsupported"
+        result.data = {"plan_status": plan.status}
+        result.next_actions = plan.next_actions
+        return result
+
+    steps = {s["id"]: s for s in plan.data["steps"]}
+    inspection = plan.data["inspection"]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    staging = output_dir / "staging"
+    bundle = _Bundle(output_dir)
+    settings = request["settings"]
+    linewidth = settings["ir_linewidth_cm1"]
+    staged: dict[str, str] = {}
+
+    def stage(source, name):
+        if source not in staged:
+            staged[source] = str(_stage(source, staging, name))
+        return staged[source]
+
+    mode = request["mode_source"]
+    filler, provider = _model_objects(request, trusted)
+    if mode["kind"] == "bulk_fill":
+        filler = BulkFiller(stage(mode["bulk_fc"], "bulk_fc"), cutoff=mode.get("cutoff_ang"))
+
+    data: dict = {"question": request.get("question"), "ir": {}, "raman": {}, "sample": None,
+                  "not_analysed": []}
+    reference = None
+    ref = request.get("reference") or {}
+    if ref.get("ir_dir"):
+        with _Recorder(result, "reference"):
+            try:
+                reference = ir.gamma_point_ir_spectrum(stage(ref["ir_dir"], "reference"),
+                                                       drop_below_cm1=settings["drop_below_cm1"])
+            except (ValueError, FileNotFoundError) as exc:
+                result.add(diagnostic("SCIENTIFIC_GUARD", f"reference IR: {exc}", step="reference",
+                                      blocks_interpretation=True))
+        if reference is not None:
+            bundle.spectrum("A-ir-reference", reference, "spectra/ir_reference.json",
+                            "IR stick spectrum of the reference (bulk) cell, |Z*.X|^2 per mode, e^2/amu")
+            data["ir"]["reference"] = _ir_summary(reference)
+
+    from ._plan import state_label
+
+    findings = []
+    spectra = {}
+    for i, defect in enumerate(request["defects"]):
+        for j, state in enumerate(defect["states"]):
+            seen = inspection["defects"][i]["states"][j]
+            label = state_label(defect["name"], seen, j)
+            step = steps.get(f"analyse_ir_{label}")
+            if step is None or step["status"] != "ready" or "ir" not in request["observables"]:
+                data["not_analysed"].append({"state": label, "reason": "inputs incomplete" if step else "not requested"})
+                continue
+            directory = stage(state["ir_dir"], f"ir_{label}")
+            partial = ir.is_partial_hessian_directory(directory)
+            kwargs = {"drop_below_cm1": settings["drop_below_cm1"], "born_from": state.get("born_from")}
+            if provider is not None:
+                kwargs.update(backend="nep", provider=provider)
+            elif partial:
+                kwargs["fill"] = filler
+            with _Recorder(result, f"analyse_ir_{label}"):
+                try:
+                    spectrum = ir.gamma_point_ir_spectrum(directory, **kwargs)
+                except (ValueError, FileNotFoundError) as exc:
+                    result.add(diagnostic("SCIENTIFIC_GUARD", f"{label}: {exc}", step=f"analyse_ir_{label}",
+                                          remedy="the package's own check refused this calculation; nothing was "
+                                                 "switched to another method"))
+                    data["not_analysed"].append({"state": label, "reason": "refused by a scientific check"})
+                    continue
+            spectra[label] = spectrum
+            artifact = bundle.spectrum(f"A-ir-{label}", spectrum, f"spectra/ir_{label}.json",
+                                       f"IR stick spectrum of {defect['name']} ({label}), e^2/amu")
+            summary = _ir_summary(spectrum, reference, linewidth)
+            md = spectrum.metadata
+            summary["mode_source"] = md.get("mode_source")
+            summary["born_charges_from"] = md.get("born_from", "the cell's own LEPSILON")
+            summary["charge"] = seen["charge"]
+            summary["diagnostics"] = {k: md[k] for k in ("born_charge_sum", "eps_ion_check", "born_from_charge",
+                                                         "born_response") if k in md}
+            if "hybrid_hessian" in md:
+                hybrid = md["hybrid_hessian"]
+                summary["hybrid"] = {"filler": hybrid["filler"], "displace_within_ang": hybrid["displace_within_ang"],
+                                     "displaced_atoms": len(hybrid["displaced_atoms"]),
+                                     "cutoff_ang": hybrid.get("cutoff_ang"), "pairs_zeroed": hybrid.get("pairs_zeroed"),
+                                     "acoustic_cm1": hybrid.get("acoustic_cm1"),
+                                     "acoustic_sum_rule": hybrid.get("acoustic_sum_rule")}
+            if "partial_hessian" in md:
+                summary["partial"] = {"note": md["partial_hessian"]["note"]}
+            if md.get("backend", "vasp") != "vasp":
+                record = md[md["backend"]]
+                summary["model"] = {k: record.get(k) for k in ("model", "validated", "validation_status", "charge_check",
+                                                               "raw", "reciprocity_check", "n_force_calls_total")}
+            data["ir"][label] = summary
+            figure = output_dir / "figures" / f"ir_{label}.png"
+            figure.parent.mkdir(parents=True, exist_ok=True)
+            if reference is not None:
+                plotting.plot_comparison({"reference (bulk cell)": reference, f"{defect['name']} ({label})": spectrum},
+                                         fwhm=linewidth, normalise=True, filename=str(figure))
+                caption = (f"IR of {defect['name']} ({label}) against the reference cell: Lorentzian FWHM {linewidth:g} "
+                           "cm^-1, each trace normalised to its own maximum (shapes, not sizes). Supercell spectra, "
+                           "not a sample.")
+            else:
+                plotting.plot_comparison({f"{defect['name']} ({label})": spectrum}, fwhm=linewidth, normalise=True,
+                                         filename=str(figure))
+                caption = f"IR of {defect['name']} ({label}), FWHM {linewidth:g} cm^-1, normalised; no reference."
+            figure_artifact = bundle.file(f"A-fig-ir-{label}", f"figures/ir_{label}.png", "figure", caption)
+            findings.extend(_ir_findings(label, defect["name"], summary, artifact, figure_artifact, data["ir"].get("reference")))
+            if "raman" in request["observables"]:
+                _raman(request, result, data, bundle, findings, label, directory, filler, steps, staged, seen)
+
+    if "ir" in request["observables"] and steps.get("sample_ir", {}).get("status") == "ready" and reference is not None:
+        if provider is not None:
+            result.add(diagnostic("UNSUPPORTED_COMBINATION", "a sample spectrum from whole-cell model modes is not "
+                                  "implemented (spec sample refuses --backend nep: one model per charge state)",
+                                  step="sample_ir", severity="warning", blocks_interpretation=False))
+        else:
+            _sample(request, inspection, result, data, bundle, findings, staged, filler, output_dir, plotting)
+    elif "ir" in request["observables"]:
+        data["not_analysed"].append({"state": "sample", "reason": steps.get("sample_ir", {}).get("status",
+                                                                                           "no reference")})
+
+    findings.extend(_recommendations(request, data))
+    result.add(diagnostic("UNCERTAINTY_NOT_QUANTIFIED", "no convergence study (displacement, region radius, cutoff, "
+                          "supercell) or uncertainty is attached to these numbers; none is invented",
+                          severity="info", blocks_interpretation=False))
+    result.findings = findings
+    result.data = data
+    result.artifacts = bundle.items
+    expected = [s for s in plan.data["steps"] if s["kind"] == "local_analysis" and s["id"] != "model_force_constants"]
+    done = {f"analyse_ir_{k}" for k in data["ir"] if k != "reference"} | {f"analyse_raman_{k}" for k in data["raman"]}
+    if data["sample"]:
+        done.add("sample_ir")
+    if not done:
+        result.status = "blocked" if result.blocked else "partial"
+    elif all(s["id"] in done for s in expected) and not result.blocked:
+        result.status = "complete"
+    else:
+        result.status = "partial"
+    if mode["kind"] in ("mlip_fill", "whole_cell_model") or any(
+            d["code"] == "CHARGED_CELL_OWN_BORN_CHARGES" for d in result.warnings):
+        result.scientific_validity = "unvalidated"
+    result.provenance = _provenance(request, plan, staged)
+    request_copy = output_dir / "request.json"
+    request_copy.write_text(to_json({k: v for k, v in request.items() if not k.startswith("_")}))
+    result.provenance["reproduce"] = (f"spec agent analyse --request {request_copy} --output-dir NEW_DIR --json "
+                                      "(the request with its defaults resolved; paths are absolute)")
+    result.next_actions = [{"action": f"spec agent report --result {output_dir / 'result.json'} --output-dir REPORT --json",
+                            "why": "render the researcher summary from this saved result"}] + [
+        {"action": f["statement"], "why": f"recommendation {f['id']}"} for f in findings
+        if f["type"] == "recommendation"] + [
+        a for a in plan.next_actions if not a["action"].startswith("spec agent analyse")]
+    (output_dir / "result.json").write_text(to_json(result.as_dict()))
+    return result
+
+
+def _recommendations(request: dict, data: dict) -> list[dict]:
+    """What to calculate or measure next, from rules on the result itself."""
+    out = []
+    local = [label for label, s in data["ir"].items() if (s.get("above_reference_band") or {}).get("count")]
+    if local:
+        out.append({"id": "F-next-localisation", "type": "recommendation",
+                    "statement": f"Check how localised the mode(s) above the host band are ({', '.join(local)}) with "
+                                 "phonons.localization_ratio before comparing with a measured line.",
+                    "metric": None, "units": None, "evidence": [f"A-ir-{label}" for label in local], "limitations": []})
+    if data["sample"] and data["sample"]["detection_limit_relative"] is None:
+        out.append({"id": "F-next-detection-limit", "type": "recommendation",
+                    "statement": "Supply the measurement's detection limit (settings.detection_limit_relative) to "
+                                 "decide whether the predicted change is visible.",
+                    "metric": None, "units": None, "evidence": ["A-sample-ir"], "limitations": []})
+    if any(s.get("hybrid") for k, s in data["ir"].items() if k != "reference"):
+        out.append({"id": "F-next-convergence", "type": "recommendation",
+                    "statement": "Converge the hybrid region radius and bulk cutoff on the defect lines "
+                                 "(docs/validation_protocols.md, P4) before quoting frequencies to better than a "
+                                 "few cm^-1.", "metric": None, "units": None, "evidence": [], "limitations": []})
+    if request["mode_source"]["kind"] in ("mlip_fill", "whole_cell_model"):
+        out.append({"id": "F-next-validate-model", "type": "recommendation",
+                    "statement": "Validate the model on held-out DFT of this cell and charge state "
+                                 "('spec ir mlip-validate') before relying on its modes.",
+                    "metric": None, "units": None, "evidence": [], "limitations": []})
+    return out
+
+
+def _ir_findings(label, name, summary, artifact, figure, reference) -> list[dict]:
+    out = []
+    strongest = summary["strongest"][0] if summary["strongest"] else None
+    if strongest:
+        text = (f"{name} ({label}): {summary['modes']} IR modes above the cut; the strongest at "
+                f"{strongest['frequency_cm1']:.1f} cm^-1 ({strongest['intensity_e2_per_amu']:.3g} e^2/amu)")
+        if reference and reference["strongest"]:
+            r = reference["strongest"][0]
+            text += f", against the reference's strongest at {r['frequency_cm1']:.1f} cm^-1"
+        out.append({"id": f"F-ir-{label}-lines", "type": "observation", "statement": text + ".",
+                    "metric": {"modes": summary["modes"], "strongest": summary["strongest"][:3]},
+                    "units": "cm^-1; intensity |Z*.X|^2 in e^2/amu, absolute per supercell (not a sample)",
+                    "evidence": [artifact["id"], figure["id"]],
+                    "limitations": ["harmonic, Gamma point, bare TO modes (no LO-TO splitting)",
+                                    "convergence in displacement and supercell not quantified"]})
+    above = summary.get("above_reference_band")
+    if above is not None:
+        statement = (f"{above['count']} mode(s) of {name} ({label}) lie above the reference's band (rule: {above['rule']})"
+                     + ("." if above["count"] else ": no local mode above the host band."))
+        out.append({"id": f"F-ir-{label}-above-band", "type": "observation", "statement": statement,
+                    "metric": above, "units": "cm^-1", "evidence": [artifact["id"]],
+                    "limitations": ["a mode above the band is a candidate local mode; its localisation is not "
+                                    "assessed by this rule"]})
+        if above["count"]:
+            out.append({"id": f"F-ir-{label}-local-hypothesis", "type": "hypothesis",
+                        "statement": f"The mode(s) above the host band are plausibly localised on {name}; confirm "
+                                     "with mode-character analysis (phonons.localization_ratio) before attributing an "
+                                     "experimental line, and do not treat one matching line as a unique identification.",
+                        "metric": None, "units": None, "evidence": [artifact["id"]], "limitations": []})
+    return out
+
+
+def _raman(request, result, data, bundle, findings, label, directory, filler, steps, staged, seen) -> None:
+    from .. import atomic_raman, ir
+
+    step = steps.get(f"analyse_raman_{label}")
+    if step is None or step["status"] != "ready":
+        data["not_analysed"].append({"state": f"raman {label}", "reason": "no dielectric derivatives (see plan)"})
+        return
+    bulk = None
+    if step["parameters"].get("bulk_tensors"):
+        bulk = staged.get(request["reference"]["ir_dir"])
+    with _Recorder(result, step["id"]):
+        try:
+            spectrum = atomic_raman.atomic_raman_spectrum(directory, fill=filler if ir.is_partial_hessian_directory(directory) else None,
+                                                          bulk_tensors=bulk)
+        except (ValueError, FileNotFoundError) as exc:
+            result.add(diagnostic("SCIENTIFIC_GUARD", f"Raman {label}: {exc}", step=step["id"]))
+            return
+    artifact = bundle.spectrum(f"A-raman-{label}", spectrum, f"spectra/raman_{label}.json",
+                               f"Raman activities of {label} from atomic Raman tensors (relative units)")
+    positions, activity = np.asarray(spectrum.positions), np.asarray(spectrum.intensities)
+    order = np.argsort(activity)[::-1][:3]
+    md = spectrum.metadata
+    data["raman"][label] = {"modes": int(len(positions)), "route": md.get("raman_route"),
+                            "strongest": [{"frequency_cm1": float(positions[k]), "activity": float(activity[k])}
+                                          for k in order],
+                            "sum_rule": md.get("sum_rule"), "reused": {
+                                "modes": "from the IR displacement runs (the same force constants)",
+                                "dielectric_derivatives": "from the same runs' eps (set up --with-epsilon)"}}
+    findings.append({"id": f"F-raman-{label}-lines", "type": "observation",
+                     "statement": f"Raman of {label}: {len(positions)} modes from the IR runs' own atomic Raman "
+                                  f"tensors; the strongest activity at {positions[order[0]]:.1f} cm^-1." if len(order) else
+                                  f"Raman of {label}: no mode passed the filter.",
+                     "metric": data["raman"][label]["strongest"], "units": "cm^-1; activity in relative units",
+                     "evidence": [artifact["id"]],
+                     "limitations": ["activities, not absolute cross-sections (no laser frequency or resonance)",
+                                     "finite-difference eps noise recorded in the spectrum metadata"]})
+
+
+def _sample(request, inspection, result, data, bundle, findings, staged, filler, output_dir, plotting) -> None:
+    import yaml
+
+    from .. import sample
+    from ..defects_file import DefectsFileError, read_defects_file
+
+    defects, fermi = {}, None
+    for defect, seen_defect in zip(request["defects"], inspection["defects"]):
+        dirs, donors = {}, {}
+        for state, seen in zip(defect["states"], seen_defect["states"]):
+            q = int(seen["charge"]["value"])
+            dirs[q] = staged[state["ir_dir"]]
+            if state.get("born_from"):
+                donors[q] = state["born_from"]
+        entry = {"concentration": defect["concentration"]["value"], "dirs": dirs}
+        if donors:
+            entry["born_from"] = donors
+        population = defect["population"]
+        if population["kind"] == "single_charge_state":
+            entry["dark_charge"] = population["charge"]
+        else:
+            entry["transition_levels"] = population["levels_eV"]
+            fermi = population["fermi_level_eV"]
+        defects[defect["name"]] = entry
+    content = {"defects": defects}
+    if fermi is not None:
+        content["dark_fermi_level"] = fermi
+    inputs = output_dir / "inputs"
+    inputs.mkdir(parents=True, exist_ok=True)
+    path = inputs / "defects.yaml"
+    path.write_text(yaml.safe_dump(content, sort_keys=False))
+    bundle.file("A-defects-file", "inputs/defects.yaml", "input", "the spec sample defects file this analysis used")
+    settings = request["settings"]
+    with _Recorder(result, "sample_ir"):
+        try:
+            file = read_defects_file(path, defect_keys=sample.SAMPLE_DEFECT_KEYS, top_level_keys=sample.SAMPLE_TOP_LEVEL_KEYS)
+            mixed = sample.sample_from_file("ir", staged[request["reference"]["ir_dir"]], file,
+                                            temperature=request["temperature_K"], max_dropped=settings["max_dropped"],
+                                            options={"linewidth_cm1": settings["ir_linewidth_cm1"], "fill": filler,
+                                                     "perturbed_radius": None, "refractive_index": None})
+            table = sample.visibility_table(mixed, detection_limit=settings["detection_limit_relative"])
+        except (ValueError, DefectsFileError, FileNotFoundError) as exc:
+            result.add(diagnostic("SCIENTIFIC_GUARD", f"sample: {exc}", step="sample_ir"))
+            return
+    a_sample = bundle.spectrum("A-sample-ir", mixed.sample, "spectra/sample_ir.json",
+                               "IR absorption coefficient of the sample, cm^-1 (bulk + defects at their concentrations)")
+    a_bulk = bundle.spectrum("A-bulk-ir", mixed.bulk, "spectra/bulk_ir.json", "IR absorption coefficient of the bulk, cm^-1")
+    parts = []
+    for label, part in mixed.contributions.items():
+        safe = label.replace(", q = ", "_q").replace("+", "p").replace("-", "m").replace(" ", "_")
+        item = bundle.spectrum(f"A-contribution-{safe}", part, f"spectra/contribution_{safe}.json",
+                               f"contribution of {label}: N f dS, cm^-1")
+        item["label"] = label
+        parts.append(item["id"])
+    figure = output_dir / "figures" / "sample_ir.png"
+    plotting.plot_sample_spectrum(mixed, filename=str(figure))
+    concentrations = ", ".join(f"{n}: {d['defect_concentration_cm-3']:.3g} cm^-3" for n, d in mixed.checks["defects"].items())
+    a_fig = bundle.file("A-fig-sample-ir", "figures/sample_ir.png", "figure",
+                        f"IR absorption of the sample at {concentrations}, T = {request['temperature_K']:g} K: above, sample "
+                        f"and bulk (cm^-1, absolute, not normalised); below, each defect and charge state's contribution. "
+                        f"Lorentzian FWHM {settings['ir_linewidth_cm1']:g} cm^-1. Dilute-limit sum of supercell excesses.")
+    signal = float(np.abs(mixed.defect_signal).max())
+    bulk_max = float(np.abs(mixed.bulk.intensities).max())
+    rows = sorted(table["rows"], key=lambda r: -r["defect_signal"])[:5]
+    data["sample"] = {
+        "largest_defect_signal_cm-1": signal, "bulk_maximum_cm-1": bulk_max,
+        "relative_to_bulk_maximum": signal / bulk_max if bulk_max > 0 else None,
+        "windows": [{k: r[k] for k in ("xmin", "xmax", "defect_signal", "bulk", "relative_to_bulk", "visible")} for r in rows],
+        "windows_from": table["windows_from"], "detection_limit_relative": table["detection_limit"],
+        "overlap_probability": mixed.checks["overlap_probability"],
+        "defects": {n: {k: d.get(k) for k in ("defect_concentration_cm-3", "supercell_defect_concentration_cm-3",
+                                               "fractions", "population")} for n, d in mixed.checks["defects"].items()},
+        "scaling": "each contribution is N f dS: linear in the concentration N at fixed fractions f",
+        "intensity_units": "cm^-1 (absorption coefficient), absolute",
+    }
+    detect = table["detection_limit"]
+    if detect is None:
+        verdict = "Whether it is measurable is unresolved: no detection limit was given."
+    else:
+        visible = [r for r in rows if r["visible"]]
+        verdict = (f"Against the supplied detection limit ({detect:g} of the bulk in each window), {len(visible)} of "
+                   f"{len(rows)} windows would show it.")
+    findings.append({"id": "F-sample-ir-signal", "type": "observation",
+                     "statement": f"At {concentrations}, the largest change the defects make to the IR absorption is "
+                                  f"{signal:.3g} cm^-1, {signal / bulk_max:.3g} of the bulk's maximum ({bulk_max:.3g} cm^-1). "
+                                  + verdict,
+                     "metric": data["sample"]["windows"], "units": "cm^-1, absolute absorption coefficient",
+                     "evidence": [a_sample["id"], a_bulk["id"], a_fig["id"], *parts],
+                     "limitations": ["dilute limit: defects independent (overlap probability "
+                                     f"{mixed.checks['overlap_probability']:.2g} recorded)",
+                                     "no local-field factor; inside the host's reststrahlen band the bulk absorbs "
+                                     "strongly and a transmission picture does not apply",
+                                     "populations as supplied; not re-solved for charge neutrality"]})
+    findings.append({"id": "F-sample-ir-scaling", "type": "interpretation",
+                     "statement": "The defect contribution scales linearly with concentration at fixed charge-state "
+                                  "fractions; the host spectrum does not change.",
+                     "metric": {"rule": "S = S_bulk + sum N f dS"}, "units": None, "evidence": [a_sample["id"]],
+                     "limitations": ["holds while the defects do not interact (see overlap probability)"]})
+
+
+def _provenance(request: dict, plan: Result, staged: dict) -> dict:
+    from .. import __version__
+
+    inspection = plan.data["inspection"]
+    inputs = []
+    for defect in inspection["defects"]:
+        for state in defect["states"]:
+            ir_record = state.get("ir") or {}
+            inputs.append({"defect": defect["name"], "path": ir_record.get("path"),
+                           "structure_sha256": (ir_record.get("structure") or {}).get("structure_sha256"),
+                           "charge": state["charge"], "ispin": (ir_record.get("run_charge") or {}).get("ispin"),
+                           "file_hashes": "not computed for the VASP outputs (only the cell fingerprint above)"})
+    return {
+        "package_version": __version__,
+        "analysed_at_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "effective_request": {k: v for k, v in request.items() if not k.startswith("_")},
+        "defaults_applied": request.get("_defaults_applied"),
+        "unresolved": request.get("_unresolved"),
+        "inputs": inputs,
+        "reference": (inspection.get("reference") or {}).get("structure"),
+        "staged_copies": staged,
+        "staging_note": "each calculation was copied before parsing (Phonopy writes FORCE_SETS where it reads); "
+                        "WAVECAR/CHG*/WAVEDER and similar were not copied",
+        "scientific_functions": ["ir.gamma_point_ir_spectrum", "atomic_raman.atomic_raman_spectrum",
+                                 "sample.sample_from_file", "sample.visibility_table"],
+    }

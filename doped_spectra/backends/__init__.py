@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from ._base import OpticalBackend, XASBackend
 
-__all__ = ["BackendCapabilities", "Route", "ROUTES", "available_backends", "get_capabilities", "get_xas_backend",
+__all__ = ["BackendCapabilities", "Route", "ROUTES", "EVIDENCE_LEVELS", "IMPLEMENTATION_LEVELS", "available_backends", "get_capabilities", "get_xas_backend",
            "get_optical_backend"]
 
 
@@ -100,10 +100,28 @@ _CAPABILITIES = {
 }
 
 
+#: Evidence levels, weakest first: what has actually been checked for a route.
+EVIDENCE_LEVELS = (
+    "not_validated",   # implemented, nothing scientific checked for this use
+    "analytical",      # unit tests against exact analytical models only
+    "stored_outputs",  # tested against authentic stored calculation outputs
+    "real_execution",  # run end to end with the real engine
+    "benchmarked",     # compared with a reference for a stated scope
+)
+IMPLEMENTATION_LEVELS = ("implemented", "partial", "unsupported")
+
+
 @dataclass(frozen=True)
 class Route:
     """One IR/Raman route: where the modes and the response come from, the
-    command, what it needs to run, and its evidence level."""
+    command, what it needs to run, and its evidence level.
+
+    ``requires`` are Python import names, checked by ``spec info`` and the
+    agent's capability discovery; ``engine`` is the external code a user
+    runs for the calculations the route parses (never run here);
+    ``model_input`` says the route also needs a trained model the user
+    supplies. ``evidence`` is one of ``EVIDENCE_LEVELS``; ``validation`` is
+    what that evidence is, in words."""
 
     technique: str
     modes: str
@@ -111,6 +129,11 @@ class Route:
     command: str
     requires: tuple[str, ...]
     validation: str
+    evidence: str = "analytical"
+    implementation: str = "implemented"
+    engine: str | None = "VASP"
+    model_input: bool = False
+    key: str = ""
 
 
 #: The IR and Raman routes that are implemented (setup and parse). The
@@ -119,25 +142,28 @@ class Route:
 ROUTES = (
     Route("ir", "full DFT finite displacements or DFPT", "DFT Born charges (own, or a neutral donor)",
           "spec ir setup / spec ir parse [--born-from DIR]", ("phonopy",),
-          "integration tests on stored CdTe outputs"),
+          "integration tests on stored CdTe outputs", evidence="stored_outputs", key="ir.dft_full"),
     Route("ir", "partial Hessian (--displace-within, clamped)", "DFT Born charges", "spec ir parse",
-          ("phonopy",), "unit/analytical; a local-mode approximation"),
+          ("phonopy",), "unit/analytical; a local-mode approximation", key="ir.partial_hessian"),
     Route("ir", "hybrid: DFT rows + bulk force constants (--fill bulk)", "DFT Born charges", "spec ir parse --fill bulk",
-          ("phonopy",), "unit/analytical; radius/cutoff convergence not benchmarked"),
+          ("phonopy",), "unit/analytical; radius/cutoff convergence not benchmarked", key="ir.hybrid_bulk"),
     Route("ir", "hybrid: DFT rows + interatomic potential (--fill mlip)", "DFT Born charges",
-          "spec ir parse --fill mlip --model M", ("phonopy", "ase", "the model's package"),
-          "per model: 'spec ir mlip-validate'; none shipped validated"),
+          "spec ir parse --fill mlip --model M", ("phonopy", "ase"),
+          "per model: 'spec ir mlip-validate'; none shipped validated", model_input=True, key="ir.hybrid_mlip"),
     Route("ir", "whole-cell model (--backend nep --model M)", "DFT Born charges", "spec ir parse --backend nep",
-          ("phonopy", "ase", "the model's package"), "per model: 'spec ir mlip-validate'; none shipped validated"),
+          ("phonopy", "ase"), "per model: 'spec ir mlip-validate'; none shipped validated", model_input=True,
+          key="ir.whole_cell_model"),
     Route("raman", "any IR mode source above", "DFT eps at +/-Q per mode", "spec raman setup / parse --dir",
-          ("phonopy",), "integration tests on stored outputs"),
+          ("phonopy",), "integration tests on stored outputs", evidence="stored_outputs", key="raman.per_mode"),
     Route("raman", "any IR mode source above", "atomic d(eps)/du from --with-epsilon runs (+ bulk tensors outside R)",
-          "spec raman parse --ir-dir [--bulk-tensors]", ("phonopy",), "unit/analytical (bond-polarisability model)"),
+          "spec raman parse --ir-dir [--bulk-tensors]", ("phonopy",), "unit/analytical (bond-polarisability model)",
+          key="raman.atomic_tensors"),
     Route("raman", "projection onto the bulk's Gamma modes", "bulk Raman tensors", "spec raman parse --projection",
-          ("phonopy",), "unit/analytical; poorly projected modes listed and left out"),
+          ("phonopy",), "unit/analytical; poorly projected modes listed and left out", key="raman.projection"),
     Route("raman", "DFT, whole-cell model or hybrid modes", "rank-2 TNEP susceptibility (--tensor-model)",
           "spec raman parse --backend nep --tensor-model T", ("phonopy", "calorine"),
-          "wiring tested with a stubbed model; TNEP normalisation and response unvalidated"),
+          "wiring tested with a stubbed model; TNEP normalisation and response unvalidated",
+          evidence="not_validated", model_input=True, key="raman.tensor_model"),
 )
 
 

@@ -121,19 +121,21 @@ def finite_or_none(value):
 # ---------------------------------------------------------------------------
 
 
-def _info(status: str, path, charge=None, detail: str | None = None, source: str | None = None) -> dict:
-    return {"status": status, "charge": charge, "path": str(path), "source": source, "detail": detail}
+def _info(status: str, path, charge=None, detail: str | None = None, source: str | None = None,
+          ispin: int | None = None) -> dict:
+    return {"status": status, "charge": charge, "path": str(path), "source": source, "detail": detail,
+            "ispin": ispin}
 
 
-def _from_counts(path, nelect, counts: list[tuple[int, float]], source: str) -> dict:
+def _from_counts(path, nelect, counts: list[tuple[int, float]], source: str, ispin: int | None = None) -> dict:
     neutral = sum(n * z for n, z in counts)
     charge = neutral - nelect
     if abs(charge - round(charge)) > _CHARGE_INTEGER_TOL:
         return _info("unreadable", path, detail=(
             f"sum(ions x ZVAL) = {neutral:g} and NELECT = {nelect:g} differ by {charge:+g}, "
-            "not an integer number of electrons"), source=source)
+            "not an integer number of electrons"), source=source, ispin=ispin)
     q = int(round(charge))
-    return _info("neutral" if q == 0 else "charged", path, charge=q, source=source)
+    return _info("neutral" if q == 0 else "charged", path, charge=q, source=source, ispin=ispin)
 
 
 def _vasprun_charge_info(path: Path) -> dict:
@@ -141,6 +143,7 @@ def _vasprun_charge_info(path: Path) -> dict:
 
     source = "NELECT and POTCAR valences (ZVAL) in vasprun.xml"
     nelect = None
+    ispin = None
     counts: list[tuple[int, float]] | None = None
     try:
         with zopen(str(path), "rb") as handle:
@@ -150,6 +153,11 @@ def _vasprun_charge_info(path: Path) -> dict:
                     if tag == "calculation":
                         break  # past the header: the first ionic step
                     continue
+                if tag == "i" and element.attrib.get("name") == "ISPIN" and ispin is None:
+                    try:
+                        ispin = int(float((element.text or "").strip()))
+                    except ValueError:
+                        ispin = None  # recorded as unknown; the spin is provenance, not the charge
                 if tag == "i" and element.attrib.get("name") == "NELECT" and nelect is None:
                     text = (element.text or "").strip()
                     try:
@@ -176,7 +184,7 @@ def _vasprun_charge_info(path: Path) -> dict:
         return _info("unknown", path, detail=f"no {' or '.join(missing)} in the file", source=source)
     if not counts:
         return _info("unreadable", path, detail="atomtypes block with no rows", source=source)
-    return _from_counts(path, nelect, counts, source)
+    return _from_counts(path, nelect, counts, source, ispin=ispin)
 
 
 def _outcar_charge_info(path: Path) -> dict:
@@ -194,7 +202,22 @@ def _outcar_charge_info(path: Path) -> dict:
     if len(ions) != len(zval):
         return _info("unreadable", path, detail=f"{len(ions)} ion types but {len(zval)} ZVAL values",
                      source=source)
-    return _from_counts(path, nelect, list(zip(ions, zval)), source)
+    return _from_counts(path, nelect, list(zip(ions, zval)), source, ispin=_outcar_ispin(path))
+
+
+def _outcar_ispin(path: Path) -> int | None:
+    """ISPIN from an OUTCAR's header (``ISPIN  =  2  spin polarized ...``)."""
+    import re as _re
+
+    pattern = _re.compile(r"^\s*ISPIN\s*=\s*(\d+)")
+    with open(path, errors="replace") as handle:
+        for i, line in enumerate(handle):
+            if i > 5000:
+                return None
+            match = pattern.match(line)
+            if match:
+                return int(match.group(1))
+    return None
 
 
 def run_charge_info(path) -> dict:
@@ -232,6 +255,9 @@ def runs_charge_info(paths, what: str = "the displacement runs") -> dict:
         "source": known[0]["source"] if known else (infos[0]["source"] if infos else None),
         "charge": None,
         "detail": None,
+        # ISPIN of the runs that record it: provenance of the spin
+        # treatment, not a check that the intended spin state was reached.
+        "ispin": sorted({i["ispin"] for i in infos if i.get("ispin") is not None}),
     }
     if len(charges) > 1:
         examples = {q: next(i["path"] for i in known if i["charge"] == q) for q in charges}
