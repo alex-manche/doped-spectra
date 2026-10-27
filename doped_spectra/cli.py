@@ -3552,7 +3552,7 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
     # Built before anything is written, so an unusable --rows-output
     # combination fails with its own message instead of leaving a spectrum
     # JSON behind and *then* erroring out.
-    rows = _xps_distance_rows(args, result, reference, structure, levels) if args.rows_output else None
+    rows = _xps_distance_rows(args, result, reference, structure, levels, alignment) if args.rows_output else None
 
     output = args.output or str(Path(args.dir) / "xps_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -3564,7 +3564,7 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
     return 0
 
 
-def _xps_distance_rows(args, result, reference, structure, levels: list[str]) -> list[dict]:
+def _xps_distance_rows(args, result, reference, structure, levels: list[str], alignment=None) -> list[dict]:
     """Per-site (distance, shift) rows for every parsed level, computed
     geometrically via ``xps.shifts_vs_distance``.
 
@@ -3603,6 +3603,10 @@ def _xps_distance_rows(args, result, reference, structure, levels: list[str]) ->
                 # case; shifts_vs_distance spells that as reference=None.
                 reference=reference if reference is not result else None,
                 reference_radius=args.reference_radius,
+                # The spectrum's own alignment: without it a charged cell's
+                # table sat C away from its spectrum, with no warning but
+                # core_level_shifts' generic one.
+                alignment_shift=alignment if alignment is not None else 0.0,
             )
         )
     return rows

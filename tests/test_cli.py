@@ -889,6 +889,38 @@ def test_xps_parse_alignment_is_applied_and_recorded(vcd_contcar, tmp_path):
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
+def test_xps_rows_output_carries_the_alignment(vcd_contcar, tmp_path):
+    """The distance table holds the spectrum's shifts, so an alignment
+    moves both. Regression: the rows were built without it, and a charged
+    cell's table sat C away from its own spectrum."""
+    output_dir = tmp_path / "xps_out"
+    bulk_dir = tmp_path / "bulk_xps"
+    structure = Structure.from_file(str(vcd_contcar))
+    for d in (output_dir, bulk_dir):
+        assert cli.main([
+            "xps", "setup", "--structure", str(vcd_contcar), "--output-dir", str(d),
+        ]) == 0
+        _write_fake_xps_outcar(d / "OUTCAR", len(structure))
+
+    common = ["xps", "parse", "--dir", str(output_dir), "--reference", str(bulk_dir),
+              "--structure", str(vcd_contcar), "--defect-frac-coords", "0", "0", "0"]
+    tables, spectra = {}, {}
+    for value in ("0", "-0.25"):
+        spectra[value], tables[value] = tmp_path / f"spectrum_{value}.json", tmp_path / f"rows_{value}.json"
+        assert cli.main([*common, "--alignment", value, "--output", str(spectra[value]),
+                         "--rows-output", str(tables[value])]) == 0
+
+    plain, shifted = (json.loads(tables[v].read_text()) for v in ("0", "-0.25"))
+    assert len(plain) == len(shifted) > 0
+    for before, after in zip(plain, shifted):
+        assert after["site_index"] == before["site_index"]
+        assert after["shift_eV"] == pytest.approx(before["shift_eV"] - 0.25)
+    # And the table's shifts are the spectrum's.
+    spectrum = json.loads(spectra["-0.25"].read_text())
+    assert sorted(row["shift_eV"] for row in shifted) == pytest.approx(sorted(spectrum["positions"]))
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
 def test_xps_parse_skips_a_dopant_the_reference_lacks(cdte_supercell_contcar, tmp_path):
     """Zn_Cd against bulk CdTe: Zn has no reference, so it is left out and
     recorded, and the Cd and Te sites are referenced as usual."""
