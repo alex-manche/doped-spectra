@@ -913,6 +913,15 @@ In roughly the order they tend to bite:
   likely still in THz. `phonons._warn_if_looks_like_thz`'s docstring has
   the full reasoning and a real, previously-hit failure mode from mixing
   the two.
+- **A species at NGYROMAG = 0 makes VASP print NaN.** `spec nmr setup`
+  writes 0 for a species with no sourced gyromagnetic ratio (NFPP's Ti,
+  Nb and Mo dopants). Every coupling on those sites is then 0, and the
+  diagonalised table's asymmetry, (A_yy − A_xx)/A_zz, is printed as
+  `NaN`. pymatgen's `read_fermi_contact_shift` reads the three tables as
+  one, so that row emptied all three, and every finished dopant run read
+  as having no contact table (found on 10 NFPP cells, 2026-10-27). The
+  parser now reads each table on its own, takes `NaN` in that column
+  only, and refuses a table that is there but reads short.
 
 See [`tutorial.md`](tutorial.md) section 5 ("Adapting this to your own
 material") for what else changes when moving off CdTe, and
