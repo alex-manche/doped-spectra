@@ -216,10 +216,11 @@ def analyse_request(request: dict, plan: Result, output_dir, trusted: dict | Non
             modes_step = steps.get(f"analyse_modes_{label}")
             if modes_step is not None and "ir" in request["observables"]:
                 directory = stage(state["ir_dir"], f"ir_{label}")
-                data["not_analysed"].append({"state": label, "reason": "IR intensities: no Born charges (no LEPSILON "
-                                             "output, no born_from); mode frequencies only, under data.modes"})
+                because = modes_step["parameters"]["intensities_missing_because"]
+                data["not_analysed"].append({"state": label, "reason": f"no IR intensities ({because}); mode "
+                                             "frequencies only, under data.modes"})
                 _modes(result, data, bundle, findings, label, defect["name"], directory,
-                       _mode_kwargs(ir, directory, filler, provider), seen, settings)
+                       _mode_kwargs(ir, directory, filler, provider), seen, settings, because)
                 continue
             if step is None or step["status"] != "ready" or "ir" not in request["observables"]:
                 data["not_analysed"].append({"state": label, "reason": "inputs incomplete" if step else "not requested"})
@@ -244,8 +245,11 @@ def analyse_request(request: dict, plan: Result, output_dir, trusted: dict | Non
             summary["mode_source"] = md.get("mode_source")
             summary["born_charges_from"] = md.get("born_from", "the cell's own LEPSILON")
             summary["charge"] = seen["charge"]
-            summary["diagnostics"] = {k: md[k] for k in ("born_charge_sum", "eps_ion_check", "born_from_charge",
-                                                         "born_response") if k in md}
+            summary["magnetic_state"] = seen.get("magnetic_state")
+            if state.get("born_from"):
+                summary["born_from_magnetic_state"] = (seen.get("born_from") or {}).get("magnetic_state")
+            summary["diagnostics"] = {k: md[k] for k in ("born_charge_sum", "born_charges_gap", "eps_ion_check",
+                                                         "born_from_charge", "born_response") if k in md}
             summary.update(_mode_source_summary(md))
             data["ir"][label] = summary
             figure = output_dir / "figures" / f"ir_{label}.png"
@@ -371,9 +375,10 @@ def _site_shares(directory, eigendisplacements, md) -> dict | None:
             "shares": [localization_ratio(e * root_mass, [atom]) for e in eigendisplacements]}
 
 
-def _modes(result, data, bundle, findings, label, name, directory, kwargs, seen, settings) -> None:
+def _modes(result, data, bundle, findings, label, name, directory, kwargs, seen, settings, because) -> None:
     """Frequencies without intensities, for a state whose force runs are
-    complete and which has no Born charges: the modes need forces alone."""
+    complete and which has no usable Born charges (``because`` says why):
+    the modes need forces alone."""
     from .. import ir
 
     with _Recorder(result, f"analyse_modes_{label}"):
@@ -402,8 +407,8 @@ def _modes(result, data, bundle, findings, label, name, directory, kwargs, seen,
     summary = {"mode_source": md.get("mode_source"), "modes": int(len(kept)), "drop_below_cm1": cut,
                "frequencies_cm1": kept.tolist(), "imaginary_cm1": imaginary.tolist(),
                "near_zero": int(len(freqs) - len(kept) - len(imaginary)), "charge": seen["charge"],
-               "intensities": None, "intensities_missing_because": "no Born charges: no LEPSILON output, no born_from",
-               "defect_site": None, **_mode_source_summary(md)}
+               "intensities": None, "intensities_missing_because": because,
+               "magnetic_state": seen.get("magnetic_state"), "defect_site": None, **_mode_source_summary(md)}
     largest = []
     if site is not None:
         shares = np.asarray(site["shares"])[keep]
@@ -419,7 +424,7 @@ def _modes(result, data, bundle, findings, label, name, directory, kwargs, seen,
     if largest:
         text += (f" The modes with most weight on the {site['species']} at the defect site (atom {site['atom']}): "
                  + ", ".join(f"{m['frequency_cm1']:.1f} cm^-1 ({100 * m['share']:.0f}%)" for m in largest) + ".")
-    text += " No IR intensities: there are no Born charges for this state."
+    text += f" No IR intensities ({because})."
     limitations = ["frequencies only: which modes are IR active, and how strongly, needs Born charges",
                    "harmonic, Gamma point", "convergence in displacement and supercell not quantified"]
     if largest:

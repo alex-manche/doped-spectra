@@ -127,8 +127,9 @@ supplied.
 - `complete`: everything requested was done.
 - `partial`: some of it was done. **Never present a partial result as the
   complete answer**; `data.not_analysed` says what is missing.
-  A state whose force runs are complete but which has no Born charges (no
-  LEPSILON output and no `born_from`) still gets its Gamma-point
+  A state whose force runs are complete but which has no usable Born
+  charges (no LEPSILON output and no `born_from`, or a donor with no gap)
+  still gets its Gamma-point
   frequencies, with no IR intensities: `analyse_modes_<state>` in the
   plan, `data.modes` and `modes/modes_<state>.json` from analyse. Its IR
   is listed in `data.not_analysed`. Where an atom sits on the recorded
@@ -178,10 +179,11 @@ hybrid. Predicted atomic charges are not conditioning on the total charge.
 | `MISSING_BORN_CHARGES` | missing_user_input | no LEPSILON output |
 | `UNKNOWN_CHARGE_STATE` | missing_user_input | the charge is not established (never taken as neutral) |
 | `CHARGE_CONFLICT` | missing_user_input | supplied charge contradicts NELECT (blocks) |
-| `CONFLICTING_RUN_CHARGES` | implementation_bug | runs of one calculation at different charges (blocks) |
+| `CONFLICTING_RUN_CHARGES` | implementation_bug | runs of one calculation at different charges or NUPDOWN (blocks) |
 | `UNREADABLE_CHARGE` | missing_user_input | a malformed NELECT/ZVAL header |
 | `CHARGED_CELL_OWN_BORN_CHARGES` | unvalidated_method | a charged cell would use its own LEPSILON |
-| `DONOR_UNVERIFIED` | missing_user_input | a donor's electron count is not recorded |
+| `DONOR_UNVERIFIED` | missing_user_input | a donor's electron count or gap could not be checked |
+| `DONOR_NO_GAP` | missing_user_input | a donor has a partly filled band, or half-integer spin channels |
 | `INCOMPATIBLE_DONOR_CELL` | missing_user_input | a donor is not the same cell (blocks) |
 | `INCOMPATIBLE_REFERENCE_CELL` | missing_user_input | the bulk cannot be mapped onto the defect cell (blocks) |
 | `PARTIAL_HESSIAN_NEEDS_FILLER` | missing_user_input | a clamped partial Hessian cannot be mixed |
@@ -212,8 +214,10 @@ hybrid. Predicted atomic charges are not conditioning on the total charge.
    actions in this version. The other families are listed with their CLI
    commands; use those directly or record a gap.
 2. **Inspect before asking.** Write a request with what you know and run
-   `inspect`. It reads charge states from NELECT, layouts, run counts,
-   whether eps was computed, donors and cell relations. Ask the researcher
+   `inspect`. It reads charge states from NELECT, each state's magnetic
+   state (ISPIN, NELECT, NUPDOWN and the spin channels, as
+   `magnetic_state`), layouts, run counts, whether eps was computed,
+   donors (their gap too) and cell relations. Ask the researcher
    only about what `plan` lists under `decisions`, and only when the choice
    changes the result.
 3. **Plan.** Report what can be done now (`data.now`), what is missing
@@ -266,8 +270,17 @@ up from a structure, it lists the directories it has just written. A state given
 **C. Charged hybrid IR.** A q = -1 state with `born_from` uses the donor:
 its charge is checked from NELECT, and its identity and the neutral-response
 approximation are recorded. A donor known to be charged is refused
-(`SCIENTIFIC_GUARD`, blocked). Without a donor the result is
-`unvalidated` (`CHARGED_CELL_OWN_BORN_CHARGES`). The transition-level
+(`SCIENTIFIC_GUARD`, blocked). So is a donor with no gap, since Born
+charges are a linear response: `DONOR_NO_GAP` when a band of its LEPSILON
+run is partly filled, or when a fixed NUPDOWN has the other parity from
+NELECT (half-integer spin channels; a donor run at NELECT + 1 with the
+charged state's NUPDOWN). That state keeps its frequencies, without
+intensities, and the plan asks whether to replace the donor. Without a
+donor the result is `unvalidated` (`CHARGED_CELL_OWN_BORN_CHARGES`), and
+the plan's decision offers a donor, the own-response approximation or
+the frequencies alone. It recommends none of them, since whether the
+neutral cell has a gap is unknown until it runs. With a fixed moment, it
+says which NUPDOWN a donor needs. The transition-level
 population becomes the `spec sample` defects file in
 `results/inputs/defects.yaml`.
 

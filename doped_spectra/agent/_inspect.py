@@ -46,6 +46,25 @@ def _born_output(directory: Path) -> Path | None:
     return None
 
 
+def magnetic_state(run: dict) -> dict:
+    """The spin treatment a run record (``_model_checks.run_charge_info``,
+    or ``runs_charge_info`` over a force set) read from the headers: a
+    donor or a model is valid for one charge *and* magnetic state, so both
+    are recorded. ``moment`` is ``"fixed"`` (NUPDOWN >= 0), ``"free"``
+    (NUPDOWN = -1) or ``"not recorded"``."""
+    many = "runs" in run  # runs_charge_info: lists of the distinct values
+
+    def values(key):
+        if many:
+            return list(run.get(key) or [])
+        return [] if run.get(key) is None else [run[key]]
+
+    ispin, nelect, nupdown, channels = (values(k) for k in ("ispin", "nelect", "nupdown", "spin_channels"))
+    moment = "not recorded" if not nupdown else "fixed" if min(nupdown) >= 0 else "free"
+    return {"ispin": ispin, "nelect": nelect, "nupdown": nupdown, "spin_channels": channels, "moment": moment,
+            "source": run.get("source")}
+
+
 def _manifest_provenance(directory: Path) -> dict | None:
     import yaml
 
@@ -148,6 +167,9 @@ def inspect_ir_dir(path, *, where: str) -> tuple[dict, list[dict]]:
         from .._model_checks import run_charge_info
 
         record["born_charge_run"] = run_charge_info(born)
+    if record["born_charges"]["present"]:
+        record["born_charges"]["gap"] = ir.lepsilon_gap_info(born if born is not None else directory)
+    record["magnetic_state"] = magnetic_state(record["run_charge"])
     return record, found, structure
 
 
@@ -194,6 +216,7 @@ def _donor(state_cell, donor_dir: Path, where: str) -> tuple[dict, list[dict]]:
     else:
         info = run_charge_info(born)
         record["charge"] = info
+        record["magnetic_state"] = magnetic_state(info)
         if info["status"] == "charged":
             found.append(diagnostic("SCIENTIFIC_GUARD", f"{where}.born_from is itself charged (q = {info['charge']:+d}); "
                                     "a donor stands in for a neutral response", field=f"{where}.born_from",
@@ -202,6 +225,9 @@ def _donor(state_cell, donor_dir: Path, where: str) -> tuple[dict, list[dict]]:
             found.append(diagnostic("DONOR_UNVERIFIED", f"{where}.born_from: the donor's electron count is "
                                     f"{info['status']}; its neutrality is recorded as unverified",
                                     field=f"{where}.born_from", severity="warning"))
+        record["gap"], gap_found = _donor_gap(info, ir.lepsilon_gap_info(born), where)
+        record["has_gap"] = {"gap": True, "no_gap": False}.get(record["gap"]["status"])
+        found += gap_found
     poscar = donor_dir / "born_charges" / "POSCAR"
     if poscar.exists() and state_cell is not None:
         try:
@@ -212,6 +238,34 @@ def _donor(state_cell, donor_dir: Path, where: str) -> tuple[dict, list[dict]]:
     else:
         record["cell"] = "not checked here (no born_charges/POSCAR); checked at analysis"
     return record, found
+
+
+def _donor_gap(charge: dict, gap: dict, where: str) -> tuple[dict, list[dict]]:
+    """The donor's gap, as ``ir.gamma_point_ir_spectrum`` will judge it:
+    half-integer spin channels or a partly filled band is no gap (filed as
+    a missing input, so the state falls back to its frequencies); no
+    occupations to read is unverified."""
+    channels = charge.get("spin_channels")
+    if channels and any(float(n) != int(n) for n in channels):
+        gap = {**gap, "status": "no_gap", "detail": f"half-integer spin channels {channels}"}
+        return gap, [diagnostic(
+            "DONOR_NO_GAP", f"{where}.born_from runs NELECT = {charge['nelect']} at NUPDOWN = {charge['nupdown']}: "
+            f"spin channels of {channels[0]} and {channels[1]} electrons, a partly filled band by construction",
+            field=f"{where}.born_from", details={"spin_channels": channels},
+            remedy="rerun the donor at a NUPDOWN of NELECT's parity (the neutral state's own), or use the "
+                   "frequencies alone")]
+    if gap["status"] == "no_gap":
+        bands = ", ".join(f"spin {b['spin']} band {b['band']} at {b['occupation']:g}" for b in gap["partly_filled"][:3])
+        return gap, [diagnostic(
+            "DONOR_NO_GAP", f"{where}.born_from has no gap: {gap['partly_filled_count']} band(s) partly filled in "
+            f"{gap['path']} ({bands}); Born charges are a linear response, which needs one",
+            field=f"{where}.born_from", details={"partly_filled": gap["partly_filled"]},
+            remedy="a donor at another NUPDOWN that has a gap, or the frequencies alone (no IR intensities)")]
+    if gap["status"] == "unknown":
+        return gap, [diagnostic(
+            "DONOR_UNVERIFIED", f"{where}.born_from: whether the donor has a gap could not be checked "
+            f"({gap['detail']}); recorded as unverified", field=f"{where}.born_from", severity="warning")]
+    return gap, []
 
 
 def planned_force_runs(structure, setup: dict) -> dict:
@@ -266,6 +320,8 @@ def inspect_request(request: dict) -> Result:
                 cell = rest[0] if rest else None
                 result.extend(found)
                 entry["ir"] = record
+                if "magnetic_state" in record:
+                    entry["magnetic_state"] = record["magnetic_state"]
             elif state.get("structure"):
                 path = Path(state["structure"])
                 if not path.exists():

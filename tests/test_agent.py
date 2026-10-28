@@ -450,6 +450,77 @@ def test_a_charged_hybrid_state_uses_its_donor_and_reaches_the_sample(net, tmp_p
     assert planned["status"] == "blocked" and "SCIENTIFIC_GUARD" in codes(planned)
 
 
+def test_the_plan_recommends_no_donor_and_says_which_nupdown_one_would_need(net, tmp_path):
+    """The plan recommended a neutral donor for every charged state, though
+    whether the neutral cell has a gap is unknown until it runs (none of
+    the NFPP dopants' had one), and it never read NUPDOWN. The magnetic
+    state is now recorded, and a NUPDOWN that gives half-integer spin
+    channels at the neutral count is named."""
+    root, bulk, defect = net
+    charged = fx.copy(defect, tmp_path / "charged")
+    fx.with_nelect(charged, 257, ispin=2, nupdown=1)  # 64 Si: neutral at 256, so q = -1
+    request = fx.write_request(tmp_path / "r.json", mode_source={"kind": "dft"}, defects=[{
+        "name": "X", "states": [{"charge": -1, "charge_source": "illustrative", "ir_dir": str(charged)}]}])
+    spin = agent.inspect(request)["data"]["defects"][0]["states"][0]["magnetic_state"]
+    assert {k: spin[k] for k in ("ispin", "nelect", "nupdown", "spin_channels", "moment")} == {
+        "ispin": [2], "nelect": [257], "nupdown": [1], "spin_channels": [[129, 128]], "moment": "fixed"}
+    planned = agent.plan(request)
+    decision = next(d for d in planned["data"]["decisions"] if d["id"] == "donor_X_qm1")
+    assert not any("recommended" in option for option in decision["options"])
+    assert "frequencies only: no IR intensities" in decision["options"]
+    assert "NUPDOWN = 1" in decision["why"] and "half-integer" in decision["why"] and "0 or 2" in decision["why"]
+
+    # One run at another NUPDOWN is another magnetic state: refused, as another charge is.
+    run = sorted(charged.glob("phonon_displacements/disp-*/vasprun.xml"))[-1]
+    run.write_text(run.read_text().replace('<i name="NUPDOWN"> 1 </i>', '<i name="NUPDOWN"> 3 </i>'))
+    inspected = agent.inspect(request)
+    assert inspected["status"] == "blocked"
+    assert any(d["code"] == "CONFLICTING_RUN_CHARGES" and "different NUPDOWN [1, 3]" in d["message"]
+               for d in inspected["errors"])
+
+
+def test_a_donor_without_a_gap_keeps_the_frequencies_and_the_plan_asks_for_another(net, tmp_path):
+    """Nothing checked a donor for a gap. One with half-integer spin
+    channels, or with a band partly filled, is a missing input
+    (DONOR_NO_GAP): the state keeps its frequencies without intensities,
+    the plan asks for another donor, and the library refuses it outright."""
+    from doped_spectra import ir
+
+    root, bulk, defect = net
+    charged = fx.copy(defect, tmp_path / "charged")
+    fx.with_nelect(charged, 257, ispin=2, nupdown=1)
+    half = fx.donor(tmp_path / "half", defect, ispin=2, nupdown=1)  # 256 electrons: 128.5 and 127.5
+    metal = fx.donor(tmp_path / "metal", defect, ispin=2, nupdown=0,
+                     occupations=[[1.0] * 127 + [0.5, 0.5] + [0.0] * 3, [1.0] * 128 + [0.0] * 4])
+
+    def request(donor, name):
+        return fx.write_request(tmp_path / name, mode_source={"kind": "dft"}, defects=[{
+            "name": "X", "states": [{"charge": -1, "charge_source": "illustrative", "ir_dir": str(charged),
+                                     "born_from": str(donor)}]}], allowed_actions=["inspect", "plan", "analyse"])
+
+    found = next(d for d in agent.inspect(request(half, "h.json"))["missing_inputs"] if d["code"] == "DONOR_NO_GAP")
+    assert "spin channels of 128.5 and 127.5" in found["message"]
+    planned = agent.plan(request(metal, "m.json"))
+    assert planned["status"] == "partial" and "DONOR_NO_GAP" in codes(planned)
+    steps = {s["id"]: s for s in planned["data"]["steps"]}
+    assert steps["analyse_ir_X_qm1"]["status"] == "awaiting_inputs"
+    assert "no gap" in steps["analyse_modes_X_qm1"]["parameters"]["intensities_missing_because"]
+    assert "has no gap" in next(d for d in planned["data"]["decisions"] if d["id"] == "donor_X_qm1")["question"]
+
+    analysed = agent.analyse(request(metal, "m.json"), tmp_path / "results")
+    assert analysed["status"] == "partial" and "X_qm1" not in analysed["data"]["ir"]
+    modes = analysed["data"]["modes"]["X_qm1"]
+    assert "donor has no gap" in modes["intensities_missing_because"] and modes["magnetic_state"]["nupdown"] == [1]
+    finding = next(f for f in analysed["findings"] if f["id"] == "F-modes-X_qm1-frequencies")
+    assert "No IR intensities (the Born-charge donor has no gap)." in finding["statement"]
+    agent.report(tmp_path / "results" / "result.json", tmp_path / "report")
+    assert "NELECT 257, NUPDOWN 1" in (tmp_path / "report" / "summary.md").read_text()
+
+    for donor, message in ((metal, "has no gap: 2 band"), (half, "spin channels of 128.5 and 127.5")):
+        with pytest.raises(ValueError, match=message):
+            ir.gamma_point_ir_spectrum(fx.copy(charged, tmp_path / f"lib_{donor.name}"), born_from=donor)
+
+
 # ---------------------------------------------------------------------------
 # D. IR-to-Raman reuse
 # ---------------------------------------------------------------------------

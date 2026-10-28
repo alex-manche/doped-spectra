@@ -36,6 +36,26 @@ def state_label(defect_name: str, state: dict, index: int) -> str:
     return f"{defect_name}_q{'p' if value > 0 else 'm' if value < 0 else ''}{abs(value)}"
 
 
+def donor_spin_note(state: dict, charge: int) -> str:
+    """What a neutral-count donor of a charged state with a fixed moment
+    needs: NUPDOWN of the neutral count's parity, or its spin channels are
+    half-integers (the first NFPP donors, NELECT + 1 at the charged state's
+    NUPDOWN). Empty when the moment is not fixed or not recorded."""
+    spin = state.get("magnetic_state") or {}
+    if spin.get("moment") != "fixed" or len(spin["nupdown"]) != 1 or len(spin["nelect"]) != 1:
+        return ""
+    m, n = spin["nupdown"][0], spin["nelect"][0]
+    if not (isinstance(m, int) and isinstance(n, int)):
+        return ""  # a fractional NUPDOWN or NELECT has no parity to state
+    neutral = n + charge  # q = neutral count - NELECT
+    if (neutral + m) % 2:
+        either = " or ".join(str(x) for x in (m - 1, m + 1) if x >= 0)
+        return (f" This state runs NELECT = {n} at NUPDOWN = {m}; at the neutral count ({neutral}) that NUPDOWN "
+                f"gives half-integer spin channels, so the donor needs another: the neutral state's own, or {either}.")
+    return (f" This state runs NELECT = {n} at NUPDOWN = {m}; a donor at the neutral count ({neutral}) needs a "
+            "NUPDOWN of the same parity, the neutral state's own where it has one.")
+
+
 def _model_trusted(model: str, trusted: set[str]) -> bool:
     from ..backends.mlip import KNOWN_MODELS
 
@@ -84,6 +104,7 @@ def plan_request(request: dict, inspection: Result, trusted_models=()) -> Result
             ir = state.get("ir")
             ready = True
             born_missing = False  # blocks IR intensities only; the frequencies need forces alone
+            no_born_because = "no Born charges: no LEPSILON output, no born_from"
             if ir is None and state.get("structure"):
                 setup = req_state.get("setup") or {}
                 count = state["planned_force_runs"]
@@ -136,12 +157,29 @@ def plan_request(request: dict, inspection: Result, trusted_models=()) -> Result
                                   "options": ["supply charge and charge_source", "rerun with NELECT recorded"]})
                 ready = False
             if charge.get("value") not in (None, 0) and not req_state.get("born_from"):
-                decisions.append({"id": f"donor_{label}", "question": f"Use a neutral Born-charge donor for "
-                                  f"{defect['name']} q = {charge['value']:+d}?",
-                                  "why": "a charged cell's own LEPSILON response is ill defined; a donor is the same "
-                                         "cell at the neutral count (one LEPSILON run)",
-                                  "options": ["add born_from (recommended; 1 LEPSILON)",
-                                              "accept the own-response approximation (recorded)"]})
+                # Not a recommendation: whether the neutral cell has a gap is
+                # unknown until it runs, and for the NFPP dopants none did.
+                decisions.append({"id": f"donor_{label}", "question": f"Where should the IR intensities of "
+                                  f"{defect['name']} q = {charge['value']:+d} get their Born charges?",
+                                  "why": "a charged cell's own LEPSILON response is ill defined. A donor (the same "
+                                         "cell at the neutral count, one LEPSILON run) helps only if that neutral "
+                                         "cell has a gap, which is not known before it runs; a donor without one is "
+                                         "refused." + donor_spin_note(state, charge["value"]),
+                                  "options": ["add born_from: a neutral-count donor with a gap (1 LEPSILON)",
+                                              "accept the own-response approximation (recorded)",
+                                              "frequencies only: no IR intensities"]})
+            donor = state.get("born_from") or {}
+            if donor.get("has_gap") is False:
+                born_missing = True
+                no_born_because = "the Born-charge donor has no gap"
+                decisions.append({"id": f"donor_{label}", "question": f"The Born-charge donor of {defect['name']} "
+                                  f"({where}) has no gap: replace it, or keep the frequencies only?",
+                                  "why": "Born charges are a linear response, which needs a gap, so this donor "
+                                         "gives no IR intensities; the frequencies need forces alone and are "
+                                         "given either way." + (donor_spin_note(state, charge["value"])
+                                                                if charge.get("value") else ""),
+                                  "options": ["born_from: a donor at another NUPDOWN that has a gap (1 LEPSILON)",
+                                              "frequencies only: no IR intensities"]})
             if ir is not None and ir.get("layout") == "partial_hessian" and mode["kind"] == "dft":
                 decisions.append({"id": f"filler_{label}", "question": f"How should the atoms outside R of "
                                   f"{defect['name']} be described?",
@@ -175,10 +213,10 @@ def plan_request(request: dict, inspection: Result, trusted_models=()) -> Result
                     f"analyse_modes_{label}", f"Gamma-point mode frequencies of {defect['name']} ({where}), "
                     "without IR intensities", "local_analysis", inputs=[req_state.get("ir_dir")],
                     operation="spec agent analyse (ir.gamma_modes)",
-                    parameters={"mode_source": mode, "drop_below_cm1": request["settings"]["drop_below_cm1"]},
+                    parameters={"mode_source": mode, "drop_below_cm1": request["settings"]["drop_below_cm1"],
+                                "intensities_missing_because": no_born_because},
                     artifacts=[f"modes/modes_{label}.json"],
-                    checks=["imaginary modes reported, not hidden",
-                            "no intensities: no Born charges (no LEPSILON output, no born_from)"],
+                    checks=["imaginary modes reported, not hidden", f"no IR intensities ({no_born_because})"],
                     permission="allowed_actions must include 'analyse'"))
 
     if model_calls:

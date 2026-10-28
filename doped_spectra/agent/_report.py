@@ -29,6 +29,16 @@ def _fmt(value, spec=".3g") -> str:
     return "not computed" if value is None else format(value, spec)
 
 
+def _spin_text(spin: dict | None, lead: str) -> str:
+    """``NELECT n, NUPDOWN m`` from an inspection's magnetic state, or
+    nothing when the headers record no NUPDOWN."""
+    if not spin or spin.get("moment") == "not recorded":
+        return ""
+    nelect = "/".join(str(n) for n in spin["nelect"]) or "?"
+    nupdown = "/".join(str(m) for m in spin["nupdown"])
+    return f"{lead}NELECT {nelect}, NUPDOWN {nupdown}" + (" (moment free)" if spin["moment"] == "free" else "")
+
+
 def render_summary(saved: dict, figures: dict[str, str]) -> str:
     """summary.md from a saved result (pure: no file reads)."""
     data = saved.get("data") or {}
@@ -71,8 +81,9 @@ def render_summary(saved: dict, figures: dict[str, str]) -> str:
         extra = (f"; hybrid Hessian, {hybrid['filler']} filler, R = {hybrid['displace_within_ang']:g} A, "
                  f"{hybrid['displaced_atoms']} atoms displaced" if hybrid else "")
         charge = summary.get("charge") or {}
-        lines.append(f"- {label}: modes from {source}{extra}; Born charges from {summary.get('born_charges_from')}; "
-                     f"charge {charge.get('value')} ({charge.get('status')}).")
+        lines.append(f"- {label}: modes from {source}{extra}; Born charges from {summary.get('born_charges_from')}"
+                     f"{_spin_text(summary.get('born_from_magnetic_state'), ' at ')}; charge {charge.get('value')} "
+                     f"({charge.get('status')}){_spin_text(summary.get('magnetic_state'), ', ')}.")
     for label, summary in (data.get("modes") or {}).items():
         charge = summary.get("charge") or {}
         highest = summary["frequencies_cm1"][-1] if summary["frequencies_cm1"] else None
@@ -83,7 +94,8 @@ def render_summary(saved: dict, figures: dict[str, str]) -> str:
         lines.append(f"- {label}: mode frequencies only, from {summary.get('mode_source')}: {summary['modes']} modes "
                      f"above {summary['drop_below_cm1']:g} cm^-1, highest at {_fmt(highest, '.1f')} cm^-1, "
                      f"{len(summary['imaginary_cm1'])} imaginary{most}; no IR intensities "
-                     f"({summary['intensities_missing_because']}); charge {charge.get('value')} ({charge.get('status')}).")
+                     f"({summary['intensities_missing_because']}); charge {charge.get('value')} ({charge.get('status')})"
+                     f"{_spin_text(summary.get('magnetic_state'), ', ')}.")
     for label, summary in (data.get("raman") or {}).items():
         lines.append(f"- Raman {label}: {summary['modes']} modes, {summary['route']}; modes "
                      f"{summary['reused']['modes']}, dielectric derivatives {summary['reused']['dielectric_derivatives']}.")

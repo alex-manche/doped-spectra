@@ -43,10 +43,13 @@ DIAGNOSTIC_CODES: dict[str, tuple[str, str]] = {
     "MISSING_BORN_CHARGES": ("missing_user_input", "no LEPSILON output for Born charges"),
     "UNKNOWN_CHARGE_STATE": ("missing_user_input", "neither the request nor the runs establish the charge state"),
     "CHARGE_CONFLICT": ("missing_user_input", "the supplied charge disagrees with the runs' NELECT"),
-    "CONFLICTING_RUN_CHARGES": ("implementation_bug", "displacement runs of one calculation are at different charges"),
+    "CONFLICTING_RUN_CHARGES": ("implementation_bug", "displacement runs of one calculation are at different "
+                                "charges or NUPDOWN"),
     "UNREADABLE_CHARGE": ("missing_user_input", "a run's NELECT/ZVAL header is malformed"),
     "CHARGED_CELL_OWN_BORN_CHARGES": ("unvalidated_method", "a charged cell would use its own LEPSILON response"),
-    "DONOR_UNVERIFIED": ("missing_user_input", "a Born-charge donor's electron count is not recorded"),
+    "DONOR_UNVERIFIED": ("missing_user_input", "a Born-charge donor's electron count or gap could not be checked"),
+    "DONOR_NO_GAP": ("missing_user_input", "a Born-charge donor has no gap: a band partly filled, or half-integer "
+                     "spin channels"),
     "INCOMPATIBLE_DONOR_CELL": ("missing_user_input", "a Born-charge donor is not the same cell"),
     "INCOMPATIBLE_REFERENCE_CELL": ("missing_user_input", "the reference cell cannot be mapped onto the defect cell"),
     "PARTIAL_HESSIAN_NEEDS_FILLER": ("missing_user_input", "a clamped partial Hessian cannot be mixed at a concentration"),

@@ -27,23 +27,33 @@ def network(root: Path) -> tuple[Path, Path]:
     return _network_ir(root)
 
 
-def donor(root: Path, defect: Path, scale: float = 2.0, *, neutral_count: bool = True) -> Path:
-    """A neutral-count Born-charge donor of ``defect``'s cell."""
+def donor(root: Path, defect: Path, scale: float = 2.0, *, neutral_count: bool = True, occupations=None,
+          **spin) -> Path:
+    """A neutral-count Born-charge donor of ``defect``'s cell; ISPIN and
+    NUPDOWN (``ispin=``, ``nupdown=``) and band ``occupations`` join its
+    LEPSILON run's header when given."""
+    from _harmonic import with_occupations
     from test_sample_donors import _donor
 
     from doped_spectra.ir import mode_cell
 
     n = len(mode_cell(defect))
-    return _donor(root, defect, scale, nelect=4.0 * n if neutral_count else 4.0 * n + 1)
+    path = _donor(root, defect, scale)
+    lepsilon = path / "born_charges" / "vasprun.xml"
+    text = with_charge_header(lepsilon.read_text(), 4.0 * n if neutral_count else 4.0 * n + 1, [(n, "Si", 4.0)],
+                              **spin)
+    lepsilon.write_text(text if occupations is None else with_occupations(text, occupations))
+    return path
 
 
-def with_nelect(directory: Path, nelect: float, species: str = "Si", zval: float = 4.0) -> None:
-    """Give every displacement run of ``directory`` a NELECT/ZVAL header."""
+def with_nelect(directory: Path, nelect: float, species: str = "Si", zval: float = 4.0, **spin) -> None:
+    """Give every displacement run of ``directory`` a NELECT/ZVAL header
+    (and ISPIN/NUPDOWN, given as ``ispin=``, ``nupdown=``)."""
     from doped_spectra.ir import mode_cell
 
     n = len(mode_cell(directory))
     for path in directory.glob("phonon_displacements/disp-*/vasprun.xml"):
-        path.write_text(with_charge_header(path.read_text(), nelect, [(n, species, zval)]))
+        path.write_text(with_charge_header(path.read_text(), nelect, [(n, species, zval)], **spin))
 
 
 def raman_pair(root: Path) -> tuple[Path, Path]:
