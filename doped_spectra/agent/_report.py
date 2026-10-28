@@ -76,10 +76,14 @@ def render_summary(saved: dict, figures: dict[str, str]) -> str:
     for label, summary in (data.get("modes") or {}).items():
         charge = summary.get("charge") or {}
         highest = summary["frequencies_cm1"][-1] if summary["frequencies_cm1"] else None
+        site = summary.get("defect_site")
+        most = (f"; most weight on the {site['species']} at the defect site (atom {site['atom']}): "
+                + ", ".join(f"{m['frequency_cm1']:.1f} cm^-1 ({100 * m['share']:.0f}%)" for m in site["largest"])
+                if site else "")
         lines.append(f"- {label}: mode frequencies only, from {summary.get('mode_source')}: {summary['modes']} modes "
                      f"above {summary['drop_below_cm1']:g} cm^-1, highest at {_fmt(highest, '.1f')} cm^-1, "
-                     f"{len(summary['imaginary_cm1'])} imaginary; no IR intensities ({summary['intensities']}); "
-                     f"charge {charge.get('value')} ({charge.get('status')}).")
+                     f"{len(summary['imaginary_cm1'])} imaginary{most}; no IR intensities "
+                     f"({summary['intensities_missing_because']}); charge {charge.get('value')} ({charge.get('status')}).")
     for label, summary in (data.get("raman") or {}).items():
         lines.append(f"- Raman {label}: {summary['modes']} modes, {summary['route']}; modes "
                      f"{summary['reused']['modes']}, dielectric derivatives {summary['reused']['dielectric_derivatives']}.")

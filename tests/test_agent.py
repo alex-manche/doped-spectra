@@ -373,16 +373,49 @@ def test_without_born_charges_the_frequencies_are_still_given(net, tmp_path):
     assert modes["mode_source"] == "partial_hessian" and modes["partial"]
     assert np.allclose(modes["frequencies_cm1"], np.sort(freqs[freqs > 5.0]))
     assert modes["modes"] == len(freqs) == 21 and modes["imaginary_cm1"] == []
-    assert modes["intensities"].startswith("none")
+    assert modes["intensities"] is None and "no Born charges" in modes["intensities_missing_because"]
     saved = json.loads((tmp_path / "results" / "modes" / "modes_X_q0.json").read_text())
     assert np.allclose(saved["frequencies_cm1"], np.sort(freqs)) and saved["intensities"] is None
+    # The weight on the atom at the defect site, as m|u|^2 over the whole mode.
+    _, eig, structure, _ = ir.partial_hessian_modes(tmp_path / "results" / "staging" / "ir_X_q0")
+    from doped_spectra.phonons import pmg_to_phonopy
+
+    weight = (eig ** 2).sum(axis=2) * np.asarray(pmg_to_phonopy(structure).masses)
+    expected = (weight[:, 0] / weight.sum(axis=1))[np.argsort(freqs)]
+    site = modes["defect_site"]
+    assert site["atom"] == 0 and site["distance_ang"] == pytest.approx(0.0, abs=1e-8)
+    assert np.allclose(site["shares"], expected)
+    assert site["largest"][0]["share"] == pytest.approx(expected.max())
     reason = next(x["reason"] for x in analysed["data"]["not_analysed"] if x["state"] == "X_q0")
     assert "no Born charges" in reason
     finding = next(f for f in analysed["findings"] if f["id"] == "F-modes-X_q0-frequencies")
     assert "No IR intensities" in finding["statement"] and finding["evidence"] == ["A-modes-X_q0"]
+    assert analysed["scientific_validity"] == "conditional"
     out = agent.report(tmp_path / "results" / "result.json", tmp_path / "report")
     assert out["status"] == "complete"
     assert "X_q0: mode frequencies only" in (tmp_path / "report" / "summary.md").read_text()
+
+
+def test_frequencies_of_a_charged_cell_are_not_downgraded_by_born_charges_they_never_use(net, tmp_path):
+    from doped_spectra import ir
+    from doped_spectra.agent._analyse import _site_shares
+
+    root, bulk, defect = net
+    noborn = fx.copy(defect, tmp_path / "defect")
+    fx.strip_runs(noborn, keep=42)
+    request = fx.write_request(tmp_path / "r.json", mode_source={"kind": "dft"},
+                               defects=[{"name": "X", "states": [{"charge": -1, "charge_source": "illustrative",
+                                                                  "ir_dir": str(noborn)}]}],
+                               allowed_actions=["inspect", "plan", "analyse"])
+    analysed = agent.analyse(request, tmp_path / "results")
+    assert "CHARGED_CELL_OWN_BORN_CHARGES" in codes(analysed)  # still said: it is what a LEPSILON run would give
+    assert analysed["data"]["modes"]["X_qm1"] and analysed["scientific_validity"] == "conditional"
+    # No atom on the site (a vacancy): no share is reported rather than a neighbour's.
+    freqs, eig, md = ir.gamma_modes(noborn)
+    cell = ir.mode_cell(noborn)
+    neighbour = int(np.argsort(cell.lattice.get_all_distances([[0, 0, 0]], cell.frac_coords)[0])[1])
+    middle = (cell.frac_coords[0] + cell.frac_coords[neighbour]) / 2
+    assert _site_shares(noborn, eig, {"partial_hessian": {"defect_frac_coords": middle.tolist()}}) is None
 
 
 # ---------------------------------------------------------------------------

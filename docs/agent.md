@@ -131,8 +131,13 @@ supplied.
   LEPSILON output and no `born_from`) still gets its Gamma-point
   frequencies, with no IR intensities: `analyse_modes_<state>` in the
   plan, `data.modes` and `modes/modes_<state>.json` from analyse. Its IR
-  is listed in `data.not_analysed`. This is the route for a clamped
-  partial Hessian kept for local-mode frequencies only.
+  is listed in `data.not_analysed`. Where an atom sits on the recorded
+  defect site (a substitution or an interstitial), each mode's weight on
+  it (m|u|^2 over the mode) is given too, and the finding names the modes
+  with the most; a vacancy gets none. Frequencies use no Born charges, so
+  a charged cell's own-LEPSILON caveat does not make them `unvalidated`.
+  This is the route for a clamped partial Hessian kept for local-mode
+  frequencies only.
 - `blocked`: a known incompatibility or a refusal (wrong charge, untrusted
   model, an output directory in use). Nothing was computed.
 - `unsupported`: the request asks for something this version cannot do.

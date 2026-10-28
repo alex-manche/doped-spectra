@@ -294,8 +294,12 @@ def analyse_request(request: dict, plan: Result, output_dir, trusted: dict | Non
         result.status = "complete"
     else:
         result.status = "partial"
-    if mode["kind"] in ("mlip_fill", "whole_cell_model") or any(
-            d["code"] == "CHARGED_CELL_OWN_BORN_CHARGES" for d in result.warnings):
+    # Only a spectrum that used a charged cell's own LEPSILON rests on it;
+    # frequencies without intensities use no Born charges at all.
+    own_charged = any(label != "reference" and (summary.get("charge") or {}).get("value") not in (None, 0)
+                      and summary.get("born_charges_from") == "the cell's own LEPSILON"
+                      for label, summary in data["ir"].items())
+    if mode["kind"] in ("mlip_fill", "whole_cell_model") or own_charged:
         result.scientific_validity = "unvalidated"
     result.provenance = _provenance(request, plan, staged)
     request_copy = output_dir / "request.json"
@@ -340,6 +344,33 @@ def _mode_source_summary(md: dict) -> dict:
     return out
 
 
+#: An atom this close to a defect's recorded site is the defect's own atom
+#: (a substitution or an interstitial); a vacancy's nearest neighbours sit
+#: about a bond length away, and then no atom is reported.
+_SITE_ATOM_TOLERANCE_ANG = 0.5
+
+
+def _site_shares(directory, eigendisplacements, md) -> dict | None:
+    """Each mode's weight on the atom at the defect site, ``m |u|^2`` over
+    the whole mode (``phonons.localization_ratio`` of the mass-weighted
+    eigenvector), or ``None`` when the modes record no defect site or no
+    atom sits on it."""
+    from ..ir import mode_cell
+    from ..phonons import localization_ratio, pmg_to_phonopy
+
+    site = (md.get("partial_hessian") or md.get("hybrid_hessian") or {}).get("defect_frac_coords")
+    if site is None:
+        return None
+    structure = mode_cell(directory)
+    distances = structure.lattice.get_all_distances([site], structure.frac_coords)[0]
+    atom = int(np.argmin(distances))
+    if distances[atom] > _SITE_ATOM_TOLERANCE_ANG:
+        return None
+    root_mass = np.sqrt(np.asarray(pmg_to_phonopy(structure).masses))[:, None]
+    return {"atom": atom, "species": structure[atom].specie.symbol, "distance_ang": float(distances[atom]),
+            "shares": [localization_ratio(e * root_mass, [atom]) for e in eigendisplacements]}
+
+
 def _modes(result, data, bundle, findings, label, name, directory, kwargs, seen, settings) -> None:
     """Frequencies without intensities, for a state whose force runs are
     complete and which has no Born charges: the modes need forces alone."""
@@ -347,42 +378,59 @@ def _modes(result, data, bundle, findings, label, name, directory, kwargs, seen,
 
     with _Recorder(result, f"analyse_modes_{label}"):
         try:
-            freqs, _, md = ir.gamma_modes(directory, **kwargs)
+            freqs, eigendisplacements, md = ir.gamma_modes(directory, **kwargs)
         except (ValueError, FileNotFoundError) as exc:
             result.add(diagnostic("SCIENTIFIC_GUARD", f"{label}: {exc}", step=f"analyse_modes_{label}",
                                   remedy="the package's own check refused this calculation; nothing was "
                                          "switched to another method"))
             data["not_analysed"].append({"state": f"modes {label}", "reason": "refused by a scientific check"})
             return
-    freqs = np.sort(np.asarray(freqs, dtype=float))
+    order = np.argsort(freqs)
+    freqs = np.asarray(freqs, dtype=float)[order]
+    site = _site_shares(directory, np.asarray(eigendisplacements)[order], md)
     cut = settings["drop_below_cm1"]
-    kept, imaginary = freqs[freqs > cut], freqs[freqs < -cut]
+    keep = freqs > cut
+    kept, imaginary = freqs[keep], freqs[freqs < -cut]
     path = bundle.root / "modes" / f"modes_{label}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(to_json({"frequencies_cm1": freqs, "units": "cm^-1, imaginary as negative",
-                             "intensities": None, "metadata": md}, indent=None))
+                             "defect_site_share": site and site["shares"], "intensities": None,
+                             "metadata": md}, indent=None))
     artifact = bundle.file(f"A-modes-{label}", f"modes/modes_{label}.json", "modes",
                            f"Gamma-point mode frequencies of {name} ({label}), cm^-1; no intensities",
                            {"x_units": "cm^-1", "points": int(len(freqs))})
     summary = {"mode_source": md.get("mode_source"), "modes": int(len(kept)), "drop_below_cm1": cut,
                "frequencies_cm1": kept.tolist(), "imaginary_cm1": imaginary.tolist(),
                "near_zero": int(len(freqs) - len(kept) - len(imaginary)), "charge": seen["charge"],
-               "intensities": "none: no Born charges (no LEPSILON output, no born_from)",
-               **_mode_source_summary(md)}
+               "intensities": None, "intensities_missing_because": "no Born charges: no LEPSILON output, no born_from",
+               "defect_site": None, **_mode_source_summary(md)}
+    largest = []
+    if site is not None:
+        shares = np.asarray(site["shares"])[keep]
+        largest = [{"frequency_cm1": float(kept[k]), "share": float(shares[k])} for k in np.argsort(shares)[::-1][:3]]
+        summary["defect_site"] = {"atom": site["atom"], "species": site["species"], "distance_ang": site["distance_ang"],
+                                  "rule": "each mode's weight m|u|^2 on this atom, over the whole mode",
+                                  "shares": shares.tolist(), "largest": largest}
     data.setdefault("modes", {})[label] = summary
     text = (f"{name} ({label}): {summary['modes']} Gamma-point modes above {cut:g} cm^-1 from the "
             f"{str(summary['mode_source']).replace('_', ' ')}"
-            + (f", the highest at {kept[-1]:.1f} cm^-1" if len(kept) else "")
-            + (f"; {len(imaginary)} imaginary" if len(imaginary) else "")
-            + ". No IR intensities: there are no Born charges for this state.")
+            + (f", from {kept[0]:.1f} to {kept[-1]:.1f} cm^-1" if len(kept) else "")
+            + (f"; {len(imaginary)} imaginary" if len(imaginary) else "") + ".")
+    if largest:
+        text += (f" The modes with most weight on the {site['species']} at the defect site (atom {site['atom']}): "
+                 + ", ".join(f"{m['frequency_cm1']:.1f} cm^-1 ({100 * m['share']:.0f}%)" for m in largest) + ".")
+    text += " No IR intensities: there are no Born charges for this state."
     limitations = ["frequencies only: which modes are IR active, and how strongly, needs Born charges",
                    "harmonic, Gamma point", "convergence in displacement and supercell not quantified"]
+    if largest:
+        limitations.insert(1, "the weight on one atom says where a mode lives, not whether an experiment sees it")
     if "partial" in summary:
         limitations.insert(1, summary["partial"]["note"])
     findings.append({"id": f"F-modes-{label}-frequencies", "type": "observation", "statement": text,
-                     "metric": {"modes": summary["modes"], "highest_cm1": float(kept[-1]) if len(kept) else None,
-                                "imaginary_cm1": summary["imaginary_cm1"]},
-                     "units": "cm^-1", "evidence": [artifact["id"]], "limitations": limitations})
+                     "metric": {"modes": summary["modes"], "range_cm1": [float(kept[0]), float(kept[-1])] if len(kept)
+                                else None, "imaginary_cm1": summary["imaginary_cm1"], "defect_site_largest": largest},
+                     "units": "cm^-1; share is a fraction of the mode", "evidence": [artifact["id"]],
+                     "limitations": limitations})
 
 
 def _recommendations(request: dict, data: dict) -> list[dict]:
