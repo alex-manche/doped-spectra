@@ -560,6 +560,11 @@ def _map_to_bulk(
     """``{atom: (bulk site, distance)}`` from doped's
     ``get_site_mapping_indices``; an atom with no site of its species is
     left out."""
+    # Left out here, before doped sees it: for a species the bulk lacks,
+    # doped asks pymatgen for distances to no sites, which pymatgen
+    # 2025.10.7 (the floor) cannot compute.
+    host = {element.symbol for element in bulk_sc.composition.elements}
+    atoms = [i for i in atoms if defect[i].specie.symbol in host]
     if not atoms:
         return {}
     from doped.utils.parsing import get_site_mapping_indices

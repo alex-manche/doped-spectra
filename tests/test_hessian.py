@@ -376,6 +376,38 @@ def test_a_substituent_or_interstitial_outside_r_is_refused(real_bulk):
     assert record["defect_type"] == "substitution" and record["defect_site_index"] == far_cd
 
 
+def test_an_atom_of_a_species_the_bulk_lacks_is_left_out_before_doped_sees_it(monkeypatch):
+    """At pymatgen 2025.10.7 doped's site mapping crashes on a species the
+    bulk lacks (no sites to measure distances to), so a substituent such as
+    Zn in CdTe could not use the bulk filler at all. It is left out of the
+    mapping, as an atom with no site of its species always was."""
+    import doped.utils.parsing as parsing
+
+    from doped_spectra.hessian import _map_to_bulk
+
+    bulk = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    ) * 2
+    defect = bulk.copy()
+    zn = next(i for i, site in enumerate(defect) if site.specie.symbol == "Cd")
+    defect.replace(zn, "Zn")
+
+    real = parsing.get_site_mapping_indices
+
+    def host_species_only(struct1, struct2, **kwargs):
+        foreign = {e.symbol for e in struct1.composition.elements} - {
+            e.symbol for e in struct2.composition.elements
+        }
+        assert not foreign, f"doped was handed {foreign}, which the bulk lacks"
+        return real(struct1, struct2, **kwargs)
+
+    monkeypatch.setattr(parsing, "get_site_mapping_indices", host_species_only)
+    mapping = _map_to_bulk(defect, bulk, list(range(len(defect))))
+    assert set(mapping) == set(range(len(defect))) - {zn}
+    assert all(bulk[b].specie == defect[i].specie and d < 1e-8 for i, (b, d) in mapping.items())
+    assert _map_to_bulk(defect, bulk, [zn]) == {}
+
+
 def test_a_vacancy_outside_r_or_a_complex_is_refused(real_bulk):
     bulk = _bulk_cell(real_bulk)
     far_cd = _far_from(bulk, 0, "Cd")
