@@ -305,6 +305,86 @@ def test_incomplete_runs_give_a_plan_with_counts_and_a_handoff(net, tmp_path, ca
     assert {x["state"] for x in analysed["data"]["not_analysed"]} >= {"X_q0", "X_qm1", "sample"}
 
 
+def test_the_handoff_lists_every_missing_and_every_newly_written_directory(net, tmp_path, capsys):
+    root, bulk, defect = net
+    partial = fx.copy(defect, tmp_path / "defect")
+    fx.strip_runs(partial, keep=10)
+    poscar = tmp_path / "new" / "POSCAR"
+    poscar.parent.mkdir()
+    from doped_spectra.ir import mode_cell
+
+    mode_cell(defect).to(filename=str(poscar), fmt="poscar")
+    request = _neutral_request(root, bulk, partial, tmp_path / "r.json", defects=[
+        {"name": "X", "states": [{"charge": 0, "charge_source": "illustrative", "ir_dir": str(partial)},
+                                 {"charge": -1, "charge_source": "illustrative", "structure": str(poscar),
+                                  "setup": {"displace_within_ang": 3.1, "defect_frac_coords": [0.0, 0.0, 0.0]}}]}])
+    planned = agent.plan(request)
+    missing = {str(d) for d in partial.glob("phonon_displacements/disp-*") if not (d / "vasprun.xml").exists()}
+    assert len(missing) == 42 - 10
+    run = next(s for s in planned["data"]["steps"] if s["id"] == "run_ir_X_q0")
+    assert set(run["inputs"]) == missing and run["cost"]["operations"] == len(run["inputs"])
+    assert set(planned["data"]["external_handoff"][0]["directories"]) == missing
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(planned))
+    prepared = agent.prepare(plan_file, tmp_path / "prepared")
+    handoff = {h["step"]: h for h in json.loads((tmp_path / "prepared" / "external_runs.json").read_text())}
+    assert set(handoff["run_ir_X_q0"]["directories"]) == missing
+    # The new state's runs: the 42 directories prepare wrote, and its LEPSILON directory.
+    new = handoff["run_ir_X_qm1"]["directories"]
+    written = Path(prepared["data"]["written"][0]["directory"])
+    assert len(new) == handoff["run_ir_X_qm1"]["operations"] == 42 + 1
+    assert set(new) == {str(d) for d in written.glob("phonon_displacements/disp-*")} | {str(written / "born_charges")}
+    markdown = (tmp_path / "prepared" / "external_runs.md").read_text()
+    assert all(f"`{d}`" in markdown for d in missing | set(new))
+
+
+def test_a_relative_output_directory_still_reaches_the_sample(net, tmp_path, monkeypatch):
+    import yaml
+
+    root, bulk, defect = net
+    request = _neutral_request(root, bulk, defect, tmp_path / "r.json")
+    monkeypatch.chdir(tmp_path)
+    analysed = agent.analyse(request, "results")
+    assert analysed["status"] == "complete" and analysed["data"]["not_analysed"] == []
+    assert analysed["data"]["sample"] is not None
+    dirs = yaml.safe_load((tmp_path / "results" / "inputs" / "defects.yaml").read_text())["defects"]["X"]["dirs"]
+    assert all(Path(d).is_absolute() and Path(d).is_dir() for d in dirs.values())
+
+
+def test_without_born_charges_the_frequencies_are_still_given(net, tmp_path):
+    from doped_spectra import ir
+
+    root, bulk, defect = net
+    noborn = fx.copy(defect, tmp_path / "defect")
+    fx.strip_runs(noborn, keep=42)  # every force run kept; only the LEPSILON output goes
+    request = fx.write_request(tmp_path / "r.json", mode_source={"kind": "dft"},
+                               defects=[{"name": "X", "states": [{"charge": 0, "charge_source": "illustrative",
+                                                                  "ir_dir": str(noborn)}]}],
+                               allowed_actions=["inspect", "plan", "analyse"])
+    planned = agent.plan(request)
+    steps = {s["id"]: s for s in planned["data"]["steps"]}
+    assert steps["analyse_ir_X_q0"]["status"] == "awaiting_inputs" and steps["analyse_modes_X_q0"]["status"] == "ready"
+    assert "MISSING_BORN_CHARGES" in codes(planned)
+    analysed = agent.analyse(request, tmp_path / "results")
+    assert analysed["status"] == "partial" and "X_q0" not in analysed["data"]["ir"]
+    modes = analysed["data"]["modes"]["X_q0"]
+    # Exactly the clamped partial Hessian the package gives on its own.
+    freqs, _, _, _ = ir.partial_hessian_modes(tmp_path / "results" / "staging" / "ir_X_q0")
+    assert modes["mode_source"] == "partial_hessian" and modes["partial"]
+    assert np.allclose(modes["frequencies_cm1"], np.sort(freqs[freqs > 5.0]))
+    assert modes["modes"] == len(freqs) == 21 and modes["imaginary_cm1"] == []
+    assert modes["intensities"].startswith("none")
+    saved = json.loads((tmp_path / "results" / "modes" / "modes_X_q0.json").read_text())
+    assert np.allclose(saved["frequencies_cm1"], np.sort(freqs)) and saved["intensities"] is None
+    reason = next(x["reason"] for x in analysed["data"]["not_analysed"] if x["state"] == "X_q0")
+    assert "no Born charges" in reason
+    finding = next(f for f in analysed["findings"] if f["id"] == "F-modes-X_q0-frequencies")
+    assert "No IR intensities" in finding["statement"] and finding["evidence"] == ["A-modes-X_q0"]
+    out = agent.report(tmp_path / "results" / "result.json", tmp_path / "report")
+    assert out["status"] == "complete"
+    assert "X_q0: mode frequencies only" in (tmp_path / "report" / "summary.md").read_text()
+
+
 # ---------------------------------------------------------------------------
 # C. Hybrid charged-defect IR with donors and a population
 # ---------------------------------------------------------------------------

@@ -73,6 +73,13 @@ def render_summary(saved: dict, figures: dict[str, str]) -> str:
         charge = summary.get("charge") or {}
         lines.append(f"- {label}: modes from {source}{extra}; Born charges from {summary.get('born_charges_from')}; "
                      f"charge {charge.get('value')} ({charge.get('status')}).")
+    for label, summary in (data.get("modes") or {}).items():
+        charge = summary.get("charge") or {}
+        highest = summary["frequencies_cm1"][-1] if summary["frequencies_cm1"] else None
+        lines.append(f"- {label}: mode frequencies only, from {summary.get('mode_source')}: {summary['modes']} modes "
+                     f"above {summary['drop_below_cm1']:g} cm^-1, highest at {_fmt(highest, '.1f')} cm^-1, "
+                     f"{len(summary['imaginary_cm1'])} imaginary; no IR intensities ({summary['intensities']}); "
+                     f"charge {charge.get('value')} ({charge.get('status')}).")
     for label, summary in (data.get("raman") or {}).items():
         lines.append(f"- Raman {label}: {summary['modes']} modes, {summary['route']}; modes "
                      f"{summary['reused']['modes']}, dielectric derivatives {summary['reused']['dielectric_derivatives']}.")

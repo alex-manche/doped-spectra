@@ -25,7 +25,7 @@ def prepare_plan(plan: dict, output_dir) -> Result:
 
     from .. import ir
 
-    output_dir = Path(output_dir)
+    output_dir = Path(output_dir).resolve()
     request = (plan.get("data") or {}).get("request") or {}
     result = Result(operation="prepare", request_id=plan.get("request_id"), scientific_validity="not_applicable")
     if plan.get("operation") != "plan":
@@ -45,6 +45,7 @@ def prepare_plan(plan: dict, output_dir) -> Result:
     output_dir.mkdir(parents=True, exist_ok=True)
     steps = plan["data"]["steps"]
     written, handoff = [], []
+    new_dirs: dict[str, list[str]] = {}  # run step -> the directories its prepare step wrote
     for step in steps:
         if step["kind"] == "prepare_inputs":
             structure = Structure.from_file(step["inputs"][0])
@@ -55,10 +56,14 @@ def prepare_plan(plan: dict, output_dir) -> Result:
                 defect_frac_coords=setup.get("defect_frac_coords"), with_epsilon=bool(setup.get("with_epsilon")))
             written.append({"step": step["id"], "directory": str(target),
                             "statics": len(info.get("displacement_dirs") or [])})
+            new_dirs[step["id"].replace("prepare_ir_", "run_ir_")] = (
+                [str(d) for d in info.get("displacement_dirs") or []]
+                + ([str(info["born_charges_dir"])] if info.get("born_charges_dir") else []))
             result.add(diagnostic("AWAITING_EXTERNAL_RESULTS", f"{target}: inputs written; no calculation has run",
                                   step=step["id"], severity="info", blocks_interpretation=False))
         if step["kind"] == "external_calculation":
-            handoff.append({"step": step["id"], "title": step["title"], "directories": step["inputs"],
+            handoff.append({"step": step["id"], "title": step["title"],
+                            "directories": step["inputs"] or new_dirs.get(step["id"], []),
                             "operations": step["cost"]["operations"], "unit": step["cost"]["unit"],
                             "count_source": step["cost"]["source"], "wall_time": step["cost"]["wall_time"],
                             "after_the_run": step["completion_checks"], "state": "awaiting_external_results",
@@ -69,7 +74,7 @@ def prepare_plan(plan: dict, output_dir) -> Result:
     for item in handoff:
         lines.append(f"## {item['title']}")
         lines.append(f"- {item['operations']} {item['unit']} ({item['count_source']}); wall time: {item['wall_time']}")
-        for d in item["directories"][:20]:
+        for d in item["directories"]:
             lines.append(f"- `{d}`")
         for check in item["after_the_run"]:
             lines.append(f"- check: {check}")
@@ -115,7 +120,7 @@ def capability_gap(request: dict, plan: Result | dict, output_dir) -> Result:
     from ._capabilities import TECHNIQUE_FAMILIES
 
     plan = plan.as_dict() if isinstance(plan, Result) else plan
-    output_dir = Path(output_dir)
+    output_dir = Path(output_dir).resolve()
     result = Result(operation="gap", request_id=request.get("request_id"), scientific_validity="not_applicable")
     result.extend(require_new_output(output_dir, "gap"))
     if result.blocked:

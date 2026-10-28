@@ -151,7 +151,9 @@ def analyse_request(request: dict, plan: Result, output_dir, trusted: dict | Non
     from ..hessian import BulkFiller
 
     trusted = trusted or {}
-    output_dir = Path(output_dir)
+    # Absolute from here on: the staged copies' paths are written into
+    # inputs/defects.yaml, which resolves them against its own directory.
+    output_dir = Path(output_dir).resolve()
     result = Result(operation="analyse", request_id=request["request_id"], scientific_validity="conditional")
     if "analyse" not in request["allowed_actions"]:
         result.add(diagnostic("ACTION_NOT_ALLOWED", "allowed_actions does not include 'analyse'",
@@ -211,16 +213,20 @@ def analyse_request(request: dict, plan: Result, output_dir, trusted: dict | Non
             seen = inspection["defects"][i]["states"][j]
             label = state_label(defect["name"], seen, j)
             step = steps.get(f"analyse_ir_{label}")
+            modes_step = steps.get(f"analyse_modes_{label}")
+            if modes_step is not None and "ir" in request["observables"]:
+                directory = stage(state["ir_dir"], f"ir_{label}")
+                data["not_analysed"].append({"state": label, "reason": "IR intensities: no Born charges (no LEPSILON "
+                                             "output, no born_from); mode frequencies only, under data.modes"})
+                _modes(result, data, bundle, findings, label, defect["name"], directory,
+                       _mode_kwargs(ir, directory, filler, provider), seen, settings)
+                continue
             if step is None or step["status"] != "ready" or "ir" not in request["observables"]:
                 data["not_analysed"].append({"state": label, "reason": "inputs incomplete" if step else "not requested"})
                 continue
             directory = stage(state["ir_dir"], f"ir_{label}")
-            partial = ir.is_partial_hessian_directory(directory)
-            kwargs = {"drop_below_cm1": settings["drop_below_cm1"], "born_from": state.get("born_from")}
-            if provider is not None:
-                kwargs.update(backend="nep", provider=provider)
-            elif partial:
-                kwargs["fill"] = filler
+            kwargs = {"drop_below_cm1": settings["drop_below_cm1"], "born_from": state.get("born_from"),
+                      **_mode_kwargs(ir, directory, filler, provider)}
             with _Recorder(result, f"analyse_ir_{label}"):
                 try:
                     spectrum = ir.gamma_point_ir_spectrum(directory, **kwargs)
@@ -240,19 +246,7 @@ def analyse_request(request: dict, plan: Result, output_dir, trusted: dict | Non
             summary["charge"] = seen["charge"]
             summary["diagnostics"] = {k: md[k] for k in ("born_charge_sum", "eps_ion_check", "born_from_charge",
                                                          "born_response") if k in md}
-            if "hybrid_hessian" in md:
-                hybrid = md["hybrid_hessian"]
-                summary["hybrid"] = {"filler": hybrid["filler"], "displace_within_ang": hybrid["displace_within_ang"],
-                                     "displaced_atoms": len(hybrid["displaced_atoms"]),
-                                     "cutoff_ang": hybrid.get("cutoff_ang"), "pairs_zeroed": hybrid.get("pairs_zeroed"),
-                                     "acoustic_cm1": hybrid.get("acoustic_cm1"),
-                                     "acoustic_sum_rule": hybrid.get("acoustic_sum_rule")}
-            if "partial_hessian" in md:
-                summary["partial"] = {"note": md["partial_hessian"]["note"]}
-            if md.get("backend", "vasp") != "vasp":
-                record = md[md["backend"]]
-                summary["model"] = {k: record.get(k) for k in ("model", "validated", "validation_status", "charge_check",
-                                                               "raw", "reciprocity_check", "n_force_calls_total")}
+            summary.update(_mode_source_summary(md))
             data["ir"][label] = summary
             figure = output_dir / "figures" / f"ir_{label}.png"
             figure.parent.mkdir(parents=True, exist_ok=True)
@@ -290,7 +284,8 @@ def analyse_request(request: dict, plan: Result, output_dir, trusted: dict | Non
     result.data = data
     result.artifacts = bundle.items
     expected = [s for s in plan.data["steps"] if s["kind"] == "local_analysis" and s["id"] != "model_force_constants"]
-    done = {f"analyse_ir_{k}" for k in data["ir"] if k != "reference"} | {f"analyse_raman_{k}" for k in data["raman"]}
+    done = ({f"analyse_ir_{k}" for k in data["ir"] if k != "reference"} | {f"analyse_raman_{k}" for k in data["raman"]}
+            | {f"analyse_modes_{k}" for k in data.get("modes", {})})
     if data["sample"]:
         done.add("sample_ir")
     if not done:
@@ -314,6 +309,80 @@ def analyse_request(request: dict, plan: Result, output_dir, trusted: dict | Non
         a for a in plan.next_actions if not a["action"].startswith("spec agent analyse")]
     (output_dir / "result.json").write_text(to_json(result.as_dict()))
     return result
+
+
+def _mode_kwargs(ir, directory, filler, provider) -> dict:
+    """Where the modes of ``directory`` come from, as ``ir.gamma_modes``
+    and ``ir.gamma_point_ir_spectrum`` both take it."""
+    if provider is not None:
+        return {"backend": "nep", "provider": provider}
+    if ir.is_partial_hessian_directory(directory):
+        return {"fill": filler}
+    return {}
+
+
+def _mode_source_summary(md: dict) -> dict:
+    """The hybrid, partial-Hessian and model records of a mode source."""
+    out = {}
+    if "hybrid_hessian" in md:
+        hybrid = md["hybrid_hessian"]
+        out["hybrid"] = {"filler": hybrid["filler"], "displace_within_ang": hybrid["displace_within_ang"],
+                         "displaced_atoms": len(hybrid["displaced_atoms"]),
+                         "cutoff_ang": hybrid.get("cutoff_ang"), "pairs_zeroed": hybrid.get("pairs_zeroed"),
+                         "acoustic_cm1": hybrid.get("acoustic_cm1"),
+                         "acoustic_sum_rule": hybrid.get("acoustic_sum_rule")}
+    if "partial_hessian" in md:
+        out["partial"] = {"note": md["partial_hessian"]["note"]}
+    if md.get("backend", "vasp") != "vasp":
+        record = md[md["backend"]]
+        out["model"] = {k: record.get(k) for k in ("model", "validated", "validation_status", "charge_check",
+                                                   "raw", "reciprocity_check", "n_force_calls_total")}
+    return out
+
+
+def _modes(result, data, bundle, findings, label, name, directory, kwargs, seen, settings) -> None:
+    """Frequencies without intensities, for a state whose force runs are
+    complete and which has no Born charges: the modes need forces alone."""
+    from .. import ir
+
+    with _Recorder(result, f"analyse_modes_{label}"):
+        try:
+            freqs, _, md = ir.gamma_modes(directory, **kwargs)
+        except (ValueError, FileNotFoundError) as exc:
+            result.add(diagnostic("SCIENTIFIC_GUARD", f"{label}: {exc}", step=f"analyse_modes_{label}",
+                                  remedy="the package's own check refused this calculation; nothing was "
+                                         "switched to another method"))
+            data["not_analysed"].append({"state": f"modes {label}", "reason": "refused by a scientific check"})
+            return
+    freqs = np.sort(np.asarray(freqs, dtype=float))
+    cut = settings["drop_below_cm1"]
+    kept, imaginary = freqs[freqs > cut], freqs[freqs < -cut]
+    path = bundle.root / "modes" / f"modes_{label}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(to_json({"frequencies_cm1": freqs, "units": "cm^-1, imaginary as negative",
+                             "intensities": None, "metadata": md}, indent=None))
+    artifact = bundle.file(f"A-modes-{label}", f"modes/modes_{label}.json", "modes",
+                           f"Gamma-point mode frequencies of {name} ({label}), cm^-1; no intensities",
+                           {"x_units": "cm^-1", "points": int(len(freqs))})
+    summary = {"mode_source": md.get("mode_source"), "modes": int(len(kept)), "drop_below_cm1": cut,
+               "frequencies_cm1": kept.tolist(), "imaginary_cm1": imaginary.tolist(),
+               "near_zero": int(len(freqs) - len(kept) - len(imaginary)), "charge": seen["charge"],
+               "intensities": "none: no Born charges (no LEPSILON output, no born_from)",
+               **_mode_source_summary(md)}
+    data.setdefault("modes", {})[label] = summary
+    text = (f"{name} ({label}): {summary['modes']} Gamma-point modes above {cut:g} cm^-1 from the "
+            f"{str(summary['mode_source']).replace('_', ' ')}"
+            + (f", the highest at {kept[-1]:.1f} cm^-1" if len(kept) else "")
+            + (f"; {len(imaginary)} imaginary" if len(imaginary) else "")
+            + ". No IR intensities: there are no Born charges for this state.")
+    limitations = ["frequencies only: which modes are IR active, and how strongly, needs Born charges",
+                   "harmonic, Gamma point", "convergence in displacement and supercell not quantified"]
+    if "partial" in summary:
+        limitations.insert(1, summary["partial"]["note"])
+    findings.append({"id": f"F-modes-{label}-frequencies", "type": "observation", "statement": text,
+                     "metric": {"modes": summary["modes"], "highest_cm1": float(kept[-1]) if len(kept) else None,
+                                "imaginary_cm1": summary["imaginary_cm1"]},
+                     "units": "cm^-1", "evidence": [artifact["id"]], "limitations": limitations})
 
 
 def _recommendations(request: dict, data: dict) -> list[dict]:
@@ -456,6 +525,7 @@ def _sample(request, inspection, result, data, bundle, findings, staged, filler,
             table = sample.visibility_table(mixed, detection_limit=settings["detection_limit_relative"])
         except (ValueError, DefectsFileError, FileNotFoundError) as exc:
             result.add(diagnostic("SCIENTIFIC_GUARD", f"sample: {exc}", step="sample_ir"))
+            data["not_analysed"].append({"state": "sample", "reason": "refused by a scientific check"})
             return
     a_sample = bundle.spectrum("A-sample-ir", mixed.sample, "spectra/sample_ir.json",
                                "IR absorption coefficient of the sample, cm^-1 (bulk + defects at their concentrations)")

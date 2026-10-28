@@ -21,7 +21,7 @@ enough to use it without reading the source.
 | `spec agent inspect --request R.json --json` | `agent.inspect(R)` | the request's paths (headers, manifests, structures) | nothing |
 | `spec agent plan --request R.json [--trusted-models T.json] --json` | `agent.plan(R, trusted_models=[...])` | as inspect | nothing |
 | `spec agent prepare --plan P.json --output-dir DIR --json` | `agent.prepare(P, DIR)` | the saved plan, the structures it names | DIR: VASP inputs, `external_runs.{json,md}` |
-| `spec agent analyse --request R.json [--output-dir DIR] [--trusted-models T.json] --json` | `agent.analyse(R, DIR, trusted_models=[...])` | the request's calculations (copied to `DIR/staging/` first) | DIR: `result.json`, `request.json`, `spectra/`, `figures/`, `inputs/` |
+| `spec agent analyse --request R.json [--output-dir DIR] [--trusted-models T.json] --json` | `agent.analyse(R, DIR, trusted_models=[...])` | the request's calculations (copied to `DIR/staging/` first) | DIR: `result.json`, `request.json`, `spectra/`, `figures/`, `inputs/`, `modes/` |
 | `spec agent report --result DIR/result.json --output-dir REPORT --json` | `agent.report(result, REPORT)` | the saved result and its artifacts | REPORT: `summary.md`, `result.json` (byte copy), `figures/`, `report.json` |
 | `spec agent gap --request R.json --output-dir GAPS --json` | `agent.gap(R, GAPS)` | as plan | GAPS: `capability_gap.{json,md}` |
 
@@ -127,6 +127,12 @@ supplied.
 - `complete`: everything requested was done.
 - `partial`: some of it was done. **Never present a partial result as the
   complete answer**; `data.not_analysed` says what is missing.
+  A state whose force runs are complete but which has no Born charges (no
+  LEPSILON output and no `born_from`) still gets its Gamma-point
+  frequencies, with no IR intensities: `analyse_modes_<state>` in the
+  plan, `data.modes` and `modes/modes_<state>.json` from analyse. Its IR
+  is listed in `data.not_analysed`. This is the route for a clamped
+  partial Hessian kept for local-mode frequencies only.
 - `blocked`: a known incompatibility or a refusal (wrong charge, untrusted
   model, an output directory in use). Nothing was computed.
 - `unsupported`: the request asks for something this version cannot do.
@@ -247,7 +253,8 @@ measurable is unresolved: no detection limit was given. [F-sample-ir-signal]`.
 `MISSING_DISPLACEMENT_OUTPUT` (32 of 42 runs) and `MISSING_BORN_CHARGES`,
 with an external step costing 32 VASP statics (count from
 `partial_hessian.yaml`) and an unknown wall time. `prepare` writes
-`external_runs.md`. A state given only as a structure with
+`external_runs.{json,md}`, listing all 32 directories; for a state set
+up from a structure, it lists the directories it has just written. A state given only as a structure with
 `setup.displace_within_ang` is counted before any file is written
 (6 × the atoms within R).
 

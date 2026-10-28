@@ -108,7 +108,9 @@ def inspect_ir_dir(path, *, where: str) -> tuple[dict, list[dict]]:
     finished = [r for r in runs if any((r / n).exists() for n in ("vasprun.xml", "vasprun.xml.gz"))
                 or (layout == "dfpt")]
     missing = [str(r) for r in runs if r not in finished]
-    record["force_runs"] = {"expected": len(runs), "with_output": len(finished), "missing": missing[:10],
+    # Every missing directory, not a sample: plan hands this list on as the
+    # directories to run, and a researcher runs what it lists.
+    record["force_runs"] = {"expected": len(runs), "with_output": len(finished), "missing": missing,
                             "missing_count": len(missing), "count_source": count_source}
     if missing:
         found.append(diagnostic(

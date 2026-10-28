@@ -83,6 +83,7 @@ def plan_request(request: dict, inspection: Result, trusted_models=()) -> Result
             req_state = request["defects"][i]["states"][j]
             ir = state.get("ir")
             ready = True
+            born_missing = False  # blocks IR intensities only; the frequencies need forces alone
             if ir is None and state.get("structure"):
                 setup = req_state.get("setup") or {}
                 count = state["planned_force_runs"]
@@ -124,7 +125,7 @@ def plan_request(request: dict, inspection: Result, trusted_models=()) -> Result
                         cost={"operations": 1, "unit": "VASP LEPSILON runs", "source": "one per cell",
                               "wall_time": _WALL_TIME},
                         permission="researcher approval: new external compute", status="awaiting_external_results"))
-                    ready = False
+                    born_missing = True
             else:
                 ready = False
             charge = state["charge"]
@@ -168,7 +169,17 @@ def plan_request(request: dict, inspection: Result, trusted_models=()) -> Result
                 artifacts=[f"spectra/ir_{label}.json"],
                 checks=["eps_ion/Born sum diagnostics recorded", "imaginary modes reported, not hidden"],
                 permission="allowed_actions must include 'analyse'",
-                status="ready" if ready else "awaiting_inputs"))
+                status="ready" if ready and not born_missing else "awaiting_inputs"))
+            if ready and born_missing:
+                steps.append(_step(
+                    f"analyse_modes_{label}", f"Gamma-point mode frequencies of {defect['name']} ({where}), "
+                    "without IR intensities", "local_analysis", inputs=[req_state.get("ir_dir")],
+                    operation="spec agent analyse (ir.gamma_modes)",
+                    parameters={"mode_source": mode, "drop_below_cm1": request["settings"]["drop_below_cm1"]},
+                    artifacts=[f"modes/modes_{label}.json"],
+                    checks=["imaginary modes reported, not hidden",
+                            "no intensities: no Born charges (no LEPSILON output, no born_from)"],
+                    permission="allowed_actions must include 'analyse'"))
 
     if model_calls:
         limit = request["limits"]["max_model_force_evaluations"]
