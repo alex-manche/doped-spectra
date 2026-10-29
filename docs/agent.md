@@ -112,7 +112,21 @@ supplied.
 - `findings`: `{id, type, statement, metric, units, evidence, limitations}`.
   `type` is `observation` (what the data show), `interpretation`,
   `hypothesis` (needs more evidence) or `recommendation`. `evidence` lists
-  artifact ids. Cite findings by id.
+  artifact ids. Cite findings by id, with their `limitations`: they say
+  what the number rests on, such as a neutral donor's Born charges (lines
+  to identify, not intensity ratios), a clamped Hessian (which raises
+  every mode), a Born-charge sum away from zero, or another charge state's
+  calculation.
+- Defect weight: where a calculation records its defect site (a
+  `displace_within` one), each mode's weight on the defect (m|u|^2 on its
+  atoms, over the mode) is measured. Those atoms are the one on the site
+  (a substitution or an interstitial), or for a vacancy every atom within
+  1.5 x the nearest one's distance. `F-ir-<state>-defect-modes` names the
+  IR modes with the most, and `F-ir-<state>-local-hypothesis` the top
+  one. Being above the host band is reported, never taken as localised.
+  When the only atoms that move are the defect's (a clamped Hessian of a
+  vacancy's neighbours), every mode is wholly on them, and no mode is
+  called localised.
 - `artifacts`: `{id, path, kind, description, sha256, ...}`. Spectra are
   files (compact summaries are in `data`), so an agent never has to read
   thousands of numbers to answer.
@@ -132,10 +146,9 @@ supplied.
   still gets its Gamma-point
   frequencies, with no IR intensities: `analyse_modes_<state>` in the
   plan, `data.modes` and `modes/modes_<state>.json` from analyse. Its IR
-  is listed in `data.not_analysed`. Where an atom sits on the recorded
-  defect site (a substitution or an interstitial), each mode's weight on
-  it (m|u|^2 over the mode) is given too, and the finding names the modes
-  with the most; a vacancy gets none. Frequencies use no Born charges, so
+  is listed in `data.not_analysed`. Each mode's weight on the defect is
+  given too (the defect weight below), and the finding names the modes
+  with the most. Frequencies use no Born charges, so
   a charged cell's own-LEPSILON caveat does not make them `unvalidated`.
   This is the route for a clamped partial Hessian kept for local-mode
   frequencies only.
@@ -267,9 +280,14 @@ up from a structure, it lists the directories it has just written. A state given
 `setup.displace_within_ang` is counted before any file is written
 (6 × the atoms within R).
 
-**C. Charged hybrid IR.** A q = -1 state with `born_from` uses the donor:
-its charge is checked from NELECT, and its identity and the neutral-response
-approximation are recorded. A donor known to be charged is refused
+**C. Charged hybrid IR.** A q = -1 state with `born_from` uses the donor.
+The donor's charge is checked from its NELECT, and its identity and the
+neutral-response approximation are recorded, as a limitation of the
+state's findings and of the sample's. The state's own charge is checked
+from its runs' NELECT when they carry one. In the demo they do not: its
+q = -1 state reuses the q = 0 calculation, so its charge is
+`supplied_unverified`, and its findings say that the forces are the
+q = 0 cell's. A donor known to be charged is refused
 (`SCIENTIFIC_GUARD`, blocked). So is a donor with no gap, since Born
 charges are a linear response: `DONOR_NO_GAP` when a band of its LEPSILON
 run is partly filled, or when a fixed NUPDOWN has the other parity from

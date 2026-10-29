@@ -80,6 +80,25 @@ def raman_pair(root: Path) -> tuple[Path, Path]:
     return reference, defect
 
 
+def cdte_bulk(root: Path) -> Path:
+    """The 64-atom CdTe cell ``raman_pair``'s vacancy dimer is cut from,
+    finished from the same springs, with Born charges +-2: a reference for
+    that defect, and its bulk filler."""
+    from test_atomic_raman import _bulk, _springs
+    from test_ir import _fake_lepsilon_vasprun
+
+    from doped_spectra import ir
+
+    bulk = _bulk()
+    out = root / "bulk64"
+    info = ir.generate_ir_calculation(bulk, out)
+    finish_runs(info["displacement_dirs"], bulk, _springs(bulk))
+    signs = np.array([2.0 if site.specie.symbol == "Cd" else -2.0 for site in bulk])
+    (out / "born_charges" / "vasprun.xml").write_text(
+        _fake_lepsilon_vasprun(signs[:, None, None] * np.eye(3), 7.0 * np.eye(3)))
+    return out
+
+
 def write_request(path: Path, **fields) -> Path:
     request = {"schema_version": "1", "request_id": "test", "observables": ["ir"], **fields}
     path.write_text(json.dumps(request, indent=1))

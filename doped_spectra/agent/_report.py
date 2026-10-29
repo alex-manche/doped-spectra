@@ -88,7 +88,7 @@ def render_summary(saved: dict, figures: dict[str, str]) -> str:
         charge = summary.get("charge") or {}
         highest = summary["frequencies_cm1"][-1] if summary["frequencies_cm1"] else None
         site = summary.get("defect_site")
-        most = (f"; most weight on the {site['species']} at the defect site (atom {site['atom']}): "
+        most = (f"; most weight on {site['where']}: "
                 + ", ".join(f"{m['frequency_cm1']:.1f} cm^-1 ({100 * m['share']:.0f}%)" for m in site["largest"])
                 if site else "")
         lines.append(f"- {label}: mode frequencies only, from {summary.get('mode_source')}: {summary['modes']} modes "

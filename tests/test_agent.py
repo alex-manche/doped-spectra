@@ -383,7 +383,7 @@ def test_without_born_charges_the_frequencies_are_still_given(net, tmp_path):
     weight = (eig ** 2).sum(axis=2) * np.asarray(pmg_to_phonopy(structure).masses)
     expected = (weight[:, 0] / weight.sum(axis=1))[np.argsort(freqs)]
     site = modes["defect_site"]
-    assert site["atom"] == 0 and site["distance_ang"] == pytest.approx(0.0, abs=1e-8)
+    assert site["atoms"] == [0] and site["distances_ang"] == [pytest.approx(0.0, abs=1e-8)]
     assert np.allclose(site["shares"], expected)
     assert site["largest"][0]["share"] == pytest.approx(expected.max())
     reason = next(x["reason"] for x in analysed["data"]["not_analysed"] if x["state"] == "X_q0")
@@ -398,7 +398,8 @@ def test_without_born_charges_the_frequencies_are_still_given(net, tmp_path):
 
 def test_frequencies_of_a_charged_cell_are_not_downgraded_by_born_charges_they_never_use(net, tmp_path):
     from doped_spectra import ir
-    from doped_spectra.agent._analyse import _site_shares
+    from doped_spectra.agent._analyse import _defect_weights
+    from doped_spectra.phonons import localization_ratio, pmg_to_phonopy
 
     root, bulk, defect = net
     noborn = fx.copy(defect, tmp_path / "defect")
@@ -410,12 +411,16 @@ def test_frequencies_of_a_charged_cell_are_not_downgraded_by_born_charges_they_n
     analysed = agent.analyse(request, tmp_path / "results")
     assert "CHARGED_CELL_OWN_BORN_CHARGES" in codes(analysed)  # still said: it is what a LEPSILON run would give
     assert analysed["data"]["modes"]["X_qm1"] and analysed["scientific_validity"] == "conditional"
-    # No atom on the site (a vacancy): no share is reported rather than a neighbour's.
+    # No atom on the site (a vacancy): the weight is on the atoms around it,
+    # here the two ends of the bond whose middle is the site.
     freqs, eig, md = ir.gamma_modes(noborn)
     cell = ir.mode_cell(noborn)
     neighbour = int(np.argsort(cell.lattice.get_all_distances([[0, 0, 0]], cell.frac_coords)[0])[1])
     middle = (cell.frac_coords[0] + cell.frac_coords[neighbour]) / 2
-    assert _site_shares(noborn, eig, {"partial_hessian": {"defect_frac_coords": middle.tolist()}}) is None
+    weights = _defect_weights(noborn, eig, {"partial_hessian": {"defect_frac_coords": middle.tolist()}})
+    assert weights["atoms"] == [0, neighbour] and "around the empty site" in weights["where"]
+    root_mass = np.sqrt(np.asarray(pmg_to_phonopy(cell).masses))[:, None]
+    assert np.allclose(weights["shares"], [localization_ratio(e * root_mass, [0, neighbour]) for e in eig])
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +524,95 @@ def test_a_donor_without_a_gap_keeps_the_frequencies_and_the_plan_asks_for_anoth
     for donor, message in ((metal, "has no gap: 2 band"), (half, "spin channels of 128.5 and 127.5")):
         with pytest.raises(ValueError, match=message):
             ir.gamma_point_ir_spectrum(fx.copy(charged, tmp_path / f"lib_{donor.name}"), born_from=donor)
+
+
+def test_the_findings_say_when_intensities_rest_on_a_donor_and_forces_on_another_charge(net, tmp_path):
+    """The summary quoted a charged state's intensities and the sample signal
+    with no word that the Born charges were a neutral donor's, which the
+    library says identify lines but give no intensity ratios. Nor did it say
+    that the q = -1 forces were the q = 0 calculation."""
+    root, bulk, defect = net
+    donor = fx.donor(tmp_path / "donor", defect, 2.0)
+    request = _neutral_request(root, bulk, defect, tmp_path / "r.json", defects=[{
+        "name": "X",
+        "states": [{"charge": 0, "charge_source": "illustrative", "ir_dir": str(defect)},
+                   {"charge": -1, "charge_source": "illustrative", "ir_dir": str(defect), "born_from": str(donor)}],
+        "concentration": {"value": 1e17, "unit": "cm^-3"},
+        "population": {"kind": "transition_levels", "levels_eV": {"0": 0.4}, "fermi_level_eV": 0.45}}])
+    analysed = agent.analyse(request, tmp_path / "results")
+    finding = {f["id"]: f for f in analysed["findings"]}
+    charged = " ".join(finding["F-ir-X_qm1-lines"]["limitations"])
+    assert "neutral-count donor" in charged and "not to quote intensity ratios" in charged
+    assert "same calculation as q = 0's" in charged
+    assert not any("donor" in x for x in finding["F-ir-X_q0-lines"]["limitations"])
+    assert "same calculation as q = -1's" in " ".join(finding["F-ir-X_q0-lines"]["limitations"])
+    sample = " ".join(finding["F-sample-ir-signal"]["limitations"])
+    assert "X_qm1: Born charges from a neutral-count donor" in sample and "X_qm1: the force runs are the same" in sample
+    agent.report(tmp_path / "results" / "result.json", tmp_path / "report")
+    assert "Main condition: X_qm1: Born charges from a neutral-count donor" in (
+        tmp_path / "report" / "summary.md").read_text()
+
+
+def test_clamped_modes_and_a_nonzero_born_sum_are_limitations_of_the_findings(tmp_path):
+    """Findings from a clamped partial Hessian did not say it was clamped,
+    though clamping raises every mode, nor that its Born charges summed to
+    -2 e (only "1 warning"). And where the clamped atoms are all the
+    vacancy's neighbours, every mode lies wholly on them: no weight can
+    single one out, so no mode is called localised."""
+    reference, vcd = fx.raman_pair(tmp_path / "raman")
+    request = fx.write_request(tmp_path / "r.json", mode_source={"kind": "dft"}, reference={"ir_dir": str(reference)},
+                               defects=[{"name": "vCd", "states": [{"charge": 0, "charge_source": "illustrative",
+                                                                    "ir_dir": str(vcd)}]}],
+                               allowed_actions=["inspect", "plan", "analyse"])
+    analysed = agent.analyse(request, tmp_path / "results")
+    finding = {f["id"]: f for f in analysed["findings"]}
+    lines = " ".join(finding["F-ir-vCd_q0-lines"]["limitations"])
+    assert "sum to -2.00 e" in lines and "eigenvalue interlacing" in lines and "clamped crystal" in lines
+    assert "eigenvalue interlacing" in " ".join(finding["F-ir-vCd_q0-above-band"]["limitations"])
+    weight = analysed["data"]["ir"]["vCd_q0"]["defect_weight"]
+    assert weight["species"] == ["Te"] * 4 and not weight["informative"]
+    assert "wholly on" in finding["F-ir-vCd_q0-defect-modes"]["statement"]
+    assert "F-ir-vCd_q0-local-hypothesis" not in finding
+
+
+def test_the_most_localised_mode_is_measured_not_guessed_from_the_host_band(tmp_path):
+    """On the real v_Cd(0) the "above the host band, so localised" hypothesis
+    named three modes with 1-2 % on the vacancy's Te, and missed the Te-Te
+    dimer stretch inside the band. Each IR line now carries its weight on
+    the defect (a vacancy: its neighbour shell), and the hypothesis names
+    the mode with the most, measured on the same modes."""
+    from doped_spectra import ir
+    from doped_spectra.hessian import BulkFiller
+    from doped_spectra.phonons import localization_ratio, pmg_to_phonopy
+
+    reference, vcd = fx.raman_pair(tmp_path / "raman")
+    bulk = fx.cdte_bulk(tmp_path)
+    request = fx.write_request(tmp_path / "r.json", mode_source={"kind": "bulk_fill", "bulk_fc": str(bulk)},
+                               reference={"ir_dir": str(bulk)},
+                               defects=[{"name": "vCd", "states": [{"charge": 0, "charge_source": "illustrative",
+                                                                    "ir_dir": str(vcd)}]}],
+                               allowed_actions=["inspect", "plan", "analyse"])
+    analysed = agent.analyse(request, tmp_path / "results")
+    summary = analysed["data"]["ir"]["vCd_q0"]
+    weight = summary["defect_weight"]
+    assert weight["informative"] and weight["species"] == ["Te"] * 4
+
+    # The same measure, on the package's own modes of a copy.
+    freqs, eig, _ = ir.gamma_modes(fx.copy(vcd, tmp_path / "copy"), fill=BulkFiller(fx.copy(bulk, tmp_path / "b")))
+    cell = ir.mode_cell(vcd)
+    root_mass = np.sqrt(np.asarray(pmg_to_phonopy(cell).masses))[:, None]
+    keep = np.asarray(freqs) > 5.0
+    shares = np.array([localization_ratio(e * root_mass, weight["atoms"]) for e in np.asarray(eig)[keep]])
+    assert np.allclose(weight["shares"], shares)
+    top = float(np.asarray(freqs)[keep][np.argmax(shares)])
+    finding = {f["id"]: f for f in analysed["findings"]}
+    hypothesis = finding["F-ir-vCd_q0-local-hypothesis"]["statement"]
+    assert hypothesis.startswith(f"{top:.1f} cm^-1, with {100 * shares.max():.0f} % of its weight on the 4 Te")
+    assert "plausibly" not in hypothesis and "F-next-localisation" not in finding
+    above = summary["above_reference_band"]
+    if above["count"]:
+        expected = [x for f, x in zip(weight["positions"], shares) if f > above["threshold_cm1"]]
+        assert ", ".join(f"{100 * x:.1f} %" for x in expected) in finding["F-ir-vCd_q0-above-band"]["statement"]
 
 
 # ---------------------------------------------------------------------------
