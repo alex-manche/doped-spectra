@@ -15,7 +15,28 @@ from exactly one of:
 - the defect's ``dark_charge``: all of it in that one state.
 
 The concentration is the file's ``concentration``, or doped's when the
-file gives none. Paths are relative to the file. Every refusal of the
+file gives none. Paths are relative to the file.
+
+What a concentration override means
+-----------------------------------
+doped's charge-state fractions come from a Fermi level. When doped
+*solved* that Fermi level (no ``dark_fermi_level``: charge neutrality, in
+equilibrium or frozen in from ``annealing_temperature``), it did so at its
+own defect totals. A file ``concentration`` then replaces the total of
+that one species **without re-solving**: the fractions stay those of
+doped's neutral state, and the mixture is an externally imposed
+population, not a charge-neutral one. That is allowed -- it is how a
+measured concentration is used -- but it is recorded
+(``population["neutrality"] == "externally_imposed"``) and warned about,
+never labelled as solved. Re-solving neutrality at a fixed total is not
+offered: doped's public solver takes chemical potentials, not a fixed
+concentration of one defect. ``DarkState.population`` records the
+concentration's source and units, the Fermi level's source and
+convention, the measurement and annealing temperatures, equilibrium
+against frozen-in totals, whether neutrality was solved, imposed or not
+checked, and the population dropped with charge states that have no
+data.
+ Every refusal of the
 file's structure is a ``DefectsFileError``; the CLI reports those as
 usage errors.
 """
@@ -62,6 +83,9 @@ class DarkState:
     fermi_level_eV: float | None = None
     concentration_from: str = "file"
     record: dict | None = None
+    #: What the concentration and fractions mean (module docstring, "What a
+    #: concentration override means").
+    population: dict | None = None
 
     def fractions(self) -> dict[int, float]:
         """``{q: fraction}`` whichever the source."""
@@ -144,9 +168,34 @@ class DefectsFile:
                 state = state.restricted_to(keep, max_dropped=max_dropped)
             record = {**state.summary(), **gap}
             concentration_from = "file" if concentration is not None else "doped"
+            solved = record.get("fermi_level_from") in ("equilibrium", "quenched")
+            if concentration is not None and solved:
+                import warnings
+
+                warnings.warn(
+                    f"{name}: the file's concentration ({concentration:.3g} cm^-3) replaces doped's total "
+                    f"({state.defect_concentration_cm3:.3g} cm^-3) after doped solved charge neutrality at its "
+                    "own totals; the Fermi level and charge-state fractions are NOT re-solved, so this is an "
+                    "externally imposed population, not a charge-neutral state (recorded).",
+                    stacklevel=3,
+                )
             if concentration is None:
                 concentration = state.defect_concentration_cm3
             dark, source, fermi_level = state.populations, "doped", state.fermi_level_eV
+            population = {
+                "concentration_source": ("file: externally imposed" if concentration_from == "file" else
+                                         f"doped ({record.get('fermi_level_from')})"),
+                "doped_concentration_cm-3": state.defect_concentration_cm3,
+                "fractions_source": "doped formation energies at the Fermi level below",
+                "fermi_level_source": f"doped: {record.get('fermi_level_from')}",
+                "totals": ("frozen in at the annealing temperature" if record.get("fermi_level_from") == "quenched"
+                           else "equilibrium at the measurement temperature" if solved else
+                           "at an imposed Fermi level"),
+                "annealing_temperature_K": record.get("annealing_temperature_K"),
+                "neutrality": ("externally_imposed: total replaced after doped solved neutrality; not re-solved"
+                               if concentration_from == "file" and solved else
+                               "solved by doped" if solved else "not checked: the Fermi level was given"),
+            }
         elif dark_fermi_level is not None:
             from . import srh
 
@@ -165,6 +214,9 @@ class DefectsFile:
                 dark, dropped = restrict_populations(dark, keep, max_dropped, name)
                 record = {"dropped_charge_states": dropped} if dropped else None
             source, fermi_level, concentration_from = "transition_levels", float(dark_fermi_level), "file"
+            population = {"concentration_source": "file", "fractions_source": "srh.equilibrium_populations",
+                          "fermi_level_source": "file: dark_fermi_level", "totals": "given",
+                          "neutrality": "not checked: the Fermi level was given"}
         else:
             if "doped_name" in settings:
                 raise DefectsFileError(f"{self.path}: {name}'s doped_name needs a 'doped' block")
@@ -176,6 +228,9 @@ class DefectsFile:
                                        "dark_fermi_level and transition_levels, or a 'doped' block)")
             dark, source, fermi_level, record, concentration_from = (
                 int(settings["dark_charge"]), "dark_charge", None, None, "file")
+            population = {"concentration_source": "file", "fractions_source": "file: dark_charge (all of it)",
+                          "fermi_level_source": None, "totals": "given",
+                          "neutrality": "not checked: one charge state given"}
             if keep is not None and dark not in keep:
                 raise DefectsFileError(f"{self.path}: {name} sits in q = {dark:+d} in the dark, and there is no "
                                        "data for that charge state")
@@ -184,8 +239,19 @@ class DefectsFile:
                                    "chemical potentials)")
         if concentration <= 0:
             raise DefectsFileError(f"{self.path}: {name}'s concentration must be positive, got {concentration:g}")
+        dropped = (record or {}).get("dropped_charge_states") or {}
+        population = {
+            **population,
+            "concentration_units": "cm^-3 (defects of this species, every charge state)",
+            "measurement_temperature_K": temperature,
+            "fermi_level_convention": "eV above the VBM, on doped's (or the file's) energy scale",
+            "dropped_charge_states": dropped,
+            "dropped_fraction": float(sum(dropped.values())),
+            "max_dropped": max_dropped if keep is not None else None,
+        }
         return DarkState(name=name, concentration_cm3=concentration, dark=dark, source=source,
-                         fermi_level_eV=fermi_level, concentration_from=concentration_from, record=record)
+                         fermi_level_eV=fermi_level, concentration_from=concentration_from, record=record,
+                         population=population)
 
 
 def restrict_populations(populations: dict[int, float], keep, max_dropped: float, name: str):

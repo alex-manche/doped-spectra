@@ -571,10 +571,12 @@ def test_manual_alignment_is_the_escape_hatch():
 
 
 def _pair_entry():
-    from monty.serialization import loadfn
 
     pytest.importorskip("doped")
-    return loadfn(str(_PAIR_JSON))["v_Cd_-2"]
+    from doped_spectra.from_doped import _loadfn_with_versions
+
+    # The real decoding path, with the version diagnosis on failure.
+    return _loadfn_with_versions(_PAIR_JSON)["v_Cd_-2"]
 
 
 @pytest.mark.skipif(not _PAIR_JSON.exists(), reason=f"{_PAIR_JSON} not present")

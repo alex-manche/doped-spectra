@@ -77,15 +77,32 @@ def _version_tuple(distribution: str) -> tuple[int, ...] | None:
         return None
 
 
-# Galore's arbitrary-keV (Scofield) path reads its fit coefficients with
-# numpy.fromstring in binary mode up to 0.9.2; NumPy 2.0 removed that, and
-# Galore 0.10.0 reads them with numpy.frombuffer instead (checked in the
-# installed 0.10.0 source, galore/cross_sections.py, not assumed). So the
-# failure is expected exactly for Galore < 0.10.0 on NumPy >= 2 -- and
-# anywhere else the test has to pass, which strict=True enforces.
-_SCOFIELD_BROKEN = (_version_tuple("galore") or (0,)) < (0, 10, 0) and (
-    _version_tuple("numpy") or (0,)
-) >= (2,)
+# Galore's arbitrary-keV (Scofield) path read its fit coefficients with
+# numpy.fromstring in binary mode up to the 0.9.2 PyPI release; NumPy 2.0
+# removed that, and Galore's master (and 0.10.0) read them with
+# numpy.frombuffer. A version number does not say which an environment has:
+# the audit's environment reports galore 0.9.2 and has the frombuffer fix
+# (a build from master), so a version condition turned a working install
+# into a strict XPASS. The condition is therefore the defect itself: does
+# the installed Galore raise NumPy's "binary mode of fromstring" error on
+# the call this test makes? Only that upstream defect is expected to fail;
+# every other outcome, including any other exception, must pass or fail on
+# its own merits (strict=True).
+def _scofield_has_the_fromstring_defect() -> bool:
+    try:
+        from galore.cross_sections import get_cross_sections_scofield
+    except ImportError:
+        return False
+    # Called directly: galore.get_cross_sections catches this ValueError and
+    # re-raises a generic "Weighting not understood", which hides the cause.
+    try:
+        get_cross_sections_scofield(6.0, elements=["Te"])  # keV, as the test asks
+    except ValueError as exc:
+        return "fromstring" in str(exc)
+    return False
+
+
+_SCOFIELD_BROKEN = _scofield_has_the_fromstring_defect()
 
 
 def _evict_galore_from_sys_modules(monkeypatch):
@@ -457,11 +474,11 @@ def test_photoemission_spectrum_weightings(monkeypatch, cdte, weighting):
 @requires_galore
 @pytest.mark.xfail(
     condition=_SCOFIELD_BROKEN,
-    reason="Galore < 0.10.0's get_cross_sections_scofield (the arbitrary-keV/"
+    reason="the installed Galore's get_cross_sections_scofield (the arbitrary-keV/"
     "HAXPES weighting path) calls numpy.fromstring in binary mode, "
-    "removed in numpy>=2.0 -- a Galore/numpy incompatibility fixed in "
-    "Galore 0.10.0, not a bug in this module; see photoemission.py's "
-    "module docstring, 'Known environment issues'.",
+    "removed in numpy>=2.0 -- an upstream Galore/numpy defect (PyPI 0.9.2), "
+    "fixed on Galore's master and in 0.10.0, not a bug in this module; see "
+    "photoemission.py's module docstring, 'Known environment issues'.",
     strict=True,
 )
 def test_arbitrary_keV_weighting(monkeypatch, cdte):

@@ -7,10 +7,16 @@ pip install -e ".[all]"
 pytest
 ```
 
-`"[all]"` is the canonical "everything" extra (`phonons` + `photoemission`
-+ `notebooks` + `tests` -- Phonopy, Galore, `ipywidgets`, `nonrad`,
-`pytest`/`pytest-cov`, ...), so the full test suite actually runs, not a
-partial subset that silently skips whatever extra happens to be missing.
+`"[all]"` is the lightweight Python set the test suite needs (`phonons` +
+`photoemission` + `magres` + `notebooks` + `tests` -- Phonopy, Galore, ASE,
+`ipywidgets`, `nonrad`, `pytaser`, `pytest`/`pytest-cov`, ...), so the suite
+runs rather than silently skipping a missing extra. It is not literally
+everything: `mlip` (mace-torch, PyTorch) and `nep` (calorine) are left out
+on purpose, and their tests skip without them; VASP, FEFF and GPAW are
+external engines. Real-engine tests are opt-in (`DOPED_SPECTRA_RUN_GPAW_TEST=1`,
+...), and `pytest`'s header says when an installed package is below a
+declared floor (doped, pydefect), so such a run reads as an unsupported
+environment rather than as package bugs.
 Every dependency (core and optional) has an explicit version floor in
 `pyproject.toml`, each with its own comment explaining why that specific
 floor -- some (`pymatgen`, `doped`, `galore`) because an older version is

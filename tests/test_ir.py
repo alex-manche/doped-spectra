@@ -863,7 +863,13 @@ def test_born_from_metadata_records_donor_and_hashes(cdte, tmp_path):
         "supercell_poscar_sha256",
         "epsilon_electronic_from",
         "born_approximation",
+        "born_from_charge",
+        "born_response",
     }
+    # The fake LEPSILON run carries no NELECT: the donor's neutrality is
+    # recorded as unknown, never assumed.
+    assert md["born_from_charge"]["status"] == "unknown"
+    assert md["born_response"].startswith("neutral-donor response")
     assert md["born_from"] == str(donor.resolve())
     assert md["epsilon_electronic_from"] == str(donor.resolve())
     assert md["born_from_cell"] == str((donor / "born_charges" / "POSCAR").resolve())
