@@ -410,10 +410,34 @@ spec ir parse --dir vCd0/ir --fill mlip --model mace-mpa-0
 spec ir parse --dir vCd0/ir --fill mlip --model vCd0_0.model --mlip-validation vCd0_0.validation.json
 ```
 
-It is a force engine only. Born charges still come from the DFT
-LEPSILON run (`born_charges/`). Raman tensors still come from DFT: the
-displacement runs' own d(eps)/du, with `--bulk-tensors` for the atoms
-outside R, or the projection. `--nac` is refused (previous section).
+It is a force engine only: modes, never intensities. Born charges still
+come from the DFT LEPSILON run (`born_charges/`, or a neutral donor). The
+Raman response comes from the displacement runs' own d(eps)/du, with
+`--bulk-tensors` for the atoms outside R, from the projection, or from a
+rank-2 tensor model (`spec raman parse --backend nep --tensor-model T`, any
+of these mode sources). `--nac` is refused (previous section).
+
+The same models also give the **whole cell** (`--backend nep --model M`,
+any model `--model` takes, despite the name). The two routes share one set
+of checks (`doped_spectra/_model_checks.py`): the charge state of *every*
+displacement run (from NELECT and the POTCAR valences; unknown when a run
+does not carry them, and refused when runs disagree); the model's training
+charge against it (a known mismatch is refused; anything unchecked warns and
+is recorded as unchecked, never as compatible); the finite-difference
+reciprocity check, measured on the raw force constants before any
+symmetrisation (necessary for forces that are an energy gradient, not a
+proof that they are one); residual forces at the DFT geometry; the raw
+acoustic-sum-rule residual before its restoration; and the validation
+status (`not_run`, `passed`, `failed`, `different_weights`,
+`identity_unverifiable` when only names can be compared, `out_of_scope` when
+the validation's charge state or species do not cover this cell).
+
+**Compatibility change.** A `--mlip-validation` record now marks a spectrum
+validated only when the weights hash matches on both sides. A
+`module:function` factory has no file to hash, so a record for it reads
+`identity_unverifiable` and `validated: false`, where it used to pass on
+the name. Records written before this version carry no `scope`; they are
+used, with a note that their charge and species were not checked.
 
 **Which model.** `--model` takes a name, a MACE model file or
 `module:function` returning an ASE calculator. It is loaded lazily, in
@@ -1008,6 +1032,27 @@ spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
 spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
     --fill bulk --bulk-fc bulk/ir --scan annealing_temperature 600 700 800 900
 ```
+
+**What the populations mean** is recorded per defect
+(`checks.defects.<X>.population`): the concentration's source and units
+(cm⁻³, every charge state), the Fermi level's source, the measurement and
+annealing temperatures, equilibrium against frozen-in totals, the population
+dropped with charge states that have no data, and whether neutrality was
+*solved by doped*, *externally imposed*, or *not checked*. A file
+`concentration` given while doped solves the Fermi level replaces doped's
+total without re-solving it (doped's public solver takes chemical
+potentials, not a fixed total): this is warned about and recorded as
+`externally_imposed`, not as a charge-neutral state. Before this version it
+was silent; the numbers are unchanged.
+
+**Charged IR states and their Born charges** (new): `born_from: {q: DIR}`
+per defect names the neutral-count donor of each charged state, relative to
+the file, checked as `spec ir parse --born-from` checks one (same atoms,
+order and lattice; a donor known to be charged refused) and recorded in each
+excess (`born_charges`). A charged state with none warns that it uses its
+own LEPSILON. `born_from` is IR only, not for q = 0, and not with
+`larger_dirs`. Every line of a stage-by-stage example is in
+[`cookbook.md`](cookbook.md#spectra-at-real-concentrations-spec-sample).
 
 **The defects file** is `spec tas defect`'s, with a directory per charge
 state:

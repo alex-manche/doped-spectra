@@ -238,6 +238,9 @@ class DisplacementRows(DefectRegion):
     poscar_sha256: str | None = None
     charge: int | None = None
     level: dict | None = None  # the runs' functional and U (backends.mlip.run_level)
+    #: ``_model_checks.runs_charge_info`` over every displacement run: the
+    #: charge's status (neutral, charged, unknown, unreadable) and source.
+    charge_info: dict | None = None
 
 
 class ClampedFiller:
@@ -561,6 +564,11 @@ def _map_to_bulk(
     """``{atom: (bulk site, distance)}`` from doped's
     ``get_site_mapping_indices``; an atom with no site of its species is
     left out."""
+    # Left out here, before doped sees it: for a species the bulk lacks,
+    # doped asks pymatgen for distances to no sites, which pymatgen
+    # 2025.10.7 (the floor) cannot compute.
+    host = {element.symbol for element in bulk_sc.composition.elements}
+    atoms = [i for i in atoms if defect[i].specie.symbol in host]
     if not atoms:
         return {}
     from doped.utils.parsing import get_site_mapping_indices
@@ -816,8 +824,11 @@ class MLIPFiller:
     ``calculator``: any ASE calculator (``backends.mlip.load_model`` loads
     one by name or path, with its ``model`` record). ``distance``: the
     displacement, in Angstrom, as the DFT runs use. ``check``: refuse a
-    model whose forces are not its energy's gradient (``False`` skips it,
-    and says so in the record). ``relax``: also relax the cell with the
+    model whose finite-difference force constants are not reciprocal
+    (``backends.mlip.check_conservative``: necessary for an energy
+    gradient, not a proof; ``False`` skips it, and says so in the record).
+    The charge and validation checks are ``_model_checks``', shared with
+    the whole-cell route. ``relax``: also relax the cell with the
     potential, as a diagnostic of how far the DFT geometry is from its
     minimum. ``validation``: the record ``backends.mlip.validate_model``
     returned for this model; only a passing one marks the spectrum
@@ -850,15 +861,18 @@ class MLIPFiller:
             relax_diagnostic,
         )
 
+        from ._model_checks import check_charge_compatibility, model_charge_capability
+
         if self.distance <= 0:
             raise ValueError(f"distance must be positive, got {self.distance}")
         model = self.model or {}
-        trained_on = (model.get("training") or {}).get("charge_state")
-        if trained_on is not None and rows.charge is not None and int(trained_on) != rows.charge:
-            raise ValueError(
-                f"The potential was trained on charge state {trained_on:+d}, and this cell is "
-                f"{rows.charge:+d}. A potential has no notion of charge: train one per charge state."
-            )
+        # The same charge policy as the whole-cell route (ir.nep_phonon):
+        # a known mismatch raises; what cannot be checked warns and is
+        # recorded as unchecked (_model_checks, part 1).
+        charge_check = check_charge_compatibility(
+            model_charge_capability(model, self.calculator), _rows_charge_info(rows),
+            route="hybrid Hessian, mlip filler", stacklevel=4,
+        )
         structure = rows.structure
         levels = compare_levels(model, rows.level, sorted({site.specie.symbol for site in structure}))
         refusal = level_refusal(levels)
@@ -919,33 +933,44 @@ class MLIPFiller:
             "residual_force_max_outside_ev_per_ang": largest_outside,
             "residual_force_rms_ev_per_ang": float(np.sqrt(np.mean(residual_norms**2))),
             "conservative_check": guard,
+            # Measured on the raw block, before assemble_hybrid_force_constants
+            # symmetrises it: a reciprocity check on these finite differences,
+            # necessary for forces that are an energy gradient, not a proof.
             "force_constant_asymmetry": asymmetry,
             "training_level": levels,
+            "charge_check": charge_check,
         }
         if self.relax:
             record["relaxation_diagnostic"] = relax_diagnostic(self.calculator, structure)
-        record.update(_validation_record(self.validation, model))
+        record.update(_validation_record(self.validation, model, charge=charge_check["calculation"],
+                                         species=sorted({site.specie.symbol for site in structure})))
         return fc, record, None
 
 
-def _validation_record(validation: dict | None, model: dict) -> dict:
+def _rows_charge_info(rows: DisplacementRows) -> dict:
+    """The charge record of the displacement runs behind ``rows``: the one
+    ``ir._partial_hessian_rows`` measured over every run, or, for rows made
+    by hand, their ``charge``."""
+    if rows.charge_info is not None:
+        return rows.charge_info
+    if rows.charge is None:
+        return {"status": "unknown", "charge": None, "source": None,
+                "detail": "DisplacementRows carries no charge"}
+    return {"status": "neutral" if rows.charge == 0 else "charged", "charge": int(rows.charge),
+            "source": "DisplacementRows.charge", "detail": None}
+
+
+def _validation_record(validation: dict | None, model: dict, *, charge: dict | None = None,
+                       species=None, route: str = "hybrid Hessian, mlip filler") -> dict:
     """Whether a spectrum from this model may say ``validated: true``: only
     with a passing record of ``backends.mlip.validate_model`` for the same
-    weights (backends/mlip.py, part 6). Weights with no hash (a factory, a
-    file MACE did not say where it keeps) are matched by name as well."""
-    if validation is None:
-        return {"validated": False, "validation": "not run: see 'spec ir mlip-validate'"}
-    validated_model = validation.get("model") or {}
-    digest = str(model.get("weights_sha256"))
-    same = validated_model.get("weights_sha256") == model.get("weights_sha256")
-    if not (len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)):
-        same = same and validated_model.get("name") == model.get("name")
-    # The heads of a multi-head model share their weights.
-    same = same and validated_model.get("head") == model.get("head")
-    if not same:
-        return {"validated": False, "validation": {
-            **validation, "note": "this validation is for other weights than the model in use"}}
-    return {"validated": bool(validation.get("validated")), "validation": validation}
+    weights, within the record's scope (backends/mlip.py, part 6;
+    ``_model_checks.validation_status``). Weights with no hash on both
+    sides (a factory, a file MACE did not say where it keeps) can only be
+    matched by name, which is ``identity_unverifiable``, not validated."""
+    from ._model_checks import validation_status
+
+    return validation_status(validation, model, charge=charge, species=species, route=route)
 
 
 # ---------------------------------------------------------------------------

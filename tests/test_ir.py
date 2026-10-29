@@ -47,6 +47,7 @@ _BASE_METADATA_KEYS = {
     "n_displacement_calcs",
     "epsilon_electronic",
     "born_charge_sum",
+    "born_charges_gap",
     "nac",
 }
 
@@ -863,7 +864,13 @@ def test_born_from_metadata_records_donor_and_hashes(cdte, tmp_path):
         "supercell_poscar_sha256",
         "epsilon_electronic_from",
         "born_approximation",
+        "born_from_charge",
+        "born_response",
     }
+    # The fake LEPSILON run carries no NELECT: the donor's neutrality is
+    # recorded as unknown, never assumed.
+    assert md["born_from_charge"]["status"] == "unknown"
+    assert md["born_response"].startswith("neutral-donor response")
     assert md["born_from"] == str(donor.resolve())
     assert md["epsilon_electronic_from"] == str(donor.resolve())
     assert md["born_from_cell"] == str((donor / "born_charges" / "POSCAR").resolve())
@@ -1194,6 +1201,73 @@ def test_born_from_warns_when_the_donor_itself_is_charged(cdte, tmp_path):
     message = "\n".join(str(w.message) for w in caught)
     assert "does not look like a neutral calculation either" in message
     assert spectrum.metadata["born_charge_sum"] == pytest.approx(-1.0, abs=1e-6)
+
+
+def test_the_lepsilon_gap_is_read_from_the_last_occupations_of_either_file(tmp_path):
+    from doped_spectra.ir import lepsilon_gap_info
+
+    assert lepsilon_gap_info(_REAL_IR_DIR / "born_charges")["status"] == "gap"  # real CdTe, ISPIN 1
+    table = "  band No.  band energies     occupation \n{}\n\n"
+    metal = table.format("      1     -8.8876      2.00000\n      2      1.9000      1.00000\n"
+                         "      3      3.0000      0.00000")
+    insulator = table.format("      1     -8.8876      2.00000\n      2      1.9000      2.00000\n"
+                             "      3      3.0000      0.00000")
+    outcar = tmp_path / "metal" / "OUTCAR"
+    outcar.parent.mkdir()
+    outcar.write_text(f" E-fermi :   2.0\n k-point     1 :  0.0 0.0 0.0\n{metal}")
+    record = lepsilon_gap_info(outcar.parent)
+    assert record["status"] == "no_gap" and record["partly_filled"] == [
+        {"spin": 1, "kpoint": 1, "band": 2, "occupation": 0.5}]  # 1 of 2 at ISPIN 1: half full
+    # Only the last printout counts: an early SCF step's smearing is not the answer.
+    outcar.write_text(f" E-fermi :   2.0\n k-point     1 :  0.0 0.0 0.0\n{metal}"
+                      f" E-fermi :   2.0\n k-point     1 :  0.0 0.0 0.0\n{insulator}")
+    assert lepsilon_gap_info(outcar)["status"] == "gap"
+    bare = tmp_path / "vasprun.xml"
+    bare.write_text(_fake_lepsilon_vasprun(np.zeros((2, 3, 3)), np.eye(3)))
+    assert lepsilon_gap_info(bare)["status"] == "unknown"  # no eigenvalues: never assumed either way
+
+
+def test_born_from_refuses_a_donor_with_no_gap(cdte, tmp_path):
+    """Born charges are a linear response, which needs a gap, and nothing
+    checked a donor for one. The NFPP donors had none, twice over: run at
+    NELECT + 1 with the charged state's NUPDOWN (half-integer spin
+    channels), then at integer channels with a band partly filled. Both
+    are refused, saying why; a donor with a gap is used, its gap recorded.
+    The cell's own LEPSILON without a gap warns: its frequencies stand."""
+    from _harmonic import with_charge_header, with_occupations
+
+    receiver = tmp_path / "ir_charged"
+    _ir_dir(cdte, receiver, np.random.default_rng(5))
+    born = _random_born(len(cdte), np.random.default_rng(7))
+    full = [1.0] * 36 + [0.0] * 4  # 72 electrons in 4 Cd + 4 Te, 36 per spin
+    metal = [1.0] * 35 + [0.66, 0.34] + [0.0] * 3
+
+    def donor(name, nupdown, occupations=None):
+        path = tmp_path / name
+        _ir_dir(cdte, path, np.random.default_rng(6), born=born)
+        lepsilon = path / "born_charges" / "vasprun.xml"
+        text = with_charge_header(lepsilon.read_text(), 72, [(4, "Cd", 12.0), (4, "Te", 6.0)], ispin=2,
+                                  nupdown=nupdown)
+        lepsilon.write_text(text if occupations is None else with_occupations(text, occupations))
+        return path
+
+    with pytest.raises(ValueError, match="NUPDOWN = 1: spin channels of 36.5 and 35.5"):
+        gamma_point_ir_spectrum(receiver, born_from=donor("half", 1))
+    with pytest.raises(ValueError, match=r"has no gap: 2 band\(s\) partly filled .*spin 1 k-point 1 band 36 at 0.66"):
+        gamma_point_ir_spectrum(receiver, born_from=donor("metal", 0, [metal, full]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        spectrum = gamma_point_ir_spectrum(receiver, drop_below_cm1=-1e9, born_from=donor("good", 0, [full, full]))
+    assert spectrum.metadata["born_charges_gap"]["status"] == "gap"
+    assert spectrum.metadata["born_from_charge"]["spin_channels"] == [36, 36]
+
+    own = tmp_path / "ir_own"
+    _ir_dir(cdte, own, np.random.default_rng(5), born=born)
+    lepsilon = own / "born_charges" / "vasprun.xml"
+    lepsilon.write_text(with_occupations(lepsilon.read_text(), [metal]))
+    with pytest.warns(UserWarning, match="has no gap: 2 band"):
+        spectrum = gamma_point_ir_spectrum(own, drop_below_cm1=-1e9)
+    assert spectrum.metadata["born_charges_gap"]["status"] == "no_gap"
 
 
 # ---------------------------------------------------------------------------

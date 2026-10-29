@@ -144,6 +144,28 @@ def test_the_head_and_the_level_flags_belong_to_fill_mlip():
         cli._filler_from_args(args)
 
 
+def test_the_whole_cell_backend_passes_the_head_on_and_refuses_the_level_flag(monkeypatch):
+    """Every model option is passed on or refused. --backend nep loads its
+    model through load_model too, so a multi-head model's head goes with
+    it; only the hybrid Hessian joins the potential to the DFT at R, so
+    --allow-level-mismatch is refused there."""
+    seen = {}
+
+    def fake_load(spec, device="cpu", dtype="float64", head=None):
+        seen.update(spec=spec, head=head)
+        return object(), {"name": spec, "head": head}
+
+    monkeypatch.setattr("doped_spectra.backends.mlip.load_model", fake_load)
+    args = argparse.Namespace(fill="clamped", backend="nep", bulk_fc=None, cutoff=None, model="mace-mh-1",
+                              device=None, mlip_validation=None, mlip_relax=False, no_conservative_check=False,
+                              model_head="omat_pbe", allow_level_mismatch=False)
+    cli._check_model_options(args, fill="clamped", backend="nep")
+    assert cli._provider_from_args(args).record["head"] == "omat_pbe" and seen["head"] == "omat_pbe"
+    args.allow_level_mismatch = True
+    with pytest.raises(cli.CLIError, match="--allow-level-mismatch belongs to --fill mlip"):
+        cli._check_model_options(args, fill="clamped", backend="nep")
+
+
 def test_spec_info_lists_the_models_with_their_levels(capsys):
     assert cli.main(["info"]) == 0
     printed = capsys.readouterr().out

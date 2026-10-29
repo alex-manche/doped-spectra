@@ -1198,9 +1198,7 @@ def load_defect_entries(path: str | Path) -> dict[str, Any]:
     ``doped`` serialises with.
     """
     _require_doped("load_defect_entries")
-    from monty.serialization import loadfn
-
-    obj = loadfn(str(path))
+    obj = _loadfn_with_versions(path)
 
     for attribute in ("defect_entries",):
         if hasattr(obj, attribute):
@@ -1505,12 +1503,50 @@ class DarkDefectState:
         }
 
 
+#: The packages whose serialised objects doped's JSON holds, and the floor
+#: each must meet (pyproject.toml). A JSON written by newer versions can
+#: carry fields an older constructor rejects.
+SERIALISATION_FLOORS = {"doped": "3.2.1", "pydefect": "0.10.1", "pymatgen": "2025.10.7"}
+
+
+def _loadfn_with_versions(path):
+    """``monty.serialization.loadfn(path)``, with a diagnosis when an
+    object's constructor rejects a field: the file's own ``@version``
+    stamps against the installed versions. Nothing is dropped or patched:
+    the fix is the installed package, not the data."""
+    import re
+    from importlib.metadata import PackageNotFoundError, version
+
+    from monty.serialization import loadfn
+
+    try:
+        return loadfn(str(path))
+    except TypeError as exc:
+        if "unexpected keyword argument" not in str(exc):
+            raise
+        text = Path(path).read_text(errors="replace")
+        stamps = sorted(set(re.findall(r'"@module": "([A-Za-z_]+)[^"]*", "@class": "[^"]*", "@version": "([^"]+)"',
+                                       text)))
+        installed = {}
+        for package in SERIALISATION_FLOORS:
+            try:
+                installed[package] = version(package)
+            except PackageNotFoundError:
+                installed[package] = "not installed"
+        raise TypeError(
+            f"{path} could not be deserialised: {exc}. The file was written by "
+            + (", ".join(f"{m} {v}" for m, v in stamps) or "unrecorded versions")
+            + "; installed: " + ", ".join(f"{k} {v}" for k, v in installed.items())
+            + ". doped-spectra declares " + ", ".join(f"{k}>={v}" for k, v in SERIALISATION_FLOORS.items())
+            + ": an older package's constructor does not know fields a newer one wrote (pydefect < 0.10 has "
+            "no ExtendedFnvCorrection.defect_region). Upgrade the installed package; the data is not edited."
+        ) from exc
+
+
 def _load_thermodynamics(thermodynamics):
     """A ``DefectThermodynamics``, or one loaded from its JSON file."""
     if isinstance(thermodynamics, (str, Path)):
-        from monty.serialization import loadfn
-
-        loaded = loadfn(str(thermodynamics))
+        loaded = _loadfn_with_versions(thermodynamics)
         if not hasattr(loaded, "get_equilibrium_fermi_level"):
             raise ValueError(
                 f"{thermodynamics} holds a {type(loaded).__name__}, not a doped "

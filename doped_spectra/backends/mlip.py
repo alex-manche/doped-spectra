@@ -1,16 +1,20 @@
-"""The ``mlip`` force engine: a machine-learned interatomic potential as the
-source of force constants for the atoms outside R of a hybrid Hessian
-(``hessian.MLIPFiller``), and of nothing else.
+"""The ``mlip`` force engine: a machine-learned interatomic potential as a
+source of force constants -- for the atoms outside R of a hybrid Hessian
+(``hessian.MLIPFiller``, ``--fill mlip``), or for every atom of the cell
+(``ir.nep_phonon``, ``--backend nep``, which takes any model this module
+loads). Forces only: never intensities.
 
 0. What it is for, and what it is not
 -------------------------------------
 Forces only. A potential gives the far-field force constants of the
 "hybrid phonons" of Sharma et al., arXiv:2505.01403 (Sec. II F, Eq. 6):
-DFT rows near the defect, the potential elsewhere. It gives no dielectric
-response: Born charges still come from one DFT LEPSILON run
-(``born_charges/``, ``born_from``), and Raman tensors from DFT
-(``atomic_raman.py``: the displacement runs near the defect, the bulk's
-tensors, or the projection). Training happens outside this package, on a
+DFT rows near the defect, the potential elsewhere -- or the whole cell. It
+gives no dielectric response: Born charges still come from one DFT
+LEPSILON run (``born_charges/``, ``born_from``), and the Raman response
+from DFT (``atomic_raman.py``: the displacement runs near the defect, the
+bulk's tensors, or the projection) or from a separate rank-2 tensor model
+(``backends/nep.py``, ``--tensor-model``). The checks both routes share
+(charge, reciprocity, validation status) are ``doped_spectra/_model_checks.py``. Training happens outside this package, on a
 GPU; ``mlip_training_data`` writes what it needs from DFT runs the
 workflow already has (part 5).
 
@@ -70,15 +74,18 @@ U(Fe) = 4.0 eV against MPRelaxSet's) differs from every one of them, and
 an r2SCAN head differs in the functional as well. The validation gate
 (part 6) is what measures whether the difference matters.
 
-2. Guard: forces must have no curl
-----------------------------------
+2. Guard: force constants must be reciprocal
+--------------------------------------------
 Force constants are differences of forces, and a conservative force field
 has a symmetric Jacobian: the force constant between (i, alpha) and
 (j, beta) is the same whichever of the two is displaced. Before use,
 ``check_conservative`` measures both ways round, for random pairs on a
 rattled cell (each atom's own block, across its directions, and its
 neighbours'), and refuses beyond ``CONSERVATIVE_TOLERANCE_EV_PER_ANG2``.
-That is the property phonons need, measured on forces alone.
+That is the property phonons need, measured on forces alone. It is a
+necessary condition for forces that are an energy gradient at these
+geometries, tested on a few pairs; it is not a proof that the model is
+conservative everywhere.
 
 Loew et al. (arXiv:2412.16551) found that models which "predict forces as
 a separate output rather than deriving them as energy gradients" (ORB,
@@ -104,7 +111,9 @@ structure moves, without using it.
 
 4. One model per charge state
 -----------------------------
-A potential has no notion of charge. ``mlip_training_data`` records the
+The potentials loaded here are not conditioned on the cell's total charge
+(no adapter passes one); a model fitted to one charge state describes that
+electronic state. ``mlip_training_data`` records the
 charge state of its runs (from NELECT and the POTCARs' valences) and
 refuses to mix charge states; a model trained on one charge state, given
 that record, is refused on a cell of another.
@@ -272,7 +281,12 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64", head: str
     head, how it was loaded, the package version, the weights' SHA-256
     where a file is known, the licence (``"unknown"`` when this module does
     not know it) and the level the weights were fitted to (part 1b)."""
-    record: dict = {"name": spec, "device": device, "dtype": dtype, "head": head}
+    # ``device`` is what was asked for. What a loader actually runs on is
+    # recorded as ``device_effective`` where this module knows it (CPUNEP:
+    # always the CPU); otherwise it is what the loader was given.
+    record: dict = {"name": spec, "device": device, "device_requested": device,
+                    "device_effective": f"{device} (as passed to the loader; not checked)", "dtype": dtype,
+                    "head": head}
     if spec in KNOWN_MODELS:
         known = KNOWN_MODELS[spec]
         record["licence"] = known["licence"]
@@ -304,6 +318,26 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64", head: str
                 record["dtype"] = "as MatterSim loads it"
         record["weights_sha256"] = _sha256(path) if path else "not recorded: the file was not located"
         return calculator, record
+
+    # A NEP model is a path that exists too, so it has to be recognised
+    # *before* the MACE branch below: otherwise a nep.txt is handed to
+    # MACECalculator, which fails on it for reasons that say nothing about
+    # what went wrong. Recognised by the header's own first token, which is
+    # what calorine reads, rather than by the filename -- a trained model
+    # is routinely not called "nep.txt".
+    if Path(spec).exists() and _is_nep_model(Path(spec)):
+        from .nep import load_nep_model
+
+        provider, record = load_nep_model(spec)
+        if not hasattr(provider, "as_calculator"):
+            raise ValueError(
+                f"{spec} is a {record.get('model_type')} TNEP model: it predicts a dielectric response, "
+                "not forces, so it cannot give modes. A force model and a susceptibility model are two "
+                "files: this one goes to 'spec raman parse --backend nep --tensor-model'."
+            )
+        record.update(device="cpu", device_requested=device, device_effective="cpu (calorine CPUNEP)",
+                      dtype="float64: CPUNEP evaluates in double")
+        return provider.as_calculator(), record
 
     if Path(spec).exists():
         known_as = _known_by_file_name(Path(spec))
@@ -498,6 +532,23 @@ def level_refusal(comparison: dict) -> str | None:
         "'spec ir mlip-validate' and accept it with allow_level_mismatch=True (CLI --allow-level-mismatch), "
         "which records the difference (backends/mlip.py, part 1b)."
     )
+
+
+def _is_nep_model(path: Path) -> bool:
+    """Whether ``path`` is a GPUMD NEP model file, by its first token.
+
+    GPUMD's own marker: the first line of a nep.txt begins ``nep`` followed
+    by the version and the role (``nep4``, ``nep4_zbl``, ``nep4_dipole``,
+    ``nep4_zbl_charge2``, ...). Cheap and content-based, so it does not
+    depend on calorine being installed or on what the file is called -- and
+    a binary MACE checkpoint fails it on the first read rather than by
+    exception.
+    """
+    try:
+        with path.open("rb") as handle:
+            return handle.read(3) == b"nep"
+    except OSError:  # pragma: no cover -- a path that exists but cannot be read
+        return False
 
 
 def _import(module: str, package: str, spec: str):
@@ -1031,6 +1082,15 @@ def validate_model(
         # Recorded, not a check: the frequencies above measure what a level
         # difference does, which is what the gate is for (part 1b).
         "training_level": compare_levels(model, rows.level, sorted({s.specie.symbol for s in rows.structure})),
+        # What a pass covers, so a later use can be checked against it
+        # (_model_checks.validation_status): this cell's charge state and
+        # species, and the two quantities compared -- not every task.
+        "scope": {
+            "charge": rows.charge_info,
+            "species": sorted({site.specie.symbol for site in rows.structure}),
+            "task": ("the partial Hessian of the displaced atoms of ir_dir (frequencies and mode overlaps), "
+                     "and held-out forces"),
+        },
     }
     checks = {
         "frequency_mae_cm1": record["frequency_mae_cm1"] <= limits["frequency_mae_cm1"],

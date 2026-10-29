@@ -80,6 +80,7 @@ Defect-specific notes
 from __future__ import annotations
 
 import json
+import re
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -116,6 +117,7 @@ __all__ = [
     "parse_dfpt_force_constants",
     "ionic_dielectric_tensor",
     "gamma_modes",
+    "nep_phonon",
     "EPS_ION_TOLERANCE",
     "is_partial_hessian_directory",
     "partial_hessian_modes",
@@ -725,6 +727,7 @@ def _partial_hessian_rows(output_dir: Path, vasprun_name: str = "vasprun.xml"):
     missing = [str(v) for v in vaspruns if not v.exists()]
     if missing:
         raise FileNotFoundError(f"Missing force output(s): {missing}")
+    charge_info = _runs_charge_info(vaspruns, f"the displacement runs of {output_dir}")
     parsed = parse_set_of_forces(len(structure), vaspruns, verbose=False)
     if not parsed:
         raise ValueError(f"Failed to parse forces from one or more of {vaspruns}")
@@ -750,7 +753,8 @@ def _partial_hessian_rows(output_dir: Path, vasprun_name: str = "vasprun.xml"):
         defect_frac_coords=tuple(float(c) for c in provenance["defect_frac_coords"]),
         n_calcs=len(data["displacements"]),
         poscar_sha256=provenance.get("poscar_sha256"),
-        charge=_run_charge_or_none(vaspruns[0]),
+        charge=charge_info["charge"] if charge_info["status"] in ("neutral", "charged") else None,
+        charge_info=charge_info,
         level=_run_level_or_none(vaspruns[0]),
     )
 
@@ -767,16 +771,33 @@ def _run_level_or_none(vasprun: Path) -> dict | None:
         return None
 
 
-def _run_charge_or_none(vasprun: Path) -> int | None:
-    """The cell's charge state from a displacement run's NELECT and
-    POTCAR valences, or ``None`` where the file does not carry them (a
-    trimmed fixture, say)."""
-    from .backends.mlip import run_charge
+def _runs_charge_info(vaspruns, what: str) -> dict:
+    """The charge state of every run of one calculation, from each run's
+    NELECT and POTCAR valences (``_model_checks.runs_charge_info``): all of
+    them, not the first, and refused when known charges differ. A run that
+    does not carry the fields (a trimmed fixture) makes the charge
+    ``unknown``, never neutral; one whose fields are malformed makes it
+    ``unreadable``."""
+    from ._model_checks import require_consistent, runs_charge_info
 
-    try:
-        return run_charge(vasprun)
-    except Exception:  # noqa: BLE001 -- provenance for the mlip charge check, never a precondition
-        return None
+    return require_consistent(runs_charge_info(vaspruns, what))
+
+
+def calculation_charge_info(directory: str | Path) -> dict:
+    """The charge record of the force runs of an IR calculation of any
+    layout: a ``displace_within`` calculation's displacements, a Phonopy
+    root's ``phonon_displacements/disp-*``, or a VASP IBRION=5-8 run's own
+    output."""
+    directory = Path(directory)
+    if is_partial_hessian_directory(directory):
+        data = read_manifest(directory / _PARTIAL_HESSIAN_YAML, _PARTIAL_SCHEMA_VERSION)
+        runs = [_force_output(directory / entry["dir"], "vasprun.xml") for entry in data["displacements"]]
+    elif is_dfpt_directory(directory):
+        runs = [directory]
+    else:
+        runs = [_force_output(d, "vasprun.xml")
+                for d in sorted((directory / "phonon_displacements").glob("disp-*"))]
+    return _runs_charge_info(runs, f"the force runs of {directory}")
 
 
 def partial_hessian_modes(
@@ -1353,7 +1374,115 @@ def _born_and_epsilon(directory: Path) -> tuple[np.ndarray, np.ndarray]:
     return parse_born_charges(directory)
 
 
-def gamma_modes(ir_dir: str | Path, fill=None) -> tuple[np.ndarray, np.ndarray, dict]:
+def nep_phonon(
+    ir_dir: str | Path | None,
+    provider,
+    structure: Structure | None = None,
+    backend: str = "nep",
+    fill=None,
+    distance: float = 0.01,
+    validation: dict | None = None,
+    check: bool = True,
+) -> tuple["Phonopy", dict]:
+    """The Phonopy object whose force constants come from a model rather
+    than from VASP, and the record a spectrum built on it carries.
+
+    The cell is ``structure`` if given, otherwise ``mode_cell(ir_dir)`` --
+    defaulting to the DFT calculation's own cell on purpose, because the
+    comparison this backend exists to make is only meaningful on the same
+    atoms in the same order: the model's modes against the DFT modes of
+    *that* cell, and the model's modes against the DFT Born charges of that
+    cell.
+
+    What this does and does not replace
+    -----------------------------------
+    Force constants only. Born charges still come from DFT -- from the
+    directory's own ``born_charges/``, or from a donor through
+    ``gamma_point_ir_spectrum(born_from=...)`` for a charged cell. A NEP
+    potential model has no dielectric response at all; a qNEP one does
+    carry Born charges, and ``NEPForceProvider.born_charges`` exposes them,
+    but using them is a separate choice and not what ``--backend nep``
+    does today.
+
+    ``fill`` is refused: a filler completes the part of a Hessian that DFT
+    did not cover, and here the model covers all of it.
+
+    The checks are the hybrid route's (``hessian.MLIPFiller``), through the
+    same ``_model_checks``: the charge state of ``ir_dir``'s force runs
+    (all of them) against the model's training charge -- a known mismatch
+    raises, anything unchecked warns and is recorded so; the
+    finite-difference reciprocity refusal and the residual forces
+    (``whole_cell_force_constants``; ``check=False`` lets a non-reciprocal
+    model through, recorded); and ``validation``, a
+    ``backends.mlip.validate_model`` record, decides ``validated`` only for
+    the same weights within its scope. With ``structure`` and no
+    ``ir_dir``, the cell's charge is unknown and recorded as such.
+    """
+    if fill is not None and getattr(fill, "name", fill) != "clamped":
+        raise ValueError(
+            f"fill={fill!r} and backend={backend!r} are alternatives, not a pair: a filler "
+            "completes the atoms a displace_within calculation left out, while this backend "
+            "computes the force constants of every atom from the model. Use --fill mlip "
+            "--model <nep.txt or any potential> for the hybrid (DFT rows near the defect, the "
+            "model outside), or --backend nep --model ... for the whole cell."
+        )
+    if provider is None:
+        raise ValueError(f"backend={backend!r} needs a force provider (CLI: --model)")
+
+    if structure is None:
+        if ir_dir is None:
+            raise ValueError(
+                f"backend={backend!r} needs either a directory to take the cell from or an "
+                "explicit structure"
+            )
+        structure = mode_cell(ir_dir)
+
+    from ._model_checks import check_charge_compatibility, model_charge_capability
+    from .backends.nep import whole_cell_force_constants
+    from .hessian import _validation_record
+
+    model = getattr(provider, "record", None)
+    # Checked before the 6N force calls: a known physical mismatch is
+    # refused before any model time is spent.
+    calculation = (calculation_charge_info(ir_dir) if ir_dir is not None else
+                   {"status": "unknown", "charge": None, "source": None,
+                    "detail": "structure= given without a calculation directory"})
+    charge_check = check_charge_compatibility(
+        model_charge_capability(model, provider), calculation,
+        route=f"whole cell, --backend {backend}", stacklevel=4,
+    )
+    force_constants, record = whole_cell_force_constants(provider, structure, distance=distance, check=check)
+    phonon = _phonon_with_force_constants(structure, force_constants)
+    _warn_if_imaginary(phonon, Path(ir_dir) if ir_dir else Path("."), f"{backend} force constants")
+
+    return phonon, {
+        "mode_source": backend,
+        "backend": backend,
+        backend: {
+            **record,
+            "model": model,
+            "provider": repr(provider),
+            "cell_from": "structure=" if ir_dir is None else str(ir_dir),
+            "charge_check": charge_check,
+            **_validation_record(validation, model or {}, charge=calculation,
+                                 species=sorted({site.specie.symbol for site in structure}),
+                                 route=f"whole cell, --backend {backend}"),
+            "note": (
+                "force constants of the whole cell from the model; Born charges still from "
+                "DFT (ir.nep_phonon)"
+            ),
+        },
+    }
+
+
+def gamma_modes(
+    ir_dir: str | Path,
+    fill=None,
+    backend: str = "vasp",
+    provider=None,
+    structure: Structure | None = None,
+    backend_options: dict | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict]:
     """``(frequencies_cm1, eigendisplacements, provenance)`` at Gamma, from
     whichever kind of IR calculation ``ir_dir`` holds: a
     ``generate_ir_calculation`` root (Phonopy finite displacements, or a
@@ -1364,8 +1493,22 @@ def gamma_modes(ir_dir: str | Path, fill=None) -> tuple[np.ndarray, np.ndarray, 
     ``fill`` (a ``displace_within`` calculation only): what describes the
     atoms outside R. ``None`` or ``"clamped"`` keeps them fixed (the
     partial Hessian); a ``hessian.BulkFiller`` or ``hessian.MLIPFiller``
-    builds a hybrid Hessian of the whole cell (see ``hessian.py``)."""
+    builds a hybrid Hessian of the whole cell (see ``hessian.py``).
+
+    ``backend`` (``"vasp"`` by default, which is every existing caller)
+    chooses where the force constants come from: ``"nep"`` takes them from
+    ``provider`` for the whole cell instead of from the directory's VASP
+    output (``nep_phonon``; ``backend_options`` are its ``validation`` and
+    ``check``). The Born charges are not this function's business either
+    way."""
     ir_dir = Path(ir_dir)
+    if backend != "vasp":
+        phonon, provenance = nep_phonon(ir_dir, provider, structure=structure,
+                                        backend=backend, fill=fill, **(backend_options or {}))
+        freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
+        return freqs_cm1, eigendisplacements, provenance
+    if backend_options:
+        raise ValueError(f"backend_options={sorted(backend_options)} apply to a model backend, not to backend='vasp'")
     if is_partial_hessian_directory(ir_dir):
         from .hessian import resolve_filler
 
@@ -1380,6 +1523,53 @@ def gamma_modes(ir_dir: str | Path, fill=None) -> tuple[np.ndarray, np.ndarray, 
     phonon, provenance = _mode_phonon(ir_dir)
     freqs_cm1, eigendisplacements = gamma_eigendisplacements(phonon)
     return freqs_cm1, eigendisplacements, provenance
+
+
+#: How far an atom may sit from its counterpart in the cell the modes were
+#: computed on before a structure is refused as a different geometry (A):
+#: ``_BORN_POSITION_WARN_ANG``, but a refusal here -- an eigendisplacement
+#: applied about another geometry is not that mode, and a 0.05 A offset is
+#: five times the default normal-coordinate step.
+MODE_CELL_POSITION_TOLERANCE_ANG = _BORN_POSITION_WARN_ANG
+
+
+def require_same_cell(reference: Structure, other: Structure, reference_name: str, other_name: str,
+                      position_tolerance: float = MODE_CELL_POSITION_TOLERANCE_ANG) -> dict:
+    """Refuse ``other`` unless it is ``reference``'s cell: the same atom
+    count, the same species in the same order, the same lattice component
+    by component (the Born-donor tolerances: Cartesian tensors and vectors
+    are applied as they are, so a rotated cell is a different one), and
+    every atom within ``position_tolerance`` A of its counterpart under the
+    minimum image. Returns what was compared, for provenance."""
+    if len(reference) != len(other):
+        raise ValueError(f"{reference_name} has {len(reference)} atoms and {other_name} {len(other)}: "
+                         "they must be the same cell")
+    for i, (a, b) in enumerate(zip(reference, other)):
+        if a.specie.symbol != b.specie.symbol:
+            raise ValueError(
+                f"{reference_name} and {other_name} differ in species order: first at atom {i} "
+                f"({a.specie.symbol} against {b.specie.symbol}). Modes are applied per atom, by index"
+            )
+    ref_m, oth_m = np.asarray(reference.lattice.matrix), np.asarray(other.lattice.matrix)
+    if not np.allclose(ref_m, oth_m, rtol=_BORN_LATTICE_RTOL, atol=_BORN_LATTICE_ATOL_ANG):
+        raise ValueError(
+            f"{reference_name} and {other_name} have different lattices (largest component difference "
+            f"{float(np.abs(ref_m - oth_m).max()):.4g} A; rtol={_BORN_LATTICE_RTOL:g}, "
+            f"atol={_BORN_LATTICE_ATOL_ANG:g} A)"
+        )
+    delta = np.asarray(other.frac_coords) - np.asarray(reference.frac_coords)
+    delta -= np.round(delta)
+    moved = np.linalg.norm(delta @ ref_m, axis=1)
+    worst = int(np.argmax(moved)) if len(moved) else 0
+    if len(moved) and moved[worst] > position_tolerance:
+        raise ValueError(
+            f"{other_name}'s atom {worst} ({other[worst].specie.symbol}) sits {moved[worst]:.3g} A from "
+            f"{reference_name}'s (tolerance {position_tolerance:g} A): a different geometry, or a "
+            "different atom order. Modes from one geometry are not the modes of another; use the cell "
+            "the IR calculation was run on"
+        )
+    return {"atoms": len(reference), "largest_position_difference_ang": float(moved.max()) if len(moved) else 0.0,
+            "position_tolerance_ang": position_tolerance}
 
 
 def mode_cell(ir_dir: str | Path) -> Structure:
@@ -1729,6 +1919,170 @@ def _check_born_donor(
         )
 
 
+def _donor_charge_info(born_from: Path) -> dict:
+    """The donor's charge record (``_model_checks.run_charge_info``) from its
+    LEPSILON output, refusing a donor known to be charged: the borrowed
+    response stands in for a *neutral* one, and a charged donor's LEPSILON
+    has the same ill-defined response the donor exists to avoid."""
+    from ._model_checks import run_charge_info
+
+    run = born_from if is_dfpt_directory(born_from) else born_from / "born_charges"
+    info = run_charge_info(run)
+    if info["status"] == "charged":
+        raise ValueError(
+            f"born_from={born_from} is itself charged (q = {info['charge']:+d}, from {info['source']} in "
+            f"{info['path']}). A Born-charge donor stands in for a neutral response: run it at the neutral "
+            "electron count (NELECT = neutral(POTCAR)) on this cell's geometry."
+        )
+    if info["status"] == "unreadable":
+        raise ValueError(f"born_from={born_from}: the donor's electron count is unreadable ({info['detail']}, "
+                         f"{info['path']}); fix or replace the file")
+    return info
+
+
+#: An occupation further than this fraction of a full band from both empty
+#: and full is a partly filled band: the bound of studies' gap guard,
+#: which caught the first NFPP donors (Ti's at NUPDOWN 90: spin down, bands
+#: 605 and 606 at 0.66 and 0.34).
+_PARTLY_FILLED_FRACTION = 0.01
+
+_OUTCAR_SPIN_COMPONENT = re.compile(r"^\s*spin component\s+(\d+)\s*$")
+_OUTCAR_KPOINT = re.compile(r"^\s*k-point\s+(\d+)\s*:")
+_OUTCAR_BAND_ROW = re.compile(r"^\s*(\d+)\s+(-?\d+\.\d+)\s+(-?\d+\.\d+)\s*$")
+
+
+def _vasprun_last_occupations(path: Path) -> list[tuple[int, int, int, float]] | None:
+    """``(spin, k-point, band, occupation)`` of the last ``<eigenvalues>``
+    block that has occupations (vasprun.xml's run 0 to 1 at any ISPIN),
+    streamed; ``None`` if there is none."""
+    import xml.etree.ElementTree as ET
+
+    from monty.io import zopen
+
+    last = None
+    with zopen(str(path), "rb") as handle:
+        for _, element in ET.iterparse(handle, events=("end",)):
+            if element.tag == "eigenvalues":
+                fields = [(f.text or "").strip() for f in element.iter("field")]
+                if "occ" in fields:
+                    column = fields.index("occ")
+                    rows = []
+                    for spin_set in element.iterfind("array/set/set"):
+                        spin = int(spin_set.get("comment", "spin 1").split()[-1])
+                        for kpoint_set in spin_set.iterfind("set"):
+                            kpoint = int(kpoint_set.get("comment", "kpoint 1").split()[-1])
+                            for band, row in enumerate(kpoint_set.iterfind("r"), start=1):
+                                rows.append((spin, kpoint, band, float(row.text.split()[column])))
+                    last = rows
+                element.clear()
+            elif element.tag in ("varray", "dos", "projected", "dielectricfunction", "calculation"):
+                element.clear()  # the large blocks, read past and dropped
+    return last
+
+
+def _outcar_last_occupations(path: Path) -> list[tuple[int, int, int, float]] | None:
+    """The same from an OUTCAR's ``band No.  band energies  occupation``
+    tables, scaled to 0 to 1 (an ISPIN = 1 table runs to 2); the last
+    printout only, which starts at its ``E-fermi`` line."""
+    from monty.io import zopen
+
+    rows: list[tuple[int, int, int, float]] = []
+    spin, kpoint, in_table = 1, 1, False
+    with zopen(str(path), "rt", errors="replace") as handle:
+        for line in handle:
+            if line.lstrip().startswith("E-fermi"):
+                rows, spin, kpoint, in_table = [], 1, 1, False
+            elif match := _OUTCAR_SPIN_COMPONENT.match(line):
+                spin, in_table = int(match.group(1)), False
+            elif match := _OUTCAR_KPOINT.match(line):
+                kpoint, in_table = int(match.group(1)), False
+            elif "band No." in line:
+                in_table = True
+            elif in_table:
+                if match := _OUTCAR_BAND_ROW.match(line):
+                    rows.append((spin, kpoint, int(match.group(1)), float(match.group(3))))
+                elif line.strip():
+                    in_table = False
+    if not rows:
+        return None
+    full = 2.0 if max(r[3] for r in rows) > 1.5 else 1.0  # not 1: Methfessel-Paxton overshoots a little
+    return [(sp, k, b, occ / full) for sp, k, b, occ in rows]
+
+
+def lepsilon_gap_info(run) -> dict:
+    """Whether a LEPSILON run had a gap: no band partly filled in its last
+    eigenvalue block (vasprun.xml first, else OUTCAR). Linear response
+    needs one, so the Born charges and eps_inf of a cell with a partly
+    filled band are not a dielectric response. ``run`` is the run's
+    directory or its output file.
+
+    ``status`` is ``"gap"``, ``"no_gap"`` (``partly_filled``: up to six of
+    the bands, furthest from full or empty first; ``partly_filled_count``:
+    all of them) or ``"unknown"`` (no eigenvalue block: a trimmed
+    fixture), never assumed. Occupations are fractions of a full band.
+    """
+    run = Path(run)
+    if run.is_dir():
+        for name in ("vasprun.xml", "vasprun.xml.gz", "OUTCAR", "OUTCAR.gz"):
+            if (run / name).exists():
+                run = run / name
+                break
+    record = {"status": "unknown", "path": str(run), "source": None, "partly_filled_count": None,
+              "partly_filled": [], "detail": None}
+    if not run.is_file():
+        record["detail"] = "no vasprun.xml or OUTCAR"
+        return record
+    import xml.etree.ElementTree as ET
+
+    try:
+        if run.name.startswith("OUTCAR"):
+            record["source"] = "the last band-occupation table of the OUTCAR"
+            rows = _outcar_last_occupations(run)
+        else:
+            record["source"] = "the last <eigenvalues> block of vasprun.xml"
+            rows = _vasprun_last_occupations(run)
+    except (ET.ParseError, ValueError, IndexError) as exc:
+        record["detail"] = f"the occupations could not be read: {exc}"
+        return record
+    if rows is None:
+        record["detail"] = "no band occupations in the file"
+        return record
+    partly = [r for r in rows if _PARTLY_FILLED_FRACTION < r[3] < 1.0 - _PARTLY_FILLED_FRACTION]
+    partly.sort(key=lambda r: -min(r[3], 1.0 - r[3]))
+    record.update(
+        status="no_gap" if partly else "gap", partly_filled_count=len(partly),
+        partly_filled=[{"spin": sp, "kpoint": k, "band": b, "occupation": round(occ, 4)}
+                       for sp, k, b, occ in partly[:6]])
+    return record
+
+
+def _donor_gap_info(born_from: Path, charge: dict) -> dict:
+    """The donor's gap record (``lepsilon_gap_info``), refusing a donor with
+    none: half-integer spin channels (a fixed NUPDOWN of the other parity
+    from NELECT), or a band partly filled. Born charges borrowed from a
+    cell with no gap replace one ill-defined response with another."""
+    run = born_from if is_dfpt_directory(born_from) else born_from / "born_charges"
+    channels = charge.get("spin_channels")
+    if channels and any(float(n) != int(n) for n in channels):
+        raise ValueError(
+            f"born_from={born_from} runs NELECT = {charge['nelect']} at NUPDOWN = {charge['nupdown']}: spin "
+            f"channels of {channels[0]} and {channels[1]} electrons, so a band is partly filled by construction "
+            "and the donor has no gap. At the neutral count NUPDOWN must have NELECT's parity: rerun it at the "
+            "neutral state's own NUPDOWN, or one either side of the charged state's."
+        )
+    gap = lepsilon_gap_info(run)
+    if gap["status"] == "no_gap":
+        bands = ", ".join(f"spin {b['spin']} k-point {b['kpoint']} band {b['band']} at {b['occupation']:g}"
+                          for b in gap["partly_filled"][:3])
+        raise ValueError(
+            f"born_from={born_from} has no gap: {gap['partly_filled_count']} band(s) partly filled in "
+            f"{gap['path']} ({bands}). Born charges and eps_inf are a linear response, which needs a gap. "
+            "Use a donor that has one (another NUPDOWN at the neutral count), or none: without Born charges "
+            "the frequencies are still given (gamma_modes), with no IR intensities."
+        )
+    return gap
+
+
 def _born_approximation_text(
     output_dir: Path, born_from: Path, nac: bool, local_lepsilon: Path | None
 ) -> str:
@@ -1855,6 +2209,10 @@ def gamma_point_ir_spectrum(
     born_from: str | Path | None = None,
     check_eps_ion: bool = True,
     fill=None,
+    backend: str = "vasp",
+    provider=None,
+    structure: Structure | None = None,
+    backend_options: dict | None = None,
 ) -> Spectrum:
     """End-to-end IR post-processing of a completed ``generate_ir_calculation``
     directory: parse forces -> force constants -> Gamma-point frequencies and
@@ -1936,10 +2294,12 @@ def gamma_point_ir_spectrum(
         relaxation -- a single-point LEPSILON on this cell's own POSCAR.
         Z* depends on geometry and on occupation; only the occupation is
         out of reach, so there is no reason to give up the geometry too by
-        borrowing from an independently relaxed neutral cell. (Caveat
-        worth checking in the donor's OUTCAR: at a relaxed-charged
-        geometry the neutral system sits in a diabatic configuration and
-        can converge poorly or to fractional occupations.)
+        borrowing from an independently relaxed neutral cell. (At a
+        relaxed-charged geometry the neutral system sits in a diabatic
+        configuration and can converge poorly or to fractional
+        occupations: a donor whose LEPSILON run has a partly filled band,
+        or half-integer spin channels from a fixed NUPDOWN of the wrong
+        parity, has no gap and is refused -- see ``lepsilon_gap_info``.)
 
         ``born_from`` names the IR calculation *root* -- the directory
         ``generate_ir_calculation`` writes, which contains
@@ -1963,6 +2323,11 @@ def gamma_point_ir_spectrum(
     guard in ``from_doped.CHARGED_CELL_UNSUPPORTED`` runs at setup and
     needs a ``doped`` ``DefectEntry`` to know the charge at all.
 
+    ``metadata["born_charges_gap"]`` records ``lepsilon_gap_info`` on the
+    LEPSILON run the Born charges came from: whether any band was partly
+    filled. A donor without a gap is refused; the cell's own run without
+    one warns, since its frequencies stand either way.
+
     ``epsilon_electronic`` follows the Born charges: ``parse_born_charges``
     returns both from the same LEPSILON run, and there would be no sense
     in splitting them. With ``nac=True`` that matters beyond intensities --
@@ -1976,7 +2341,8 @@ def gamma_point_ir_spectrum(
     ``born_from_cell``, ``born_from_poscar_sha256``,
     ``supercell_poscar_sha256``, ``epsilon_electronic_from`` and
     ``born_approximation`` (the text of the runtime warning, verbatim), so
-    the compatibility check can be replayed from the Spectrum JSON alone.
+    the compatibility check can be replayed from the Spectrum JSON alone,
+    and ``born_from_charge``: the donor's NELECT, NUPDOWN and spin channels.
     ``born_charge_sum_local`` and ``born_charge_sum_delta`` (local minus
     borrowed) join them when ``output_dir`` has a LEPSILON output of its
     own -- recorded, never acted on, because the difference of two sums
@@ -1990,7 +2356,23 @@ def gamma_point_ir_spectrum(
     """
     output_dir = Path(output_dir)
     partial_modes = None
-    if is_partial_hessian_directory(output_dir):
+    if backend == "vasp" and (backend_options or provider is not None):
+        raise ValueError("provider= and backend_options= belong to a model backend (backend='nep'), "
+                         "not to backend='vasp'")
+    if backend != "vasp":
+        # The whole cell's force constants come from the model; the Born
+        # charges below still come from DFT, which is the point of the
+        # split (see nep_phonon's docstring).
+        if nac:
+            raise ValueError(
+                "nac=True needs force constants carrying the dipole-dipole tail, which an "
+                "interatomic potential does not have (hessian.py, part 5). Leave nac at its "
+                "default for a --backend nep spectrum."
+            )
+        phonon, mode_metadata = nep_phonon(output_dir, provider, structure=structure,
+                                          backend=backend, fill=fill, **(backend_options or {}))
+        cell = phonon.supercell
+    elif is_partial_hessian_directory(output_dir):
         from .hessian import nac_refusal, resolve_filler
 
         filler = resolve_filler(fill)
@@ -2022,6 +2404,12 @@ def gamma_point_ir_spectrum(
     if born_from is None:
         born, epsilon = _born_and_epsilon(output_dir)
         born_source: Path = output_dir
+        born_gap = lepsilon_gap_info(output_dir if is_dfpt_directory(output_dir) else output_dir / "born_charges")
+        if born_gap["status"] == "no_gap":
+            warnings.warn(
+                f"The LEPSILON run of {output_dir} has no gap: {born_gap['partly_filled_count']} band(s) partly "
+                f"filled in {born_gap['path']}. Born charges are a linear response, which needs a gap, so the "
+                "intensities are not a dielectric response; the frequencies are unaffected.", stacklevel=2)
     else:
         born_from = Path(born_from)
         _check_born_from_layout(born_from)
@@ -2035,6 +2423,8 @@ def gamma_point_ir_spectrum(
         _check_born_donor(
             cell, donor, born, output_dir, born_from, donor_cell_path
         )
+        donor_charge = _donor_charge_info(born_from)
+        born_gap = _donor_gap_info(born_from, donor_charge)
         local_lepsilon = _local_lepsilon_output(output_dir)
         approximation = _born_approximation_text(
             output_dir, born_from, nac, local_lepsilon
@@ -2054,6 +2444,13 @@ def gamma_point_ir_spectrum(
             ),
             "epsilon_electronic_from": str(born_from.resolve()),
             "born_approximation": approximation,
+            # The donor's own electron count, read from its LEPSILON run
+            # (NELECT against the POTCAR valences): "neutral" when checked,
+            # "unknown" when the run does not carry the fields -- the
+            # neutral-response assumption is then unverified, not assumed.
+            "born_from_charge": donor_charge,
+            "born_response": ("neutral-donor response: Z* and eps_inf of a neutral-count cell standing in "
+                              "for this cell's; an approximation, not the charged cell's own response"),
         }
         donor_titles = _donor_potcar_titles(born_from)
         if donor_titles is not None:
@@ -2158,11 +2555,48 @@ def gamma_point_ir_spectrum(
                 check["status"] = "failed, overridden (check_eps_ion=False)"
                 warnings.warn(check["message"], stacklevel=2)
             mode_metadata["eps_ion_check"] = check
+    elif backend != "vasp":
+        # The same rebuild, on model modes, wherever VASP printed an
+        # eps_ion to compare against -- which is the point of running it
+        # here: eps_ion is dominated by the low-frequency IR-active modes,
+        # so it is the sharpest single number available on whether the
+        # model got them right, and it costs nothing once the modes exist.
+        #
+        # It *measures* rather than refuses, and that difference is
+        # deliberate. For a DFPT run above, a mismatch means the modes and
+        # the Born charges come from different calculations -- a broken
+        # parse, worth refusing. Here the modes come from the model and the
+        # Born charges from DFT by design, so a mismatch is the model's
+        # error, which is the thing we are trying to find out. Refusing
+        # would hide the measurement behind an exception.
+        vasp_eps_ion, _ = _vasp_ionic_dielectric(output_dir)
+        if vasp_eps_ion is None:
+            mode_metadata["eps_ion_check"] = {
+                "status": f"skipped: {output_dir} printed no eps_ion to compare against "
+                          "(only a VASP second-derivative run does)"
+            }
+        elif born_from is not None:
+            mode_metadata["eps_ion_check"] = {"status": "skipped: Born charges borrowed (born_from)"}
+        else:
+            recomputed = ionic_dielectric_tensor(
+                freqs_cm1, eigendisplacements, born, phonopy_to_pmg(cell).volume,
+            )
+            check = _eps_ion_check(output_dir, recomputed)
+            check["measures"] = (
+                f"the {backend} modes against this run's own DFT eps_ion, with its DFT Born "
+                "charges; a disagreement is the model's error, not an inconsistent parse, so "
+                "it is recorded and warned about rather than refused"
+            )
+            if check["status"] == "failed":
+                check["status"] = f"failed: the {backend} modes disagree with DFT's eps_ion"
+                warnings.warn(check["message"], stacklevel=2)
+            mode_metadata["eps_ion_check"] = check
 
     md = {
         **mode_metadata,
         "epsilon_electronic": epsilon.tolist(),
         "born_charge_sum": zstar_sum,
+        "born_charges_gap": born_gap,
         "nac": nac,
         **donor_metadata,
         **(metadata or {}),

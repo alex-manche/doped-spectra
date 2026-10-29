@@ -101,8 +101,9 @@ applies to Galore <= 0.9.2:
   same environment is the only workaround short of Galore 0.10.0
   (which replaces this exact ``fromstring`` call with ``frombuffer``).
   ``tests/test_photoemission.py``'s float-weighting case is a strict
-  ``xfail`` on Galore < 0.10.0 with NumPy >= 2, and must pass everywhere
-  else.
+  ``xfail`` exactly where the installed Galore has this defect (probed by
+  calling ``get_cross_sections_scofield``, since a Galore built from master
+  still reports 0.9.2 and has the fix), and must pass everywhere else.
 
 2. What Galore actually does (called directly, not reimplemented)
 ------------------------------------------------------------------------
