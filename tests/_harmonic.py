@@ -270,12 +270,32 @@ def exploding_factory(device: str = "cpu", dtype: str = "float64"):
     raise AssertionError("the model was loaded before the options were checked")
 
 
-def with_charge_header(vasprun_text: str, nelect: float, atomtypes) -> str:
+def with_charge_header(vasprun_text: str, nelect: float, atomtypes, *, ispin: int | None = None,
+                       nupdown: float | None = None) -> str:
     """``vasprun_text`` with the ``<parameters>`` NELECT and ``<atominfo>``
     atomtypes (``[(count, element, zval), ...]``) a real run carries, in
-    front of the first ionic step: what the charge reader looks for."""
+    front of the first ionic step: what the charge reader looks for. ISPIN
+    and NUPDOWN join NELECT when given, as VASP writes them."""
     rows = "".join(f"<rc><c>{n}</c><c>{el}</c><c>1.0</c><c>{z}</c><c>PAW_PBE {el}</c></rc>"
                    for n, el, z in atomtypes)
-    header = (f'<parameters><separator name="electronic"><i name="NELECT"> {nelect} </i></separator></parameters>'
-              f'<atominfo><array name="atomtypes"><set>{rows}</set></array></atominfo>')
+    spin = "".join(f'<i name="{name}"> {value} </i>' for name, value in (("ISPIN", ispin), ("NUPDOWN", nupdown))
+                   if value is not None)
+    header = (f'<parameters><separator name="electronic"><i name="NELECT"> {nelect} </i>{spin}</separator>'
+              f'</parameters><atominfo><array name="atomtypes"><set>{rows}</set></array></atominfo>')
     return vasprun_text.replace("<calculation>", header + "<calculation>", 1)
+
+
+def with_occupations(vasprun_text: str, occupations) -> str:
+    """``vasprun_text`` with an ``<eigenvalues>`` block at the end of its
+    last ionic step: ``occupations[spin][band]`` (fractions of a full band,
+    as vasprun.xml writes them), one k-point."""
+    spins = "".join(
+        f'<set comment="spin {s}"><set comment="kpoint 1">'
+        + "".join(f"<r> {-1.0 + 0.1 * b:.4f} {occ:.4f} </r>" for b, occ in enumerate(bands))
+        + "</set></set>"
+        for s, bands in enumerate(occupations, start=1))
+    block = ("<eigenvalues><array><dimension dim=\"1\">band</dimension><dimension dim=\"2\">kpoint</dimension>"
+             f"<dimension dim=\"3\">spin</dimension><field>eigene</field><field>occ</field><set>{spins}</set>"
+             "</array></eigenvalues>")
+    head, _, tail = vasprun_text.rpartition("</calculation>")
+    return head + block + "</calculation>" + tail

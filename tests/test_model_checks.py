@@ -75,6 +75,40 @@ def test_every_run_is_checked_and_conflicting_runs_are_refused(tmp_path):
         checks.require_consistent(conflict)
 
 
+def test_nupdown_is_read_with_its_spin_channels_and_one_force_set_holds_one_magnetic_state(tmp_path):
+    """A donor or a model is valid for one charge and magnetic state, and
+    nothing read NUPDOWN. It is read beside NELECT. A fixed NUPDOWN of the
+    other parity from NELECT gives half-integer spin channels: the first
+    NFPP donors ran NELECT + 1 at the charged state's NUPDOWN. Runs of one
+    force set at different NUPDOWN are refused, as different charges are."""
+    def run(name, nelect, **spin):
+        path = tmp_path / name
+        path.write_text(with_charge_header(_harmonic.fake_forces_vasprun(np.zeros((2, 3)), np.zeros((2, 3))),
+                                           nelect, [(1, "Cd", 12.0), (1, "Te", 6.0)], **spin))
+        return path
+
+    charged = checks.run_charge_info(run("q", 17, ispin=2, nupdown=1))
+    assert (charged["charge"], charged["nelect"], charged["nupdown"], charged["spin_channels"]) == (1, 17, 1, [9, 8])
+    donor = checks.run_charge_info(run("d", 18, ispin=2, nupdown=1))
+    assert donor["status"] == "neutral" and donor["spin_channels"] == [9.5, 8.5]
+    free = checks.run_charge_info(run("f", 18, ispin=2, nupdown=-1))
+    assert free["nupdown"] == -1 and free["spin_channels"] is None
+    assert checks.run_charge_info(run("n", 18))["nupdown"] is None  # not in the header: unknown, not free
+
+    same = checks.runs_charge_info([run("a", 17, ispin=2, nupdown=1), run("b", 17, ispin=2, nupdown=1)])
+    assert same["status"] == "charged" and same["nupdown"] == [1] and same["spin_channels"] == [[9, 8]]
+    mixed = checks.runs_charge_info([run("c", 17, ispin=2, nupdown=1), run("e", 17, ispin=2, nupdown=3)])
+    assert mixed["status"] == "conflicting" and mixed["nupdown"] == [1, 3]
+    with pytest.raises(ValueError, match=r"different NUPDOWN \[1, 3\].*same NELECT and NUPDOWN"):
+        checks.require_consistent(mixed)
+
+    # An OUTCAR's header gives the same: one hydrogen electron, NUPDOWN 1.
+    outcar = tmp_path / "OUTCAR"
+    outcar.write_text((Path(__file__).parent / "data" / "H_one_atom_LHYPERFINE_OUTCAR").read_text())
+    h = checks.run_charge_info(outcar)
+    assert (h["ispin"], h["nelect"], h["nupdown"], h["spin_channels"]) == (2, 1, 1, [1, 0])
+
+
 def test_a_partial_hessian_with_one_run_at_another_charge_state_is_refused(tmp_path):
     from _harmonic import write_harmonic_displacements
 

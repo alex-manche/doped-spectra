@@ -22,10 +22,17 @@ The vasprun.xml reader streams the header and stops at the first ionic
 step, so checking every displacement run of a 1,248-run calculation
 reads a few kilobytes of each rather than every force block.
 
+Each record also carries NELECT, ISPIN and NUPDOWN, read from the same
+header, and ``spin_channels``: the electrons in each spin channel when
+NUPDOWN fixes the moment (ISPIN = 2, NUPDOWN >= 0), ``None`` otherwise.
+A fixed NUPDOWN whose parity differs from NELECT's gives half-integer
+channels, a partly filled band by construction: a donor run at NELECT + 1
+with the charged state's NUPDOWN is the real case.
+
 ``runs_charge_info(paths)`` checks the runs of one calculation together:
 every displacement must be the same electronic state, so runs whose known
-charges differ are ``"conflicting"``, which ``require_consistent``
-refuses whatever the model.
+charges, or whose NUPDOWN, differ are ``"conflicting"``, which
+``require_consistent`` refuses whatever the model.
 
 1. What a model knows about charge
 ----------------------------------
@@ -88,6 +95,7 @@ __all__ = [
     "VALIDATION_STATUSES",
     "run_charge_info",
     "runs_charge_info",
+    "spin_channels",
     "require_consistent",
     "model_charge_capability",
     "check_charge_compatibility",
@@ -121,19 +129,40 @@ def finite_or_none(value):
 # ---------------------------------------------------------------------------
 
 
-def _info(status: str, path, charge=None, detail: str | None = None, source: str | None = None) -> dict:
-    return {"status": status, "charge": charge, "path": str(path), "source": source, "detail": detail}
+def _number(value: float | None):
+    """An integral float as an int (NELECT 1299.0 -> 1299), else as given."""
+    if value is None or not math.isfinite(value):
+        return None
+    return int(round(value)) if abs(value - round(value)) < 1e-6 else value
 
 
-def _from_counts(path, nelect, counts: list[tuple[int, float]], source: str) -> dict:
+def spin_channels(nelect: float | None, nupdown: float | None, ispin: int | None) -> list | None:
+    """``[up, down]`` electrons when NUPDOWN fixes the moment (ISPIN = 2,
+    NUPDOWN >= 0); ``None`` when it does not, or a field is unknown. A
+    half-integer pair means NELECT and NUPDOWN differ in parity."""
+    if nelect is None or nupdown is None or ispin != 2 or nupdown < 0:
+        return None
+    return [_number((nelect + nupdown) / 2), _number((nelect - nupdown) / 2)]
+
+
+def _info(status: str, path, charge=None, detail: str | None = None, source: str | None = None,
+          ispin: int | None = None, nelect: float | None = None, nupdown: float | None = None) -> dict:
+    return {"status": status, "charge": charge, "path": str(path), "source": source, "detail": detail,
+            "ispin": ispin, "nelect": _number(nelect), "nupdown": _number(nupdown),
+            "spin_channels": spin_channels(nelect, nupdown, ispin)}
+
+
+def _from_counts(path, nelect, counts: list[tuple[int, float]], source: str, ispin: int | None = None,
+                 nupdown: float | None = None) -> dict:
+    spin = {"ispin": ispin, "nelect": nelect, "nupdown": nupdown}
     neutral = sum(n * z for n, z in counts)
     charge = neutral - nelect
     if abs(charge - round(charge)) > _CHARGE_INTEGER_TOL:
         return _info("unreadable", path, detail=(
             f"sum(ions x ZVAL) = {neutral:g} and NELECT = {nelect:g} differ by {charge:+g}, "
-            "not an integer number of electrons"), source=source)
+            "not an integer number of electrons"), source=source, **spin)
     q = int(round(charge))
-    return _info("neutral" if q == 0 else "charged", path, charge=q, source=source)
+    return _info("neutral" if q == 0 else "charged", path, charge=q, source=source, **spin)
 
 
 def _vasprun_charge_info(path: Path) -> dict:
@@ -141,6 +170,8 @@ def _vasprun_charge_info(path: Path) -> dict:
 
     source = "NELECT and POTCAR valences (ZVAL) in vasprun.xml"
     nelect = None
+    ispin = None
+    nupdown = None
     counts: list[tuple[int, float]] | None = None
     try:
         with zopen(str(path), "rb") as handle:
@@ -150,6 +181,16 @@ def _vasprun_charge_info(path: Path) -> dict:
                     if tag == "calculation":
                         break  # past the header: the first ionic step
                     continue
+                if tag == "i" and element.attrib.get("name") == "ISPIN" and ispin is None:
+                    try:
+                        ispin = int(float((element.text or "").strip()))
+                    except ValueError:
+                        ispin = None  # recorded as unknown; the spin is provenance, not the charge
+                if tag == "i" and element.attrib.get("name") == "NUPDOWN" and nupdown is None:
+                    try:
+                        nupdown = float((element.text or "").strip())
+                    except ValueError:
+                        nupdown = None  # recorded as unknown, as ISPIN is
                 if tag == "i" and element.attrib.get("name") == "NELECT" and nelect is None:
                     text = (element.text or "").strip()
                     try:
@@ -176,7 +217,7 @@ def _vasprun_charge_info(path: Path) -> dict:
         return _info("unknown", path, detail=f"no {' or '.join(missing)} in the file", source=source)
     if not counts:
         return _info("unreadable", path, detail="atomtypes block with no rows", source=source)
-    return _from_counts(path, nelect, counts, source)
+    return _from_counts(path, nelect, counts, source, ispin=ispin, nupdown=nupdown)
 
 
 def _outcar_charge_info(path: Path) -> dict:
@@ -194,7 +235,29 @@ def _outcar_charge_info(path: Path) -> dict:
     if len(ions) != len(zval):
         return _info("unreadable", path, detail=f"{len(ions)} ion types but {len(zval)} ZVAL values",
                      source=source)
-    return _from_counts(path, nelect, list(zip(ions, zval)), source)
+    ispin, nupdown = _outcar_spin(path)
+    return _from_counts(path, nelect, list(zip(ions, zval)), source, ispin=ispin, nupdown=nupdown)
+
+
+_OUTCAR_ISPIN = re.compile(r"^\s*ISPIN\s*=\s*(\d+)")
+_OUTCAR_NUPDOWN = re.compile(r"^\s*NUPDOWN\s*=\s*(-?\d+(?:\.\d*)?)")
+
+
+def _outcar_spin(path: Path) -> tuple[int | None, float | None]:
+    """``(ISPIN, NUPDOWN)`` from an OUTCAR's header (``ISPIN  =  2  spin
+    polarized ...``, ``NUPDOWN=  91.0000  fix difference up-down``)."""
+    ispin = nupdown = None
+    with open(path, errors="replace") as handle:
+        for i, line in enumerate(handle):
+            if i > 5000:
+                break
+            if ispin is None and (match := _OUTCAR_ISPIN.match(line)):
+                ispin = int(match.group(1))
+            elif nupdown is None and (match := _OUTCAR_NUPDOWN.match(line)):
+                nupdown = float(match.group(1))
+            if ispin is not None and nupdown is not None:
+                break
+    return ispin, nupdown
 
 
 def run_charge_info(path) -> dict:
@@ -232,12 +295,26 @@ def runs_charge_info(paths, what: str = "the displacement runs") -> dict:
         "source": known[0]["source"] if known else (infos[0]["source"] if infos else None),
         "charge": None,
         "detail": None,
+        # ISPIN of the runs that record it: provenance of the spin
+        # treatment, not a check that the intended spin state was reached.
+        "ispin": sorted({i["ispin"] for i in infos if i.get("ispin") is not None}),
+        # NELECT and NUPDOWN likewise (NUPDOWN -1: the moment is not
+        # fixed), and the spin channels they give.
+        "nelect": sorted({i["nelect"] for i in infos if i.get("nelect") is not None}),
+        "nupdown": sorted({i["nupdown"] for i in infos if i.get("nupdown") is not None}),
+        "spin_channels": sorted({tuple(i["spin_channels"]) for i in infos if i.get("spin_channels")}),
     }
+    record["spin_channels"] = [list(c) for c in record["spin_channels"]]
     if len(charges) > 1:
         examples = {q: next(i["path"] for i in known if i["charge"] == q) for q in charges}
         record.update(status="conflicting", charges=charges, detail=(
             f"{what} are at different charge states {charges} (e.g. "
             + ", ".join(f"q = {q:+d}: {p}" for q, p in examples.items()) + ")"))
+    elif len(record["nupdown"]) > 1:
+        examples = {m: next(i["path"] for i in infos if i.get("nupdown") == m) for m in record["nupdown"]}
+        record.update(status="conflicting", charge=charges[0] if charges else None, detail=(
+            f"{what} are at different NUPDOWN {record['nupdown']}, different magnetic states (e.g. "
+            + ", ".join(f"NUPDOWN = {m:g}: {p}" for m, p in examples.items()) + ")"))
     elif unreadable:
         record.update(status="unreadable", charge=charges[0] if charges else None,
                       detail=f"{len(unreadable)} run(s) unreadable, e.g. {unreadable[0]['path']}: "
@@ -259,7 +336,7 @@ def require_consistent(info: dict) -> dict:
     if info.get("status") == "conflicting":
         raise ValueError(
             f"{info['detail']}. Every displacement of one force-constant calculation must be the "
-            "same electronic state (same NELECT); re-run the odd ones out."
+            "same electronic state (same NELECT and NUPDOWN); re-run the odd ones out."
         )
     return info
 

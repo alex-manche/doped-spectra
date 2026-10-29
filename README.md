@@ -179,6 +179,9 @@ choice): [`docs/techniques.md`](docs/techniques.md).
 
 ## Where to go next
 
+- **For AI agents and scripts**: `spec agent capabilities|inspect|plan|prepare|analyse|report|gap`, a
+  JSON interface with versioned requests and results and a researcher report from the same data:
+  [`docs/agent.md`](docs/agent.md).
 - **Cookbook**, every workflow stage by stage with real flags (parsed by
   the test suite): [`docs/cookbook.md`](docs/cookbook.md). What has not been
   validated against real engines, and how it would be:

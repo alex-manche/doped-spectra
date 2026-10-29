@@ -80,6 +80,7 @@ Defect-specific notes
 from __future__ import annotations
 
 import json
+import re
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1926,6 +1927,149 @@ def _donor_charge_info(born_from: Path) -> dict:
     return info
 
 
+#: An occupation further than this fraction of a full band from both empty
+#: and full is a partly filled band: the bound of studies' gap guard,
+#: which caught the first NFPP donors (Ti's at NUPDOWN 90: spin down, bands
+#: 605 and 606 at 0.66 and 0.34).
+_PARTLY_FILLED_FRACTION = 0.01
+
+_OUTCAR_SPIN_COMPONENT = re.compile(r"^\s*spin component\s+(\d+)\s*$")
+_OUTCAR_KPOINT = re.compile(r"^\s*k-point\s+(\d+)\s*:")
+_OUTCAR_BAND_ROW = re.compile(r"^\s*(\d+)\s+(-?\d+\.\d+)\s+(-?\d+\.\d+)\s*$")
+
+
+def _vasprun_last_occupations(path: Path) -> list[tuple[int, int, int, float]] | None:
+    """``(spin, k-point, band, occupation)`` of the last ``<eigenvalues>``
+    block that has occupations (vasprun.xml's run 0 to 1 at any ISPIN),
+    streamed; ``None`` if there is none."""
+    import xml.etree.ElementTree as ET
+
+    from monty.io import zopen
+
+    last = None
+    with zopen(str(path), "rb") as handle:
+        for _, element in ET.iterparse(handle, events=("end",)):
+            if element.tag == "eigenvalues":
+                fields = [(f.text or "").strip() for f in element.iter("field")]
+                if "occ" in fields:
+                    column = fields.index("occ")
+                    rows = []
+                    for spin_set in element.iterfind("array/set/set"):
+                        spin = int(spin_set.get("comment", "spin 1").split()[-1])
+                        for kpoint_set in spin_set.iterfind("set"):
+                            kpoint = int(kpoint_set.get("comment", "kpoint 1").split()[-1])
+                            for band, row in enumerate(kpoint_set.iterfind("r"), start=1):
+                                rows.append((spin, kpoint, band, float(row.text.split()[column])))
+                    last = rows
+                element.clear()
+            elif element.tag in ("varray", "dos", "projected", "dielectricfunction", "calculation"):
+                element.clear()  # the large blocks, read past and dropped
+    return last
+
+
+def _outcar_last_occupations(path: Path) -> list[tuple[int, int, int, float]] | None:
+    """The same from an OUTCAR's ``band No.  band energies  occupation``
+    tables, scaled to 0 to 1 (an ISPIN = 1 table runs to 2); the last
+    printout only, which starts at its ``E-fermi`` line."""
+    from monty.io import zopen
+
+    rows: list[tuple[int, int, int, float]] = []
+    spin, kpoint, in_table = 1, 1, False
+    with zopen(str(path), "rt", errors="replace") as handle:
+        for line in handle:
+            if line.lstrip().startswith("E-fermi"):
+                rows, spin, kpoint, in_table = [], 1, 1, False
+            elif match := _OUTCAR_SPIN_COMPONENT.match(line):
+                spin, in_table = int(match.group(1)), False
+            elif match := _OUTCAR_KPOINT.match(line):
+                kpoint, in_table = int(match.group(1)), False
+            elif "band No." in line:
+                in_table = True
+            elif in_table:
+                if match := _OUTCAR_BAND_ROW.match(line):
+                    rows.append((spin, kpoint, int(match.group(1)), float(match.group(3))))
+                elif line.strip():
+                    in_table = False
+    if not rows:
+        return None
+    full = 2.0 if max(r[3] for r in rows) > 1.5 else 1.0  # not 1: Methfessel-Paxton overshoots a little
+    return [(sp, k, b, occ / full) for sp, k, b, occ in rows]
+
+
+def lepsilon_gap_info(run) -> dict:
+    """Whether a LEPSILON run had a gap: no band partly filled in its last
+    eigenvalue block (vasprun.xml first, else OUTCAR). Linear response
+    needs one, so the Born charges and eps_inf of a cell with a partly
+    filled band are not a dielectric response. ``run`` is the run's
+    directory or its output file.
+
+    ``status`` is ``"gap"``, ``"no_gap"`` (``partly_filled``: up to six of
+    the bands, furthest from full or empty first; ``partly_filled_count``:
+    all of them) or ``"unknown"`` (no eigenvalue block: a trimmed
+    fixture), never assumed. Occupations are fractions of a full band.
+    """
+    run = Path(run)
+    if run.is_dir():
+        for name in ("vasprun.xml", "vasprun.xml.gz", "OUTCAR", "OUTCAR.gz"):
+            if (run / name).exists():
+                run = run / name
+                break
+    record = {"status": "unknown", "path": str(run), "source": None, "partly_filled_count": None,
+              "partly_filled": [], "detail": None}
+    if not run.is_file():
+        record["detail"] = "no vasprun.xml or OUTCAR"
+        return record
+    import xml.etree.ElementTree as ET
+
+    try:
+        if run.name.startswith("OUTCAR"):
+            record["source"] = "the last band-occupation table of the OUTCAR"
+            rows = _outcar_last_occupations(run)
+        else:
+            record["source"] = "the last <eigenvalues> block of vasprun.xml"
+            rows = _vasprun_last_occupations(run)
+    except (ET.ParseError, ValueError, IndexError) as exc:
+        record["detail"] = f"the occupations could not be read: {exc}"
+        return record
+    if rows is None:
+        record["detail"] = "no band occupations in the file"
+        return record
+    partly = [r for r in rows if _PARTLY_FILLED_FRACTION < r[3] < 1.0 - _PARTLY_FILLED_FRACTION]
+    partly.sort(key=lambda r: -min(r[3], 1.0 - r[3]))
+    record.update(
+        status="no_gap" if partly else "gap", partly_filled_count=len(partly),
+        partly_filled=[{"spin": sp, "kpoint": k, "band": b, "occupation": round(occ, 4)}
+                       for sp, k, b, occ in partly[:6]])
+    return record
+
+
+def _donor_gap_info(born_from: Path, charge: dict) -> dict:
+    """The donor's gap record (``lepsilon_gap_info``), refusing a donor with
+    none: half-integer spin channels (a fixed NUPDOWN of the other parity
+    from NELECT), or a band partly filled. Born charges borrowed from a
+    cell with no gap replace one ill-defined response with another."""
+    run = born_from if is_dfpt_directory(born_from) else born_from / "born_charges"
+    channels = charge.get("spin_channels")
+    if channels and any(float(n) != int(n) for n in channels):
+        raise ValueError(
+            f"born_from={born_from} runs NELECT = {charge['nelect']} at NUPDOWN = {charge['nupdown']}: spin "
+            f"channels of {channels[0]} and {channels[1]} electrons, so a band is partly filled by construction "
+            "and the donor has no gap. At the neutral count NUPDOWN must have NELECT's parity: rerun it at the "
+            "neutral state's own NUPDOWN, or one either side of the charged state's."
+        )
+    gap = lepsilon_gap_info(run)
+    if gap["status"] == "no_gap":
+        bands = ", ".join(f"spin {b['spin']} k-point {b['kpoint']} band {b['band']} at {b['occupation']:g}"
+                          for b in gap["partly_filled"][:3])
+        raise ValueError(
+            f"born_from={born_from} has no gap: {gap['partly_filled_count']} band(s) partly filled in "
+            f"{gap['path']} ({bands}). Born charges and eps_inf are a linear response, which needs a gap. "
+            "Use a donor that has one (another NUPDOWN at the neutral count), or none: without Born charges "
+            "the frequencies are still given (gamma_modes), with no IR intensities."
+        )
+    return gap
+
+
 def _born_approximation_text(
     output_dir: Path, born_from: Path, nac: bool, local_lepsilon: Path | None
 ) -> str:
@@ -2137,10 +2281,12 @@ def gamma_point_ir_spectrum(
         relaxation -- a single-point LEPSILON on this cell's own POSCAR.
         Z* depends on geometry and on occupation; only the occupation is
         out of reach, so there is no reason to give up the geometry too by
-        borrowing from an independently relaxed neutral cell. (Caveat
-        worth checking in the donor's OUTCAR: at a relaxed-charged
-        geometry the neutral system sits in a diabatic configuration and
-        can converge poorly or to fractional occupations.)
+        borrowing from an independently relaxed neutral cell. (At a
+        relaxed-charged geometry the neutral system sits in a diabatic
+        configuration and can converge poorly or to fractional
+        occupations: a donor whose LEPSILON run has a partly filled band,
+        or half-integer spin channels from a fixed NUPDOWN of the wrong
+        parity, has no gap and is refused -- see ``lepsilon_gap_info``.)
 
         ``born_from`` names the IR calculation *root* -- the directory
         ``generate_ir_calculation`` writes, which contains
@@ -2164,6 +2310,11 @@ def gamma_point_ir_spectrum(
     guard in ``from_doped.CHARGED_CELL_UNSUPPORTED`` runs at setup and
     needs a ``doped`` ``DefectEntry`` to know the charge at all.
 
+    ``metadata["born_charges_gap"]`` records ``lepsilon_gap_info`` on the
+    LEPSILON run the Born charges came from: whether any band was partly
+    filled. A donor without a gap is refused; the cell's own run without
+    one warns, since its frequencies stand either way.
+
     ``epsilon_electronic`` follows the Born charges: ``parse_born_charges``
     returns both from the same LEPSILON run, and there would be no sense
     in splitting them. With ``nac=True`` that matters beyond intensities --
@@ -2177,7 +2328,8 @@ def gamma_point_ir_spectrum(
     ``born_from_cell``, ``born_from_poscar_sha256``,
     ``supercell_poscar_sha256``, ``epsilon_electronic_from`` and
     ``born_approximation`` (the text of the runtime warning, verbatim), so
-    the compatibility check can be replayed from the Spectrum JSON alone.
+    the compatibility check can be replayed from the Spectrum JSON alone,
+    and ``born_from_charge``: the donor's NELECT, NUPDOWN and spin channels.
     ``born_charge_sum_local`` and ``born_charge_sum_delta`` (local minus
     borrowed) join them when ``output_dir`` has a LEPSILON output of its
     own -- recorded, never acted on, because the difference of two sums
@@ -2239,6 +2391,12 @@ def gamma_point_ir_spectrum(
     if born_from is None:
         born, epsilon = _born_and_epsilon(output_dir)
         born_source: Path = output_dir
+        born_gap = lepsilon_gap_info(output_dir if is_dfpt_directory(output_dir) else output_dir / "born_charges")
+        if born_gap["status"] == "no_gap":
+            warnings.warn(
+                f"The LEPSILON run of {output_dir} has no gap: {born_gap['partly_filled_count']} band(s) partly "
+                f"filled in {born_gap['path']}. Born charges are a linear response, which needs a gap, so the "
+                "intensities are not a dielectric response; the frequencies are unaffected.", stacklevel=2)
     else:
         born_from = Path(born_from)
         _check_born_from_layout(born_from)
@@ -2253,6 +2411,7 @@ def gamma_point_ir_spectrum(
             cell, donor, born, output_dir, born_from, donor_cell_path
         )
         donor_charge = _donor_charge_info(born_from)
+        born_gap = _donor_gap_info(born_from, donor_charge)
         local_lepsilon = _local_lepsilon_output(output_dir)
         approximation = _born_approximation_text(
             output_dir, born_from, nac, local_lepsilon
@@ -2424,6 +2583,7 @@ def gamma_point_ir_spectrum(
         **mode_metadata,
         "epsilon_electronic": epsilon.tolist(),
         "born_charge_sum": zstar_sum,
+        "born_charges_gap": born_gap,
         "nac": nac,
         **donor_metadata,
         **(metadata or {}),

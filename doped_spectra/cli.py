@@ -5621,7 +5621,8 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print("'evidence' is what has been checked, not a validation of your system):")
     for route in ROUTES:
         print(f"  {route.technique}: modes from {route.modes}; response from {route.response}")
-        print(f"    {route.command} -- needs {', '.join(route.requires)}; evidence: {route.validation}")
+        needs = ", ".join(route.requires) + (", a trained model you supply" if route.model_input else "")
+        print(f"    {route.command} -- needs {needs}; evidence ({route.evidence}): {route.validation}")
     print()
     print("Implemented backend capabilities (setup and parse):")
     for name in available_backends():
@@ -5792,6 +5793,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sample_parser(subparsers)
     _add_info_parser(subparsers)
     _add_list_parser(subparsers)
+    from .agent._cli import add_agent_parser
+
+    add_agent_parser(subparsers)
     _add_warning_flag_everywhere(parser)
     return parser
 
