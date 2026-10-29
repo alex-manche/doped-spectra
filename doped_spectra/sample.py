@@ -127,6 +127,7 @@ __all__ = [
     "SAMPLE_DEFECT_KEYS",
     "TECHNIQUES",
     "technique_dirs",
+    "born_donors",
     "dirs_by_technique",
     "build_excesses",
     "dark_states",
@@ -250,6 +251,10 @@ def sample_spectrum(
             "fermi_level_eV": state.fermi_level_eV,
             "fractions": {lbl.split("q = ")[1]: v["fraction"] for lbl, v in parts.items()},
             "supercell_defect_concentration_cm-3": supercell,
+            "reference_cell_volume_A3": max(volumes),
+            "defects_per_cell": [int(excess[name][q].metadata.get("defects_per_cell", 1)) for q in sorted(fractions)
+                                 if q in excess[name]],
+            "population": state.population,
             "perturbed_radius_ang": radius,
             "charge_states": parts,
             "doped": state.record,
@@ -262,7 +267,10 @@ def sample_spectrum(
             "leaves out what they do to each other (sample.py, part 3).",
             stacklevel=2,
         )
-    checks = {"overlap_probability": overlap, "overlap_warning": overlap_warning, "defects": defects}
+    checks = {"overlap_probability": overlap, "overlap_warning": overlap_warning,
+              "overlap_note": ("a warning, not a restriction: the dilute sum leaves out defect-defect terms of "
+                               "about this relative size; N V_cell > 1 is the hard limit"),
+              "concentration_units": "cm^-3", "defects": defects}
     md = {**bulk.metadata, "quantity": "sample_spectrum", "checks": checks, **(metadata or {})}
     sample = Spectrum(positions=positions, intensities=total, kind=bulk.kind, units=bulk.units, is_stick=False,
                       metadata=md)
@@ -460,6 +468,16 @@ def ir_excess(
         "technique": "IR", "defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir),
         "refractive_index": refractive_index, "refractive_index_from": n_from, "linewidth_cm1": linewidth_cm1,
         "line_shape": "lorentzian, area one", "defect_mode_source": defect.metadata.get("mode_source"),
+        # Where the defect's Born charges came from: its own LEPSILON, or a
+        # donor, with the donor's identity, cell hash, electron count and
+        # the neutral-response approximation (ir.gamma_point_ir_spectrum).
+        "born_charges": {
+            "from": defect.metadata.get("born_from", str(defect_dir)),
+            "born_charge_sum": defect.metadata.get("born_charge_sum"),
+            **{k: defect.metadata[k] for k in ("born_from_cell", "born_from_poscar_sha256", "supercell_poscar_sha256",
+                                               "born_from_charge", "born_response", "born_approximation")
+               if k in defect.metadata},
+        },
         "limits": "no local-field factor; inside the host's reststrahlen band the bulk absorbs 1e4-1e5 cm^-1 "
                   "and a dilute-perturbation transmission picture does not apply there",
     }
@@ -962,7 +980,13 @@ NOT_A_SAMPLE_SUM = {
 # ---------------------------------------------------------------------------
 
 #: The keys ``spec sample`` adds to the shared ``--defects`` file.
-SAMPLE_DEFECT_KEYS = {"dirs", "configurations", "larger_dirs", "defect_frac_coords", "alignment"}
+#: ``born_from`` (IR only, new in this version): ``{q: DIR}``, the Born-charge
+#: and eps_inf donor of each charged state -- the same defect supercell at
+#: that state's geometry, run at the neutral electron count
+#: (``ir.gamma_point_ir_spectrum(born_from=...)``). Per defect and per
+#: charge state, because different defects and states have different
+#: cells; a file without it reads exactly as before.
+SAMPLE_DEFECT_KEYS = {"dirs", "configurations", "larger_dirs", "defect_frac_coords", "alignment", "born_from"}
 SAMPLE_TOP_LEVEL_KEYS = {"larger_bulk"}
 TECHNIQUES = ("optical", "ir", "raman", "photoemission", "nmr", "xps", "xas")
 _STICKS = {"ir", "raman", "nmr", "xps"}
@@ -1010,8 +1034,33 @@ def dirs_by_technique(file) -> dict[str, set[str]]:
     return out
 
 
+def born_donors(file, name: str, technique: str, charges) -> dict[int, Path]:
+    """``{q: donor directory}`` from ``name``'s ``born_from`` (IR only),
+    checked against the charge states it has directories for."""
+    from .defects_file import DefectsFileError
+
+    raw = file.defects[name].get("born_from")
+    if raw is None:
+        return {}
+    if technique != "ir":
+        raise DefectsFileError(f"{file.path}: {name}'s born_from is the Born-charge donor of an IR calculation; "
+                               f"it does not apply to {technique}")
+    if file.defects[name].get("larger_dirs"):
+        raise DefectsFileError(f"{file.path}: {name} has both born_from and larger_dirs; a donor is one cell's, and "
+                               "the larger supercell's donors are not supported -- drop one")
+    donors = technique_dirs(file, name, technique, key="born_from")
+    extra = sorted(set(donors) - set(charges))
+    if extra:
+        raise DefectsFileError(f"{file.path}: {name}'s born_from names charge state(s) {extra} with no IR "
+                               f"directory; it has {sorted(charges)}")
+    if 0 in donors:
+        raise DefectsFileError(f"{file.path}: {name}'s born_from gives a donor for q = 0, whose own LEPSILON "
+                               "already is a neutral response; a donor is for the charged states only")
+    return donors
+
+
 def _build_one(technique: str, defect_dir: Path, bulk_dir: Path, options: dict, *, charge: int,
-               alignment: float | None, defect_frac_coords) -> tuple[Spectrum, Spectrum]:
+               alignment: float | None, defect_frac_coords, born_from=None) -> tuple[Spectrum, Spectrum]:
     options = dict(options)
     radius = options.pop("perturbed_radius", None)
     if technique == "optical":
@@ -1020,7 +1069,14 @@ def _build_one(technique: str, defect_dir: Path, bulk_dir: Path, options: dict, 
         fill = options.pop("fill", None)
         from .ir import is_partial_hessian_directory
 
-        return ir_excess(defect_dir, bulk_dir, perturbed_radius=radius,
+        if charge != 0 and born_from is None:
+            warnings.warn(
+                f"{defect_dir} (q = {charge:+d}) takes its Born charges from its own LEPSILON run: the dielectric "
+                "response of a charged periodic cell is ill defined. Give born_from: {q: DIR} in the defects "
+                "file (a neutral-count donor of this cell) -- recorded either way.",
+                stacklevel=4,
+            )
+        return ir_excess(defect_dir, bulk_dir, perturbed_radius=radius, born_from=born_from,
                          fill=fill if fill is not None and is_partial_hessian_directory(defect_dir) else None, **options)
     if technique == "raman":
         fill = options.pop("fill", None)
@@ -1067,13 +1123,23 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
     gate = scf_gate(allow_unconverged)
     built, bulks, larger = {}, [], {}
     larger_bulk = file.extra.get("larger_bulk")
+    fill = options.get("fill")
+    filled = []
     for name, settings in file.defects.items():
         alignment = file.charges(settings.get("alignment"), "alignment", name)
         frac = settings.get("defect_frac_coords")
-        for charge, directory in technique_dirs(file, name, technique).items():
+        directories = technique_dirs(file, name, technique)
+        donors = born_donors(file, name, technique, directories)
+        for charge, directory in directories.items():
+            if fill is not None and technique in ("ir", "raman"):
+                from .ir import is_partial_hessian_directory
+
+                if is_partial_hessian_directory(directory):
+                    filled.append(directory)
             with gate:
                 delta, bulk = _build_one(technique, directory, bulk_dir, options, charge=charge,
-                                         alignment=alignment.get(charge), defect_frac_coords=frac)
+                                         alignment=alignment.get(charge), defect_frac_coords=frac,
+                                         born_from=donors.get(charge))
             built.setdefault(name, {})[charge] = delta
             bulks.append(bulk)
         for charge, directory in technique_dirs(file, name, technique, key="larger_dirs").items():
@@ -1085,6 +1151,9 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
                 larger[(name, charge)] = _build_one(technique, directory, file.resolve_path(larger_bulk), options,
                                                     charge=charge, alignment=alignment.get(charge),
                                                     defect_frac_coords=frac)[0]
+    if fill is not None and technique in ("ir", "raman") and not filled:
+        raise ValueError(f"--fill {getattr(fill, 'name', fill)} completes a --displace-within calculation, and none "
+                         "of the defects file's directories is one: it would apply to nothing")
     sticks = technique in _STICKS
     if sticks:
         lo = min(float(np.min(b.positions)) for b in bulks + [d for q in built.values() for d in q.values()])

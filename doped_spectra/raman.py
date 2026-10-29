@@ -101,6 +101,7 @@ from .vasp_binary import vasp_binary_for
 
 __all__ = [
     "generate_raman_displacements",
+    "tensor_raman_spectrum",
     "collect_dielectric_tensors",
     "raman_spectrum",
     "generate_raman_calculation",
@@ -581,6 +582,123 @@ def raman_spectrum(
         kind="raman",
         units="cm-1",
         is_stick=True,  # one entry per discrete mode, not a curve
+        metadata=md,
+    )
+
+
+def tensor_raman_spectrum(
+    structure: Structure,
+    freqs_cm1: np.ndarray,
+    eigendisplacements: np.ndarray,
+    provider,
+    step: float = 0.01,
+    mode_filter: Callable[[int, float], bool] | None = None,
+    mode_filter_description: str | None = None,
+    step_type: str = "delta_q",
+    metadata: dict | None = None,
+) -> Spectrum:
+    """The same Raman spectrum as ``raman_spectrum``, with eps at the +/-Q
+    displacements from a tensor provider instead of from LEPSILON runs.
+
+    This is where the Raman cost actually goes, and why a dielectric model
+    is worth more here than a force model. Per mode the VASP route needs
+    two supercell dielectric runs -- 5.2 core-h each on 64-atom CdTe, so
+    ten hand-picked modes of a 208-atom NFPP defect is the better part of a
+    thousand core-hours (``docs/techniques.md``) -- while a rank-2 TNEP
+    model answers each displaced cell in milliseconds on a CPU. The maths
+    downstream is untouched: the same vendored Phonopy-Spectroscopy
+    ``calculate_raman_activity_tensor``, the same central difference over
+    the same ``generate_raman_displacements`` structures, the same scalar
+    average, the same ``Spectrum``. Only where eps comes from changes.
+
+    ``provider`` is a ``backends._providers.TensorProvider``: it must offer
+    ``susceptibility``, from which eps = I + chi. A rank-1 (dipole) model is
+    refused rather than quietly misused -- it predicts the cell dipole, not
+    the susceptibility, and has nothing to say about Raman.
+
+    The frequency and localisation filters are ``mode_filter``, exactly as
+    in ``generate_raman_displacements`` and ``generate_raman_calculation``:
+    a model being cheap is a reason to afford more modes, not a reason to
+    stop recording which ones were chosen and why
+    (``mode_filter_description``).
+
+    References
+    ----------
+    The rank-2 TNEP construction is Xu et al., J. Chem. Theory Comput. 20,
+    3273 (2024); its use for a Raman spectrum is Rosander et al., Phys.
+    Rev. B 111, 064107 (2025).
+    """
+    from pymatgen.io.ase import AseAtomsAdaptor
+
+    provides = tuple(getattr(provider, "provides", ()))
+    if "susceptibility" not in provides:
+        raise ValueError(
+            f"this provider offers {provides or '()'} and Raman needs 'susceptibility' "
+            "(eps_inf - I of the cell). A rank-1 TNEP model predicts the cell dipole; the "
+            "rank-2 one (nep.in's model_type 2) predicts the susceptibility."
+        )
+
+    displacement_sets = generate_raman_displacements(
+        structure, freqs_cm1, eigendisplacements, step=step,
+        mode_filter=mode_filter, step_type=step_type,
+    )
+    mode_indices = sorted(displacement_sets)
+    positions = np.array([displacement_sets[j]["frequency_cm1"] for j in mode_indices], dtype=float)
+    intensities = np.empty(len(mode_indices))
+    tensors: dict[int, list] = {}
+    identity = np.eye(3)
+
+    for i, j in enumerate(mode_indices):
+        entry = displacement_sets[j]
+        eps_tensors = [
+            identity + np.asarray(
+                provider.susceptibility(AseAtomsAdaptor.get_atoms(displaced)), dtype=float
+            )
+            for displaced in entry["structures"]
+        ]
+        tensor = _raman.calculate_raman_activity_tensor(
+            eps_tensors, list(entry["q_steps"]), structure.volume, "finite_difference"
+        )
+        intensities[i] = _raman.scalar_average_raman_activity_tensor(tensor)
+        tensors[j] = tensor.tolist()
+
+    md = {
+        "technique": "Raman",
+        "mode_indices": mode_indices,
+        "raman_tensors": tensors,
+        "epsilon_source": "tensor_provider",
+        "tensor_provider": {
+            "provides": list(provides),
+            "model": getattr(provider, "record", None),
+            # What the provider's number is, so a normalisation error is
+            # traceable: a rank-2, dimensionless chi of this cell (intensive),
+            # converted at the provider's edge from the model's own
+            # convention (TNEP: extensive N chi unless extensive=False).
+            "response": {
+                "quantity": "chi = eps_inf - I", "rank": 2, "units": "dimensionless",
+                "convention": "intensive: per cell, as returned by provider.susceptibility",
+                "model_output_extensive": getattr(provider, "extensive", None),
+                "normalisation": ("divided by the atom count (TNEPTensorProvider, extensive=True)"
+                                  if getattr(provider, "extensive", None) else
+                                  "as returned" if getattr(provider, "extensive", None) is False else
+                                  "provider-defined (not a TNEPTensorProvider)"),
+                "validated": False,
+            },
+            "note": "eps = I + chi from the model at each +/-Q displacement; "
+                    "the activity tensor, the central difference and the average are "
+                    "raman.py's own, unchanged",
+        },
+        "step": step,
+        "step_type": step_type,
+        "mode_filter_description": mode_filter_description,
+        **(metadata or {}),
+    }
+    return Spectrum(
+        positions=positions,
+        intensities=intensities,
+        kind="raman",
+        units="cm-1",
+        is_stick=True,
         metadata=md,
     )
 

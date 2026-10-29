@@ -51,6 +51,19 @@ pip install -e ".[all]"
 spec info   # what's installed, what's usable -- run this first
 ```
 
+`[all]` is the lightweight Python set: `phonons` (phonopy), `photoemission`
+(Galore, GPL v3), `magres` (ASE), `notebooks` and `tests`. It does **not**
+include the interatomic-potential extras (`mlip`: mace-torch and PyTorch;
+`nep`: calorine; MatterSim by hand) or any external engine -- VASP, FEFF and
+GPAW are installed and licensed separately, on the machine that runs them.
+`spec setup`/`parse` need none of the engines; `spec info` says which routes
+can run here. The core floors include `doped>=3.2.1` (PL configuration
+coordinates) and `pydefect>=0.10.1` (eFNV corrections stored in doped's
+JSON); an older environment fails with that diagnosis, not a traceback.
+
+Every supported workflow, stage by stage (setup, running the engine
+yourself, parse, plot), with real flags: [`docs/cookbook.md`](docs/cookbook.md).
+
 GPAW K-edge XAS: `spec xanes setup --backend gpaw --structure relaxed.cif
 --absorber-species O --output-dir oxygen-xas`. Run the generated scripts
 on a GPAW host, then use the usual `parse` and `plot` commands. GPAW is a
@@ -130,6 +143,21 @@ doped_spectra/                    grouped below by role
 
 ## Technique status
 
+Ten complete workflow families (IR, Raman, NMR, XPS, XAS/XANES/EXAFS,
+UV-Vis/EELS, photoemission, PL, TAS, XRD) plus the partial Mössbauer
+observable (the ⁵⁷Fe quadrupole splitting from the EFG; no full Mössbauer
+spectrum). That counts implemented commands; the evidence for each is a
+separate column, and is not a validation of your material.
+
+IR and Raman modes and responses come from separate, recorded sources. The
+modes: DFT (full, partial or hybrid with `--fill bulk|mlip`), or the whole
+cell from any force model (`--backend nep --model M` -- MACE, MatterSim, a
+NEP potential or `module:function`; the name is kept for compatibility). A
+force model never gives intensities: IR Born charges come from DFT (the
+cell's own, or a neutral donor), Raman response from DFT eps, atomic
+d(eps)/du, the bulk's tensors, or a rank-2 TNEP model (`--tensor-model`).
+`spec info` lists every route with what it needs and its evidence.
+
 | Technique | VASP route | Status |
 |---|---|---|
 | IR | Phonopy phonons + LEPSILON Born charges | Pinned against real VASP 6.6.0 (Z\*=+2.335, eps_inf=8.72, one 139.3 cm⁻¹ T2 mode); ISPIN=1 and ISPIN=2 reruns give identical forces and Born charges; for a large defect cell, displace only the atoms near the defect and fill the rest from bulk force constants or an interatomic potential, a hybrid Hessian of the whole cell (about 150 statics instead of 1,248 for a 208-atom NFPP defect at 4 Å) ([`docs/techniques.md`](docs/techniques.md#a-hybrid-hessian-dft-near-the-defect-bulk-or-a-potential-elsewhere)); the potential is checked against DFT it has not seen before a spectrum is marked validated; MACE-MPA-0 puts bulk CdTe's modes 1.5 cm⁻¹ from DFT on average with DFT within 5 Å, and fine-tuning has not yet been run ([`docs/techniques.md`](docs/techniques.md#the-mlip-filler-a-potential-for-the-far-field)) |
@@ -142,7 +170,7 @@ doped_spectra/                    grouped below by role
 | Transient absorption (TAS) | LOPTICS `WAVEDER` matrix elements, pump-on vs pump-off occupations (PyTASER's method) | Bulk host, plus defects in the dilute limit (`spec tas defect`, from the charge states' cross-sections, with charge balance); reproduces PyTASER to 1e-7 where the two agree, and every parse rebuilds VASP's own eps2 from the WAVEDER as a self-check; defect populations given, or from capture coefficients as an SRH steady state, with thermal emission when a dark Fermi level is given, and that dark state can come from doped's `DefectThermodynamics`; across pump-probe delays, from rate equations, as a delay-energy map (`spec tas kinetics`); and with several defect species sharing the carriers (`--defects`) ([`docs/techniques.md`](docs/techniques.md#tas-pytasers-method-natively-and-where-it-departs)) |
 | Photoemission (UPS/XPS/HAXPES) | Projected DOS (LORBIT=11) via Galore | Wired for all three regimes; run against a real Na₄Fe₃(PO₄)₂(P₂O₇) `LORBIT=11` calculation (the gallery figure above, which is what surfaced the unoccupied-side and semi-core POTCAR pitfalls), though no PDOS fixture is small enough to ship in-repo |
 | Automated bulk-vs-defect analysis | Post-processing layer over every technique above | Validated on synthetic + real-matching (v$_{Cd}^0$) scenarios |
-| X-ray / neutron diffraction | Structure factors (pymatgen's conventions); elastic dipoles from fixed-cell relaxation stresses | Patterns reproduce pymatgen's XRD and neutron calculators to 1e-11; a defect supercell's pattern refused unless asked for; the average crystal at real concentrations: lattice shift and peak shifts against a resolution you give, excess amplitudes at the bulk's reflections. The sign of VASP's stress is not yet measured on real output (prepared), and charged cells are refused by default ([`docs/techniques.md`](docs/techniques.md#xrd-the-average-crystal-not-the-supercell)) |
+| X-ray / neutron diffraction | Structure factors (pymatgen's conventions); elastic dipoles from fixed-cell relaxation stresses | Patterns reproduce pymatgen's XRD and neutron calculators to 1e-11; a defect supercell's pattern refused unless asked for; the average crystal at real concentrations: lattice shift and peak shifts against a resolution you give, excess amplitudes at the bulk's reflections. The sign of VASP's printed stress is measured (VASP 6.6.0 prints pressure, so `xrd.VASP_STRESS_SIGN = -1`; run 2026-10-17), and charged cells are refused by default ([`docs/techniques.md`](docs/techniques.md#xrd-the-average-crystal-not-the-supercell)) |
 | Spectra at real defect concentrations | Post-processing: the bulk plus each defect and charge state at its concentration (doped's, or given) | `spec sample`: UV-Vis, IR in absolute units, Raman (relative), photoemission, NMR, XPS and XAS; a visibility table against detection limits you give, and scans over annealing temperature and chemical potentials; checked on known answers, not yet on a real defect ([`docs/techniques.md`](docs/techniques.md#spectra-at-real-defect-concentrations)) |
 | Photoluminescence | 1D configuration-coordinate model | Wired; 1D/single-mode/harmonic limits stated explicitly; its total energies are wrong at ISPIN=1 on one VASP 6.6.0 build: setup warns, `--force-ispin2` avoids it ([known issue](docs/pitfalls.md#known-issues)) |
 
@@ -151,6 +179,13 @@ choice): [`docs/techniques.md`](docs/techniques.md).
 
 ## Where to go next
 
+- **For AI agents and scripts**: `spec agent capabilities|inspect|plan|prepare|analyse|report|gap`, a
+  JSON interface with versioned requests and results and a researcher report from the same data:
+  [`docs/agent.md`](docs/agent.md).
+- **Cookbook**, every workflow stage by stage with real flags (parsed by
+  the test suite): [`docs/cookbook.md`](docs/cookbook.md). What has not been
+  validated against real engines, and how it would be:
+  [`docs/validation_protocols.md`](docs/validation_protocols.md).
 - **Full tutorial**, with a complete real-numbers CdTe walkthrough:
   [`docs/tutorial.md`](docs/tutorial.md).
 - **Interactive notebooks** (run on test fixtures, no VASP needed):
