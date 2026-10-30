@@ -13,6 +13,7 @@ import json
 import shutil
 from pathlib import Path
 
+from .._code_identity import describe as _code_line
 from ._analyse import require_new_output, sha256_file
 from ._schema import Result, diagnostic, to_json
 
@@ -153,6 +154,7 @@ def render_summary(saved: dict, figures: dict[str, str]) -> str:
     library = [w for w in saved.get("warnings") or [] if w["code"] == "LIBRARY_WARNING"]
     lines += ["## Details", "", f"- Package version: {saved.get('package_version')}; analysed at "
               f"{(saved.get('provenance') or {}).get('analysed_at_utc')}.",
+              f"- Code: {_code_line((saved.get('provenance') or {}).get('code'))}",
               f"- Reproduce: {(saved.get('provenance') or {}).get('reproduce')}",
               "- Defaults applied: " + json.dumps((saved.get("provenance") or {}).get("defaults_applied")),
               f"- {len(library)} warning(s) from the scientific code, verbatim in result.json (warnings, LIBRARY_WARNING).",

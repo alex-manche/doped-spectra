@@ -253,7 +253,15 @@ hybrid. Predicted atomic charges are not conditioning on the total charge.
    unvalidated method or new feature. It opens nothing and edits nothing.
    A developer implements and tests the change and updates
    `TECHNIQUE_FAMILIES`/`backends.ROUTES`; a human reviews the science.
-7. **Reproduce**: `result.json`'s `provenance.reproduce` and the saved
+7. **Which code**: `provenance.code` says which doped-spectra produced the
+   result: the directory it was imported from, its commit (from git in a
+   checkout, or from `git archive`'s `_git_archive.txt` in an export) and
+   whether files under `doped_spectra/` were modified, and the installed
+   distribution with whether it is that directory. `package_version` is the
+   installed version only when it is; a tree imported ahead of it on
+   `PYTHONPATH` reports `0.0.0+unknown`, since the installed version would
+   describe other code.
+8. **Reproduce**: `result.json`'s `provenance.reproduce` and the saved
    `request.json` (defaults resolved, paths absolute). The structure
    fingerprints are recorded as computed; the VASP outputs are not hashed,
    and the record says so.

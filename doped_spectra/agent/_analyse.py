@@ -836,6 +836,7 @@ def _sample(request, inspection, result, data, bundle, findings, staged, filler,
 
 def _provenance(request: dict, plan: Result, staged: dict) -> dict:
     from .. import __version__
+    from .._code_identity import code_identity
 
     inspection = plan.data["inspection"]
     inputs = []
@@ -848,6 +849,10 @@ def _provenance(request: dict, plan: Result, staged: dict) -> dict:
                            "file_hashes": "not computed for the VASP outputs (only the cell fingerprint above)"})
     return {
         "package_version": __version__,
+        # The code that ran: where it was imported from and its commit. A
+        # version names a release at best, and an editable install's is
+        # frozen at install time (_code_identity.py).
+        "code": code_identity(),
         "analysed_at_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "effective_request": {k: v for k, v in request.items() if not k.startswith("_")},
         "defaults_applied": request.get("_defaults_applied"),

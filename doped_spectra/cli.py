@@ -5591,11 +5591,13 @@ def _feff_status() -> str:
 
 def _cmd_info(args: argparse.Namespace) -> int:
     from . import __version__
+    from ._code_identity import code_identity, describe
     from .backends import available_backends, get_capabilities
     from .ir import _require_phonopy
     from .photoemission import _require_galore
 
     print(f"doped-spectra {__version__}")
+    print(f"  {describe(code_identity())}")
     print()
     print(_dependency_status("phonopy", "phonopy", _require_phonopy))
     print(_dependency_status("galore", "galore", _require_galore))
