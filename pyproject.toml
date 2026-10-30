@@ -265,6 +265,9 @@ include = ["doped_spectra*"]
 # doped_spectra/_vendored/README.md) -- not .py, so they need an
 # explicit include to ship in built distributions.
 "doped_spectra._vendored" = ["LICENSE", "README.md"]
+# The commit `git archive` writes in (export-subst): a build from an archive
+# then still knows its commit (doped_spectra/_code_identity.py).
+"doped_spectra" = ["_git_archive.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
