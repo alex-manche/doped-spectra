@@ -46,6 +46,11 @@ defect and V_defect of host.
   paired by position, ``geometry.pair_sites``), and an atom the defect
   cell has not (a vacancy, a substituted site) takes its line away. The
   fraction of affected nuclei is N n_R / n_species.
+- XAS: the bulk per absorber, its sites' multiplicity-weighted mean. Each
+  absorber within R moves to its own spectrum from its own bulk site's,
+  paired as NMR and XPS are, and an absorber the defect cell has not takes
+  its bulk site's away. Where the bulk's absorbers are all one site, that
+  site is every absorber's own.
 - TAS: ``tas.defects_transient_absorption`` already is the sample
   spectrum, through ``spec tas defect --defects`` and the same file.
 - PL: not applicable. Concentration scales the intensity, not the shape.
@@ -886,25 +891,37 @@ def _per_atom(values: dict[int, float], result, structure, species: str, level: 
     which atoms a site stands for is then not known."""
     reported = {s.index: s.multiplicity for s in result.sites
                 if s.level == level and str(s.species) == species and s.index in values}
+    atoms = _atoms_of_sites(reported, structure, species, directory, f"{species} {level}")
+    return {i: float(values[site]) for i, site in atoms.items()}
+
+
+def _atoms_of_sites(reported: dict[int, int], structure, species: str, directory, what: str) -> dict[int, int]:
+    """``{atom: the reported site standing for it}`` for every ``species``
+    atom of ``structure``, from ``{site: multiplicity}``: a calculation set
+    up on symmetry-inequivalent sites reports one site per group of
+    equivalent atoms (``SpacegroupAnalyzer`` at ``XPS_SYMPREC``, which is
+    also ``generate_xas_calculation``'s default), with the group's size. A
+    group without exactly one reported site of that multiplicity is
+    refused: which atoms a site stands for is then not known."""
     atoms = [i for i, site in enumerate(structure) if site.specie.symbol == species]
     if set(reported) == set(atoms):
-        return {i: float(values[i]) for i in atoms}
+        return {i: i for i in atoms}
     from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
     groups = SpacegroupAnalyzer(structure, symprec=XPS_SYMPREC).get_symmetrized_structure().equivalent_indices
-    out: dict[int, float] = {}
+    out: dict[int, int] = {}
     for group in groups:
         if structure[group[0]].specie.symbol != species:
             continue
         sites = [i for i in group if i in reported]
         if len(sites) != 1 or reported[sites[0]] != len(group):
             raise ValueError(
-                f"{directory}: its {species} {level} sites and multiplicities "
+                f"{directory}: its {what} sites and multiplicities "
                 f"({', '.join(f'{i}: {reported[i]}' for i in sites) or 'none'}) do not match a group of "
                 f"{len(group)} equivalent atoms at symprec {XPS_SYMPREC}, so which atoms each site stands for is "
                 "not known. Set it up on every atom, or at the symprec it was set up with."
             )
-        out.update({i: float(values[sites[0]]) for i in group})
+        out.update({i: sites[0] for i in group})
     return out
 
 
@@ -1018,7 +1035,16 @@ def xas_excess(
 ) -> tuple[Spectrum, Spectrum]:
     """``(dS, S_bulk)`` for XAS from two ``spec xas setup`` calculations:
     see ``xas_excess_from_sites``. The host's absorber density comes from
-    the bulk's POSCAR, the defect's volume from its own."""
+    the bulk's POSCAR, the defect's volume from its own.
+
+    Where the bulk's absorbers are several inequivalent sites, each
+    absorber within ``radius`` moves from its own bulk site's spectrum
+    (``_own_xas_sites``: sites paired by position, ``geometry.pair_sites``),
+    as NMR and XPS do, so the bulk must be set up on the supercell the
+    defect cell was made from. Where they are all one site, its spectrum is
+    every absorber's own, and the bulk may be any cell of the host."""
+    import yaml
+
     from .xas import parse_xas_calculation
 
     defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
@@ -1028,11 +1054,74 @@ def xas_excess(
     bulk_structure, defect_structure = _structure_of(bulk_dir), _structure_of(defect_dir)
     species = next(iter(bulk["sites"].values())).metadata.get("species")
     count = sum(1 for site in bulk_structure if site.specie.symbol == species)
+    sites, own, removed = defect["sites"], None, ()
+    record = {"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir)}
+    if len(bulk["sites"]) > 1:
+        manifest = yaml.safe_load((defect_dir / "xas_manifest.yaml").read_text()) or {}
+        frac = (manifest.get("provenance") or {}).get("defect_frac_coords")
+        if frac is None:
+            raise ValueError(f"{defect_dir}: its manifest records no defect_frac_coords: set it up with them")
+        sites, own, removed, pairing = _own_xas_sites(defect["sites"], bulk["sites"], defect_structure,
+                                                      bulk_structure, species, radius, frac, defect_dir, bulk_dir)
+        record["pairing"] = pairing
     return xas_excess_from_sites(
-        defect["sites"], bulk["sites"], grid_eV, radius=radius, alignment_eV=alignment_eV,
+        sites, bulk["sites"], grid_eV, radius=radius, alignment_eV=alignment_eV,
         absorber_density_cm3=count / (bulk_structure.volume * 1e-24), defect_volume_a3=defect_structure.volume,
-        record={"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir)},
+        record=record, own=own, removed=removed,
     )
+
+
+def _own_xas_sites(defect_sites, bulk_sites, structure, bulk_structure, species, radius, defect_frac_coords,
+                   defect_dir, bulk_dir):
+    """The defect's absorbers within ``radius``, one per atom, each with
+    its own bulk site's spectrum (``None`` for an absorber the bulk has
+    not), and the bulk spectra of the absorbers the defect cell has not:
+    ``(sites, own, removed, pairing record)``. Both calculations report
+    one site per group of equivalent atoms, expanded here to every atom."""
+    from .core import Spectrum
+    from .geometry import pair_sites
+
+    def multiplicities(spectra):
+        return {int(i): int(s.metadata.get("multiplicity", 1)) for i, s in spectra.items()}
+
+    of_defect_atom = _atoms_of_sites(multiplicities(defect_sites), structure, species, defect_dir,
+                                     f"{species} absorber")
+    of_bulk_atom = _atoms_of_sites(multiplicities(bulk_sites), bulk_structure, species, bulk_dir,
+                                   f"{species} absorber")
+    try:
+        pairing = pair_sites(structure, bulk_structure, species)
+    except ValueError as exc:
+        raise ValueError(
+            f"{exc}. The bulk's {species} absorbers are {len(bulk_sites)} inequivalent sites, so each of the "
+            "defect's must be compared with its own: set the bulk XAS up on the bulk supercell the defect cell was "
+            "made from."
+        ) from exc
+    frac = np.asarray(defect_frac_coords, dtype=float)
+    sites, own = {}, {}
+    for atom, site in of_defect_atom.items():
+        spectrum = defect_sites[site]
+        distance = spectrum.metadata.get("distance_to_defect")
+        if distance is None or float(distance) > radius:
+            continue
+        sites[atom] = Spectrum(positions=spectrum.positions, intensities=spectrum.intensities, kind=spectrum.kind,
+                               units=spectrum.units, is_stick=spectrum.is_stick,
+                               metadata={**spectrum.metadata, "multiplicity": 1, "reported_site": site})
+        partner = pairing["partners"].get(atom)
+        own[atom] = None if partner is None else bulk_sites[of_bulk_atom[partner]]
+    removed = []
+    for j in pairing["removed"]:
+        distance = bulk_structure.lattice.get_distance_and_image(frac, bulk_structure[j].frac_coords)[0]
+        if distance > radius:
+            raise ValueError(
+                f"{defect_dir}: a {species} absorber the defect cell has not lies {distance:.3g} A from the defect, "
+                f"beyond R = {radius:g} A: the defect is not where its position says, or the cells are not one "
+                "supercell"
+            )
+        removed.append(bulk_sites[of_bulk_atom[j]])
+    record = {"largest_displacement_ang": pairing["largest_displacement_ang"],
+              "tolerance_ang": pairing["tolerance_ang"], "removed": pairing["removed"], "added": pairing["added"],
+              "bulk_sites": len(bulk_sites)}
+    return sites, own, removed, record
 
 
 def xas_excess_from_sites(
@@ -1045,13 +1134,23 @@ def xas_excess_from_sites(
     defect_volume_a3: float,
     alignment_eV: float | None = None,
     record: dict | None = None,
+    own: dict | None = None,
+    removed=(),
 ) -> tuple[Spectrum, Spectrum]:
     """``(dS, S_bulk)`` for XAS, site-resolved: the bulk's spectrum per
     absorber (its sites' multiplicity-weighted mean), and one defect's
-    absorbers within ``radius`` (``distance_to_defect``) each moved from
-    it to their own, multiplicities counted, per host absorber. Spectra
-    of a charged cell must be aligned: ``alignment_eV`` shifts them, and
-    ``xas.require_aligned`` refuses them otherwise."""
+    absorbers within ``radius`` (``distance_to_defect``) each moved to
+    their own, multiplicities counted, per host absorber. Spectra of a
+    charged cell must be aligned: ``alignment_eV`` shifts them, and
+    ``xas.require_aligned`` refuses them otherwise.
+
+    Each absorber moves from the bulk's mean, unless ``own`` gives its own
+    bulk site's spectrum (``{site: Spectrum}``, ``None`` for an absorber
+    the bulk has not), and each spectrum in ``removed``, a bulk absorber
+    the defect cell has not (a vacancy, the site a substitution took), is
+    taken away. The mean is right only where the bulk's absorbers are all
+    one site: otherwise each absorber's own site's difference from the
+    mean shows as defect signal (``xas_excess`` pairs them)."""
     from .charge import manual_alignment
     from .xas import require_aligned
 
@@ -1078,15 +1177,25 @@ def xas_excess_from_sites(
         if grid.min() < lo - 1e-9 or grid.max() > hi + 1e-9:
             raise ValueError(f"site {index} covers {lo:.4g}-{hi:.4g} eV, not the bulk's grid")
         multiplicity = float(spectrum.metadata.get("multiplicity", 1))
-        moved += multiplicity * (np.interp(grid, spectrum.positions, spectrum.intensities) - mean_bulk)
+        if own is None:
+            reference = mean_bulk
+        elif own[index] is None:  # an absorber the bulk has not: nothing moves away
+            reference = np.zeros_like(grid)
+        else:
+            reference = np.interp(grid, own[index].positions, own[index].intensities)
+        moved += multiplicity * (np.interp(grid, spectrum.positions, spectrum.intensities) - reference)
         distances.append(float(distance))
         affected += multiplicity
+    for spectrum in removed:
+        moved -= np.interp(grid, spectrum.positions, spectrum.intensities)
     if not distances:
         raise ValueError(f"no absorber within {radius:g} A of the defect")
     record = {"technique": "XAS", "species": references[0].metadata.get("species"), "radius_ang": radius,
               "absorbers_within_radius": affected, "distances_ang": distances,
               "affected_per_defect_cm3": affected / absorber_density_cm3,
-              "absorber_density_cm-3": absorber_density_cm3, "alignment_eV": alignment_eV, **(record or {})}
+              "absorber_density_cm-3": absorber_density_cm3, "alignment_eV": alignment_eV,
+              "referenced_to": "the bulk's mean" if own is None else "each absorber's own bulk site",
+              "removed_per_defect": len(removed), **(record or {})}
     excess = _excess(grid, moved / absorber_density_cm3, "xas", "eV", volume_a3=defect_volume_a3,
                      perturbed_radius=radius, intensity_units="cm^3 (per host absorber)", record=record)
     bulk_spectrum = Spectrum(positions=grid, intensities=mean_bulk, kind="xas", units="eV", is_stick=False,

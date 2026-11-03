@@ -1093,7 +1093,7 @@ defects:
 | Raman | activity relative to the bulk's strongest line, per volume | relative |
 | photoemission | weighted PDOS from `compare_bulk_defect_pdos`, defect cell less bulk | per cm³ |
 | NMR, XPS | each site within R moved from its own bulk site's line to its shift; an atom the cell has not, its line taken away | the bulk's sites' lines, area one |
-| XAS | the absorbers within R, their spectra less the bulk's | per absorber |
+| XAS | each absorber within R, its spectrum less its own bulk site's; an absorber the cell has not, its bulk site's spectrum taken away | per absorber |
 
 - **Raman** gives relative intensities only. An absolute cross-section
   needs the laser frequency and resonance.
@@ -1102,6 +1102,13 @@ defects:
   taken as the bulk's; one shifted by more than half a linewidth is
   warned about. A charged XPS or XAS cell needs its alignment, as the
   parses refuse one without.
+- **XAS: each absorber against its own,** in the same way: where the bulk's
+  absorbers are several inequivalent sites, each of the defect cell's is
+  paired with its own bulk site (`pair_sites`, so the bulk XAS must be set
+  up on the supercell the defect cell was made from, and is refused
+  otherwise), and its excess is its spectrum less that site's. Where they
+  are all one site (CdTe), that site is every absorber's own, and the bulk
+  may be any cell of the host.
 - **NMR, XPS: each site against its own.** A host's inequivalent sites
   of one species sit at different shifts: NFPP's 15 O sites span 1.82 eV
   of O 1s. So the bulk's line is its sites' lines, each at its shift
@@ -1214,8 +1221,7 @@ and the substituted site.
 **Not done:** EXAFS (the site-resolved pattern of XAS, on χ(k)); a
 visibility table or scan for TAS; Raman absolute cross-sections; the local
 field; and any check on real defect data, which waits for the prepared
-runs of package A. XAS still moves each absorber from the bulk's mean
-spectrum, which is wrong for a host whose absorbers are not all one site.
+runs of package A.
 
 ## XRD: the average crystal, not the supercell
 

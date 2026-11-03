@@ -600,6 +600,66 @@ def test_an_unaligned_charged_xas_cell_is_refused_and_an_aligned_one_counted():
     assert excess.intensities == pytest.approx(expected, abs=1e-30)
 
 
+def _two_site_te():
+    """A bulk supercell whose Te are two inequivalent sites ({0, 1} and {2, 3}),
+    and the defect cell with Te 1 (at 0.5 0 0) taken out."""
+    from pymatgen.core import Lattice, Structure
+
+    cell = Structure(Lattice.orthorhombic(5.0, 5.0, 7.0), ["Te", "Te", "Cd"],
+                     [[0, 0, 0], [0.5, 0.5, 0.35], [0, 0, 0.5]])
+    bulk = cell * (2, 1, 1)
+    defect = bulk.copy()
+    defect.remove_sites([1])
+    return cell, bulk, defect
+
+
+def _edge(shift, distance=None, multiplicity=1):
+    from doped_spectra.core import Spectrum as S
+
+    energies = np.linspace(-10.0, 30.0, 401)
+    return S(positions=energies, intensities=np.tanh(energies - shift) + 1, kind="xas", units="eV", is_stick=False,
+             metadata={"distance_to_defect": distance, "aligned": True, "multiplicity": multiplicity,
+                       "species": "Te"})
+
+
+def test_each_xas_absorber_moves_from_its_own_bulk_site_and_a_removed_one_takes_its_away():
+    from doped_spectra.xas import inequivalent_absorber_sites
+
+    _, bulk, defect = _two_site_te()
+    assert inequivalent_absorber_sites(bulk, "Te") == [(0, 2), (2, 2)]
+    assert inequivalent_absorber_sites(defect, "Te") == [(0, 1), (1, 2)]
+    # The two bulk sites' edges differ by 2 eV. In the defect cell Te 0 (group
+    # {0, 1}, 5 A from the vacancy) moves by 0.3 eV; Te 1 and 2 (group {2, 3})
+    # are their bulk site's edge unchanged.
+    bulk_sites = {0: _edge(0.0, multiplicity=2), 2: _edge(2.0, multiplicity=2)}
+    defect_sites = {0: _edge(0.3, distance=5.0), 1: _edge(2.0, distance=4.30, multiplicity=2)}
+    sites, own, removed, pairing = sample._own_xas_sites(defect_sites, bulk_sites, defect, bulk, "Te", 6.0,
+                                                         [0.5, 0, 0], "defect", "bulk")
+    assert pairing["removed"] == [1] and pairing["added"] == [] and set(sites) == {0, 1, 2}
+    assert own[0] is bulk_sites[0] and own[1] is own[2] is bulk_sites[2] and removed == [bulk_sites[0]]
+
+    density = 1.0e22
+    excess, per_absorber = sample.xas_excess_from_sites(sites, bulk_sites, radius=6.0, absorber_density_cm3=density,
+                                                        defect_volume_a3=defect.volume, own=own, removed=removed)
+    e = per_absorber.positions
+    a, a_moved = np.tanh(e) + 1, np.tanh(e - 0.3) + 1
+    assert excess.intensities * density == pytest.approx(a_moved - 2 * a, abs=1e-12)
+    assert excess.metadata["referenced_to"] == "each absorber's own bulk site"
+    assert excess.metadata["absorbers_within_radius"] == 3 and excess.metadata["removed_per_defect"] == 1
+    # Against the mean, the unchanged group-{2, 3} atoms would show as signal.
+    against_mean, _ = sample.xas_excess_from_sites(sites, bulk_sites, radius=6.0, absorber_density_cm3=density,
+                                                   defect_volume_a3=defect.volume)
+    assert np.abs(against_mean.intensities * density - (a_moved - 2 * a)).max() > 0.5
+
+
+def test_per_site_xas_refuses_a_bulk_on_another_cell():
+    cell, _, defect = _two_site_te()
+    bulk_sites = {0: _edge(0.0), 1: _edge(2.0)}
+    defect_sites = {0: _edge(0.3, distance=5.0), 1: _edge(2.0, distance=4.30, multiplicity=2)}
+    with pytest.raises(ValueError, match="set the bulk XAS up on the bulk supercell"):
+        sample._own_xas_sites(defect_sites, bulk_sites, defect, cell, "Te", 6.0, [0.5, 0, 0], "defect", "bulk")
+
+
 def test_an_unaligned_charged_xps_cell_is_refused(tmp_path):
     with pytest.raises(ValueError, match="charged supercell"):
         sample.site_shift_excess("xps", tmp_path, tmp_path, np.linspace(-5, 5, 11), species="Te", linewidth=0.1,
