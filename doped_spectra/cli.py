@@ -281,6 +281,7 @@ def _setup_structure(args: argparse.Namespace, technique: str):
     user chose -- and, on the ``doped`` route, the defect coordinates
     they no longer have to type."""
     context = _defect_context_from_args(args, technique)
+    _resolve_kpoints(args, context, technique)
     if context is None:
         if not getattr(args, "structure", None):
             raise CLIError(
@@ -410,8 +411,14 @@ def _inherited_incar_settings(
     if context is None:
         return user_settings or None
 
-    from .from_doped import check_spin_constraint, defect_incar_settings
+    from .from_doped import check_spin_constraint, defect_incar_settings, drop_nupdown_without_spin
 
+    if not hasattr(args, "_potcar_record"):  # once, though IR asks twice
+        try:
+            args._potcar_record = context.check_potcar(
+                getattr(args, "potcar", None), allow_mismatch=getattr(args, "allow_potcar_mismatch", False))
+        except ValueError as exc:
+            raise CLIError(str(exc)) from exc
     merged = dict(context.inherited_incar)
     # NELECT between the inherited tags and the user's: it is the charge
     # state in the only form VASP reads, so a charged entry can no longer
@@ -429,12 +436,16 @@ def _inherited_incar_settings(
     recorded = vars(args).setdefault("_doped_incar_record", {})
     for tag, entry in record.items():
         recorded.setdefault(tag, entry)
+    dropped = drop_nupdown_without_spin(merged, user_settings)
+    if dropped:
+        recorded.setdefault("NUPDOWN", {"value": "removed", "why": dropped, "set_explicitly": False})
     # A core-hole calculation changes the valence count itself, so its
     # NUPDOWN must match ground NELECT +/- CLZ, not the ground count: that
     # check lives with the core-hole setup (backends/vasp.py).
     if not core_hole:
         try:
-            check_spin_constraint(merged.get("NELECT"), merged.get("NUPDOWN"), label=context.label)
+            check_spin_constraint(merged.get("NELECT"), merged.get("NUPDOWN"), label=context.label,
+                                  ispin=merged.get("ISPIN"))
         except ValueError as exc:
             raise CLIError(str(exc)) from exc
     if step is None:
@@ -458,23 +469,68 @@ def _explicit_incar_tags(args: argparse.Namespace, user_settings: dict | None) -
     return {tag for tag in (user_settings or {}) if tag not in swept or tag in typed}
 
 
-def _parse_kpoints(spec: str):
+def _parse_kpoints(spec: str | None):
     """``"gamma"`` (default, matching every technique's own Gamma-only
-    default where one exists) or three space-separated integers, e.g.
-    ``"4 4 4"``."""
+    default where one exists; also ``None``), three space-separated
+    integers for a Gamma-centred mesh, e.g. ``"4 4 4"``, or ``"monkhorst
+    4 4 4"``."""
     from pymatgen.io.vasp.inputs import Kpoints
 
-    if spec.strip().lower() == "gamma":
+    if spec is None or spec.strip().lower() == "gamma":
         return Kpoints.gamma_automatic((1, 1, 1))
     parts = spec.split()
+    make = Kpoints.gamma_automatic
+    if len(parts) == 4 and parts[0].lower() in ("monkhorst", "monkhorst-pack", "mp"):
+        make, parts = Kpoints.monkhorst_automatic, parts[1:]
     if len(parts) == 3:
         try:
             mesh = tuple(int(p) for p in parts)
         except ValueError:
             parts = None
         else:
-            return Kpoints.gamma_automatic(mesh)
-    raise CLIError(f"--kpoints must be 'gamma' or three integers (e.g. '4 4 4'), got {spec!r}")
+            return make(mesh)
+    raise CLIError(f"--kpoints must be 'gamma', three integers (e.g. '4 4 4') or 'monkhorst 4 4 4', got {spec!r}")
+
+
+def _kpoints_spec(record: dict) -> str:
+    """``--kpoints`` spelling of a ``from_doped.source_kpoints`` record."""
+    mesh = " ".join(str(n) for n in record["mesh"])
+    return mesh if record["style"] == "Gamma" else f"monkhorst {mesh}"
+
+
+def _resolve_kpoints(args: argparse.Namespace, context, technique: str) -> None:
+    """Fill ``args.kpoints`` when it was not typed, and record where it came
+    from (``args._kpoints_record``, for the provenance sidecar).
+
+    With ``--from-json``, on the VASP route of a technique in
+    ``from_doped.KPOINTS_INHERITED_TECHNIQUES``, an untyped mesh is the
+    entry's source calculation's: writing Gamma-only for a cell relaxed at
+    2x2x2 changed the calculation without saying so. Otherwise the parser's
+    fallback (``gamma``, or ``None`` where the technique needs it typed)."""
+    if not hasattr(args, "_kpoints_fallback"):
+        return  # a parser with no --kpoints of this kind (required, or none)
+    from .from_doped import KPOINTS_INHERITED_TECHNIQUES
+
+    typed = vars(args).setdefault("_kpoints_typed", args.kpoints is not None)
+    source = getattr(context, "source_kpoints", None) if context is not None else None
+    source_text = (f"{' x '.join(str(n) for n in source['mesh'])} {source['style']}" if source else None)
+    vasp = getattr(args, "backend", "vasp") == "vasp"
+    if typed:
+        record = {"value": args.kpoints, "from": "--kpoints"}
+        if source_text and _parse_kpoints(args.kpoints).as_dict() != _parse_kpoints(_kpoints_spec(source)).as_dict():
+            record["source_calculation"] = f"{source_text} (differs: --kpoints chosen over it)"
+    elif source and vasp and technique in KPOINTS_INHERITED_TECHNIQUES and args._kpoints_fallback is not None:
+        args.kpoints = _kpoints_spec(source)
+        record = {"value": args.kpoints, "from": f"the source calculation's mesh ({source_text}), "
+                                                  "doped run_metadata defect_kpoints"}
+    else:
+        args.kpoints = args._kpoints_fallback
+        why = ("the entry records no automatic mesh" if context is not None and not source
+               else "not taken from the entry for this technique or backend" if context is not None
+               else "no --from-json entry")
+        record = {"value": args.kpoints, "from": f"default ({why})"}
+    if context is not None:
+        args._kpoints_record = record
 
 
 def _parse_frac_coords(values: Sequence[float] | None):
@@ -697,7 +753,7 @@ def _print_dry_run_tree(tmp_root: Path, display_root: str) -> None:
             print(f"  {line}")
 
 
-def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
+def _write_doped_provenance(args: argparse.Namespace, output_dir: Path, *, wrote_incar: bool = True):
     """Record what came from the source calculation and what came from
     this package's defaults, as a sidecar beside the technique manifest.
 
@@ -711,6 +767,10 @@ def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
     default" is exactly as useful to know afterwards as a list of
     inherited tags, and is the case that produced a silently
     non-spin-polarised NMR run.
+
+    ``wrote_incar``: ``False`` for a backend that writes no INCAR (FEFF,
+    GPAW), whose record then says no INCAR tag was used rather than listing
+    tags as inherited into a file that does not exist.
     """
     context = getattr(args, "_defect_context", None)
     if context is None:
@@ -719,11 +779,8 @@ def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
     import yaml
 
     state, reason = context.magnetism
-    payload = {
-        "defect_entry": context.label,
-        "charge_state": context.charge_state,
-        "magnetism": {"state": state, "evidence": reason},
-        "incar": {
+    if wrote_incar:
+        incar = {
             "inherited_from_source_calculation": {
                 tag: {"value": context.inherited_incar[tag],
                       "why": context.incar_provenance["inherited"][tag]}
@@ -734,11 +791,22 @@ def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
             # LDAUPRINT (from_doped.defect_incar_settings): decided for
             # this entry, not copied from its source.
             "set_for_this_entry": getattr(args, "_doped_incar_record", None) or {},
-        },
+        }
+    else:
+        incar = {"not_applicable": "no INCAR was written: this backend takes the structure (and its own "
+                                   "settings), so none of the source calculation's INCAR tags is used"}
+    payload = {
+        "defect_entry": context.label,
+        "charge_state": context.charge_state,
+        "magnetism": {"state": state, "evidence": reason},
+        "incar": incar,
         # The charge state as VASP reads it: which NELECT was written (or
         # left to VASP's neutral default) and on what evidence.
         "electron_count": getattr(args, "_electron_count", None),
     }
+    if wrote_incar:
+        payload["kpoints"] = getattr(args, "_kpoints_record", None)
+        payload["potcar"] = getattr(args, "_potcar_record", None) or {"status": "not checked: no POTCAR given"}
     path = Path(output_dir) / "doped_provenance.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(payload, sort_keys=False, default_flow_style=False))
@@ -1039,7 +1107,8 @@ def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict],
         return 0
 
     manifest_path = info.get("manifest_path")
-    sidecar = _write_doped_provenance(args, output_dir)
+    wrote_incar = output_dir.is_dir() and next(output_dir.rglob("INCAR*"), None) is not None
+    sidecar = _write_doped_provenance(args, output_dir, wrote_incar=wrote_incar)
     print(f"Wrote {output_dir}/" + (f" (manifest: {manifest_path})" if manifest_path else ""))
     if sidecar is not None:
         print(f"  inherited-INCAR provenance: {sidecar}")
@@ -1050,6 +1119,11 @@ def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict],
         }
         if decided:
             print("  set for this entry: " + ", ".join(f"{t} = {v}" for t, v in decided.items()))
+        kpoints = getattr(args, "_kpoints_record", None)
+        if wrote_incar and kpoints:
+            print(f"  k-points: {kpoints['value']}, from {kpoints['from']}"
+                  + (f"; source calculation {kpoints['source_calculation']}" if kpoints.get("source_calculation")
+                     else ""))
     if forced_note:
         print(f"  {forced_note}")
     if "nbands" in info:
@@ -1280,12 +1354,19 @@ def _add_common_setup_args(
     )
     parser.add_argument("--output-dir", default=".", help="Where to write the inputs (default: current directory)")
     if not include_vasp_flags:
-        parser.set_defaults(potcar=None, kpoints="gamma", encut=None, ispin=None, incar=None, force_ispin2=False)
+        parser.set_defaults(potcar=None, kpoints="gamma", encut=None, ispin=None, incar=None, force_ispin2=False,
+                            allow_potcar_mismatch=False)
         parser.add_argument("--dry-run", action="store_true", help="Show what would be written, without writing it")
         parser.add_argument("--verbose", action="store_true", help="Show derived defaults as they're resolved")
         return
 
     parser.add_argument("--potcar", default=None, help="POTCAR to copy verbatim into the output directory")
+    parser.add_argument(
+        "--allow-potcar-mismatch", action="store_true",
+        help="With --from-json and --potcar: go ahead although the POTCAR is not the one the entry's "
+             "source calculation ran with (another variant or date of an element); refused by "
+             "default, recorded when allowed",
+    )
     if kpoints_required:
         parser.add_argument(
             "--kpoints", required=True,
@@ -1295,9 +1376,14 @@ def _add_common_setup_args(
                  "deliberately here (see optical.py/photoemission.py's module docstrings)",
         )
     else:
+        # None until resolved (_resolve_kpoints): with --from-json an untyped
+        # mesh is the entry's source calculation's, else this fallback.
+        parser.set_defaults(_kpoints_fallback=kpoints_default)
         parser.add_argument(
-            "--kpoints", default=kpoints_default,
-            help=("'gamma' (default) or three integers, e.g. '4 4 4'" if kpoints_default else
+            "--kpoints", default=None,
+            help=("'gamma', three integers for a Gamma-centred mesh (e.g. '4 4 4'), or 'monkhorst 4 4 4'. "
+                  "Default: with --from-json, the entry's source calculation's mesh (VASP route), else gamma"
+                  if kpoints_default else
                   "VASP requires an explicit mesh: 'gamma' or e.g. '4 4 4'; GPAW uses kpts in its JSON settings"),
         )
     parser.add_argument("--encut", type=float, default=None, help="Shortcut for --incar ENCUT=...")

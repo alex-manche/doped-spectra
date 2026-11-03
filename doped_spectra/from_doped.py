@@ -131,6 +131,7 @@ holes per cm^3 against doped's 3.0e13, which is what the check is for.
 
 from __future__ import annotations
 
+import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -143,6 +144,12 @@ __all__ = [
     "for_calculation",
     "summarise_entries",
     "source_incar",
+    "source_kpoints",
+    "source_potcar",
+    "potcar_titels",
+    "kpoints_object",
+    "drop_nupdown_without_spin",
+    "KPOINTS_INHERITED_TECHNIQUES",
     "inherited_incar_settings",
     "defect_incar_settings",
     "magnetic_state",
@@ -442,6 +449,48 @@ class DefectContext:
     # entry's own defect_supercell), or None when the entry carries none.
     # Lets the source NELECT be reused only for the same cell.
     source_composition: dict | None = None
+    # The source calculation's automatic k-mesh (``source_kpoints``) and
+    # its POTCARs' TITELs (``source_potcar``), when the entry was parsed
+    # from output; None otherwise.
+    source_kpoints: dict | None = None
+    source_potcar: tuple[str, ...] | None = None
+
+    def check_potcar(self, potcar_path, *, allow_mismatch: bool = False) -> dict:
+        """Compare the POTCAR given for a calculation of this entry with
+        the one its source calculation ran with, element by element, by
+        TITEL (variant and date): ``(record)``, and **refuse** a difference
+        unless ``allow_mismatch``.
+
+        Another POTCAR of the same element is another energy surface: the
+        relaxed structure is not its minimum, and forces, core levels and
+        the valence it counts can all differ. Two variants with the same
+        ZVAL (Ni 06Sep2000 and Ni 02Aug2007) pass the NELECT check, so
+        without this nothing would notice. Nothing is checked without a
+        POTCAR, or when the entry records none."""
+        if potcar_path is None:
+            return {"status": "not checked: no POTCAR given"}
+        if not self.source_potcar:
+            return {"status": "not checked: the entry records no POTCAR (generated, not parsed from output)"}
+        given = potcar_titels(potcar_path)
+        source = {_potcar_element(t): " ".join(t.split()) for t in self.source_potcar}
+        ours = {_potcar_element(t): " ".join(t.split()) for t in given}
+        differ = {el: {"given": ours[el], "source": source[el]} for el in ours
+                  if el in source and ours[el] != source[el]}
+        record = {"source": list(self.source_potcar), "given": list(given), "differ": differ}
+        if not differ:
+            return {"status": "same as the source calculation's", **record}
+        shown = "; ".join(f"{el}: {d['given']} given, {d['source']} in the source" for el, d in differ.items())
+        message = (
+            f"{self.label}: the POTCAR given is not the one its source calculation ran with ({shown}). "
+            "Another POTCAR of an element is another energy surface: the entry's relaxed structure is not "
+            "its minimum, and forces, core levels and the electron count it implies can differ -- with the "
+            "same ZVAL, the NELECT check cannot notice. Use the source's POTCAR, or pass "
+            "--allow-potcar-mismatch (allow_potcar_mismatch=True) to go ahead, which is recorded."
+        )
+        if not allow_mismatch:
+            raise ValueError(message)
+        warnings.warn(message, stacklevel=3)
+        return {"status": "differs: allowed (--allow-potcar-mismatch)", **record}
 
     def resolve_electron_count(
         self, *, potcar_path=None, user_settings: dict | None = None
@@ -803,6 +852,96 @@ def source_incar(entry) -> dict:
     return {}
 
 
+def source_kpoints(entry) -> dict | None:
+    """The automatic k-mesh of the calculation this entry was parsed from:
+    ``{"style": "Gamma" | "Monkhorst", "mesh": (a, b, c)}``, or ``None``.
+
+    ``doped`` keeps the source's ``Kpoints`` (read from vasprun.xml) as
+    ``calculation_metadata["run_metadata"]["defect_kpoints"]``. ``None``
+    when the entry carries none (generated, not parsed), and for anything
+    but an unshifted automatic mesh (an explicit list, a shifted mesh),
+    which a setup cannot reproduce from three integers."""
+    metadata = getattr(entry, "calculation_metadata", None) or {}
+    kpoints = (metadata.get("run_metadata") or {}).get("defect_kpoints")
+    if kpoints is not None and not isinstance(kpoints, dict):
+        kpoints = kpoints.as_dict() if hasattr(kpoints, "as_dict") else None
+    if not kpoints:
+        return None
+    style = str(kpoints.get("generation_style", "")).strip().lower()
+    style = "Gamma" if style.startswith("g") else "Monkhorst" if style.startswith("m") else None
+    mesh = kpoints.get("kpoints") or []
+    shift = kpoints.get("usershift") or (0, 0, 0)
+    try:
+        divisions = tuple(int(round(float(n))) for n in mesh[0]) if len(mesh) == 1 else ()
+        shifted = any(abs(float(s)) > 1e-8 for s in shift)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if style is None or len(divisions) != 3 or min(divisions) < 1 or shifted:
+        return None
+    return {"style": style, "mesh": divisions}
+
+
+#: Techniques whose setup takes the source calculation's k-mesh when none is
+#: given: their quantities are of the same cell's ground state (forces, core
+#: levels, EFG, shieldings), at the mesh it was converged at. Not optical,
+#: photoemission or TAS, whose spectra converge far more slowly with k and
+#: whose mesh is asked for on purpose; not FEFF or GPAW, which take none.
+KPOINTS_INHERITED_TECHNIQUES = ("ir", "raman", "nmr", "xps", "xas")
+
+
+def kpoints_object(record: dict):
+    """A pymatgen ``Kpoints`` for ``source_kpoints``' record."""
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    make = Kpoints.gamma_automatic if record["style"] == "Gamma" else Kpoints.monkhorst_automatic
+    return make(tuple(record["mesh"]))
+
+
+def drop_nupdown_without_spin(settings: dict, user: dict | None = None) -> str | None:
+    """Remove an inherited ``NUPDOWN`` from ``settings`` when ``ISPIN`` is 1
+    there: with no spin channels a fixed moment means nothing, and keeping
+    it writes an INCAR that says otherwise. One the user typed is kept.
+    Returns why it was removed, or ``None``."""
+    try:
+        non_polarised = settings.get("ISPIN") is not None and int(settings["ISPIN"]) == 1
+    except (TypeError, ValueError):
+        return None
+    if not non_polarised or "NUPDOWN" not in settings or "NUPDOWN" in (user or {}):
+        return None
+    value = settings.pop("NUPDOWN")
+    return f"NUPDOWN={value} (inherited) removed: ISPIN=1 has no spin channels for a fixed moment"
+
+
+def source_potcar(entry) -> tuple[str, ...] | None:
+    """The TITELs of the source calculation's POTCARs, in its order, from
+    ``calculation_metadata["run_metadata"]["defect_potcar_symbols"]``
+    (pymatgen's ``potcar_spec``: ``{"titel", "hash", ...}`` per species,
+    or plain symbols in older files), or ``None``."""
+    metadata = getattr(entry, "calculation_metadata", None) or {}
+    spec = (metadata.get("run_metadata") or {}).get("defect_potcar_symbols")
+    if not spec:
+        return None
+    titels = [item.get("titel") if isinstance(item, dict) else item for item in spec]
+    return tuple(" ".join(str(t).split()) for t in titels) if all(titels) else None
+
+
+def potcar_titels(path) -> tuple[str, ...]:
+    """Each dataset's TITEL in a POTCAR file, in order: its ``TITEL =``
+    lines, or, in a file without them, each dataset's first line."""
+    text = Path(path).read_text(errors="replace")
+    titels = re.findall(r"^\s*TITEL\s*=\s*(.+?)\s*$", text, flags=re.M)
+    if not titels:
+        blocks = re.split(r"^\s*End of Dataset\s*$", text, flags=re.M)
+        titels = [next((line for line in block.splitlines() if line.strip()), "") for block in blocks]
+    return tuple(" ".join(t.split()) for t in titels if t.strip())
+
+
+def _potcar_element(titel: str) -> str:
+    """``"PAW_PBE Ni_pv 02Aug2007"`` -> ``"Ni"``."""
+    parts = titel.split()
+    return (parts[1] if len(parts) > 1 else parts[0]).split("_")[0]
+
+
 def magnetic_state(incar: dict) -> tuple[str, str]:
     """``(state, reason)`` from a source INCAR, where ``state`` is
     ``"magnetic"``, ``"non_magnetic"`` or ``"unknown"``.
@@ -835,6 +974,19 @@ def magnetic_state(incar: dict) -> tuple[str, str]:
 
     magmom = incar.get("MAGMOM")
     if magmom is None:
+        # Without moments, the electron count can still decide it: a fixed
+        # net moment, or an odd count, is at least one unpaired electron.
+        # NUPDOWN = 0 decides nothing (an antiferromagnet has it too).
+        try:
+            nupdown = float(incar["NUPDOWN"]) if incar.get("NUPDOWN") is not None else None
+            nelect = float(incar["NELECT"]) if incar.get("NELECT") is not None else None
+        except (TypeError, ValueError):
+            nupdown = nelect = None
+        if nupdown is not None and abs(nupdown) > 1e-8:
+            return "magnetic", f"the source calculation set ISPIN=2 with a fixed net moment, NUPDOWN={nupdown:g}"
+        if nelect is not None and abs(nelect - round(nelect)) < _NELECT_TOL and round(nelect) % 2:
+            return ("magnetic", f"the source calculation set ISPIN=2 with an odd electron count, NELECT={nelect:g}: "
+                                "at least one electron is unpaired")
         return (
             "unknown",
             "the source calculation set ISPIN=2 but no MAGMOM, so whether it "
@@ -869,7 +1021,7 @@ def _composition_counts(structure) -> dict | None:
     return counts
 
 
-def check_spin_constraint(nelect, nupdown, *, label: str = "this calculation") -> None:
+def check_spin_constraint(nelect, nupdown, *, label: str = "this calculation", ispin=None) -> None:
     """Refuse an INCAR whose fixed moment cannot be met with whole electrons.
 
     With ``NUPDOWN`` fixed, VASP fills ``(NELECT + NUPDOWN)/2`` majority
@@ -878,7 +1030,29 @@ def check_spin_constraint(nelect, nupdown, *, label: str = "this calculation") -
     with a half-occupied band in each channel, describing a state nobody
     asked for. Nothing is checked when either value is unknown or
     fractional (a fractional NELECT is a deliberate choice).
+
+    With ``ispin`` 1 there are no spin channels: an odd ``NELECT`` puts the
+    odd electron in a half-filled band, which is refused for the same
+    reason, and ``nupdown`` is not checked (the caller drops it).
     """
+    try:
+        non_polarised = ispin is not None and int(ispin) == 1
+    except (TypeError, ValueError):
+        non_polarised = False
+    if non_polarised:
+        try:
+            n = float(nelect)
+        except (TypeError, ValueError):
+            return
+        if abs(n - round(n)) <= _NELECT_TOL and round(n) % 2:
+            raise ValueError(
+                f"{label}: NELECT={n:g} is odd and ISPIN=1, so the odd electron would sit in a "
+                "half-filled band -- a non-spin-polarised calculation of this cell describes no state "
+                "of it. The defect has an unpaired electron: run it spin-polarised (ISPIN=2, with the "
+                "source's NUPDOWN), or, for NMR, take the paramagnetic route (--calc-type hyperfine) "
+                "rather than LCHIMAG shielding."
+            )
+        return
     if nelect is None or nupdown is None:
         return
     try:
@@ -1016,12 +1190,12 @@ def inherited_incar_settings(entry, structure=None) -> tuple[dict, dict]:
         warnings.warn(
             f"The source calculation used a hybrid functional "
             f"({', '.join(present_hybrid)}), and these tags are NOT carried "
-            "over. LCHIMAG's GIPAW linear response is a semilocal "
-            "implementation and LEPSILON is not compatible with hybrids at "
-            "all (LCALCEPS is the finite-field alternative). The inputs "
-            "written here are semilocal, so they are not at the same level "
-            "of theory as the structure they were built from -- decide "
-            "deliberately rather than inheriting.",
+            "over: a VASP INCAR written from this entry is semilocal, so not "
+            "at the level of theory of the structure it was built from. For a "
+            "defect whose distortion the functional decides (a polaron) that "
+            "is not a detail -- decide deliberately rather than inheriting. "
+            "(IR, Raman and NMR shielding refuse it outright and say why; "
+            "FEFF takes only the structure.)",
             stacklevel=3,
         )
 
@@ -1169,6 +1343,8 @@ def defect_context(entry, *, structure=None) -> DefectContext:
             "degeneracy_factors": dict(getattr(entry, "degeneracy_factors", {}) or {}),
         },
         source_composition=_composition_counts(_source_cell(entry)),
+        source_kpoints=source_kpoints(entry),
+        source_potcar=source_potcar(entry),
     )
 
 
@@ -1280,6 +1456,7 @@ def for_calculation(
     allow_charged: bool = False,
     allow_magnetic: bool = False,
     allow_mixed_theory: bool = False,
+    allow_potcar_mismatch: bool = False,
     inherit_incar: bool = True,
     calc_type: str | None = None,
     **kwargs,
@@ -1301,6 +1478,14 @@ def for_calculation(
     ``inherit_incar=False`` stops the source calculation's tags being
     carried over; ``defect_incar_settings`` still applies (LDAUPRINT = 0
     under +U, unless set in the caller's own settings).
+
+    On the VASP route the entry's source calculation also supplies what
+    it can check or fill: a ``potcar_path`` of another variant or date
+    than the source's is refused (``DefectContext.check_potcar``;
+    ``allow_potcar_mismatch=True`` proceeds, warned), and for the
+    techniques in ``KPOINTS_INHERITED_TECHNIQUES`` a missing ``kpoints``
+    is the source's own mesh. ``ISPIN=1`` drops an inherited ``NUPDOWN``,
+    and refuses an odd electron count (``check_spin_constraint``).
     """
     import inspect
 
@@ -1359,6 +1544,10 @@ def for_calculation(
         technique == "xps" and kwargs.get("method") == "final_state"
     )
     if kwargs.get("backend", "vasp") == "vasp":
+        context.check_potcar(kwargs.get("potcar_path"), allow_mismatch=allow_potcar_mismatch)
+        if (technique in KPOINTS_INHERITED_TECHNIQUES and "kpoints" in parameters
+                and kwargs.get("kpoints") is None and context.source_kpoints is not None):
+            kwargs["kpoints"] = kpoints_object(context.source_kpoints)
         for name in parameters:
             if not name.endswith("incar_settings"):
                 continue
@@ -1371,11 +1560,12 @@ def for_calculation(
                 merged.update(electrons)
             merged.update(user)
             merged, _ = defect_incar_settings(context, merged, user)
+            drop_nupdown_without_spin(merged, user)
             # A core-hole run changes the valence count itself; its NUPDOWN is
             # checked against ground NELECT +/- CLZ in backends/vasp.py.
             if not core_hole:
                 check_spin_constraint(
-                    merged.get("NELECT"), merged.get("NUPDOWN"), label=context.label
+                    merged.get("NELECT"), merged.get("NUPDOWN"), label=context.label, ispin=merged.get("ISPIN")
                 )
             if merged:
                 kwargs[name] = merged

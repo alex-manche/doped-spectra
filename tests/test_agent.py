@@ -294,6 +294,9 @@ def test_incomplete_runs_give_a_plan_with_counts_and_a_handoff(net, tmp_path, ca
     assert status == 0 and planned["status"] == "partial"
     assert {"MISSING_DISPLACEMENT_OUTPUT", "MISSING_BORN_CHARGES", "CHARGED_CELL_OWN_BORN_CHARGES"} <= codes(planned)
     steps = {s["id"]: s for s in planned["data"]["steps"]}
+    # No analysis can run yet, so there is nothing to report either.
+    assert not any(s["status"] == "ready" for s in steps.values() if s["kind"] == "local_analysis")
+    assert steps["report"]["status"] == "awaiting_inputs" and "report" not in planned["data"]["now"]
     run = steps["run_ir_X_q0"]
     assert run["status"] == "awaiting_external_results" and run["cost"]["operations"] == 42 - 10
     assert run["cost"]["wall_time"].startswith("unknown")

@@ -1526,3 +1526,19 @@ def test_refusal_names_every_site_sharing_one_calculation(tmp_path):
     message = str(excinfo.value)
     assert "sites 7, 2" in message      # representative first
     assert "site 2:" not in message     # never labelled by the borrower alone
+
+
+def test_an_outcar_without_core_levels_is_refused_for_what_it_is(cdte, tmp_path):
+    """A run with ICORELEVEL = 0 prints no core levels. It used to parse to
+    no sites, and the refusal came one step later, blaming the reference
+    ("Check that the reference is the same host"); 0 of 257 Y2Ti2O5S2
+    OUTCARs on the group store have core levels, so it is not rare."""
+    generate_xps_calculation(cdte, tmp_path / "xps", method="initial_state")
+    (tmp_path / "xps" / "OUTCAR").write_text(
+        _MINIMAL_OUTCAR_HEADER
+        + "   ICORELEVEL =      0    core level shift\n"
+        + f"   number of dos      NEDOS =    301   number of ions     NIONS =      {len(cdte)}\n"
+        + " General timing and accounting informations for this job:\n"
+    )
+    with pytest.raises(ValueError, match="no core-level eigenenergies .* it ran with ICORELEVEL = 0"):
+        parse_xps_calculation(tmp_path / "xps", structure=cdte)
