@@ -789,3 +789,34 @@ def test_corehole_choices_match_what_feff_accepts():
     # NONE/RPA/FSR are FEFF's own accepted values (rdinp.f90), NOHOLE is
     # this package's alias for NONE.
     assert set(COREHOLE_CHOICES) == {"FSR", "RPA", "NONE", "NOHOLE"}
+
+
+def test_a_feff_setup_writes_its_cell_and_its_spectra_can_be_summed(cdte, vcd, tmp_path):
+    """The sample sum reads each calculation's cell beside its manifest
+    (sample.xas_excess). A FEFF setup wrote none -- its site directories
+    hold clusters -- so a FEFF bulk and defect could not be summed at all
+    ("no vasprun.xml"; found on the NFPP FEFF campaign, 2026-11-03). The
+    cell is written as the manifest's poscar_sha256 was taken."""
+    import hashlib
+
+    import yaml
+
+    from doped_spectra import sample
+
+    bulk = cdte.copy()
+    bulk.make_supercell([2, 2, 2])
+    bulk_dir, defect_dir = tmp_path / "bulk", tmp_path / "defect"
+    generate_xas_calculation(bulk, None, "Te", bulk_dir, edge="K", backend="feff", cluster_radius=5.0)
+    vacancy = [float(x) for x in bulk[0].frac_coords]  # the site the vcd fixture removed
+    generate_xas_calculation(vcd, None, "Te", defect_dir, edge="K", backend="feff", cluster_radius=5.0,
+                             defect_frac_coords=vacancy, max_radius=5.0)
+    for directory in (bulk_dir, defect_dir):
+        manifest = yaml.safe_load((directory / "xas_manifest.yaml").read_text())
+        written = hashlib.sha256((directory / "POSCAR").read_text().encode()).hexdigest()
+        assert written == manifest["provenance"]["poscar_sha256"]
+        _run_fake_feff(directory)  # the same xmu.dat at every site
+
+    excess, per_absorber = sample.xas_excess(defect_dir, bulk_dir, radius=5.0)
+    assert excess.metadata["absorbers_within_radius"] == 4  # v_Cd's four Te neighbours
+    assert np.abs(excess.intensities).max() == pytest.approx(0.0, abs=1e-30)  # identical spectra, no excess
+    assert np.all(np.isfinite(per_absorber.intensities))

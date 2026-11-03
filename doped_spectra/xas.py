@@ -536,9 +536,17 @@ def generate_xas_calculation(
     manifest_path = output_dir / "xas_manifest.yaml" if write_manifest else None
     if write_manifest:
         import yaml
+        from pymatgen.io.vasp.inputs import Poscar
 
         with open(manifest_path, "w") as f:
             yaml.safe_dump(manifest, f, sort_keys=False)
+        # The cell itself, beside the manifest and as its poscar_sha256 was
+        # taken: the site directories hold split-absorber cells (VASP) or
+        # clusters (FEFF, GPAW), none of them the cell, and the sample sum
+        # reads the host's absorber density, the defect's volume and its
+        # sites from it (sample.xas_excess). Without it a FEFF setup could
+        # not be summed at all.
+        (output_dir / "POSCAR").write_text(str(Poscar(structure)))
     return {"manifest_path": manifest_path, "entries": entries, "backend": backend,
             **prepared.result_metadata}
 
