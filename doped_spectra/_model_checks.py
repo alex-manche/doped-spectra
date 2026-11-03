@@ -67,7 +67,8 @@ and is recorded as unchecked -- never as compatible.
 
 - ``"not_run"``: no record;
 - ``"different_weights"``: the record is for other weights (hashes
-  differ, or names differ where no hash exists);
+  differ, or names differ where no hash exists), or for another head of
+  a multi-head model's weights;
 - ``"identity_unverifiable"``: neither side has a file hash, so only
   names could be compared -- a matching name is not matching bytes, and
   this is not called validated;
@@ -437,6 +438,13 @@ def validation_status(validation: dict | None, model: dict | None, *, charge: di
     if not same:
         return {**base, "validated": False, "validation_status": "different_weights",
                 "validation": {**validation, "note": "this validation is for other weights than the model in use"}}
+    # The heads of a multi-head model share their weights, so the hash
+    # cannot tell them apart: another head is another model.
+    if validated_model.get("head") != model.get("head"):
+        return {**base, "validated": False, "validation_status": "different_weights",
+                "validation": {**validation, "note": (
+                    f"this validation is for head {validated_model.get('head')!r} of these weights, and the "
+                    f"model in use is head {model.get('head')!r}")}}
     if identity == "name_only":
         return {**base, "validated": False, "validation_status": "identity_unverifiable",
                 "validation": {**validation, "note": (

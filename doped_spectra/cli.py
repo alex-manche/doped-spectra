@@ -1668,7 +1668,10 @@ def _provider_from_args(args: argparse.Namespace):
 
     if not args.model:
         raise CLIError(f"--backend {args.backend} needs --model")
-    calculator, record = load_model(args.model, device=_device(args))
+    try:
+        calculator, record = load_model(args.model, device=_device(args), head=getattr(args, "model_head", None))
+    except ValueError as exc:
+        raise CLIError(str(exc)) from None
     provider = AseForceProvider(calculator, name=record.get("name"))
     provider.record = record
     return provider
@@ -1703,6 +1706,11 @@ def _check_model_options(args: argparse.Namespace, *, fill: str, backend: str) -
         raise CLIError("--model belongs to --fill mlip or --backend nep")
     if getattr(args, "device", None) is not None and not args.model:
         raise CLIError("--device is where --model runs: give --model (with --fill mlip or --backend nep)")
+    if getattr(args, "model_head", None) is not None and not args.model:
+        raise CLIError("--model-head picks a head of --model: give --model (with --fill mlip or --backend nep)")
+    # Only the hybrid Hessian joins the potential to the DFT at a seam (R).
+    if fill != "mlip" and getattr(args, "allow_level_mismatch", False):
+        raise CLIError("--allow-level-mismatch belongs to --fill mlip")
 
 
 def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True):
@@ -1742,9 +1750,13 @@ def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True)
     from .hessian import MLIPFiller
 
     validation = _validation_from_args(args)
-    calculator, model = load_model(args.model, device=_device(args))
+    try:
+        calculator, model = load_model(args.model, device=_device(args), head=args.model_head)
+    except ValueError as exc:
+        raise CLIError(str(exc)) from None
     return MLIPFiller(calculator, model=model, check=not args.no_conservative_check,
-                      relax=args.mlip_relax, validation=validation)
+                      relax=args.mlip_relax, validation=validation,
+                      allow_level_mismatch=args.allow_level_mismatch)
 
 
 def _validation_from_args(args: argparse.Namespace) -> dict | None:
@@ -1848,10 +1860,22 @@ def _add_fill_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model", default=None, metavar="NAME|PATH|module:function",
         help="The force model of --fill mlip (atoms outside R) or --backend nep (the whole cell): by "
-             "name (mace-mpa-0, mace-mp-0-medium, mace-omat-0, mattersim-v1-5m, ...), a MACE model "
-             "file, a GPUMD nep.txt potential, or module:function returning an ASE calculator. Its "
-             "name, version, weights hash and licence are recorded. A force model gives modes only, "
-             "never intensities",
+             "name (mace-mpa-0, mace-omat-0, mace-matpes-pbe-0, mace-matpes-r2scan-0, mace-mh-0, mace-mh-1, "
+             "mattersim-v1-5m, ...; 'spec info' lists them with the level each was fitted to), a MACE model "
+             "file, a GPUMD nep.txt potential, or module:function returning an ASE calculator. Its name, head, "
+             "version, weights hash, licence and level are recorded. A force model gives modes only, never "
+             "intensities",
+    )
+    parser.add_argument(
+        "--model-head", default=None, metavar="HEAD",
+        help="With --model: the head of a multi-head model, required for one (mace-mh-0/1: omat_pbe, "
+             "matpes_r2scan, omol)",
+    )
+    parser.add_argument(
+        "--allow-level-mismatch", action="store_true",
+        help="--fill mlip: accept a potential fitted to another level of theory than the DFT runs "
+             "(another functional, or other Hubbard U values), and record the difference; otherwise "
+             "it is refused, since the hybrid Hessian's seam at R would join two energy surfaces",
     )
     parser.add_argument(
         "--backend", choices=("vasp", "nep"), default="vasp",
@@ -1985,6 +2009,9 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     )
     validate.add_argument("--dir", required=True, help="A finished --displace-within calculation")
     validate.add_argument("--model", required=True, metavar="NAME|PATH|module:function")
+    validate.add_argument("--model-head", default=None, metavar="HEAD",
+                          help="The head of a multi-head model (mace-mh-0/1); recorded, and the "
+                               "validation applies to that head only")
     validate.add_argument("--device", default="cpu")
     validate.add_argument("--held-out", default=None, metavar="XYZ", help="test.xyz from 'spec ir mlip-data'")
     validate.add_argument("--output", default=None, help="Record to write (default: <dir>/mlip_validation.json)")
@@ -2028,7 +2055,10 @@ def _cmd_ir_mlip_data(args: argparse.Namespace) -> int:
 def _cmd_ir_mlip_validate(args: argparse.Namespace) -> int:
     from .backends.mlip import load_model, validate_model
 
-    calculator, model = load_model(args.model, device=args.device)
+    try:
+        calculator, model = load_model(args.model, device=args.device, head=args.model_head)
+    except ValueError as exc:
+        raise CLIError(str(exc)) from None
     thresholds = {key: getattr(args, key) for key in ("force_rmse_ev_per_ang", "frequency_mae_cm1",
                                                       "frequency_max_cm1", "overlap_median", "overlap_min")
                   if getattr(args, key) is not None}
@@ -2253,7 +2283,7 @@ def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
 #: The filler flags (--fill and what goes with it) are IR and Raman only,
 #: and checked together by ``_check_model_options``.
 _FILL_FLAGS = {"fill", "bulk_fc", "cutoff", "model", "device", "mlip_validation", "mlip_relax",
-               "no_conservative_check"}
+               "no_conservative_check", "model_head", "allow_level_mismatch"}
 _SAMPLE_FLAGS = {
     "optical": {"component", "perturbed_radius"},
     "ir": {"linewidth", "refractive_index", "perturbed_radius", *_FILL_FLAGS},
@@ -2268,7 +2298,8 @@ _SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refract
                       "radius": "--radius", "component": "--component", "perturbed_radius": "--perturbed-radius",
                       "bulk_fc": "--bulk-fc", "cutoff": "--cutoff", "model": "--model", "device": "--device",
                       "mlip_validation": "--mlip-validation", "mlip_relax": "--mlip-relax",
-                      "no_conservative_check": "--no-conservative-check"}
+                      "no_conservative_check": "--no-conservative-check", "model_head": "--model-head",
+                      "allow_level_mismatch": "--allow-level-mismatch"}
 
 
 def _sample_options(args: argparse.Namespace) -> dict:

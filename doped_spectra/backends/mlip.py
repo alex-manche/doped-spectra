@@ -35,7 +35,44 @@ or ``module:function`` returning a calculator. Loaded lazily, in float64.
   MatterSim-v1 MIT (its model card), "intended for research and
   experimental purposes". Every model's name, package version, weights hash
   and licence are recorded; a licence this module does not know is
-  recorded as unknown, not guessed.
+  recorded as unknown, not guessed. MACE-MH-0/1 (the multi-head models)
+  and MACE-MATPES-0 are under the Academic Software License (their release
+  notes, checked 2026-10-23).
+
+Multi-head models (MACE-MH-0, MACE-MH-1) are one set of weights with
+several output heads, each fitted to another dataset; ``head`` (CLI
+``--model-head``) picks one, and a multi-head model is refused without
+it: its release notes name no default. A validation record is matched to
+the head as well as to the weights.
+
+1b. Which level of theory: the model's and the DFT's
+----------------------------------------------------
+The hybrid Hessian joins the potential's force constants to the DFT rows
+at R, so the two should describe one energy surface. Each named model
+records the level its weights were fitted to, and ``run_level`` reads the
+DFT runs' (functional; Hubbard U per element). ``compare_levels`` lists
+what differs, and the filler refuses a difference unless it is accepted
+(``allow_level_mismatch``, CLI ``--allow-level-mismatch``), which records
+it. A model of unknown level (a file without a training record, a
+factory, MatterSim) is recorded as not checked, not refused.
+
+The levels, from the datasets' own methods sections:
+
+- MPtrj (MACE-MP-0; MACE-MPA-0, with sAlex): the Materials Project's
+  PBE(+U), U from pymatgen's MPRelaxSet, applied in oxides and fluorides
+  of Co, Cr, Fe, Mn, Mo, Ni, V and W. sAlex is not checked here.
+- OMat24 (MACE-OMAT-0; MH's ``omat_pbe`` head): PBE(+U), "generated using
+  the MPRelaxSet class defined in the pymatgen" library, U on oxides and
+  fluorides of the same eight elements (Barroso-Luque et al.,
+  arXiv:2410.12771, Sec. 4.2).
+- MatPES (MACE-MATPES-PBE-0 and -R2SCAN-0; MH's ``matpes_r2scan`` head):
+  PBE, or r2SCAN (METAGGA = R2SCAN), with LDAU = False for both (Kaplan et
+  al., arXiv:2503.04070, Table S6).
+
+So a PBE+U calculation with another U than the Materials Project's (NFPP's
+U(Fe) = 4.0 eV against MPRelaxSet's) differs from every one of them, and
+an r2SCAN head differs in the functional as well. The validation gate
+(part 6) is what measures whether the difference matters.
 
 2. Guard: force constants must be reciprocal
 --------------------------------------------
@@ -134,6 +171,8 @@ __all__ = [
     "MAX_TRAINING_FORCE_EV_PER_ANG",
     "VALIDATION_THRESHOLDS",
     "load_model",
+    "run_level",
+    "compare_levels",
     "check_conservative",
     "relax_diagnostic",
     "run_charge",
@@ -145,14 +184,34 @@ __all__ = [
 
 #: Models known by name: how to load them, and the licence of their weights
 #: (part 1). Anything else is allowed, by path or ``module:function``.
+_MP_PBE_U = {"functional": "PBE", "hubbard_u": "materials_project"}
+_PBE = {"functional": "PBE", "hubbard_u": {}}
+_R2SCAN = {"functional": "r2SCAN", "hubbard_u": {}}
+_ASL = "Academic Software License"
+_FOUNDATIONS = "https://github.com/ACEsuit/mace-foundations/releases/download"
+
+#: Models known by name: how to load them, the licence of their weights,
+#: and the level their weights were fitted to (parts 1 and 1b). A
+#: multi-head model lists its heads' levels instead, ``None`` for a head
+#: whose level this module does not know. Model files are given by URL
+#: where older mace-torch releases do not know the name. Anything else is
+#: allowed, by path or ``module:function``.
 KNOWN_MODELS: dict[str, dict] = {
-    "mace-mp-0-small": {"loader": "mace_mp", "model": "small", "licence": "MIT"},
-    "mace-mp-0-medium": {"loader": "mace_mp", "model": "medium", "licence": "MIT"},
-    "mace-mp-0-large": {"loader": "mace_mp", "model": "large", "licence": "MIT"},
-    "mace-mpa-0": {"loader": "mace_mp", "model": "medium-mpa-0", "licence": "MIT"},
-    "mace-omat-0": {"loader": "mace_mp", "model": "medium-omat-0", "licence": "Academic Software License"},
-    "mattersim-v1-1m": {"loader": "mattersim", "model": "MatterSim-v1.0.0-1M.pth", "licence": "MIT"},
-    "mattersim-v1-5m": {"loader": "mattersim", "model": "MatterSim-v1.0.0-5M.pth", "licence": "MIT"},
+    "mace-mp-0-small": {"loader": "mace_mp", "model": "small", "licence": "MIT", "level": _MP_PBE_U, "file": "2023-12-10-mace-128-L0_energy_epoch-249.model"},
+    "mace-mp-0-medium": {"loader": "mace_mp", "model": "medium", "licence": "MIT", "level": _MP_PBE_U, "file": "2023-12-03-mace-128-L1_epoch-199.model"},
+    "mace-mp-0-large": {"loader": "mace_mp", "model": "large", "licence": "MIT", "level": _MP_PBE_U, "file": "MACE_MPtrj_2022.9.model"},
+    "mace-mpa-0": {"loader": "mace_mp", "model": "medium-mpa-0", "licence": "MIT", "level": _MP_PBE_U, "file": "mace-mpa-0-medium.model"},
+    "mace-omat-0": {"loader": "mace_mp", "model": "medium-omat-0", "licence": _ASL, "level": _MP_PBE_U, "file": "mace-omat-0-medium.model"},
+    "mace-matpes-pbe-0": {"loader": "mace_mp", "licence": _ASL, "level": _PBE,
+                          "model": f"{_FOUNDATIONS}/mace_matpes_0/MACE-matpes-pbe-omat-ft.model"},
+    "mace-matpes-r2scan-0": {"loader": "mace_mp", "licence": _ASL, "level": _R2SCAN,
+                             "model": f"{_FOUNDATIONS}/mace_matpes_0/MACE-matpes-r2scan-omat-ft.model"},
+    "mace-mh-0": {"loader": "mace_mp", "licence": _ASL, "model": f"{_FOUNDATIONS}/mace_mh_1/mace-mh-0.model",
+                  "heads": {"omat_pbe": _MP_PBE_U, "matpes_r2scan": _R2SCAN, "omol": None}},
+    "mace-mh-1": {"loader": "mace_mp", "licence": _ASL, "model": f"{_FOUNDATIONS}/mace_mh_1/mace-mh-1.model",
+                  "heads": {"omat_pbe": _MP_PBE_U, "matpes_r2scan": _R2SCAN, "omol": None}},
+    "mattersim-v1-1m": {"loader": "mattersim", "model": "MatterSim-v1.0.0-1M.pth", "licence": "MIT", "level": None},
+    "mattersim-v1-5m": {"loader": "mattersim", "model": "MatterSim-v1.0.0-5M.pth", "licence": "MIT", "level": None},
 }
 
 #: How far a model's force constant may differ between its two ways round
@@ -217,30 +276,45 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def load_model(spec: str, device: str = "cpu", dtype: str = "float64") -> tuple[Any, dict]:
+def load_model(spec: str, device: str = "cpu", dtype: str = "float64", head: str | None = None) -> tuple[Any, dict]:
     """``(ASE calculator, record)`` for ``spec``: a name in ``KNOWN_MODELS``,
     a path to a MACE ``.model`` file, or ``module:function``, which is
-    imported and called with ``device`` and ``dtype`` keywords. The record
-    holds what the spectrum's metadata keeps: name, how it was loaded, the
-    package version, the weights' SHA-256 where a file is known, the
-    licence (``"unknown"`` when this module does not know it)."""
+    imported and called with ``device`` and ``dtype`` keywords. ``head``
+    picks a multi-head model's head (part 1), and is refused for a model
+    with one. The record holds what the spectrum's metadata keeps: name,
+    head, how it was loaded, the package version, the weights' SHA-256
+    where a file is known, the licence (``"unknown"`` when this module does
+    not know it) and the level the weights were fitted to (part 1b)."""
     # ``device`` is what was asked for. What a loader actually runs on is
     # recorded as ``device_effective`` where this module knows it (CPUNEP:
     # always the CPU); otherwise it is what the loader was given.
     record: dict = {"name": spec, "device": device, "device_requested": device,
-                    "device_effective": f"{device} (as passed to the loader; not checked)", "dtype": dtype}
+                    "device_effective": f"{device} (as passed to the loader; not checked)", "dtype": dtype,
+                    "head": head}
     if spec in KNOWN_MODELS:
         known = KNOWN_MODELS[spec]
         record["licence"] = known["licence"]
+        heads = known.get("heads")
+        if heads is not None and head not in heads:
+            raise ValueError(
+                f"{spec} is a multi-head model: pick a head with head= (CLI --model-head), one of "
+                f"{', '.join(heads)}. Its release notes name no default, and the heads were fitted "
+                "to different levels of theory (backends/mlip.py, part 1b)."
+            )
+        if heads is None and head is not None:
+            raise ValueError(f"{spec} has one head: head={head!r} does not apply")
+        record["training_level"] = heads[head] if heads is not None else known.get("level")
         if known["loader"] == "mace_mp":
             mace = _import("mace.calculators", "mace-torch", spec)
-            calculator = mace.mace_mp(model=known["model"], device=device, default_dtype=dtype)
-            record.update(loaded_with=f"mace.calculators.mace_mp(model={known['model']!r})",
+            extra = {"head": head} if head is not None else {}
+            calculator = mace.mace_mp(model=known["model"], device=device, default_dtype=dtype, **extra)
+            record.update(loaded_with=f"mace.calculators.mace_mp(model={known['model']!r}"
+                                      + (f", head={head!r})" if head is not None else ")"),
                           version=_package_version("mace-torch"))
             path = _mace_checkpoint(known["model"])
         else:
             mattersim = _import("mattersim.forcefield", "mattersim", spec)
-            calculator = mattersim.MatterSimCalculator(load_path=known["model"], device=device)
+            calculator = mattersim.MatterSimCalculator(load_path=known["model"], device=device)  # one head
             record.update(loaded_with=f"MatterSimCalculator(load_path={known['model']!r})",
                           version=_package_version("mattersim"))
             path = None
@@ -270,28 +344,197 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64") -> tuple[
         return provider.as_calculator(), record
 
     if Path(spec).exists():
+        known_as = _known_by_file_name(Path(spec))
+        heads = KNOWN_MODELS[known_as].get("heads") if known_as else None
+        if heads is not None and head not in heads:
+            raise ValueError(
+                f"{spec} is {known_as}'s file, a multi-head model: pick a head with head= (CLI "
+                f"--model-head), one of {', '.join(heads)} (backends/mlip.py, part 1b)."
+            )
         mace = _import("mace.calculators", "mace-torch", spec)
-        calculator = mace.MACECalculator(model_paths=str(spec), device=device, default_dtype=dtype)
-        record.update(loaded_with="mace.calculators.MACECalculator(model_paths=...)",
+        extra = {"head": head} if head is not None else {}
+        calculator = mace.MACECalculator(model_paths=str(spec), device=device, default_dtype=dtype, **extra)
+        record.update(loaded_with="mace.calculators.MACECalculator(model_paths=...)"
+                                  + (f", head={head!r}" if head is not None else ""),
                       version=_package_version("mace-torch"), weights_sha256=_sha256(Path(spec)),
                       licence="unknown: a fine-tuned model inherits its foundation model's")
         sidecar = Path(f"{spec}.training.yaml")
+        record["training_level"] = None
+        if known_as:
+            known = KNOWN_MODELS[known_as]
+            record.update(recognised_as=f"{known_as}, by its file name", licence=known["licence"],
+                          training_level=heads[head] if heads is not None else known.get("level"))
         if sidecar.exists():
             import yaml
 
             record["training"] = yaml.safe_load(sidecar.read_text())
+            record["training_level"] = _level_from_settings((record["training"] or {}).get("settings"))
         return calculator, record
 
+    if head is not None:
+        raise ValueError(f"head={head!r} applies to a named multi-head model or a MACE model file, not {spec!r}")
     if ":" in spec:
         module_name, function_name = spec.split(":", 1)
         factory = getattr(importlib.import_module(module_name), function_name)
         calculator = factory(device=device, dtype=dtype)
         record.update(loaded_with=f"{spec}(device, dtype)", version=None,
-                      weights_sha256="not recorded: a factory", licence="unknown")
+                      weights_sha256="not recorded: a factory", licence="unknown", training_level=None)
         return calculator, record
     raise ValueError(
         f"model={spec!r} is not a known name ({', '.join(KNOWN_MODELS)}), a model file, or "
         "'module:function' returning an ASE calculator"
+    )
+
+
+def _known_by_file_name(path: Path) -> str | None:
+    """The KNOWN_MODELS name whose published file this is, by file name: a
+    model downloaded by hand (on a cluster whose home directory has no room
+    for MACE's cache) keeps its heads and level. A fine-tuned model has its
+    own name, and its training record instead."""
+    for name, known in KNOWN_MODELS.items():
+        published = known.get("file") or (Path(known["model"]).name if str(known.get("model", "")).startswith("http")
+                                          else None)
+        if published == path.name:
+            return name
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Levels of theory: the model's and the DFT's (part 1b)
+# ---------------------------------------------------------------------------
+
+_METAGGA = {"R2SCAN": "r2SCAN", "SCAN": "SCAN", "RSCAN": "rSCAN"}
+_GGA = {"PE": "PBE", "PS": "PBEsol", "91": "PW91", "RP": "RPBE", "AM": "AM05"}
+
+
+def _true(value) -> bool:
+    return str(value).strip().strip(".").upper() in ("T", "TRUE", "1")
+
+
+def _functional(incar: dict) -> str:
+    metagga = str(incar.get("METAGGA") or "").strip().upper()
+    if metagga and metagga not in ("NONE", "--"):
+        return _METAGGA.get(metagga, metagga)
+    if _true(incar.get("LHFCALC", False)):
+        return "hybrid (LHFCALC)"
+    gga = str(incar.get("GGA") or "PE").strip().upper()
+    return _GGA.get(gga, gga)
+
+
+def _hubbard_u(incar: dict, species: list[str]) -> dict[str, float]:
+    if not _true(incar.get("LDAU", False)):
+        return {}
+    values = incar.get("LDAUU") or []
+    if isinstance(values, str):
+        values = [float(v) for v in values.split()]
+    if len(values) != len(species):
+        raise ValueError(f"LDAUU has {len(values)} values for {len(species)} species {species}")
+    return {el: float(u) for el, u in zip(species, values) if abs(float(u)) > 1e-9}
+
+
+def _level_from_settings(settings: dict | None) -> dict | None:
+    """The level of a training record's settings (``_settings``), or None."""
+    if not settings or not settings.get("POTCAR"):
+        return None
+    species = [str(p).split()[1].split("_")[0] if " " in str(p) else str(p).split("_")[0] for p in settings["POTCAR"]]
+    try:
+        return {"functional": _functional(settings), "hubbard_u": _hubbard_u(settings, species)}
+    except ValueError:
+        return None
+
+
+def run_level(run: str | Path) -> dict:
+    """The level of theory of a VASP run (a directory, or its vasprun.xml):
+    ``{"functional", "hubbard_u": {element: U}}``, from the directory's
+    INCAR and POSCAR where they are there, else from vasprun.xml's echo of
+    them (part 1b)."""
+    run = Path(run)
+    directory = run if run.is_dir() else run.parent
+    if (directory / "INCAR").exists() and (directory / "POSCAR").exists():
+        from pymatgen.io.vasp.inputs import Incar, Poscar
+
+        incar = dict(Incar.from_file(directory / "INCAR"))
+        species = list(Poscar.from_file(directory / "POSCAR", check_for_potcar=False).site_symbols)
+    else:
+        incar, species = _vasprun_incar_and_species(run if run.is_file() else directory / "vasprun.xml")
+    return {"functional": _functional(incar), "hubbard_u": _hubbard_u(incar, species)}
+
+
+def _vasprun_incar_and_species(path: Path) -> tuple[dict, list[str]]:
+    """The <incar> echo and the species of a vasprun.xml (gzipped or not),
+    read as far as needed: a trimmed fixture keeps both."""
+    import xml.etree.ElementTree as ET
+
+    from monty.io import zopen
+
+    if not path.exists() and Path(f"{path}.gz").exists():
+        path = Path(f"{path}.gz")
+    incar: dict = {}
+    species: list[str] = []
+    with zopen(str(path), "rb") as handle:
+        for _, element in ET.iterparse(handle, events=("end",)):
+            if element.tag == "incar":
+                for item in element:
+                    text = (item.text or "").strip()
+                    incar[item.get("name")] = text.split() if item.tag == "v" else text
+            elif element.tag == "array" and element.get("name") == "atomtypes":
+                species = [row.find("c").text.strip().split("_")[0] for row in element.iter("rc")]
+            if incar and species:
+                break
+    if not incar:
+        raise ValueError(f"{path}: no <incar> echo to read the level of theory from")
+    if isinstance(incar.get("LDAUU"), list):
+        incar["LDAUU"] = [float(v) for v in incar["LDAUU"]]
+    return incar, species
+
+
+def _materials_project_u(elements: list[str]) -> dict[str, float]:
+    """The U the Materials Project's PBE+U gives these elements: pymatgen's
+    MPRelaxSet, keyed by the most electronegative element (O, F), as
+    MPRelaxSet applies it."""
+    from pymatgen.core import Element
+    from pymatgen.io.vasp.sets import MPRelaxSet
+
+    table = MPRelaxSet.CONFIG["INCAR"]["LDAUU"]
+    anion = max(elements, key=lambda el: Element(el).X)
+    values = table.get(anion, {})
+    return {el: float(values[el]) for el in elements if el in values and abs(float(values[el])) > 1e-9}
+
+
+def compare_levels(model: dict | None, dft: dict | None, elements: list[str]) -> dict:
+    """What differs between the level a model was fitted to and the DFT's
+    (part 1b), for a cell of ``elements``: ``{"status", "model", "dft",
+    "differ"}``. ``status`` is ``"same"``, ``"differ"``, or ``"not
+    checked: ..."`` where either level is unknown."""
+    level = (model or {}).get("training_level")
+    if level is None:
+        return {"status": "not checked: the model's training level is not known", "dft": dft, "differ": {}}
+    if dft is None:
+        return {"status": "not checked: the DFT runs' INCAR could not be read", "model": level, "differ": {}}
+    u = level["hubbard_u"]
+    model_u = _materials_project_u(elements) if u == "materials_project" else dict(u)
+    resolved = {"functional": level["functional"], "hubbard_u": model_u,
+                "hubbard_u_from": "Materials Project (pymatgen MPRelaxSet)" if u == "materials_project" else "dataset"}
+    differ: dict = {}
+    if resolved["functional"] != dft["functional"]:
+        differ["functional"] = {"model": resolved["functional"], "dft": dft["functional"]}
+    for el in sorted(set(model_u) | set(dft["hubbard_u"])):
+        a, b = model_u.get(el, 0.0), dft["hubbard_u"].get(el, 0.0)
+        if abs(a - b) > 1e-3:
+            differ[f"U({el})"] = {"model": a, "dft": b}
+    return {"status": "differ" if differ else "same", "model": resolved, "dft": dft, "differ": differ}
+
+
+def level_refusal(comparison: dict) -> str | None:
+    """The message a level difference is refused with, or None."""
+    if comparison.get("status") != "differ":
+        return None
+    shown = "; ".join(f"{k}: {v['model']} in the model, {v['dft']} in the DFT" for k, v in comparison["differ"].items())
+    return (
+        f"The potential was fitted to another level of theory than these DFT runs ({shown}). The hybrid "
+        "Hessian joins the two at R, so its seam would be between two energy surfaces. Measure it with "
+        "'spec ir mlip-validate' and accept it with allow_level_mismatch=True (CLI --allow-level-mismatch), "
+        "which records the difference (backends/mlip.py, part 1b)."
     )
 
 
@@ -459,7 +702,26 @@ def mlip_status() -> list[str]:
             lines.append(f"[{state}] {display} ({version or 'not installed'}) -- {str(exc).splitlines()[0]}")
         else:
             lines.append(f"[OK]      {display} {version}")
+    lines.append("Models by name (--model; --model-head for a multi-head one), and the level each was fitted to:")
+    for name, known in KNOWN_MODELS.items():
+        if "heads" in known:
+            level = ", ".join(f"{head} ({describe_level(lv)})" for head, lv in known["heads"].items())
+            lines.append(f"  {name}: heads {level}; {known['licence']}")
+        else:
+            lines.append(f"  {name}: {describe_level(known.get('level'))}; {known['licence']}")
     return lines
+
+
+def describe_level(level: dict | None) -> str:
+    """A training level in words."""
+    if level is None:
+        return "level not known here"
+    u = level["hubbard_u"]
+    if u == "materials_project":
+        return f"{level['functional']}+U, Materials Project U"
+    if u:
+        return f"{level['functional']}+U, " + ", ".join(f"U({el}) = {v:g}" for el, v in u.items())
+    return f"{level['functional']}, no U"
 
 
 # ---------------------------------------------------------------------------
@@ -869,6 +1131,9 @@ def validate_model(
         "thresholds": limits,
         "model": model,
         **gate.provenance(),
+        # Recorded, not a check: the frequencies above measure what a level
+        # difference does, which is what the gate is for (part 1b).
+        "training_level": compare_levels(model, rows.level, sorted({s.specie.symbol for s in rows.structure})),
         # What a pass covers, so a later use can be checked against it
         # (_model_checks.validation_status): this cell's charge state and
         # species, and the two quantities compared -- not every task.

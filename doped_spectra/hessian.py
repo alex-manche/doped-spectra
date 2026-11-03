@@ -237,6 +237,7 @@ class DisplacementRows(DefectRegion):
     n_calcs: int
     poscar_sha256: str | None = None
     charge: int | None = None
+    level: dict | None = None  # the runs' functional and U (backends.mlip.run_level)
     #: ``_model_checks.runs_charge_info`` over every displacement run: the
     #: charge's status (neutral, charged, unknown, unreadable) and source.
     charge_info: dict | None = None
@@ -831,7 +832,10 @@ class MLIPFiller:
     potential, as a diagnostic of how far the DFT geometry is from its
     minimum. ``validation``: the record ``backends.mlip.validate_model``
     returned for this model; only a passing one marks the spectrum
-    ``validated``.
+    ``validated``. ``allow_level_mismatch``: accept a model fitted to
+    another level of theory than the DFT rows (another functional, another
+    U), and record the difference; otherwise it is refused
+    (``backends/mlip.py``, part 1b).
     """
 
     calculator: Any
@@ -840,6 +844,7 @@ class MLIPFiller:
     check: bool = True
     relax: bool = False
     validation: dict | None = None
+    allow_level_mismatch: bool = False
     name: ClassVar[str] = "mlip"
 
     def force_constants(self, rows: DisplacementRows) -> tuple[np.ndarray, dict, None]:
@@ -848,7 +853,13 @@ class MLIPFiller:
         at the undisplaced geometry for the residual forces."""
         from pymatgen.io.ase import AseAtomsAdaptor
 
-        from .backends.mlip import RESIDUAL_FORCE_WARN_EV_PER_ANG, check_conservative, relax_diagnostic
+        from .backends.mlip import (
+            RESIDUAL_FORCE_WARN_EV_PER_ANG,
+            check_conservative,
+            compare_levels,
+            level_refusal,
+            relax_diagnostic,
+        )
 
         from ._model_checks import check_charge_compatibility, model_charge_capability
 
@@ -863,6 +874,12 @@ class MLIPFiller:
             route="hybrid Hessian, mlip filler", stacklevel=4,
         )
         structure = rows.structure
+        levels = compare_levels(model, rows.level, sorted({site.specie.symbol for site in structure}))
+        refusal = level_refusal(levels)
+        if refusal and not self.allow_level_mismatch:
+            raise ValueError(refusal)
+        if refusal:
+            levels = {**levels, "accepted": "allow_level_mismatch=True"}
         guard = (check_conservative(self.calculator, structure) if self.check
                  else {"status": "skipped (check=False, CLI --no-conservative-check)"})
         atoms = AseAtomsAdaptor.get_atoms(structure)
@@ -920,6 +937,7 @@ class MLIPFiller:
             # symmetrises it: a reciprocity check on these finite differences,
             # necessary for forces that are an energy gradient, not a proof.
             "force_constant_asymmetry": asymmetry,
+            "training_level": levels,
             "charge_check": charge_check,
         }
         if self.relax:
