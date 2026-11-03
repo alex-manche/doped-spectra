@@ -89,6 +89,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
+from ._convergence import require_scf_converged, scf_gate
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from ._vendored.spectroscopy import raman as _raman
@@ -443,6 +444,7 @@ def collect_dielectric_tensors(
     dirs: dict[float, str | Path],
     cell_volume: float,
     vasprun_name: str = "vasprun.xml",
+    allow_unconverged: bool = False,
 ) -> np.ndarray:
     """Parse the electronic dielectric tensor from each finished LEPSILON
     calculation in ``dirs`` and compute the Raman activity tensor of one
@@ -462,6 +464,10 @@ def collect_dielectric_tensors(
         Volume (Ang^3) of the *undisplaced* cell, e.g. ``structure.volume``.
     vasprun_name
         Filename to look for inside each directory.
+    allow_unconverged
+        Read a run whose SCF stopped at NELM short of EDIFF anyway, with a
+        warning. By default it is refused: VASP exits normally then, and
+        its eps is that of an unfinished density (``_convergence.py``).
 
     Returns
     -------
@@ -476,6 +482,13 @@ def collect_dielectric_tensors(
     Only the standard LEPSILON output is supported -- see ``_read_epsilon``
     and ``_vendored/README.md`` for the LOPTICS/density-density caveat.
     """
+    with scf_gate(allow_unconverged):
+        require_scf_converged([Path(d) / vasprun_name for d in dirs.values()], "dielectric runs")
+    return _activity_tensor(dirs, cell_volume, vasprun_name)
+
+
+def _activity_tensor(dirs: dict[float, str | Path], cell_volume: float, vasprun_name: str) -> np.ndarray:
+    """``collect_dielectric_tensors`` after its SCF check."""
     q_disps = list(dirs.keys())
     eps_tensors = [
         _read_epsilon(Path(dirs[q]) / vasprun_name) for q in q_disps
@@ -491,6 +504,7 @@ def raman_spectrum(
     dirs: dict[int, dict[float, str | Path]],
     vasprun_name: str = "vasprun.xml",
     metadata: dict | None = None,
+    allow_unconverged: bool = False,
 ) -> Spectrum:
     """End-to-end Raman post-processing: for each mode in
     ``displacement_sets``, collect its Raman activity tensor via
@@ -522,6 +536,11 @@ def raman_spectrum(
         Merged into the returned ``Spectrum.metadata`` (after
         ``technique``/``mode_indices``/``raman_tensors``, so caller keys
         win on collision).
+    allow_unconverged
+        Read runs whose SCF stopped at NELM short of EDIFF anyway, with a
+        warning, and list them in ``metadata["scf_convergence"]``. By
+        default every run is checked first and any such run refused
+        (``_convergence.py``).
 
     Returns
     -------
@@ -535,13 +554,17 @@ def raman_spectrum(
     to the eigendisplacements ``displacement_sets`` was built from.
     """
     mode_indices = sorted(displacement_sets)
+    with scf_gate(allow_unconverged) as gate:
+        require_scf_converged(
+            [Path(d) / vasprun_name for j in mode_indices for d in dirs[j].values()], "dielectric runs",
+        )
 
     positions = np.empty(len(mode_indices))
     intensities = np.empty(len(mode_indices))
     tensors: dict[int, list] = {}
 
     for i, j in enumerate(mode_indices):
-        tensor = collect_dielectric_tensors(dirs[j], cell_volume, vasprun_name)
+        tensor = _activity_tensor(dirs[j], cell_volume, vasprun_name)
         positions[i] = displacement_sets[j]["frequency_cm1"]
         intensities[i] = _raman.scalar_average_raman_activity_tensor(tensor)
         tensors[j] = tensor.tolist()
@@ -550,6 +573,7 @@ def raman_spectrum(
         "technique": "Raman",
         "mode_indices": mode_indices,
         "raman_tensors": tensors,
+        **gate.provenance(),
         **(metadata or {}),
     }
     return Spectrum(
@@ -848,6 +872,7 @@ def parse_raman_calculation(
     structure: Structure | None = None,
     vasprun_name: str = "vasprun.xml",
     metadata: dict | None = None,
+    allow_unconverged: bool = False,
 ) -> Spectrum:
     """Reload ``raman_manifest.yaml`` written by ``generate_raman_
     calculation`` and run the full parse -> Raman activity tensor ->
@@ -874,6 +899,9 @@ def parse_raman_calculation(
         ``phonopy_disp_yaml``, ``mode_filter_description``,
         ``mode_selection``) and everything ``raman_spectrum`` itself adds,
         so caller keys win on collision.
+    allow_unconverged
+        As ``raman_spectrum``'s: read runs whose SCF stopped at NELM anyway,
+        recorded.
 
     Returns
     -------
@@ -924,4 +952,4 @@ def parse_raman_calculation(
         **(metadata or {}),
     }
 
-    return raman_spectrum(cell_volume, displacement_sets, dirs, vasprun_name, md)
+    return raman_spectrum(cell_volume, displacement_sets, dirs, vasprun_name, md, allow_unconverged)

@@ -277,6 +277,71 @@ function, or `--electron-count-tol` / `--magnetisation-tol` on
 `spec xps parse` and `spec xas parse`. FEFF and GPAW directories have no
 OUTCAR and are unaffected.
 
+## VASP exits 0 at NELM
+
+VASP stops at NELM electronic steps whether or not the SCF met EDIFF. It
+then writes its outputs and exits normally. Slurm says COMPLETED. The
+forces, dielectric tensors, Born charges, EFGs, hyperfine tensors, core
+levels and optical data in those outputs belong to an unfinished density.
+
+This happened. The NFPP IR local-mode array (BlueBEAR job 58424556,
+`studies/2026-10-21_nfpp_irloc` on BlueBEAR) ran 126 displacement statics. 123 of
+them ended at NELM = 200, with a last energy change of 1e-6 to 5e-3 eV
+against EDIFF 1e-8. A Hessian built from those forces is noise. Nothing
+said so: the only hint would have been an imaginary mode, after the fact.
+
+So every parser now checks each VASP run before it reads it, and refuses
+one whose SCF stopped at NELM:
+
+- `spec ir parse`, `spec ir mlip-data`, `spec ir mlip-validate`
+- `spec raman setup` (the IR modes it reads) and `spec raman parse`
+- `spec nmr parse`, `spec xps parse`, `spec xas parse`
+- `spec optical parse` and `spec optical das`, `spec tas parse`
+- `spec xrd sample`, `spec sample` and `spec report`
+- `--alignment-from-outcars`
+
+The refusal names each run, its steps and NELM, and its last energy
+change against EDIFF.
+
+How it decides, in `doped_spectra/_convergence.py`:
+
+- VASP stops a loop before NELM only when it has converged. So fewer steps
+  than NELM is converged.
+- A loop that ran all NELM steps is converged only if its last step met
+  EDIFF anyway: |dE| and |d eps| below EDIFF.
+- The steps come from `OSZICAR`, judged against NELM and EDIFF in the
+  `INCAR` beside it. Without an OSZICAR, from `vasprun.xml`, then from the
+  `OUTCAR`, each judged against its own recorded settings.
+- Every loop counts: each ionic step of an IBRION = 5/6 run, and each
+  linear-response loop of a LEPSILON run.
+- A directory with none of these files cannot be checked, and is read as
+  before.
+
+Two cases are not refused:
+
+- **NELM = 1.** One step was asked for, so it is not an SCF. This is the
+  second stage of a two-stage optical run (ISTART = 1, ALGO = Exact,
+  NELM = 1). It is also a hyperfine run set up with `post_scf=True`
+  (ISTART = 1, NELM = 1). Such a step is only as good as the ground state
+  it read. When
+  that ground state ran in the same directory and was kept as
+  `OSZICAR.stage1` (with `INCAR.stage1`), it is checked like any run.
+- **The earlier ionic steps of a relaxation**, where only the last is
+  read: the stresses `spec xrd sample` takes from fixed-cell relaxations.
+  For training data, `spec ir mlip-data` drops a relaxation's ionic steps
+  that hit NELM and counts them in the manifest
+  (`dropped_unconverged_scf`). The steps after them are kept.
+
+To read unconverged runs anyway, pass `--allow-unconverged`
+(`allow_unconverged=True` in Python). It warns, and lists every run it let
+through under `scf_convergence` in the output's metadata.
+
+Better: check OSZICAR as the first runs of an array finish, before the
+rest run. A job script can exit 1 when a run reaches NELM, so that Slurm
+says FAILED. For a cell that will not converge, find an SCF recipe on one
+run first. The NFPP defect cells converged from scratch only with
+ALGO = All.
+
 ## DFPT Born charges on a charged supercell
 
 `LEPSILON` with a charged defect supercell relies on a compensating

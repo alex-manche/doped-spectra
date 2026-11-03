@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<modeling>
+ <generator>
+  <i name="program" type="string">vasp </i>
+  <i name="version" type="string">6.6.0  </i>
+ </generator>
+ <incar>
+  <i type="string" name="ALGO">Normal</i>
+  <i type="int" name="NELM">     4</i>
+  <i name="EDIFF">      0.00000001</i>
+ </incar>
+ <parameters>
+  <separator name="electronic" >
+   <i name="EDIFF">      0.00000001</i>
+   <i type="int" name="IALGO">    38</i>
+   <separator name="electronic convergence" >
+    <i type="int" name="NELM">     4</i>
+    <i type="int" name="NELMIN">     2</i>
+   </separator>
+  </separator>
+  <separator name="linear response parameters" >
+   <i type="logical" name="LEPSILON"> F  </i>
+  </separator>
+ </parameters>
+ <calculation>
+  <scstep>
+   <energy>
+    <i name="alphaZ">   1561.25502315 </i>
+    <i name="ewald"> -33124.52453846 </i>
+    <i name="e_fr_energy">    532.48117512 </i>
+    <i name="e_wo_entrp">    532.48117512 </i>
+    <i name="e_0_energy">    532.48117512 </i>
+   </energy>
+  </scstep>
+  <scstep>
+   <energy>
+    <i name="e_fr_energy">    409.11735844 </i>
+    <i name="e_wo_entrp">    409.11735844 </i>
+    <i name="e_0_energy">    409.11735844 </i>
+   </energy>
+  </scstep>
+  <scstep>
+   <energy>
+    <i name="e_fr_energy">    409.09347105 </i>
+    <i name="e_wo_entrp">    409.09347105 </i>
+    <i name="e_0_energy">    409.09347105 </i>
+   </energy>
+  </scstep>
+  <scstep>
+   <energy>
+    <i name="alphaZ">   1561.25502315 </i>
+    <i name="ewald"> -33124.52453846 </i>
+    <i name="e_fr_energy">    409.09136005 </i>
+    <i name="e_wo_entrp">    409.09136005 </i>
+    <i name="e_0_energy">    409.09136005 </i>
+   </energy>
+  </scstep>
+  <varray name="forces" >
+   <v>       0.00000000       0.00000000       0.00000000 </v>
+  </varray>
+ </calculation>
+</modeling>

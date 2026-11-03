@@ -221,6 +221,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
+from ._convergence import require_scf_converged, scf_gate
 from ._files import poscar_sha256
 from ._manifest import read_manifest
 from ._density_check import (
@@ -548,6 +549,7 @@ def parse_xas_calculation(
     metadata: dict | None = None,
     electron_count_tol_e: float = ELECTRON_COUNT_TOL_E,
     magnetisation_tol_mu_b: float = MAGNETISATION_TOL_MU_B,
+    allow_unconverged: bool = False,
 ) -> dict:
     """Parse a completed ``generate_xas_calculation`` directory into a
     per-site ``Spectrum`` dict plus the multiplicity-weighted total.
@@ -577,6 +579,12 @@ def parse_xas_calculation(
         via ``xmu.dat``/``feff.inp`` (see ``backends.feff.read_xmu_spectrum``).
     metadata
         Merged into every returned ``Spectrum.metadata``.
+    allow_unconverged
+        ``backend="vasp"`` only: read a site whose SCF stopped at NELM
+        short of EDIFF anyway, with a warning, recorded in every
+        ``Spectrum.metadata["scf_convergence"]``. By default it is refused
+        (``_convergence.py``): the density check does not see a run whose
+        density still integrates to NELECT.
 
     Returns
     -------
@@ -631,7 +639,13 @@ def parse_xas_calculation(
     # Before any spectrum is read. VASP only: FEFF and GPAW directories
     # carry no OUTCAR, and neither engine solves a periodic SCF whose
     # electron count could drift in the first place.
+    gate = scf_gate(allow_unconverged)
     if backend == "vasp":
+        with gate:
+            require_scf_converged(
+                [root / name / outcar_name for name in dict.fromkeys(e["dir"] for e in manifest["entries"])],
+                "core-hole runs",
+            )
         refuse_unconverged_densities(
             root, manifest_path, manifest["entries"], outcar_name,
             electron_count_tol_e, magnetisation_tol_mu_b,
@@ -651,7 +665,8 @@ def parse_xas_calculation(
             caller="parse_xas_calculation", command="spec xas parse",
         )
 
-    parser = engine.xas_parser(root, manifest, outcar_name)
+    with gate:
+        parser = engine.xas_parser(root, manifest, outcar_name)
     is_defect_calculation = (
         manifest["provenance"].get("defect_frac_coords") is not None
         or manifest["provenance"].get("max_radius") is not None
@@ -659,13 +674,15 @@ def parse_xas_calculation(
     common_metadata = {
         "technique": parser.kind.upper(), "backend": backend,
         "is_defect_calculation": is_defect_calculation,
+        **gate.provenance(),
     }
     curves: dict[str, XASCurve] = {}
     site_spectra: dict[int, Spectrum] = {}
     for entry in manifest["entries"]:
         directory = entry["dir"]
         if directory not in curves:
-            curves[directory] = parser.read_site(entry)
+            with gate:
+                curves[directory] = parser.read_site(entry)
         curve = curves[directory]
         md = {
             **common_metadata,

@@ -39,6 +39,25 @@ Generated: **2026-08-12** (per each OUTCAR's own `executed on` timestamp).
 | `CdTe_doped_thermo/CdTe_LZ_thermo_wout_meta.json.gz` | CdTe intrinsic defects (v_Cd, v_Te, Cd_Te, Te_Cd, Cd_i, Te_i), band gap 1.499 eV, chemical potential limits `Cd-CdTe` and `CdTe-Te`, bulk DOS included | Dark defect state for TAS (`from_doped.dark_defect_state`) | Not VASP output at all: a doped `DefectThermodynamics`, parsed by doped from its authors' CdTe runs. **doped's own example**, so doped's numbers are the reference. See below. |
 | `CdTe_prim_LOPTICS/lvel_isym0/`, `CdTe_prim_LOPTICS/no_lvel_symmetry_on/` (each `vasprun.xml.gz` + `WAVEDER`) | CdTe **primitive cell** (2 atoms), PBE, Γ-centred 4×4×4, `LOPTICS=T NBANDS=24 NEDOS=2000 ISMEAR=0 SIGMA=0.05`. `lvel_isym0` adds `LVEL=T ISYM=0` (36 k-points); `no_lvel_symmetry_on` has neither (8 irreducible k-points) | Transient absorption (`tas.py`) | TAS needs a WAVEDER on a dense mesh, which the Γ-only 64-atom cells cannot give. These are **PyTASER's own fixtures**, so they are also the reference for its numbers. VASP **6.3.0**, not 6.6.0. See below. |
 
+### The one exception: `scf_convergence/` is synthetic
+
+`scf_convergence/` holds the only hand-written files here. They pin
+`_convergence.py`, which refuses a run whose SCF stopped at NELM. Every
+real fixture above converged, so none of them can show a refusal. Each
+file is cut down to the lines the check reads, in VASP 6.6.0's own
+formats:
+
+| Directory | What it is | Expected |
+|---|---|---|
+| `nelm_reached/` | `INCAR` (NELM = 12, EDIFF = 1E-06) and an `OSZICAR` of 12 steps, last dE -1.3E-04. The step lines are those of a real ALGO = All run that reached NELM = 200 (T-Nb2O5, `CGA:` prefix), renumbered | refused |
+| `converged/` | the same, converged in 9 steps, last dE -4.1E-07 | passes |
+| `two_stage_optical/` | the NFPP tier-1 optical layout: `INCAR.stage1`/`OSZICAR.stage1` (ALGO = All, converged), then `INCAR` (ISTART = 1, ALGO = Exact, NELM = 1, LOPTICS) and a one-step `OSZICAR`. Its `DIA:` prefix is not confirmed against a real Exact run; the check does not read it | passes |
+| `vasprun_nelm/` | a `vasprun.xml` with NELM = 4 in `<parameters>` and four `<scstep>`s, in the layout of `CdTe_bulk_IR/`'s | refused |
+| `outcar_nelm/` | an `OUTCAR` with the INCAR echo, the parameter block (NELM = 4), four `Iteration` blocks and VASP 6's "aborting loop EDIFF was not reached (unconverged)" | refused |
+
+`tests/test_convergence.py` uses them, and checks that the real fixtures
+above all pass.
+
 ## What each fixture pins, and why
 
 ### `CdTe_doped_thermo/` (dark defect states: doped's own CdTe example)

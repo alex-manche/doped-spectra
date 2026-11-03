@@ -183,6 +183,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
+from ._convergence import require_scf_converged, scf_gate
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
@@ -535,6 +536,7 @@ def parse_xps_calculation(
     metadata: dict | None = None,
     electron_count_tol_e: float = ELECTRON_COUNT_TOL_E,
     magnetisation_tol_mu_b: float = MAGNETISATION_TOL_MU_B,
+    allow_unconverged: bool = False,
 ) -> XPSResult:
     """Parse a completed ``generate_xps_calculation`` directory into an
     ``XPSResult``.
@@ -568,6 +570,12 @@ def parse_xps_calculation(
         the file and needs no second calculation, so it applies to a
         one-site set and to ``method="initial_state"`` as well; only the
         cross-site half needs a set.
+    allow_unconverged
+        Read a run whose SCF stopped at NELM short of EDIFF anyway, with a
+        warning, recorded in ``metadata["scf_convergence"]``. By default it
+        is refused (``_convergence.py``): VASP exits normally at NELM, and
+        the density check below does not see a run whose density still
+        integrates to NELECT.
 
     **A directory is refused, not warned about, when its calculations did
     not converge to the electronic state they were set up for.** A final
@@ -618,6 +626,11 @@ def parse_xps_calculation(
 
     method = manifest["provenance"]["method"]
     sites: list[XPSSiteResult] = []
+
+    runs = [root / outcar_name] if method == "initial_state" else \
+        [root / name / outcar_name for name in dict.fromkeys(entry["dir"] for entry in manifest["entries"])]
+    with scf_gate(allow_unconverged) as gate:
+        require_scf_converged(runs, "core-level runs")
 
     # Before any eigenvalue is read, in either mode: a density that is not
     # the one the run was set up for makes everything derived from it
@@ -711,6 +724,7 @@ def parse_xps_calculation(
         # populated when generate_xps_calculation itself was given
         # defect_frac_coords, and are the manifest's, not recomputed here.
         "defect_frac_coords": manifest["provenance"].get("defect_frac_coords"),
+        **gate.provenance(),
         **(metadata or {}),
     }
     return XPSResult(method=method, sites=sites, structure=structure, metadata=md)

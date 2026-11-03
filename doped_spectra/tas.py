@@ -297,6 +297,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
+from ._convergence import require_scf_converged, scf_gate
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
@@ -521,6 +522,7 @@ def parse_tas_calculation(
     waveder_name: str = "WAVEDER",
     check_against_vasp: bool = True,
     metadata: dict | None = None,
+    allow_unconverged: bool = False,
 ) -> OpticalTransitions:
     """Read a completed LOPTICS calculation (``vasprun.xml`` +
     ``WAVEDER``) into ``OpticalTransitions``.
@@ -545,6 +547,13 @@ def parse_tas_calculation(
         ``metadata["dielectric_self_check"]``. Skipped, with a note, for
         tetrahedron smearing (ISMEAR <= -2), whose eps2 is not a smeared
         sum this can rebuild.
+    allow_unconverged
+        Read a run whose SCF stopped at NELM short of EDIFF anyway, with a
+        warning, recorded in ``metadata["scf_convergence"]``. By default it
+        is refused (``_convergence.py``): its matrix elements and
+        occupations are those of an unfinished density. A two-stage run's
+        ALGO = Exact, NELM = 1 stage passes, and its ``*.stage1`` ground
+        state is checked.
 
     Raises
     ------
@@ -570,6 +579,8 @@ def parse_tas_calculation(
             "does not contain."
         )
 
+    with scf_gate(allow_unconverged) as gate:
+        require_scf_converged([vasprun_path], "LOPTICS runs")
     vasprun = Vasprun(str(vasprun_path), parse_potcar_file=False, parse_projected_eigen=False)
     parameters = vasprun.parameters
     for tag in ("LNONCOLLINEAR", "LSORBIT"):
@@ -650,6 +661,7 @@ def parse_tas_calculation(
             "waveder_stored_bands": stored_bands,
             "calculation_ismear": parameters.get("ISMEAR"),
             "calculation_sigma_eV": parameters.get("SIGMA"),
+            **gate.provenance(),
             **(metadata or {}),
         },
     )
