@@ -820,3 +820,32 @@ def test_a_feff_setup_writes_its_cell_and_its_spectra_can_be_summed(cdte, vcd, t
     assert excess.metadata["absorbers_within_radius"] == 4  # v_Cd's four Te neighbours
     assert np.abs(excess.intensities).max() == pytest.approx(0.0, abs=1e-30)  # identical spectra, no excess
     assert np.all(np.isfinite(per_absorber.intensities))
+
+
+def test_feff_folders_sum_site_by_site_against_their_own_bulk_sites(tmp_path):
+    """End to end, from FEFF setups: a bulk whose Te are two inequivalent
+    sites, and a Te vacancy in it. With the same spectrum at every site, an
+    absorber unchanged from its own bulk site adds nothing, and the vacancy
+    takes one absorber's spectrum away: the excess is exactly minus one
+    spectrum per defect, where the bulk's mean gave zero."""
+    from doped_spectra import sample
+
+    cell = Structure(Lattice.orthorhombic(5.0, 5.0, 7.0), ["Te", "Te", "Cd"],
+                     [[0, 0, 0], [0.5, 0.5, 0.35], [0, 0, 0.5]])
+    bulk = cell * (2, 1, 1)  # Te sites {0, 1} and {2, 3}
+    vacancy = [float(x) for x in bulk[1].frac_coords]
+    defect = bulk.copy()
+    defect.remove_sites([1])
+    bulk_dir, defect_dir = tmp_path / "bulk", tmp_path / "defect"
+    generate_xas_calculation(bulk, None, "Te", bulk_dir, edge="K", backend="feff", cluster_radius=4.0)
+    generate_xas_calculation(defect, None, "Te", defect_dir, edge="K", backend="feff", cluster_radius=4.0,
+                             defect_frac_coords=vacancy, max_radius=6.0)
+    for directory in (bulk_dir, defect_dir):
+        _run_fake_feff(directory)
+
+    excess, per_absorber = sample.xas_excess(defect_dir, bulk_dir, radius=6.0)
+    density = excess.metadata["absorber_density_cm-3"]
+    assert excess.metadata["referenced_to"] == "each absorber's own bulk site"
+    assert excess.metadata["absorbers_within_radius"] == 3 and excess.metadata["removed_per_defect"] == 1
+    assert excess.metadata["pairing"]["removed"] == [1]
+    assert excess.intensities * density == pytest.approx(-per_absorber.intensities, abs=1e-12)
