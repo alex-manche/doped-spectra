@@ -464,8 +464,10 @@ def _core_potentials(outcar_path: Path) -> np.ndarray:
     puts everything back in VASP's convention at the boundary instead of
     carrying two.
     """
+    from ._convergence import require_scf_converged
     from ._outcar import load_outcar_for_reading
 
+    require_scf_converged([outcar_path], "core-potential runs")
     outcar = load_outcar_for_reading(outcar_path)
     potentials = outcar.read_avg_core_poten()
     if not potentials:
@@ -596,6 +598,7 @@ def potential_alignment_from_outcars(
     defect_frac_coords: Sequence[float],
     radius: float | None = None,
     charge: int | None = None,
+    allow_unconverged: bool = False,
 ) -> Alignment:
     """``C`` from the far field of two OUTCARs. **Neutral cells only.**
 
@@ -612,6 +615,10 @@ def potential_alignment_from_outcars(
     ``charge`` defaults to ``charge_from_outcar(defect_outcar)``. A
     non-zero charge raises: see the module docstring, and
     ``_charged_outcar_route_refusal`` for the message.
+
+    Either run with an SCF that stopped at NELM short of EDIFF is refused;
+    ``allow_unconverged=True`` reads it anyway and says so in ``source``
+    (``_convergence.py``).
     """
     defect_outcar = Path(defect_outcar)
     bulk_outcar = Path(bulk_outcar)
@@ -621,8 +628,11 @@ def potential_alignment_from_outcars(
     if charge != 0:
         raise _charged_outcar_route_refusal(charge, str(defect_outcar))
 
-    defect_pot = _core_potentials(defect_outcar)
-    bulk_pot = _core_potentials(bulk_outcar)
+    from ._convergence import scf_gate
+
+    with scf_gate(allow_unconverged) as gate:
+        defect_pot = _core_potentials(defect_outcar)
+        bulk_pot = _core_potentials(bulk_outcar)
     for path, potentials, structure in (
         (defect_outcar, defect_pot, defect_structure),
         (bulk_outcar, bulk_pot, bulk_structure),
@@ -694,6 +704,9 @@ def potential_alignment_from_outcars(
     )
 
     source = f"{defect_outcar} vs {bulk_outcar}"
+    if gate.overridden:
+        source += " (SCF not converged in " + ", ".join(str(c.run) for c in gate.overridden) + \
+            "; read with allow_unconverged)"
     _warn_if_implausible(delta_v, charge, source, spread_sem)
     return Alignment(
         delta_v_eV=delta_v,

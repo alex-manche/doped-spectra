@@ -207,6 +207,17 @@ def test_a_neutral_hybrid_ir_analysis_uses_the_packages_own_route(scenario_a):
     assert sample.sample_from_file
 
 
+def test_a_result_records_the_code_that_ran(scenario_a):
+    import doped_spectra
+    from doped_spectra._code_identity import code_identity
+
+    _, _, analysed, _, _ = scenario_a
+    code, now = analysed["provenance"]["code"], code_identity()
+    assert code["import_path"] == now["import_path"] == str(Path(doped_spectra.__file__).resolve().parent)
+    assert code["commit"] == now["commit"] and code["commit_source"] == now["commit_source"]
+    assert analysed["package_version"] == analysed["provenance"]["package_version"] == doped_spectra.__version__
+
+
 def test_concentration_scaling_is_linear_and_in_absolute_units(scenario_a, net, tmp_path):
     work, _, analysed, _, _ = scenario_a
     root, bulk, defect = net
@@ -237,6 +248,7 @@ def test_the_report_restates_the_saved_numbers_without_recomputing(scenario_a, m
     signal = analysed["data"]["sample"]["largest_defect_signal_cm-1"]
     assert f"{signal:.3g} cm^-1" in summary and "[F-sample-ir-signal]" in summary
     assert "Detectability: **unresolved**" in summary and "Uncertainty: not quantified" in summary
+    assert f"- Code: imported from {analysed['provenance']['code']['import_path']}" in summary
     next_step = summary.split("## Next step")[1].split("## Details")[0]
     assert "detection limit" in next_step and "spec agent report" not in next_step
     assert "F-next-detection-limit" in {f["id"] for f in analysed["findings"]}

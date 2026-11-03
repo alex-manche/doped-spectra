@@ -938,6 +938,27 @@ def _only_spectrum_json(directory: Path) -> Path:
 
 
 def _dispatch(args: argparse.Namespace) -> int:
+    """``_dispatch_command``, with ``--allow-unconverged`` applied to every
+    VASP output the command reads (``_convergence.scf_gate``: each parser's
+    own gate inherits it, and records what it let through)."""
+    from ._convergence import scf_gate
+
+    with scf_gate(getattr(args, "allow_unconverged", False)):
+        return _dispatch_command(args)
+
+
+def _add_allow_unconverged(parser: argparse.ArgumentParser) -> None:
+    """``--allow-unconverged`` for a command that reads VASP output."""
+    parser.add_argument(
+        "--allow-unconverged", action="store_true",
+        help="Read VASP runs whose electronic SCF stopped at NELM short of EDIFF. VASP exits "
+             "normally then, so the job looks finished, and they are refused by default. With this "
+             "flag they are warned about and listed under scf_convergence in the output "
+             "(docs/pitfalls.md, 'VASP exits 0 at NELM')",
+    )
+
+
+def _dispatch_command(args: argparse.Namespace) -> int:
     """``args.func(args)``, or the U sweep around it."""
     sweep = getattr(args, "u_sweep", None)
     if not sweep:
@@ -1957,6 +1978,7 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_ir_parse)
 
     data = stages.add_parser(
@@ -1977,6 +1999,7 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     data.add_argument("--max-force", type=float, default=2.0,
                       help="Drop frames with any force above this, eV/A (default 2, Turiansky et al.)")
     data.add_argument("--seed", type=int, default=0)
+    _add_allow_unconverged(data)
     data.set_defaults(func=_cmd_ir_mlip_data)
 
     validate = stages.add_parser(
@@ -2005,6 +2028,7 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
                             ("--min-overlap", "overlap_min", "")):
         validate.add_argument(flag, type=float, default=None, dest=key,
                               help=f"Threshold {unit} (default in backends.mlip.VALIDATION_THRESHOLDS)")
+    _add_allow_unconverged(validate)
     validate.set_defaults(func=_cmd_ir_mlip_validate)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -2239,6 +2263,7 @@ def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
     sample_stage.add_argument("--max-dropped", type=float, default=None)
     sample_stage.add_argument("--output-dir", default=".")
     _add_xrd_pattern_args(sample_stage)
+    _add_allow_unconverged(sample_stage)
     sample_stage.set_defaults(func=_cmd_xrd_sample)
 
     plot = stages.add_parser("plot", help="Plot a pattern, or a sample's against its bulk with a zoom on the "
@@ -2477,6 +2502,7 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--output-dir", default=".")
     _add_fill_args(parser)
     _add_figure_style_args(parser)
+    _add_allow_unconverged(parser)
     parser.set_defaults(func=_cmd_sample)
 
 
@@ -2819,6 +2845,7 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Defect site (fractional) for the localisation cut")
     setup.add_argument("--localization-radius", type=float, default=None, help="Radius (Angstrom) defining 'near the defect' for the localisation cut (default 5; needs --defect-frac-coords)")
     setup.add_argument("--min-weight", type=float, default=None, help="Minimum localization_ratio to include a mode (default 0.3; needs --defect-frac-coords)")
+    _add_allow_unconverged(setup)
     setup.set_defaults(func=_cmd_raman_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
@@ -2875,6 +2902,7 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_raman_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -3269,6 +3297,7 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_nmr_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON, or a distance-table JSON (--mode distance)")
@@ -3535,6 +3564,7 @@ def _add_xps_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_xps_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON, or a distance-table JSON (--mode distance)")
@@ -4286,6 +4316,7 @@ def _add_xas_region_parser(
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_xas_parse, region=region)
 
     if is_generic:
@@ -4511,6 +4542,7 @@ def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_optical_parse)
 
     das = stages.add_parser(
@@ -4535,6 +4567,7 @@ def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
                      help="Default: <defect>/optical_cross_section.json (or optical_defect_absorption.json)")
     das.add_argument("--verbose", action="store_true",
                      help="Show the supercell's own defect concentration and how linear it is")
+    _add_allow_unconverged(das)
     das.set_defaults(func=_cmd_optical_das)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -5215,6 +5248,7 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_tas_parse)
 
     defect = stages.add_parser(
@@ -5227,6 +5261,7 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
                         help="Electron-hole pairs per cm^3 the pump made, before any were captured")
     defect.add_argument("--output", default=None, help="Default: <host>/tas_defect_spectrum.json")
     defect.add_argument("--verbose", action="store_true", help="Show the dark state, the SRH steady state, and the captured and free carrier densities")
+    _add_allow_unconverged(defect)
     defect.set_defaults(func=_cmd_tas_defect)
 
     kinetics = stages.add_parser(
@@ -5248,6 +5283,7 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
                           help="Auger coefficient for hhe (cm^6/s; default: 0)")
     kinetics.add_argument("--output", default=None, help="Default: <host>/tas_kinetics_map.json")
     kinetics.add_argument("--verbose", action="store_true", help="Show the dark state and how many pairs are left")
+    _add_allow_unconverged(kinetics)
     kinetics.set_defaults(func=_cmd_tas_kinetics)
 
     plot = stages.add_parser("plot", help="Plot a TAS Spectrum JSON (the total and its channels), or a TAS map from 'tas kinetics'")
@@ -5545,6 +5581,7 @@ def _add_report_parser(subparsers: argparse._SubParsersAction) -> None:
     # `report` writes figures too, so the same flags apply -- and the
     # transparent default reaches them either way, via styled_plot.
     _add_figure_style_args(report)
+    _add_allow_unconverged(report)
     report.set_defaults(func=_cmd_report)
 
 
@@ -5622,11 +5659,13 @@ def _feff_status() -> str:
 
 def _cmd_info(args: argparse.Namespace) -> int:
     from . import __version__
+    from ._code_identity import code_identity, describe
     from .backends import available_backends, get_capabilities
     from .ir import _require_phonopy
     from .photoemission import _require_galore
 
     print(f"doped-spectra {__version__}")
+    print(f"  {describe(code_identity())}")
     print()
     print(_dependency_status("phonopy", "phonopy", _require_phonopy))
     print(_dependency_status("galore", "galore", _require_galore))

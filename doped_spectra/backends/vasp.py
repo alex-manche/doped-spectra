@@ -470,7 +470,7 @@ def _best_effort_cell_charge(root: Path, manifest: dict, outcar_name: str) -> in
 
 
 def core_level_shift_from_outcar(
-    outcar_path: str | Path, reference_site_index: int
+    outcar_path: str | Path, reference_site_index: int, allow_unconverged: bool = False,
 ) -> float:
     """Average electrostatic potential (eV) at ``reference_site_index`` in
     ``outcar_path``, at the last ionic step -- the per-calculation
@@ -488,9 +488,15 @@ def core_level_shift_from_outcar(
     far from the defect/core hole as the supercell allows* in both the
     calculation being aligned and whatever it's being aligned against --
     picking a site close to either perturbation defeats the point.
+
+    A run whose SCF stopped at NELM short of EDIFF is refused unless
+    ``allow_unconverged=True`` (``_convergence.py``).
     """
+    from .._convergence import require_scf_converged, scf_gate
     from .._outcar import load_outcar_for_reading
 
+    with scf_gate(allow_unconverged):
+        require_scf_converged([outcar_path], "core-potential runs")
     outcar = load_outcar_for_reading(outcar_path)
     core_potentials = outcar.read_avg_core_poten()
     if not core_potentials:

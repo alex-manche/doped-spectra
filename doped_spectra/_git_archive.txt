@@ -1,0 +1,4 @@
+# Filled in by `git archive` (export-subst, .gitattributes), so an export
+# of a commit knows which commit it is; read by _code_identity.py. In a
+# checkout it keeps the placeholder, and the commit comes from git.
+commit: $Format:%H$

@@ -420,14 +420,19 @@ def _refuse_ispin1_660(settings: dict, path) -> None:
         )
 
 
-def measure_stress_sign(compressed_outcar, expanded_outcar) -> dict:
+def measure_stress_sign(compressed_outcar, expanded_outcar, allow_unconverged: bool = False) -> dict:
     """VASP's stress sign, measured: the same cell compressed and expanded,
     same settings. Pressure must rise on compression (a positive bulk
     modulus), so the printed mean stress of the compressed cell, less the
     expanded one's, is positive if VASP prints pressure (compressive
     positive) and negative if it prints tensile-positive stress. Returns
     the sign that turns VASP's printed stress into the tensile-positive
-    one, with the numbers."""
+    one, with the numbers. A run whose SCF stopped at NELM short of EDIFF
+    is refused unless ``allow_unconverged`` (``_convergence.py``)."""
+    from ._convergence import require_scf_converged, scf_gate
+
+    with scf_gate(allow_unconverged):
+        require_scf_converged([compressed_outcar, expanded_outcar], "stress runs")
     a, b = outcar_settings(compressed_outcar), outcar_settings(expanded_outcar)
     for settings, path in ((a, compressed_outcar), (b, expanded_outcar)):
         _refuse_ispin1_660(settings, path)
@@ -451,13 +456,19 @@ def elastic_dipole(
     stress_sign: int | None = None,
     charge: int = 0,
     allow_charged: bool = False,
+    allow_unconverged: bool = False,
 ) -> tuple[np.ndarray, dict]:
     """P_ij = -V (sigma_ij^defect - sigma_ij^bulk), in eV, from the residual
     stresses of a fixed-cell defect relaxation and the bulk supercell with
     the same settings (module docstring, part 2a). ``stress_sign``: the
     measured sign of VASP's printed stress (default ``VASP_STRESS_SIGN``,
     -1, measured). A charged cell is refused unless
-    ``allow_charged``."""
+    ``allow_charged``. A run whose last ionic step's SCF stopped at NELM
+    short of EDIFF is refused unless ``allow_unconverged``, which the
+    record notes (``_convergence.py``); the earlier steps of a relaxation
+    are not used, and not judged."""
+    from ._convergence import require_scf_converged, scf_gate
+
     sign = VASP_STRESS_SIGN if stress_sign is None else int(stress_sign)
     if sign not in (1, -1):
         raise ValueError(
@@ -470,6 +481,8 @@ def elastic_dipole(
             "Crocombette & Clouet, PRB 91, 024107 (2015)), so neither is its elastic dipole. allow_charged= "
             "(CLI --allow-charged) proceeds with that caveat recorded."
         )
+    with scf_gate(allow_unconverged) as gate:
+        require_scf_converged([defect_outcar, bulk_outcar], "stress runs", final_only=True)
     d, b = outcar_settings(defect_outcar), outcar_settings(bulk_outcar)
     for settings, path in ((d, defect_outcar), (b, bulk_outcar)):
         _refuse_ispin1_660(settings, path)
@@ -484,17 +497,23 @@ def elastic_dipole(
     dipole = -d["volume_A3"] * stress
     record = {"stress_sign": sign, "stress_sign_from": "VASP_STRESS_SIGN" if stress_sign is None else "given",
               "volume_A3": d["volume_A3"], "residual_stress_eV_per_A3": stress.tolist(), "charge": charge,
-              "settings": {t: d[t] for t in _SETTING_TAGS}}
+              "settings": {t: d[t] for t in _SETTING_TAGS}, **gate.provenance()}
     if charge != 0:
         record["caveat"] = ("charged cell: its pressure, and so this dipole, is not uniquely defined (Bruneval et "
                             "al., PRB 91, 024107 (2015))")
     return dipole, record
 
 
-def read_elastic_moduli(path) -> np.ndarray:
+def read_elastic_moduli(path, allow_unconverged: bool = False) -> np.ndarray:
     """The 6x6 elastic tensor (GPa, Voigt order xx yy zz yz xz xy) from a VASP
     IBRION = 6, ISIF = 3 OUTCAR's "TOTAL ELASTIC MODULI (kBar)" table,
-    whose rows and columns VASP orders XX YY ZZ XY YZ ZX."""
+    whose rows and columns VASP orders XX YY ZZ XY YZ ZX. Every
+    displacement's SCF enters the table, so one that stopped at NELM short
+    of EDIFF is refused unless ``allow_unconverged`` (``_convergence.py``)."""
+    from ._convergence import require_scf_converged, scf_gate
+
+    with scf_gate(allow_unconverged):
+        require_scf_converged([path], "elastic-moduli runs")
     lines = _read_text(path).splitlines()
     starts = [k for k, line in enumerate(lines) if "TOTAL ELASTIC MODULI" in line]
     if not starts:
@@ -683,6 +702,7 @@ def sample_from_defects_file(
     allow_charged: bool = False,
     temperature: float = 300.0,
     max_dropped: float | None = None,
+    allow_unconverged: bool = False,
     **pattern,
 ) -> tuple[Spectrum, Spectrum, dict]:
     """``sample_pattern`` for the defects in a ``--defects`` file (the loader
@@ -691,7 +711,9 @@ def sample_from_defects_file(
     {q: DIR}}``) gives the excess amplitude (CONTCAR) and the elastic
     dipole (OUTCAR, against ``bulk_supercell_dir``'s OUTCAR); concentrations
     and fractions as ``sample.dark_states``. Without ``elastic_gpa`` the
-    lattice is left unstrained, and the record says so."""
+    lattice is left unstrained, and the record says so.
+    ``allow_unconverged`` reads relaxations whose last SCF stopped at
+    NELM anyway (``elastic_dipole``); each dipole's record notes it."""
     from .sample import dark_states, technique_dirs
 
     if elastic_gpa is not None and _crystal_system(bulk) != "cubic" and _looks_cubic(elastic_gpa):
@@ -717,7 +739,8 @@ def sample_from_defects_file(
             if elastic_gpa is not None:
                 dipole, dipole_record = elastic_dipole(directory / "OUTCAR", bulk_supercell_dir / "OUTCAR",
                                                        stress_sign=stress_sign, charge=charge,
-                                                       allow_charged=allow_charged)
+                                                       allow_charged=allow_charged,
+                                                       allow_unconverged=allow_unconverged)
                 volume = relaxation_volume_tensor(dipole, elastic_gpa)
                 record.update(elastic_dipole_eV=dipole.tolist(), dipole=dipole_record,
                               relaxation_volume_A3=float(np.trace(volume)))

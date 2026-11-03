@@ -68,6 +68,7 @@ from typing import Callable, Sequence
 
 import numpy as np
 
+from ._convergence import scf_gate
 from .core import Spectrum
 from .windows import default_broadening_fwhm, interesting_windows
 
@@ -512,6 +513,7 @@ def analyse_defect(
     sample_options: dict | None = None,
     detection_limits: dict | None = None,
     temperature: float = 300.0,
+    allow_unconverged: bool = False,
 ) -> dict:
     """Parse every technique with a directory in ``defect_dirs``, detect
     the windows worth a closer look (``windows.interesting_windows``),
@@ -575,7 +577,11 @@ def analyse_defect(
     in the same order as ``"windows"``), ``"skipped"`` (``{kind: reason}``
     for every technique in ``defect_dirs`` that failed to parse or scan,
     with the exception message -- never raised, per the module docstring),
-    and ``"summary_path"`` (the written ``summary.md``).
+    and ``"summary_path"`` (the written ``summary.md``). A VASP run whose
+    SCF stopped at NELM short of EDIFF makes its technique skipped, with
+    the reason; ``allow_unconverged=True`` reads it anyway, and the
+    result's ``"scf_convergence"`` lists what was let through
+    (``_convergence.py``).
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -583,6 +589,7 @@ def analyse_defect(
 
     techniques: dict[str, dict] = {}
     skipped: dict[str, str] = {}
+    gate = scf_gate(allow_unconverged)
     if defects is not None:
         from .sample import dirs_by_technique
 
@@ -595,9 +602,10 @@ def analyse_defect(
         if kind not in defect_dirs:
             continue
         try:
-            result = adapter(
-                bulk_dirs.get(kind), defect_dirs[kind], structure, defect_frac_coords, reference_radius
-            )
+            with gate:
+                result = adapter(
+                    bulk_dirs.get(kind), defect_dirs[kind], structure, defect_frac_coords, reference_radius
+                )
             windows = interesting_windows(result.spectrum, reference=result.reference, threshold=threshold)
         except Exception as exc:  # noqa: BLE001 -- one technique's failure must never abort the rest
             skipped[kind] = f"{type(exc).__name__}: {exc}"
@@ -610,10 +618,11 @@ def analyse_defect(
         techniques[kind] = {"result": result, "windows": windows, "figures": figures}
         if defects is not None and any(kind in kinds for kinds in wanted.values()):
             try:
-                techniques[kind]["sample"] = _sample_section(
-                    kind, bulk_dirs.get(kind), defects, (sample_options or {}).get(kind, {}), result,
-                    output_dir, threshold, (detection_limits or {}).get(kind), temperature, reference_radius,
-                )
+                with gate:
+                    techniques[kind]["sample"] = _sample_section(
+                        kind, bulk_dirs.get(kind), defects, (sample_options or {}).get(kind, {}), result,
+                        output_dir, threshold, (detection_limits or {}).get(kind), temperature, reference_radius,
+                    )
             except Exception as exc:  # noqa: BLE001 -- as for the techniques: recorded, never raised
                 skipped[f"{kind} at real concentrations"] = f"{type(exc).__name__}: {exc}"
 
@@ -627,4 +636,5 @@ def analyse_defect(
                        for k, v in techniques.items()},
         "skipped": skipped,
         "summary_path": summary_path,
+        **gate.provenance(),
     }
