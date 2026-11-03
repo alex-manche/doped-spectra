@@ -96,8 +96,12 @@ __all__ = [
     "measure_stress_sign",
     "elastic_dipole",
     "read_elastic_moduli",
+    "elastic_tensor_from_strains",
+    "strained_lattice",
+    "voigt_strain_tensor",
     "cubic_elastic_constants",
     "relaxation_volume_tensor",
+    "orientation_average",
     "mean_strain",
     "peak_shifts",
     "sample_pattern",
@@ -504,20 +508,28 @@ def elastic_dipole(
     return dipole, record
 
 
-def read_elastic_moduli(path, allow_unconverged: bool = False) -> np.ndarray:
+#: The order of VASP's elastic tables and printed stress (XX YY ZZ XY YZ ZX)
+#: as Voigt indices (xx yy zz yz xz xy).
+_VASP_TO_VOIGT = [0, 1, 2, 4, 5, 3]
+
+
+def read_elastic_moduli(path, table: str = "TOTAL ELASTIC MODULI", allow_unconverged: bool = False) -> np.ndarray:
     """The 6x6 elastic tensor (GPa, Voigt order xx yy zz yz xz xy) from a VASP
-    IBRION = 6, ISIF = 3 OUTCAR's "TOTAL ELASTIC MODULI (kBar)" table,
-    whose rows and columns VASP orders XX YY ZZ XY YZ ZX. Every
-    displacement's SCF enters the table, so one that stopped at NELM short
-    of EDIFF is refused unless ``allow_unconverged`` (``_convergence.py``)."""
+    OUTCAR's ``table`` (kBar), whose rows and columns VASP orders XX YY ZZ
+    XY YZ ZX. The default is an IBRION = 6, ISIF = 3 run's total; "ELASTIC
+    MODULI CONTR FROM IONIC RELAXATION" is the part a DFPT or finite
+    displacement run at ISIF = 2 prints, which ``elastic_tensor_from_strains``
+    adds to the clamped-ion tensor. Every displacement's SCF enters the
+    table, so one that stopped at NELM short of EDIFF is refused unless
+    ``allow_unconverged`` (``_convergence.py``)."""
     from ._convergence import require_scf_converged, scf_gate
 
     with scf_gate(allow_unconverged):
         require_scf_converged([path], "elastic-moduli runs")
     lines = _read_text(path).splitlines()
-    starts = [k for k, line in enumerate(lines) if "TOTAL ELASTIC MODULI" in line]
+    starts = [k for k, line in enumerate(lines) if table in line]
     if not starts:
-        raise ValueError(f"{path}: no 'TOTAL ELASTIC MODULI' (an IBRION = 6, ISIF = 3 run prints it)")
+        raise ValueError(f"{path}: no '{table}' (an IBRION = 6, ISIF = 3 run prints the total)")
     rows = []
     for line in lines[starts[-1] + 1:]:
         parts = line.split()
@@ -526,10 +538,91 @@ def read_elastic_moduli(path, allow_unconverged: bool = False) -> np.ndarray:
         if len(rows) == 6:
             break
     if len(rows) != 6:
-        raise ValueError(f"{path}: the TOTAL ELASTIC MODULI table is incomplete")
+        raise ValueError(f"{path}: the {table} table is incomplete")
     vasp = np.array(rows) / 10.0  # kBar -> GPa
-    order = [0, 1, 2, 4, 5, 3]  # VASP XX YY ZZ XY YZ ZX -> Voigt xx yy zz yz xz(=zx) xy
-    return vasp[np.ix_(order, order)]
+    return vasp[np.ix_(_VASP_TO_VOIGT, _VASP_TO_VOIGT)]
+
+
+def voigt_strain_tensor(component: int, delta: float) -> np.ndarray:
+    """The symmetric strain tensor of Voigt component ``component`` (0-5:
+    xx yy zz yz xz xy) at engineering strain ``delta``: a shear's two
+    off-diagonal elements are delta / 2 each."""
+    pairs = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)]
+    i, j = pairs[component]
+    eps = np.zeros((3, 3))
+    if i == j:
+        eps[i, i] = delta
+    else:
+        eps[i, j] = eps[j, i] = delta / 2
+    return eps
+
+
+def strained_lattice(lattice: np.ndarray, component: int, delta: float) -> np.ndarray:
+    """Lattice vectors (rows) under Voigt strain ``component`` at ``delta``,
+    the atoms' fractional coordinates kept: r' = (1 + eps) r."""
+    return np.asarray(lattice, dtype=float) @ (np.eye(3) + voigt_strain_tensor(component, delta)).T
+
+
+def elastic_tensor_from_strains(
+    outcars: dict, delta: float, *, ionic_outcar=None, stress_sign: int | None = None,
+    allow_unconverged: bool = False,
+) -> tuple[np.ndarray, dict]:
+    """The elastic tensor (GPa, Voigt) from statics strained by +/- ``delta``
+    along each Voigt component, the ions at fixed fractional coordinates:
+    ``outcars[(component, +1 or -1)]``. Central differences of the
+    standard (tensile-positive) stress give the clamped-ion tensor,
+    C_ij = d sigma_i / d eps_j; with ``ionic_outcar``, its "ELASTIC MODULI
+    CONTR FROM IONIC RELAXATION" is added, which is how VASP's own total is
+    made. The sign of VASP's stress is the measured one
+    (``VASP_STRESS_SIGN``) unless given. The runs must share their settings,
+    and the record has the clamped tensor, the ionic part and the
+    asymmetry of the result before it is symmetrised. A strained static
+    whose SCF stopped at NELM short of EDIFF gives a stress, and so a column
+    of the tensor, that is not converged: refused, with the ionic run,
+    unless ``allow_unconverged`` (``_convergence.py``), which is recorded."""
+    from ._convergence import require_scf_converged, scf_gate
+
+    sign = VASP_STRESS_SIGN if stress_sign is None else int(stress_sign)
+    if sign not in (1, -1):
+        raise ValueError(f"stress_sign must be +1 or -1, not {stress_sign!r}")
+    missing = [(j, s) for j in range(6) for s in (1, -1) if (j, s) not in outcars]
+    if missing:
+        raise ValueError(f"no strained run for (component, sign) {missing}")
+    settings = {key: outcar_settings(path) for key, path in outcars.items()}
+    reference = settings[(0, 1)]
+    for key, found in settings.items():
+        _refuse_ispin1_660(found, outcars[key])
+        differ = [t for t in _SETTING_TAGS if found[t] != reference[t]]
+        if differ:
+            raise ValueError(f"the strained runs differ in {differ} ({outcars[key]}): they must share settings")
+
+    def voigt_stress(path) -> np.ndarray:
+        s = sign * read_outcar_stress(path) / 10.0  # kB -> GPa, standard sign
+        return np.array([s[0, 0], s[1, 1], s[2, 2], s[1, 2], s[0, 2], s[0, 1]])
+
+    with scf_gate(allow_unconverged) as gate:
+        require_scf_converged(list(outcars.values()), "strained statics")
+        clamped = np.zeros((6, 6))
+        for j in range(6):
+            clamped[:, j] = (voigt_stress(outcars[(j, 1)]) - voigt_stress(outcars[(j, -1)])) / (2 * delta)
+        ionic = (read_elastic_moduli(ionic_outcar, "ELASTIC MODULI CONTR FROM IONIC RELAXATION")
+                 if ionic_outcar else None)
+    total = clamped + (ionic if ionic is not None else 0.0)
+    asymmetry = float(np.abs(total - total.T).max() / np.abs(total).max())
+    symmetric = 0.5 * (total + total.T)
+    eigenvalues = np.linalg.eigvalsh(symmetric)
+    return symmetric, {
+        "clamped_gpa": clamped.tolist(),
+        "ionic_gpa": ionic.tolist() if ionic is not None else None,
+        "ionic_from": str(ionic_outcar) if ionic_outcar else None,
+        "strain": delta,
+        "stress_sign": sign,
+        "asymmetry_before_symmetrising": asymmetry,
+        "eigenvalues_gpa": eigenvalues.tolist(),
+        "positive_definite": bool(eigenvalues.min() > 0),
+        "settings": {k: v for k, v in reference.items() if k != "volume_A3"},
+        **gate.provenance(),
+    }
 
 
 def cubic_elastic_constants(c11: float, c12: float, c44: float) -> np.ndarray:
@@ -549,6 +642,22 @@ def relaxation_volume_tensor(dipole: np.ndarray, elastic_gpa: np.ndarray) -> np.
     voigt = np.array([p[0, 0], p[1, 1], p[2, 2], p[1, 2], p[0, 2], p[0, 1]])
     e = np.linalg.solve(elastic, voigt)  # engineering shears
     return np.array([[e[0], e[5] / 2, e[4] / 2], [e[5] / 2, e[1], e[3] / 2], [e[4] / 2, e[3] / 2, e[2]]])
+
+
+def orientation_average(tensor: np.ndarray, bulk, symprec: float = 0.1) -> tuple[np.ndarray, dict]:
+    """A rank-2 tensor (a defect's relaxation volume or elastic dipole)
+    averaged over the host's point-group rotations, (1/|G|) sum R T R^T: a
+    sample holds the defect in every orientation its site allows, equally
+    if nothing poles it. The trace is kept; in an orthorhombic host the
+    shear parts vanish. Returns the average and the point group used."""
+    from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+    analyzer = SpacegroupAnalyzer(bulk, symprec=symprec)
+    rotations = [op.rotation_matrix for op in analyzer.get_point_group_operations(cartesian=True)]
+    tensor = np.asarray(tensor, dtype=float)
+    average = sum(r @ tensor @ r.T for r in rotations) / len(rotations)
+    return average, {"point_group": analyzer.get_point_group_symbol(), "operations": len(rotations),
+                     "symprec": symprec}
 
 
 def mean_strain(terms) -> np.ndarray:
@@ -614,6 +723,7 @@ def sample_pattern(
     resolution_deg: float | None = None,
     strongest: int = 5,
     metadata: dict | None = None,
+    average_orientations: bool = True,
 ) -> tuple[Spectrum, Spectrum, dict]:
     """The pattern of the bulk with dilute defects, to first order in N
     (module docstring, part 2), the bulk's own, and the record.
@@ -624,11 +734,24 @@ def sample_pattern(
     (DeltaV in A^3, or None)``}``. The lattice takes the mean strain
     sum N DeltaV; the amplitudes, per bulk cell, F_bulk + N V_bulk DeltaF.
     The shifts of the ``strongest`` reflections go against
-    ``resolution_deg``, which the user gives; none is built in."""
+    ``resolution_deg``, which the user gives; none is built in. With
+    ``average_orientations`` (the default) each relaxation volume is
+    averaged over the host's point group first (``orientation_average``):
+    one supercell holds the defect in one orientation, a sample in all of
+    them. The excess amplitudes are not averaged: they are the supercell's
+    orientation's."""
     lam = wavelength_of(wavelength)
     hkl, g = reflections(bulk.lattice, lam, two_theta_range)
-    strain = mean_strain([(c["concentration_cm3"], c["relaxation_volume"]) for c in contributions
-                          if c.get("relaxation_volume") is not None])
+    averaging = None
+    terms = []
+    for c in contributions:
+        if c.get("relaxation_volume") is None:
+            continue
+        volume = np.asarray(c["relaxation_volume"], dtype=float)
+        if average_orientations:
+            volume, averaging = orientation_average(volume, bulk)
+        terms.append((c["concentration_cm3"], volume))
+    strain = mean_strain(terms)
     strained = _strained(bulk, strain)
     amplitude = structure_factors(strained, hkl, probe=probe, debye_waller=debye_waller)
     for c in contributions:
@@ -662,6 +785,8 @@ def sample_pattern(
     cubic = _crystal_system(bulk) == "cubic"
     record = {
         "mean_strain": strain.tolist(),
+        "orientation_average": averaging if average_orientations else "off: each defect in its supercell's orientation",
+        "excess_amplitudes": "of the supercell's orientation, not averaged over the host's point group",
         "delta_a_over_a": float(np.trace(strain) / 3.0) if cubic else None,
         "strongest_reflections": rows,
         "resolution_deg": resolution_deg,

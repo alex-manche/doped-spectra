@@ -2191,6 +2191,18 @@ def _debye_waller(items) -> dict:
     return out
 
 
+def _read_elastic_tensor(path) -> np.ndarray:
+    data = json.loads(Path(path).read_text())
+    tensor = np.asarray(data["elastic_gpa"] if isinstance(data, dict) else data, dtype=float)
+    if tensor.shape != (6, 6):
+        raise CLIError(f"{path}: an elastic tensor must be 6x6 (GPa, Voigt), not {tensor.shape}")
+    if not np.allclose(tensor, tensor.T, rtol=1e-6, atol=1e-6):
+        raise CLIError(f"{path}: the elastic tensor is not symmetric")
+    if np.linalg.eigvalsh(tensor).min() <= 0:
+        raise CLIError(f"{path}: the elastic tensor is not positive definite: the crystal would be unstable")
+    return tensor
+
+
 def _cmd_xrd_pattern(args: argparse.Namespace) -> int:
     from . import xrd
     from .hessian import supercell_matrix
@@ -2244,6 +2256,8 @@ def _cmd_xrd_sample(args: argparse.Namespace) -> int:
         elastic = xrd.cubic_elastic_constants(*args.elastic)
     elif args.elastic_outcar:
         elastic = xrd.read_elastic_moduli(args.elastic_outcar)
+    elif args.elastic_tensor:
+        elastic = _read_elastic_tensor(args.elastic_tensor)
     else:
         elastic = None
     output = Path(args.output_dir)
@@ -2337,6 +2351,10 @@ def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
     elastic.add_argument("--elastic", type=float, nargs=3, metavar=("C11", "C12", "C44"),
                          help="Cubic elastic constants, GPa")
     elastic.add_argument("--elastic-outcar", default=None, help="A VASP IBRION = 6, ISIF = 3 OUTCAR of the host")
+    elastic.add_argument("--elastic-tensor", default=None, metavar="FILE",
+                         help="A JSON file with the host's 6x6 elastic tensor in GPa, Voigt order xx yy zz yz xz xy: "
+                              "a bare 6x6 list, or an object with it under 'elastic_gpa' (as "
+                              "xrd.elastic_tensor_from_strains is written out)")
     elastic.add_argument("--no-strain", action="store_true",
                          help="Leave the lattice unstrained: only the amplitudes change (recorded)")
     sample_stage.add_argument("--vasp-stress-sign", type=int, choices=(-1, 1), default=None,
