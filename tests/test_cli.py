@@ -614,6 +614,10 @@ def test_other_techniques_keep_the_gamma_default(technique):
         argv = ["pl", "setup", "--ground-structure", "S", "--excited-structure", "S"]
     args = parser.parse_args(argv)
     if technique != "pl":  # pl setup has no --kpoints flag of its own
+        # Untyped until setup resolves it: Gamma-only on the file route, the
+        # source calculation's mesh with --from-json (_resolve_kpoints).
+        assert args.kpoints is None and args._kpoints_fallback == "gamma"
+        cli._resolve_kpoints(args, None, technique)
         assert args.kpoints == "gamma"
 
 
@@ -3074,9 +3078,11 @@ def test_feff_setup_of_a_charged_entry_writes_a_neutral_cluster(dopant_json, tmp
     manifest = yaml.safe_load((out / "xas_manifest.yaml").read_text())
     assert manifest["provenance"]["net_charge_dropped"] == 1.0
     assert (out / manifest["entries"][0]["dir"] / "feff.inp").exists()
-    # FEFF writes no INCAR, so nothing is set for it.
+    # FEFF writes no INCAR, so its record says so, rather than listing tags
+    # as inherited into a file that does not exist.
+    assert not list(out.rglob("INCAR*"))
     payload = yaml.safe_load((out / "doped_provenance.yaml").read_text())
-    assert payload["incar"]["set_for_this_entry"] == {}
+    assert set(payload["incar"]) == {"not_applicable"} and "kpoints" not in payload
 
 
 def test_doped_route_sets_ldauprint_to_zero(dopant_json, tmp_path, capsys):
@@ -3343,3 +3349,122 @@ def test_force_ispin2_on_pl_setup_covers_both_branches(cdte_contcar, tmp_path):
     for name, text in incars.items():
         assert "ISPIN = 2" in text, name
         assert f"MAGMOM = {natoms}*0.0" in text, name
+
+
+# ---------------------------------------------------------------------------
+# --from-json takes what the source calculation decided: its k-mesh, its
+# POTCARs, its spin (the group's Li2NiO3 entries, 2026-11-03: a 2x2x2 run
+# written as Gamma-only, a Ni POTCAR of another date accepted, and ISPIN=1
+# on an odd-electron cell with its NUPDOWN kept -- each silently)
+# ---------------------------------------------------------------------------
+
+
+_SOURCE_POTCARS = ("PAW_PBE Zn 06Sep2000", "PAW_PBE Cd 06Sep2000", "PAW_PBE Te 08Apr2002")
+
+
+def _fake_zn_cd_te_potcar(path, cd="PAW_PBE Cd 06Sep2000"):
+    """Zn, Cd, Te as the Zn_Cd cell's POSCAR orders them; the ZVALs give
+    576 electrons for the neutral cell (12 + 31 x 12 + 32 x 6)."""
+    blocks = [(_SOURCE_POTCARS[0], 12.0), (cd, 12.0), (_SOURCE_POTCARS[2], 6.0)]
+    path.write_text("".join(f"  {titel}\n   POMASS =  1.0; ZVAL   =   {zval:.3f}    mass and valenz\n"
+                            " End of Dataset\n" for titel, zval in blocks))
+    return path
+
+
+@pytest.fixture
+def sourced_json(tmp_path):
+    """Zn_Cd in CdTe as a parsed doped entry carries it: the source INCAR,
+    its Gamma-centred 2x2x2 mesh and its POTCARs. Zn_Cd_0 is even (576
+    electrons, NUPDOWN 0); Zn_Cd_-1 odd (577, NUPDOWN 1)."""
+    pytest.importorskip("doped")
+    from doped.core import Defect, DefectEntry
+    from monty.serialization import dumpfn
+    from pymatgen.analysis.defects.core import Substitution
+    from pymatgen.core import PeriodicSite
+    from pymatgen.core.entries import ComputedStructureEntry
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    bulk = Structure.from_spacegroup(
+        "F-43m", Lattice.cubic(6.48), ["Cd", "Te"], [[0, 0, 0], [0.25, 0.25, 0.25]]
+    )
+    bulk.make_supercell([2, 2, 2])
+    cell = bulk.copy()
+    cell.replace(0, "Zn")
+    pmg_defect = Substitution(structure=bulk, site=PeriodicSite("Zn", bulk[0].frac_coords, bulk.lattice))
+    entries = {}
+    for name, charge, nelect, nupdown in (("Zn_Cd_0", 0, 576, 0), ("Zn_Cd_-1", -1, 577, 1)):
+        entry = DefectEntry(
+            defect=Defect.from_pmg_defect(pmg_defect) if hasattr(Defect, "from_pmg_defect") else pmg_defect,
+            charge_state=charge, sc_entry=ComputedStructureEntry(cell, energy=-1.0),
+            sc_defect_frac_coords=tuple(bulk[0].frac_coords), name=name,
+        )
+        entry.defect_supercell = cell
+        entry.bulk_supercell = bulk
+        entry.calculation_metadata = {"run_metadata": {
+            "defect_incar": {"ISPIN": 2, "NUPDOWN": nupdown, "NELECT": nelect, "ENCUT": 400},
+            "defect_kpoints": Kpoints.gamma_automatic((2, 2, 2)).as_dict(),
+            "defect_potcar_symbols": [{"titel": titel, "hash": "h"} for titel in _SOURCE_POTCARS],
+        }}
+        entries[name] = entry
+    path = tmp_path / "sourced.json"
+    dumpfn(entries, str(path))
+    return path
+
+
+def test_from_json_takes_the_source_k_mesh_and_says_so(sourced_json, tmp_path, capsys):
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    out = tmp_path / "xps"
+    assert _xps_setup(sourced_json, "Zn_Cd_0", out) == 0
+    kpoints = Kpoints.from_file(out / "KPOINTS")
+    assert kpoints.kpts == [(2, 2, 2)] and kpoints.style == Kpoints.supported_modes.Gamma
+    record = yaml.safe_load((out / "doped_provenance.yaml").read_text())["kpoints"]
+    assert record["value"] == "2 2 2" and "the source calculation's mesh" in record["from"]
+    assert "k-points: 2 2 2, from the source calculation's mesh" in capsys.readouterr().out
+
+    # Typed, it wins, and the record says what it replaced.
+    typed = tmp_path / "typed"
+    assert _xps_setup(sourced_json, "Zn_Cd_0", typed, "--kpoints", "gamma") == 0
+    assert Kpoints.from_file(typed / "KPOINTS").kpts == [(1, 1, 1)]
+    record = yaml.safe_load((typed / "doped_provenance.yaml").read_text())["kpoints"]
+    assert record["from"] == "--kpoints" and "differs" in record["source_calculation"]
+
+
+def test_from_json_refuses_a_potcar_of_another_variant_than_the_source(sourced_json, tmp_path, capsys):
+    other = _fake_zn_cd_te_potcar(tmp_path / "POTCAR_other", cd="PAW_PBE Cd 02Aug2007")
+    assert _xps_setup(sourced_json, "Zn_Cd_0", tmp_path / "refused", "--potcar", str(other)) == 2
+    assert "Cd: PAW_PBE Cd 02Aug2007 given, PAW_PBE Cd 06Sep2000 in the source" in capsys.readouterr().err
+    assert not (tmp_path / "refused" / "INCAR").exists()
+
+    allowed = tmp_path / "allowed"
+    with pytest.warns(UserWarning, match="not the one its source calculation ran with"):
+        assert _xps_setup(sourced_json, "Zn_Cd_0", allowed, "--potcar", str(other), "--allow-potcar-mismatch") == 0
+    record = yaml.safe_load((allowed / "doped_provenance.yaml").read_text())["potcar"]
+    assert record["status"].startswith("differs: allowed") and set(record["differ"]) == {"Cd"}
+
+    same = tmp_path / "same"
+    assert _xps_setup(sourced_json, "Zn_Cd_0", same, "--potcar", str(_fake_zn_cd_te_potcar(tmp_path / "POTCAR"))) == 0
+    assert yaml.safe_load((same / "doped_provenance.yaml").read_text())["potcar"]["status"] == \
+        "same as the source calculation's"
+
+
+def test_ispin_1_drops_an_inherited_nupdown_and_refuses_an_odd_electron_count(sourced_json, tmp_path, capsys):
+    from pymatgen.io.vasp.inputs import Incar
+
+    even = tmp_path / "even"
+    assert cli.main(["nmr", "setup", "--from-json", str(sourced_json), "--defect-entry", "Zn_Cd_0",
+                     "--calc-type", "shielding", "--incar", "ISPIN=1", "--output-dir", str(even)]) == 0
+    incar = Incar.from_file(even / "INCAR")
+    assert incar["ISPIN"] == 1 and "NUPDOWN" not in incar
+    record = yaml.safe_load((even / "doped_provenance.yaml").read_text())["incar"]["set_for_this_entry"]
+    assert "removed" in record["NUPDOWN"]["why"]
+
+    # The odd cell's source fixed one unpaired electron, so it reads as magnetic ...
+    assert cli.main(["nmr", "setup", "--from-json", str(sourced_json), "--defect-entry", "Zn_Cd_-1",
+                     "--calc-type", "shielding", "--incar", "ISPIN=1", "--output-dir", str(tmp_path / "a")]) == 2
+    assert "magnetic" in capsys.readouterr().err
+    # ... and waiving that does not make an odd count closed-shell.
+    assert cli.main(["nmr", "setup", "--from-json", str(sourced_json), "--defect-entry", "Zn_Cd_-1",
+                     "--calc-type", "shielding", "--allow-magnetic", "--incar", "ISPIN=1",
+                     "--output-dir", str(tmp_path / "b")]) == 2
+    assert "half-filled band" in capsys.readouterr().err

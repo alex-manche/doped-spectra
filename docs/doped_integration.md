@@ -256,7 +256,10 @@ diamagnetic, as is plenty of d-block chemistry in a strong field. What is
 decidable is narrower and firmer: what the calculation that produced this
 structure was told to do. `ISPIN=2` with an all-zero `MAGMOM` is read as
 non-magnetic, since that is how a deliberate non-magnetic check is run;
-`ISPIN=2` with no `MAGMOM` at all is `unknown`, not magnetic.
+`ISPIN=2` with no `MAGMOM` at all is `unknown`, not magnetic, unless the
+electron count decides it: a fixed net moment (`NUPDOWN` other than 0)
+or an odd `NELECT` is at least one unpaired electron, so magnetic.
+(`NUPDOWN = 0` decides nothing: an antiferromagnet has it too.)
 
 Only the shielding route is refused — the EFG is a ground-state
 charge-density property and is fine on a magnet, and hyperfine *requires*
@@ -270,6 +273,38 @@ itself produce a shielding run on a magnetic cell:
 `--allow-magnetic --incar ISPIN=1` — deliberately asking for the
 non-spin-polarised orbital term. (That existing guard had never been able
 to fire on this route before, because `ISPIN` was never set.)
+
+`ISPIN=1` also drops an inherited `NUPDOWN` (with no spin channels a fixed
+moment means nothing; one typed with `--incar` is kept), and an odd
+`NELECT` at `ISPIN=1` is refused: the odd electron would sit in a
+half-filled band. Such a defect is paramagnetic, and its NMR is the
+contact-shift route (`--calc-type hyperfine`), not LCHIMAG.
+
+### The k-mesh and the POTCAR
+
+The entry also records the source calculation's `KPOINTS`
+(`run_metadata["defect_kpoints"]`) and its POTCARs
+(`run_metadata["defect_potcar_symbols"]`, each one's TITEL).
+
+- **k-mesh.** For IR, Raman, NMR, XPS and VASP XAS, an untyped `--kpoints`
+  is the source's own automatic mesh (Gamma-centred or Monkhorst-Pack);
+  before, it was Gamma-only whatever the source used, which on the group's
+  Li2NiO3 entries (2x2x2) changed the calculation without a word. A typed
+  `--kpoints` wins, and the record says what it replaced. Optical,
+  photoemission and TAS still ask for the mesh, on purpose: their spectra
+  converge far more slowly with k than the source's total energy did.
+  Where it came from goes to `doped_provenance.yaml` (`kpoints`) and to
+  the console.
+- **POTCAR.** A `--potcar` whose TITEL for an element differs from the
+  source's (another variant, or another date of the same one) is
+  **refused**: another pseudopotential is another energy surface, so the
+  entry's relaxed structure is not its minimum. Variants with the same
+  ZVAL (Ni 06Sep2000 and Ni 02Aug2007) pass the NELECT check, so nothing
+  else would notice. `--allow-potcar-mismatch` proceeds, recorded under
+  `potcar` in `doped_provenance.yaml`.
+
+A backend that writes no INCAR (FEFF, GPAW) records that none of the
+source's INCAR tags is used, rather than listing them as inherited.
 
 ## Where `doped` already does something — use `doped`
 

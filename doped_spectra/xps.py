@@ -174,6 +174,7 @@ OUTCAR TODOs in ``ir.py``/``raman.py``/``nmr.py``/``xas.py``).
 
 from __future__ import annotations
 
+import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -528,6 +529,27 @@ def generate_xps_calculation(
 # ---------------------------------------------------------------------------
 
 
+def _no_core_levels(outcar_path: Path) -> str:
+    """Why an OUTCAR with no core-level block gives no XPS, and the fix:
+    a run that never printed core levels, not a reference that does not
+    match (which is what an empty result became one step later)."""
+    icorelevel = None
+    with open(outcar_path, errors="replace") as handle:
+        for i, line in enumerate(handle):
+            match = re.match(r"\s*ICORELEVEL\s*=\s*(-?\d+)", line)
+            if match:
+                icorelevel = int(match.group(1))
+                break
+            if i > 20000:
+                break
+    ran_with = f"it ran with ICORELEVEL = {icorelevel}" if icorelevel is not None else "it does not say ICORELEVEL"
+    return (
+        f"{outcar_path} has no core-level eigenenergies (no 'the core state eigenenergies are' block): {ran_with}. "
+        "Initial-state XPS reads them from a run with ICORELEVEL = 1 (final-state, = 2), which "
+        "'spec xps setup' writes; this run cannot give them, so it has to be run again with it."
+    )
+
+
 def parse_xps_calculation(
     root: str | Path,
     levels: Sequence[str] | None = None,
@@ -656,6 +678,8 @@ def parse_xps_calculation(
         if not outcar_path.exists():
             raise FileNotFoundError(outcar_path)
         eigs = load_outcar_for_reading(outcar_path).read_core_state_eigen()
+        if not any(eigs):
+            raise ValueError(_no_core_levels(outcar_path))
 
         for entry in manifest["entries"]:
             idx = entry["site_index"]

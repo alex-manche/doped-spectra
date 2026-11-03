@@ -277,10 +277,15 @@ def plan_request(request: dict, inspection: Result, trusted_models=()) -> Result
     if "raman" in supported:
         _plan_raman(request, data, steps, decisions, result)
 
+    # A report renders what analyse saved, so it is ready only when some
+    # analysis can run now: a partial one is reported as partial, nothing
+    # is not reported at all.
+    analyses = [s for s in steps if s["kind"] == "local_analysis"]
     steps.append(_step("report", "researcher report from the saved result", "report",
-                       depends_on=[s["id"] for s in steps if s["kind"] == "local_analysis"],
+                       depends_on=[s["id"] for s in analyses],
                        operation="spec agent report", artifacts=["summary.md", "figures/*.png", "result.json"],
-                       permission="none: renders a saved result"))
+                       permission="none: renders a saved result",
+                       status="ready" if any(s["status"] == "ready" for s in analyses) else "awaiting_inputs"))
 
     if not supported:
         result.status = "unsupported"
