@@ -22,7 +22,73 @@ from typing import Sequence
 import numpy as np
 from pymatgen.core import Structure
 
-__all__ = ["find_shortest_pair", "sites_within", "distance_table", "neighbour_shells"]
+__all__ = ["find_shortest_pair", "sites_within", "distance_table", "neighbour_shells", "pair_sites"]
+
+#: Two supercells are the same one only within this (Angstrom, each lattice
+#: vector component): a defect supercell is relaxed in its bulk's fixed cell.
+SAME_SUPERCELL_ANG = 1e-3
+
+
+def pair_sites(
+    structure: Structure,
+    reference: Structure,
+    species: str,
+    tolerance: float | None = None,
+) -> dict:
+    """Each ``species`` atom of ``structure`` (a defect supercell) with its
+    own site in ``reference`` (the bulk supercell it was made from), by
+    position: one to one, the assignment with the least total displacement
+    (minimum image, ``scipy.optimize.linear_sum_assignment``), in either
+    cell's atom order.
+
+    A pair further apart than ``tolerance`` is not one. By default that is
+    half the shortest distance between two ``species`` atoms of
+    ``reference``: an atom relaxed further than that is no longer closer
+    to its own site than to its neighbour's, and which site it came from
+    is a guess.
+
+    Returns ``{"partners": {structure index: reference index},
+    "removed": [reference indices with no partner], "added": [structure
+    indices with no partner], "largest_displacement_ang", "tolerance_ang"}``.
+    Removed is a vacancy of ``species``, or the site a substitution took;
+    added, an interstitial of it, or a substitution by it. Refuses two
+    cells that are not the same supercell.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    if not np.allclose(structure.lattice.matrix, reference.lattice.matrix, atol=SAME_SUPERCELL_ANG):
+        raise ValueError(
+            "the defect cell and the bulk are not the same supercell (lattices differ by "
+            f"{np.abs(structure.lattice.matrix - reference.lattice.matrix).max():.3g} A, more than "
+            f"{SAME_SUPERCELL_ANG:g}): its atoms have no sites of their own in it to pair with"
+        )
+    mine = [i for i, site in enumerate(structure) if site.specie.symbol == species]
+    theirs = [j for j, site in enumerate(reference) if site.specie.symbol == species]
+    if not theirs:
+        raise ValueError(f"the bulk has no {species}")
+    if tolerance is None:
+        if len(theirs) > 1:
+            own = reference.lattice.get_all_distances(reference.frac_coords[theirs], reference.frac_coords[theirs])
+            np.fill_diagonal(own, np.inf)
+            tolerance = 0.5 * float(own.min())
+        else:
+            tolerance = float("inf")
+    partners: dict[int, int] = {}
+    largest = 0.0
+    if mine:
+        distances = reference.lattice.get_all_distances(structure.frac_coords[mine], reference.frac_coords[theirs])
+        for r, c in zip(*linear_sum_assignment(distances)):
+            if distances[r, c] <= tolerance:
+                partners[mine[r]] = theirs[c]
+                largest = max(largest, float(distances[r, c]))
+    taken = set(partners.values())
+    return {
+        "partners": partners,
+        "removed": [j for j in theirs if j not in taken],
+        "added": [i for i in mine if i not in partners],
+        "largest_displacement_ang": largest,
+        "tolerance_ang": float(tolerance),
+    }
 
 
 def find_shortest_pair(

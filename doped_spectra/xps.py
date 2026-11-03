@@ -789,7 +789,10 @@ def core_level_shifts(
     every level for every atom, so e.g. ``level="3d"`` matches both Cd and
     Te sites at once) -- every reference mean below is therefore computed
     **within each species separately**, and a site is only ever compared
-    to reference sites of its own species.
+    to reference sites of its own species. It is the mean over *atoms*:
+    each reported site weighted by its multiplicity, so a bulk set up on
+    its inequivalent sites (4 of one and 8 of another, say) and the same
+    bulk set up on every atom give one reference.
 
     Two referencing modes, exactly mirroring ``nmr.nmr_shifts`` (see its
     docstring for why internal referencing is preferred for defect work):
@@ -866,6 +869,7 @@ def core_level_shifts(
         raise ValueError(f"No sites with level {level!r} in result")
     site_values = {s.index: s.binding_energy_eV + alignment_shift for s in site_entries}
     site_species = {s.index: s.species for s in site_entries}
+    site_multiplicity = {s.index: s.multiplicity for s in site_entries}
 
     if isinstance(reference, XPSResult):
         if reference is result:
@@ -889,16 +893,19 @@ def core_level_shifts(
                     "the reference. Use a smaller radius."
                 )
             ref_candidates = [
-                (site_species[idx], v) for idx, v in site_values.items() if idx not in near
+                (site_species[idx], v, site_multiplicity[idx]) for idx, v in site_values.items() if idx not in near
             ]
         else:
             ref_candidates = [
-                (s.species, s.binding_energy_eV) for s in reference.sites if s.level == level
+                (s.species, s.binding_energy_eV, s.multiplicity) for s in reference.sites if s.level == level
             ]
 
+        # Over atoms, not reported sites (docstring): each site weighted by
+        # its multiplicity.
         be_ref_by_species: dict[str | None, float] = {}
-        for sp in {sp for sp, _ in ref_candidates}:
-            be_ref_by_species[sp] = float(np.mean([v for s, v in ref_candidates if s == sp]))
+        for sp in {sp for sp, _, _ in ref_candidates}:
+            values = [(v, m) for s, v, m in ref_candidates if s == sp]
+            be_ref_by_species[sp] = float(np.average([v for v, _ in values], weights=[m for _, m in values]))
 
         # A species with no reference at this level is skipped, not refused:
         # a dopant has no counterpart in a bulk reference, and in a

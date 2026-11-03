@@ -1584,6 +1584,67 @@ def _require_ngyromag(
     return values
 
 
+# VASP's three LHYPERFINE tables, with the header patterns of pymatgen's
+# Outcar.read_fermi_contact_shift, but read one at a time. pymatgen reads
+# the three as one: a row it cannot match empties all three, and 2025.10.7
+# then raises IndexError, so a finished run read as one with no contact
+# table. One such row is real: VASP prints the diagonalised table's
+# asymmetry, (A_yy - A_xx)/A_zz, as NaN where A_zz = 0, as on every site of
+# a species at NGYROMAG = 0 (a dopant with no sourced ratio, as
+# generate_nmr_calculation writes it; NFPP's Ti, Nb and Mo). NaN is
+# accepted in that column only.
+_HYPERFINE_NUMBER = r"([-]?\d+\.\d+)"
+_HYPERFINE_TABLES = {
+    "fch": (
+        "Fermi contact (isotropic) hyperfine coupling parameter (MHz)",
+        r"\s*Fermi contact \(isotropic\) hyperfine coupling parameter \(MHz\)\s+"
+        r"\s*\-+"
+        r"\s*ion\s+A_pw\s+A_1PS\s+A_1AE\s+A_1c\s+A_tot\s+"
+        r"\s*\-+",
+        r"(?:\d+)\s+" + r"\s+".join([_HYPERFINE_NUMBER] * 5),
+    ),
+    "dh": (
+        "Dipolar hyperfine coupling parameters (MHz)",
+        r"\s*Dipolar hyperfine coupling parameters \(MHz\)\s+"
+        r"\s*\-+"
+        r"\s*ion\s+A_xx\s+A_yy\s+A_zz\s+A_xy\s+A_xz\s+A_yz\s+"
+        r"\s*\-+",
+        r"(?:\d+)\s+" + r"\s+".join([_HYPERFINE_NUMBER] * 6),
+    ),
+    "th": (
+        "Total hyperfine coupling parameters after diagonalization (MHz)",
+        r"\s*Total hyperfine coupling parameters after diagonalization \(MHz\)\s+"
+        r"\s*\(convention: \|A_zz\| > \|A_xx\| > \|A_yy\|\)\s+"
+        r"\s*\-+"
+        r"\s*ion\s+A_xx\s+A_yy\s+A_zz\s+asymmetry \(A_yy - A_xx\)/ A_zz\s+"
+        r"\s*\-+",
+        r"(?:\d+)\s+" + r"\s+".join([_HYPERFINE_NUMBER] * 3) + r"\s+([-]?\d+\.\d+|NaN)",
+    ),
+}
+
+
+def _read_hyperfine_tables(outcar, outcar_text: str, outcar_path: Path) -> dict[str, list[list[float]]]:
+    """``{"fch", "dh", "th": rows}``, each table on its own; an absent
+    table is empty. A table that is there but gives fewer rows than the
+    contact table has a row this cannot read, and is refused rather than
+    leaving those sites without it."""
+    tables: dict[str, list[list[float]]] = {}
+    for key, (_title, header, row) in _HYPERFINE_TABLES.items():
+        try:
+            tables[key] = outcar.read_table_pattern(header, row, r"\-+", postprocess=float, last_one_only=True)
+        except IndexError:  # pymatgen 2025.10.7, on a table it does not find
+            tables[key] = []
+    for key in ("dh", "th"):
+        title = _HYPERFINE_TABLES[key][0]
+        if tables["fch"] and title in outcar_text and len(tables[key]) != len(tables["fch"]):
+            raise ValueError(
+                f"{outcar_path}: its '{title}' table gives {len(tables[key])} readable rows against "
+                f"the contact table's {len(tables['fch'])}, so a row in it is not in VASP's layout. "
+                "Refusing rather than leaving those sites without it."
+            )
+    return tables
+
+
 def _parse_hyperfine_sites(
     outcar_path: Path,
     outcar_text: str,
@@ -1592,30 +1653,30 @@ def _parse_hyperfine_sites(
     """``(sites, provenance)`` for an ``LHYPERFINE`` calculation.
 
     The three tables VASP prints (Fermi contact decomposition, dipolar
-    parameters, diagonalised total) are read with pymatgen's own
-    ``Outcar.read_fermi_contact_shift``, whose column patterns match the
-    wiki's documented layout exactly (``ion A_pw A_1PS A_1AE A_1c
-    A_tot``) -- an existing parser, not a new one. It is reached through
-    ``_outcar.load_outcar_for_reading`` for the same reason the EFG path
-    is: ``Outcar.__init__`` cannot be run on these files.
+    parameters, diagonalised total) are read with the header and column
+    patterns of pymatgen's ``Outcar.read_fermi_contact_shift``, which
+    match the wiki's documented layout (``ion A_pw A_1PS A_1AE A_1c
+    A_tot``), through pymatgen's ``read_table_pattern``; but each table
+    on its own, and with VASP's NaN asymmetry (``_HYPERFINE_TABLES``).
+    The file is reached through ``_outcar.load_outcar_for_reading`` for
+    the same reason the EFG path is: ``Outcar.__init__`` cannot be run on
+    these files.
 
-    Unlike the shielding path there is no real fixture to pin this
-    against, so the layout risk is the same one the EFG path carries and
-    is documented the same way -- see the module docstring's TODO.
+    The layout was checked against real VASP 6.6.0 output on 2026-10-27
+    (17 NFPP cells of 207 and 208 atoms, with and without a species at
+    NGYROMAG = 0); the fixtures in ``tests/test_nmr_hyperfine.py`` are
+    still hand-built in it.
     """
     from ._outcar import load_outcar_for_reading
 
     ratios = _require_ngyromag(outcar_text, outcar_path, species)
 
     outcar = load_outcar_for_reading(outcar_path)
-    from ._outcar import read_optional_table
-
     # Absent or cut off: refused just below, with the reason.
-    read_optional_table(outcar, "read_fermi_contact_shift", "fermi_contact_shift", {})
-    tables = outcar.data.get("fermi_contact_shift") or {}
-    contact = tables.get("fch") or []
-    dipolar = tables.get("dh") or []
-    total = tables.get("th") or []
+    tables = _read_hyperfine_tables(outcar, outcar_text, outcar_path)
+    contact = tables["fch"]
+    dipolar = tables["dh"]
+    total = tables["th"]
 
     if not contact:
         raise ValueError(

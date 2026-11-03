@@ -256,6 +256,62 @@ def test_diagonalised_total_is_stored_verbatim(tmp_path, fe2p_structure):
     assert site.a_total_asymmetry == pytest.approx(0.003)
 
 
+def _last_row_of_three(text: str, edit) -> str:
+    """``text`` with the last line whose first field is ``3`` (the third
+    site's row in the last table it appears in) passed through ``edit``."""
+    lines = text.splitlines()
+    last = max(i for i, line in enumerate(lines) if line.split()[:1] == ["3"])
+    lines[last] = edit(lines[last])
+    return "\n".join(lines) + "\n"
+
+
+def test_a_species_at_ngyromag_zero_parses(tmp_path, fe2p_structure):
+    """A species with no sourced ratio is written at NGYROMAG = 0 (the Ti,
+    Nb or Mo dopant of a real NFPP run), and VASP prints its sites'
+    asymmetry, (A_yy - A_xx)/A_zz with A_zz = 0, as NaN. That row once
+    emptied all three tables through pymatgen's reader, and the finished
+    run was refused as having no contact table."""
+    text = _hyperfine_outcar(
+        ngyromag="11.262 0.0",
+        contact_rows=[*_CONTACT_ROWS[:2], (0.0,) * 5],
+        dipolar_rows=[*_DIPOLAR_ROWS[:2], (0.0,) * 6],
+        total_rows=[*_TOTAL_ROWS[:2], (0.0,) * 4],
+    )
+    # As VASP 6.6.0 writes it: "  33       0.000     0.000     0.000         NaN".
+    text = _last_row_of_three(text, lambda line: line.rsplit(None, 1)[0] + "         NaN")
+    directory = tmp_path / "ngyromag_zero"
+    directory.mkdir()
+    (directory / "OUTCAR").write_text(text)
+
+    result = parse_nmr_calculation(directory, structure=fe2p_structure)
+
+    assert len(result.sites) == 3
+    fe, zero = result.sites[0], result.sites[2]
+    assert fe.a_tot_mhz == pytest.approx(3.377)
+    assert fe.a_total_principal_mhz == pytest.approx([2.600, 2.590, 3.900])
+    assert zero.gyromagnetic_ratio_mhz_per_t == 0.0
+    assert zero.a_tot_mhz == 0.0
+    assert zero.a_total_principal_mhz == pytest.approx([0.0, 0.0, 0.0])
+    assert np.isnan(zero.a_total_asymmetry)  # verbatim, as printed
+    assert result.metadata["n_total_rows"] == 3
+
+
+def test_an_unreadable_row_in_a_later_table_is_refused(tmp_path, fe2p_structure):
+    """NaN is accepted where VASP prints it, the asymmetry, and nowhere
+    else. A row that does not read leaves its table short, and the parse
+    refuses rather than leave those sites without it."""
+    row = "   3       0.001       0.002      -0.003"  # the third dipolar row, as _hyperfine_outcar writes it
+    text = _hyperfine_outcar()
+    assert text.count(row) == 1
+    text = text.replace(row, row.replace("0.001", "*****"))  # VASP's overflow
+    directory = tmp_path / "unreadable"
+    directory.mkdir()
+    (directory / "OUTCAR").write_text(text)
+
+    with pytest.raises(ValueError, match="Dipolar hyperfine coupling parameters"):
+        parse_nmr_calculation(directory, structure=fe2p_structure)
+
+
 def test_gyromagnetic_ratio_is_recorded_per_site(tmp_path, fe2p_structure):
     """Without it the MHz values have no meaning, so which ratio scaled
     which site is part of the result, not an assumption."""

@@ -179,6 +179,28 @@ def _two_site_result() -> XPSResult:
     )
 
 
+def test_the_reference_mean_is_over_atoms_not_reported_sites():
+    """A bulk set up on its inequivalent sites reports 4 O at 500 eV and 8
+    at 501 eV as two sites. Their reference is the atoms' mean, 500 + 2/3,
+    as the same bulk set up on every atom gives it, not the two sites'
+    500.5."""
+    def by_site():
+        return XPSResult(method="initial_state", sites=[
+            XPSSiteResult(index=0, species="O", level="1s", binding_energy_eV=500.0, multiplicity=4),
+            XPSSiteResult(index=4, species="O", level="1s", binding_energy_eV=501.0, multiplicity=8),
+        ])
+
+    by_atom = XPSResult(method="initial_state", sites=[
+        XPSSiteResult(index=i, species="O", level="1s", binding_energy_eV=500.0 if i < 4 else 501.0, multiplicity=1)
+        for i in range(12)
+    ])
+    for reference in (by_site(), by_atom):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # a separate result, unaligned: not the point here
+            shifts = core_level_shifts(by_site(), reference, "1s")
+        assert shifts[0] == pytest.approx(-2 / 3) and shifts[4] == pytest.approx(1 / 3)
+
+
 def test_core_level_shifts_warns_when_referencing_another_supercell_unaligned():
     """The gap this closes predates any charged-cell work: `spec xps parse
     --reference <bulk dir>` has always compared two separate supercells
