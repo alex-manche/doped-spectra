@@ -89,6 +89,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
+from ._convergence import require_scf_converged, scf_gate
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from ._vendored.spectroscopy import raman as _raman
@@ -100,6 +101,7 @@ from .vasp_binary import vasp_binary_for
 
 __all__ = [
     "generate_raman_displacements",
+    "tensor_raman_spectrum",
     "collect_dielectric_tensors",
     "raman_spectrum",
     "generate_raman_calculation",
@@ -442,6 +444,7 @@ def collect_dielectric_tensors(
     dirs: dict[float, str | Path],
     cell_volume: float,
     vasprun_name: str = "vasprun.xml",
+    allow_unconverged: bool = False,
 ) -> np.ndarray:
     """Parse the electronic dielectric tensor from each finished LEPSILON
     calculation in ``dirs`` and compute the Raman activity tensor of one
@@ -461,6 +464,10 @@ def collect_dielectric_tensors(
         Volume (Ang^3) of the *undisplaced* cell, e.g. ``structure.volume``.
     vasprun_name
         Filename to look for inside each directory.
+    allow_unconverged
+        Read a run whose SCF stopped at NELM short of EDIFF anyway, with a
+        warning. By default it is refused: VASP exits normally then, and
+        its eps is that of an unfinished density (``_convergence.py``).
 
     Returns
     -------
@@ -475,6 +482,13 @@ def collect_dielectric_tensors(
     Only the standard LEPSILON output is supported -- see ``_read_epsilon``
     and ``_vendored/README.md`` for the LOPTICS/density-density caveat.
     """
+    with scf_gate(allow_unconverged):
+        require_scf_converged([Path(d) / vasprun_name for d in dirs.values()], "dielectric runs")
+    return _activity_tensor(dirs, cell_volume, vasprun_name)
+
+
+def _activity_tensor(dirs: dict[float, str | Path], cell_volume: float, vasprun_name: str) -> np.ndarray:
+    """``collect_dielectric_tensors`` after its SCF check."""
     q_disps = list(dirs.keys())
     eps_tensors = [
         _read_epsilon(Path(dirs[q]) / vasprun_name) for q in q_disps
@@ -490,6 +504,7 @@ def raman_spectrum(
     dirs: dict[int, dict[float, str | Path]],
     vasprun_name: str = "vasprun.xml",
     metadata: dict | None = None,
+    allow_unconverged: bool = False,
 ) -> Spectrum:
     """End-to-end Raman post-processing: for each mode in
     ``displacement_sets``, collect its Raman activity tensor via
@@ -521,6 +536,11 @@ def raman_spectrum(
         Merged into the returned ``Spectrum.metadata`` (after
         ``technique``/``mode_indices``/``raman_tensors``, so caller keys
         win on collision).
+    allow_unconverged
+        Read runs whose SCF stopped at NELM short of EDIFF anyway, with a
+        warning, and list them in ``metadata["scf_convergence"]``. By
+        default every run is checked first and any such run refused
+        (``_convergence.py``).
 
     Returns
     -------
@@ -534,13 +554,17 @@ def raman_spectrum(
     to the eigendisplacements ``displacement_sets`` was built from.
     """
     mode_indices = sorted(displacement_sets)
+    with scf_gate(allow_unconverged) as gate:
+        require_scf_converged(
+            [Path(d) / vasprun_name for j in mode_indices for d in dirs[j].values()], "dielectric runs",
+        )
 
     positions = np.empty(len(mode_indices))
     intensities = np.empty(len(mode_indices))
     tensors: dict[int, list] = {}
 
     for i, j in enumerate(mode_indices):
-        tensor = collect_dielectric_tensors(dirs[j], cell_volume, vasprun_name)
+        tensor = _activity_tensor(dirs[j], cell_volume, vasprun_name)
         positions[i] = displacement_sets[j]["frequency_cm1"]
         intensities[i] = _raman.scalar_average_raman_activity_tensor(tensor)
         tensors[j] = tensor.tolist()
@@ -549,6 +573,7 @@ def raman_spectrum(
         "technique": "Raman",
         "mode_indices": mode_indices,
         "raman_tensors": tensors,
+        **gate.provenance(),
         **(metadata or {}),
     }
     return Spectrum(
@@ -557,6 +582,123 @@ def raman_spectrum(
         kind="raman",
         units="cm-1",
         is_stick=True,  # one entry per discrete mode, not a curve
+        metadata=md,
+    )
+
+
+def tensor_raman_spectrum(
+    structure: Structure,
+    freqs_cm1: np.ndarray,
+    eigendisplacements: np.ndarray,
+    provider,
+    step: float = 0.01,
+    mode_filter: Callable[[int, float], bool] | None = None,
+    mode_filter_description: str | None = None,
+    step_type: str = "delta_q",
+    metadata: dict | None = None,
+) -> Spectrum:
+    """The same Raman spectrum as ``raman_spectrum``, with eps at the +/-Q
+    displacements from a tensor provider instead of from LEPSILON runs.
+
+    This is where the Raman cost actually goes, and why a dielectric model
+    is worth more here than a force model. Per mode the VASP route needs
+    two supercell dielectric runs -- 5.2 core-h each on 64-atom CdTe, so
+    ten hand-picked modes of a 208-atom NFPP defect is the better part of a
+    thousand core-hours (``docs/techniques.md``) -- while a rank-2 TNEP
+    model answers each displaced cell in milliseconds on a CPU. The maths
+    downstream is untouched: the same vendored Phonopy-Spectroscopy
+    ``calculate_raman_activity_tensor``, the same central difference over
+    the same ``generate_raman_displacements`` structures, the same scalar
+    average, the same ``Spectrum``. Only where eps comes from changes.
+
+    ``provider`` is a ``backends._providers.TensorProvider``: it must offer
+    ``susceptibility``, from which eps = I + chi. A rank-1 (dipole) model is
+    refused rather than quietly misused -- it predicts the cell dipole, not
+    the susceptibility, and has nothing to say about Raman.
+
+    The frequency and localisation filters are ``mode_filter``, exactly as
+    in ``generate_raman_displacements`` and ``generate_raman_calculation``:
+    a model being cheap is a reason to afford more modes, not a reason to
+    stop recording which ones were chosen and why
+    (``mode_filter_description``).
+
+    References
+    ----------
+    The rank-2 TNEP construction is Xu et al., J. Chem. Theory Comput. 20,
+    3273 (2024); its use for a Raman spectrum is Rosander et al., Phys.
+    Rev. B 111, 064107 (2025).
+    """
+    from pymatgen.io.ase import AseAtomsAdaptor
+
+    provides = tuple(getattr(provider, "provides", ()))
+    if "susceptibility" not in provides:
+        raise ValueError(
+            f"this provider offers {provides or '()'} and Raman needs 'susceptibility' "
+            "(eps_inf - I of the cell). A rank-1 TNEP model predicts the cell dipole; the "
+            "rank-2 one (nep.in's model_type 2) predicts the susceptibility."
+        )
+
+    displacement_sets = generate_raman_displacements(
+        structure, freqs_cm1, eigendisplacements, step=step,
+        mode_filter=mode_filter, step_type=step_type,
+    )
+    mode_indices = sorted(displacement_sets)
+    positions = np.array([displacement_sets[j]["frequency_cm1"] for j in mode_indices], dtype=float)
+    intensities = np.empty(len(mode_indices))
+    tensors: dict[int, list] = {}
+    identity = np.eye(3)
+
+    for i, j in enumerate(mode_indices):
+        entry = displacement_sets[j]
+        eps_tensors = [
+            identity + np.asarray(
+                provider.susceptibility(AseAtomsAdaptor.get_atoms(displaced)), dtype=float
+            )
+            for displaced in entry["structures"]
+        ]
+        tensor = _raman.calculate_raman_activity_tensor(
+            eps_tensors, list(entry["q_steps"]), structure.volume, "finite_difference"
+        )
+        intensities[i] = _raman.scalar_average_raman_activity_tensor(tensor)
+        tensors[j] = tensor.tolist()
+
+    md = {
+        "technique": "Raman",
+        "mode_indices": mode_indices,
+        "raman_tensors": tensors,
+        "epsilon_source": "tensor_provider",
+        "tensor_provider": {
+            "provides": list(provides),
+            "model": getattr(provider, "record", None),
+            # What the provider's number is, so a normalisation error is
+            # traceable: a rank-2, dimensionless chi of this cell (intensive),
+            # converted at the provider's edge from the model's own
+            # convention (TNEP: extensive N chi unless extensive=False).
+            "response": {
+                "quantity": "chi = eps_inf - I", "rank": 2, "units": "dimensionless",
+                "convention": "intensive: per cell, as returned by provider.susceptibility",
+                "model_output_extensive": getattr(provider, "extensive", None),
+                "normalisation": ("divided by the atom count (TNEPTensorProvider, extensive=True)"
+                                  if getattr(provider, "extensive", None) else
+                                  "as returned" if getattr(provider, "extensive", None) is False else
+                                  "provider-defined (not a TNEPTensorProvider)"),
+                "validated": False,
+            },
+            "note": "eps = I + chi from the model at each +/-Q displacement; "
+                    "the activity tensor, the central difference and the average are "
+                    "raman.py's own, unchanged",
+        },
+        "step": step,
+        "step_type": step_type,
+        "mode_filter_description": mode_filter_description,
+        **(metadata or {}),
+    }
+    return Spectrum(
+        positions=positions,
+        intensities=intensities,
+        kind="raman",
+        units="cm-1",
+        is_stick=True,
         metadata=md,
     )
 
@@ -730,6 +872,7 @@ def parse_raman_calculation(
     structure: Structure | None = None,
     vasprun_name: str = "vasprun.xml",
     metadata: dict | None = None,
+    allow_unconverged: bool = False,
 ) -> Spectrum:
     """Reload ``raman_manifest.yaml`` written by ``generate_raman_
     calculation`` and run the full parse -> Raman activity tensor ->
@@ -756,6 +899,9 @@ def parse_raman_calculation(
         ``phonopy_disp_yaml``, ``mode_filter_description``,
         ``mode_selection``) and everything ``raman_spectrum`` itself adds,
         so caller keys win on collision.
+    allow_unconverged
+        As ``raman_spectrum``'s: read runs whose SCF stopped at NELM anyway,
+        recorded.
 
     Returns
     -------
@@ -806,4 +952,4 @@ def parse_raman_calculation(
         **(metadata or {}),
     }
 
-    return raman_spectrum(cell_volume, displacement_sets, dirs, vasprun_name, md)
+    return raman_spectrum(cell_volume, displacement_sets, dirs, vasprun_name, md, allow_unconverged)

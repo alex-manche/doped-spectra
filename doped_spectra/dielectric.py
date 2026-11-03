@@ -49,7 +49,7 @@ class DielectricTensorData:
 
 
 def read_frequency_dependent_dielectric_function(
-    outcar_path: str | Path,
+    outcar_path: str | Path, allow_unconverged: bool = False,
 ) -> DielectricTensorData:
     """Parse the OUTCAR ``"frequency dependent IMAGINARY/REAL DIELECTRIC
     FUNCTION (independent particle, no local field effects)"`` blocks
@@ -66,9 +66,19 @@ def read_frequency_dependent_dielectric_function(
     construction is not safe here (pymatgen's own eager, unrelated
     ``__init__`` parse can crash on a block this function never asked
     about).
+
+    A run whose SCF stopped at NELM short of EDIFF is refused: VASP exits
+    normally then, and its dielectric function is that of an unfinished
+    density. ``allow_unconverged=True`` reads it anyway, with a warning
+    (``_convergence.py``). The second stage of a two-stage optical run
+    (ALGO = Exact, NELM = 1) is one step by design and passes; its stage-1
+    ground state, kept beside it as ``*.stage1``, is checked instead.
     """
+    from ._convergence import require_scf_converged, scf_gate
     from ._outcar import load_outcar_for_reading
 
+    with scf_gate(allow_unconverged):
+        require_scf_converged([outcar_path], "dielectric-function runs")
     outcar = load_outcar_for_reading(outcar_path)
     outcar.read_freq_dielectric()
     energies = np.asarray(outcar.dielectric_energies, dtype=float)

@@ -174,6 +174,7 @@ OUTCAR TODOs in ``ir.py``/``raman.py``/``nmr.py``/``xas.py``).
 
 from __future__ import annotations
 
+import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -183,6 +184,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
+from ._convergence import require_scf_converged, scf_gate
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._manifest import read_manifest
 from .core import Spectrum
@@ -527,6 +529,27 @@ def generate_xps_calculation(
 # ---------------------------------------------------------------------------
 
 
+def _no_core_levels(outcar_path: Path) -> str:
+    """Why an OUTCAR with no core-level block gives no XPS, and the fix:
+    a run that never printed core levels, not a reference that does not
+    match (which is what an empty result became one step later)."""
+    icorelevel = None
+    with open(outcar_path, errors="replace") as handle:
+        for i, line in enumerate(handle):
+            match = re.match(r"\s*ICORELEVEL\s*=\s*(-?\d+)", line)
+            if match:
+                icorelevel = int(match.group(1))
+                break
+            if i > 20000:
+                break
+    ran_with = f"it ran with ICORELEVEL = {icorelevel}" if icorelevel is not None else "it does not say ICORELEVEL"
+    return (
+        f"{outcar_path} has no core-level eigenenergies (no 'the core state eigenenergies are' block): {ran_with}. "
+        "Initial-state XPS reads them from a run with ICORELEVEL = 1 (final-state, = 2), which "
+        "'spec xps setup' writes; this run cannot give them, so it has to be run again with it."
+    )
+
+
 def parse_xps_calculation(
     root: str | Path,
     levels: Sequence[str] | None = None,
@@ -535,6 +558,7 @@ def parse_xps_calculation(
     metadata: dict | None = None,
     electron_count_tol_e: float = ELECTRON_COUNT_TOL_E,
     magnetisation_tol_mu_b: float = MAGNETISATION_TOL_MU_B,
+    allow_unconverged: bool = False,
 ) -> XPSResult:
     """Parse a completed ``generate_xps_calculation`` directory into an
     ``XPSResult``.
@@ -568,6 +592,12 @@ def parse_xps_calculation(
         the file and needs no second calculation, so it applies to a
         one-site set and to ``method="initial_state"`` as well; only the
         cross-site half needs a set.
+    allow_unconverged
+        Read a run whose SCF stopped at NELM short of EDIFF anyway, with a
+        warning, recorded in ``metadata["scf_convergence"]``. By default it
+        is refused (``_convergence.py``): VASP exits normally at NELM, and
+        the density check below does not see a run whose density still
+        integrates to NELECT.
 
     **A directory is refused, not warned about, when its calculations did
     not converge to the electronic state they were set up for.** A final
@@ -619,6 +649,11 @@ def parse_xps_calculation(
     method = manifest["provenance"]["method"]
     sites: list[XPSSiteResult] = []
 
+    runs = [root / outcar_name] if method == "initial_state" else \
+        [root / name / outcar_name for name in dict.fromkeys(entry["dir"] for entry in manifest["entries"])]
+    with scf_gate(allow_unconverged) as gate:
+        require_scf_converged(runs, "core-level runs")
+
     # Before any eigenvalue is read, in either mode: a density that is not
     # the one the run was set up for makes everything derived from it
     # meaningless, whether or not there is a second calculation to compare
@@ -643,6 +678,8 @@ def parse_xps_calculation(
         if not outcar_path.exists():
             raise FileNotFoundError(outcar_path)
         eigs = load_outcar_for_reading(outcar_path).read_core_state_eigen()
+        if not any(eigs):
+            raise ValueError(_no_core_levels(outcar_path))
 
         for entry in manifest["entries"]:
             idx = entry["site_index"]
@@ -711,6 +748,7 @@ def parse_xps_calculation(
         # populated when generate_xps_calculation itself was given
         # defect_frac_coords, and are the manifest's, not recomputed here.
         "defect_frac_coords": manifest["provenance"].get("defect_frac_coords"),
+        **gate.provenance(),
         **(metadata or {}),
     }
     return XPSResult(method=method, sites=sites, structure=structure, metadata=md)

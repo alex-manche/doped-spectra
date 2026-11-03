@@ -95,6 +95,7 @@ from pathlib import Path
 import numpy as np
 from pymatgen.core import Structure
 
+from ._convergence import require_scf_converged, scf_gate
 from ._vendored.spectroscopy.raman import scalar_average_raman_activity_tensor
 from .core import Spectrum
 
@@ -165,18 +166,28 @@ def _read_eps(path: Path) -> np.ndarray:
     return np.asarray(_read_epsilon(path), dtype=float)
 
 
-def atomic_raman_tensors(ir_dir: str | Path, vasprun_name: str = "vasprun.xml") -> AtomicRamanTensors:
+def atomic_raman_tensors(
+    ir_dir: str | Path, vasprun_name: str = "vasprun.xml", allow_unconverged: bool = False,
+) -> AtomicRamanTensors:
     """The atomic Raman tensors of a ``spec ir setup --with-epsilon``
     calculation: central differences for a ``--displace-within`` one (the
     displaced atoms), a fit with the site symmetry for a Phonopy
-    finite-displacement one (every atom, via the space group)."""
+    finite-displacement one (every atom, via the space group).
+
+    A displacement run whose SCF stopped at NELM short of EDIFF is
+    refused; ``allow_unconverged=True`` reads it anyway, recorded in
+    ``record["scf_convergence"]`` (``_convergence.py``)."""
     from .ir import is_partial_hessian_directory
 
     ir_dir = Path(ir_dir)
-    if is_partial_hessian_directory(ir_dir):
-        return _displaced_atom_tensors(ir_dir, vasprun_name)
-    if (ir_dir / "phonopy_disp.yaml").exists():
-        return _symmetric_tensors(ir_dir, vasprun_name)
+    if is_partial_hessian_directory(ir_dir) or (ir_dir / "phonopy_disp.yaml").exists():
+        with scf_gate(allow_unconverged) as gate:
+            if is_partial_hessian_directory(ir_dir):
+                tensors = _displaced_atom_tensors(ir_dir, vasprun_name)
+            else:
+                tensors = _symmetric_tensors(ir_dir, vasprun_name)
+        tensors.record.update(gate.provenance())
+        return tensors
     raise FileNotFoundError(
         f"{ir_dir} is not a 'spec ir setup' calculation: atomic Raman tensors come from its "
         "displacement statics, run with --with-epsilon"
@@ -207,11 +218,13 @@ def _displaced_atom_tensors(ir_dir: Path, vasprun_name: str) -> AtomicRamanTenso
     distance = float(provenance["distance_ang"])
     atoms = [int(a) for a in provenance["displaced_atoms"]]
 
-    eps: dict[tuple[int, int, int], np.ndarray] = {}
-    for entry in data["displacements"]:
-        path = _force_output(ir_dir / entry["dir"], vasprun_name)
+    paths = [_force_output(ir_dir / entry["dir"], vasprun_name) for entry in data["displacements"]]
+    for path in paths:
         if not path.exists():
             raise FileNotFoundError(f"Missing dielectric output: {path}")
+    require_scf_converged(paths, "dielectric displacement runs")
+    eps: dict[tuple[int, int, int], np.ndarray] = {}
+    for entry, path in zip(data["displacements"], paths):
         eps[(int(entry["atom"]), "xyz".index(entry["axis"]), int(entry["sign"]))] = _read_eps(path)
 
     tensors = np.zeros((len(structure), 3, 3, 3))
@@ -283,11 +296,13 @@ def _symmetric_tensors(ir_dir: Path, vasprun_name: str) -> AtomicRamanTensors:
     if len(disp_dirs) != len(entries):
         raise ValueError(f"{len(disp_dirs)} disp-* directories for {len(entries)} displacements in {ir_dir}")
 
-    by_atom: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
-    for entry, directory in zip(entries, disp_dirs):
-        path = _force_output(directory, vasprun_name)
+    paths = [_force_output(directory, vasprun_name) for directory in disp_dirs]
+    for path in paths:
         if not path.exists():
             raise FileNotFoundError(f"Missing dielectric output: {path}")
+    require_scf_converged(paths, "dielectric displacement runs")
+    by_atom: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for entry, path in zip(entries, paths):
         by_atom.setdefault(int(entry["number"]), []).append(
             (np.asarray(entry["displacement"], dtype=float), _read_eps(path))
         )
@@ -424,6 +439,7 @@ def atomic_raman_spectrum(
     match_tolerance: float | None = None,
     metadata: dict | None = None,
     modes_from: str | Path | None = None,
+    allow_unconverged: bool = False,
 ) -> Spectrum:
     """Raman of every mode of ``ir_dir``, a ``spec ir setup --with-epsilon``
     calculation: its modes (``ir.gamma_modes(ir_dir, fill)``), the atomic
@@ -435,13 +451,19 @@ def atomic_raman_spectrum(
     ``modes_from``: take the modes from this IR calculation of the same
     cell instead (a full finite-displacement or DFPT run, say), with
     ``fill`` applying to it. Refused for another cell: the atoms must match
-    one to one."""
+    one to one.
+
+    Every VASP run read is refused if its SCF stopped at NELM short of
+    EDIFF; ``allow_unconverged=True`` reads them anyway, listed in
+    ``metadata["scf_convergence"]`` (``_convergence.py``)."""
     from .hessian import DefectRegion
     from .ir import gamma_modes, mode_cell
 
+    gate = scf_gate(allow_unconverged)
     source = ir_dir if modes_from is None else modes_from
-    freqs, eigendisplacements, mode_source = gamma_modes(source, fill=fill)
-    local = atomic_raman_tensors(ir_dir)
+    with gate:
+        freqs, eigendisplacements, mode_source = gamma_modes(source, fill=fill)
+        local = atomic_raman_tensors(ir_dir)
     structure = local.structure
     if modes_from is not None:
         _check_same_cell(mode_cell(modes_from), structure, modes_from, ir_dir)
@@ -461,7 +483,8 @@ def atomic_raman_spectrum(
                 "polarisability). Pass bulk_tensors= (CLI: --bulk-tensors), a bulk "
                 "'spec ir setup --with-epsilon' calculation, or use the clamped filler."
             )
-        bulk = bulk_tensors if isinstance(bulk_tensors, AtomicRamanTensors) else atomic_raman_tensors(bulk_tensors)
+        with gate:
+            bulk = bulk_tensors if isinstance(bulk_tensors, AtomicRamanTensors) else atomic_raman_tensors(bulk_tensors)
         region = DefectRegion(
             structure=structure, displaced=tuple(int(a) for a in np.flatnonzero(local.known)),
             radius=float(local.record["displace_within_ang"]),
@@ -492,12 +515,13 @@ def atomic_raman_spectrum(
         "raman_route": "atomic Raman tensors",
         **mode_source,
         "epsilon_method": local.record.get("epsilon_method"),
-        "atomic_tensors": {k: v for k, v in local.record.items() if k != "directory"},
+        "atomic_tensors": {k: v for k, v in local.record.items() if k not in ("directory", "scf_convergence")},
         "atomic_tensors_from": local.record.get("directory"),
         "bulk_tensors": bulk_record,
         "sum_rule": sum_rule,
         "mode_indices": indices.tolist(),
         "raman_tensors": {int(j): raman[j].tolist() for j in indices},
+        **gate.provenance(),
         **(metadata or {}),
     }
     return Spectrum(
@@ -570,6 +594,7 @@ def projected_raman_spectrum(
     threshold: float = PROJECTION_THRESHOLD,
     drop_below_cm1: float = 5.0,
     metadata: dict | None = None,
+    allow_unconverged: bool = False,
 ) -> Spectrum:
     """Raman of the modes of ``ir_dir`` by projection onto the bulk's Gamma
     modes (Hashemi et al. 2019, Eqs. 7-8; module docstring, part 4).
@@ -577,18 +602,22 @@ def projected_raman_spectrum(
     finite-displacement calculation, which gives both the bulk Gamma modes
     and their Raman tensors. No eps is needed from ``ir_dir``. Modes whose
     captured weight is below ``threshold`` are listed in
-    ``metadata["not_described"]`` and left out of the spectrum."""
+    ``metadata["not_described"]`` and left out of the spectrum.
+
+    Every VASP run read is refused if its SCF stopped at NELM short of
+    EDIFF; ``allow_unconverged=True`` reads them anyway, listed in
+    ``metadata["scf_convergence"]`` (``_convergence.py``)."""
     from .hessian import _map_to_bulk, _bulk_in_defect_cell, supercell_matrix
     from .ir import gamma_modes, mode_cell
     from .phonons import pmg_to_phonopy
 
     bulk_dir = Path(bulk_tensors)
-    bulk = atomic_raman_tensors(bulk_dir)
-    if not bulk.known.all():
-        raise ValueError(f"{bulk_dir} gives Raman tensors for some of its atoms only: it must be a bulk cell")
-    pc_freqs, pc_vectors, pc_tensors, pc_cell_atoms, pc_volume, sublattice = _primitive_gamma(bulk_dir, bulk)
-
-    freqs, eigendisplacements, mode_source = gamma_modes(ir_dir, fill=fill)
+    with scf_gate(allow_unconverged) as gate:
+        bulk = atomic_raman_tensors(bulk_dir)
+        if not bulk.known.all():
+            raise ValueError(f"{bulk_dir} gives Raman tensors for some of its atoms only: it must be a bulk cell")
+        pc_freqs, pc_vectors, pc_tensors, pc_cell_atoms, pc_volume, sublattice = _primitive_gamma(bulk_dir, bulk)
+        freqs, eigendisplacements, mode_source = gamma_modes(ir_dir, fill=fill)
     structure = mode_cell(ir_dir)
     masses = np.asarray(pmg_to_phonopy(structure).masses)
     vectors = eigendisplacements * np.sqrt(masses)[None, :, None]
@@ -637,6 +666,7 @@ def projected_raman_spectrum(
         "not_described": not_described,
         "mode_indices": np.flatnonzero(keep).tolist(),
         "raman_tensors": {int(j): raman[j].tolist() for j in np.flatnonzero(keep)},
+        **gate.provenance(),
         **(metadata or {}),
     }
     return Spectrum(

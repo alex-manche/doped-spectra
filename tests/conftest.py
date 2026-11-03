@@ -47,6 +47,37 @@ def _require_all_extras_requested() -> bool:
     )
 
 
+#: Declared floors (pyproject.toml) that some tests need and that an older
+#: environment can violate. Below a floor the affected tests fail with the
+#: package's own diagnostic; this header says so up front, so such a run is
+#: read as an unsupported environment rather than as package bugs.
+_DECLARED_FLOORS = {"doped": "3.2.1", "pydefect": "0.10.1"}
+
+
+def _below_floor() -> list[str]:
+    from importlib.metadata import PackageNotFoundError, version
+
+    from packaging.version import Version
+
+    lines = []
+    for package, floor in _DECLARED_FLOORS.items():
+        try:
+            installed = version(package)
+        except PackageNotFoundError:
+            continue
+        if Version(installed) < Version(floor):
+            lines.append(f"{package} {installed} < declared {floor}")
+    return lines
+
+
+def pytest_report_header(config: pytest.Config) -> list[str]:
+    below = _below_floor()
+    if not below:
+        return []
+    return ["UNSUPPORTED ENVIRONMENT -- installed below doped-spectra's declared floors: " + "; ".join(below)
+            + ". Tests that need these (PL configuration coordinates, eFNV fixtures) fail with that diagnosis."]
+
+
 def pytest_configure(config: pytest.Config) -> None:
     if not _require_all_extras_requested():
         return
@@ -96,7 +127,7 @@ def pytest_configure(config: pytest.Config) -> None:
             "DOPED_SPEC_REQUIRE_ALL_EXTRAS was set but the following "
             "optional dependencies are not importable:\n  - "
             + "\n  - ".join(missing)
-            + '\nInstall everything with:\n  pip install -e ".[all]"\n'
+            + '\nInstall the test extras with:\n  pip install -e ".[all]"\n'
             "(or unset DOPED_SPEC_REQUIRE_ALL_EXTRAS to let the affected "
             "tests skip instead of failing the whole session).",
             returncode=1,

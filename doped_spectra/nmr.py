@@ -238,6 +238,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
+from ._convergence import require_scf_converged, scf_gate
 from ._files import copy_potcar_if_needed, poscar_sha256
 from ._magres import MAGRES_FILENAME, magres_available, read_magres_shielding
 from ._manifest import read_manifest
@@ -1988,6 +1989,7 @@ def parse_nmr_calculation(
     vasprun_name: str | None = None,
     backend: str = "vasp",
     shielding_source: str = "auto",
+    allow_unconverged: bool = False,
 ) -> NMRResult:
     """Parse a finished LCHIMAG or LEFG calculation into an ``NMRResult``.
 
@@ -2054,6 +2056,13 @@ def parse_nmr_calculation(
         the order and for which species warn.
     metadata
         Merged into the returned ``NMRResult.metadata``.
+    allow_unconverged
+        Read a run whose SCF stopped at NELM short of EDIFF anyway, with a
+        warning, recorded in ``metadata["scf_convergence"]``. By default it
+        is refused: VASP exits normally then, and the shieldings, EFGs or
+        hyperfine couplings it prints are those of an unfinished density
+        (``_convergence.py``). A ``post_scf`` hyperfine run (NELM = 1) is
+        one step by design and is not refused.
 
     Returns
     -------
@@ -2071,6 +2080,8 @@ def parse_nmr_calculation(
     outcar_path = root / outcar_name
     if not outcar_path.exists():
         raise FileNotFoundError(outcar_path)
+    with scf_gate(allow_unconverged) as gate:
+        require_scf_converged([outcar_path], "NMR runs")
 
     manifest_path = root / "nmr_manifest.yaml"
     manifest = read_manifest(manifest_path, _MANIFEST_SCHEMA_VERSION, required=False)
@@ -2255,6 +2266,7 @@ def parse_nmr_calculation(
             **classification.as_metadata(),
         },
         **extra_md,
+        **gate.provenance(),
         **(metadata or {}),
     }
     return NMRResult(

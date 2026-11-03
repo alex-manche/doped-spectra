@@ -4,12 +4,12 @@ transient absorption (PyTASER's method, with defects in the dilute limit),
 from VASP 6.6+, built to interoperate with doped
 (https://github.com/SMTG-Bham/doped)."""
 
-from importlib.metadata import PackageNotFoundError, version as _version
+from ._code_identity import package_version as _package_version
 
-try:
-    __version__ = _version("doped-spectra")
-except PackageNotFoundError:  # a source tree that was never installed
-    __version__ = "0.0.0+unknown"
+# The installed distribution's version only when the import resolved to it:
+# a tree imported ahead of it (PYTHONPATH, a git archive) is not that version,
+# and nor is a source tree that was never installed (_code_identity.py).
+__version__ = _package_version()
 
 from .core import Spectrum
 from .plotting import plot_comparison

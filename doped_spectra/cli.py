@@ -281,6 +281,7 @@ def _setup_structure(args: argparse.Namespace, technique: str):
     user chose -- and, on the ``doped`` route, the defect coordinates
     they no longer have to type."""
     context = _defect_context_from_args(args, technique)
+    _resolve_kpoints(args, context, technique)
     if context is None:
         if not getattr(args, "structure", None):
             raise CLIError(
@@ -410,8 +411,14 @@ def _inherited_incar_settings(
     if context is None:
         return user_settings or None
 
-    from .from_doped import check_spin_constraint, defect_incar_settings
+    from .from_doped import check_spin_constraint, defect_incar_settings, drop_nupdown_without_spin
 
+    if not hasattr(args, "_potcar_record"):  # once, though IR asks twice
+        try:
+            args._potcar_record = context.check_potcar(
+                getattr(args, "potcar", None), allow_mismatch=getattr(args, "allow_potcar_mismatch", False))
+        except ValueError as exc:
+            raise CLIError(str(exc)) from exc
     merged = dict(context.inherited_incar)
     # NELECT between the inherited tags and the user's: it is the charge
     # state in the only form VASP reads, so a charged entry can no longer
@@ -429,12 +436,16 @@ def _inherited_incar_settings(
     recorded = vars(args).setdefault("_doped_incar_record", {})
     for tag, entry in record.items():
         recorded.setdefault(tag, entry)
+    dropped = drop_nupdown_without_spin(merged, user_settings)
+    if dropped:
+        recorded.setdefault("NUPDOWN", {"value": "removed", "why": dropped, "set_explicitly": False})
     # A core-hole calculation changes the valence count itself, so its
     # NUPDOWN must match ground NELECT +/- CLZ, not the ground count: that
     # check lives with the core-hole setup (backends/vasp.py).
     if not core_hole:
         try:
-            check_spin_constraint(merged.get("NELECT"), merged.get("NUPDOWN"), label=context.label)
+            check_spin_constraint(merged.get("NELECT"), merged.get("NUPDOWN"), label=context.label,
+                                  ispin=merged.get("ISPIN"))
         except ValueError as exc:
             raise CLIError(str(exc)) from exc
     if step is None:
@@ -458,23 +469,68 @@ def _explicit_incar_tags(args: argparse.Namespace, user_settings: dict | None) -
     return {tag for tag in (user_settings or {}) if tag not in swept or tag in typed}
 
 
-def _parse_kpoints(spec: str):
+def _parse_kpoints(spec: str | None):
     """``"gamma"`` (default, matching every technique's own Gamma-only
-    default where one exists) or three space-separated integers, e.g.
-    ``"4 4 4"``."""
+    default where one exists; also ``None``), three space-separated
+    integers for a Gamma-centred mesh, e.g. ``"4 4 4"``, or ``"monkhorst
+    4 4 4"``."""
     from pymatgen.io.vasp.inputs import Kpoints
 
-    if spec.strip().lower() == "gamma":
+    if spec is None or spec.strip().lower() == "gamma":
         return Kpoints.gamma_automatic((1, 1, 1))
     parts = spec.split()
+    make = Kpoints.gamma_automatic
+    if len(parts) == 4 and parts[0].lower() in ("monkhorst", "monkhorst-pack", "mp"):
+        make, parts = Kpoints.monkhorst_automatic, parts[1:]
     if len(parts) == 3:
         try:
             mesh = tuple(int(p) for p in parts)
         except ValueError:
             parts = None
         else:
-            return Kpoints.gamma_automatic(mesh)
-    raise CLIError(f"--kpoints must be 'gamma' or three integers (e.g. '4 4 4'), got {spec!r}")
+            return make(mesh)
+    raise CLIError(f"--kpoints must be 'gamma', three integers (e.g. '4 4 4') or 'monkhorst 4 4 4', got {spec!r}")
+
+
+def _kpoints_spec(record: dict) -> str:
+    """``--kpoints`` spelling of a ``from_doped.source_kpoints`` record."""
+    mesh = " ".join(str(n) for n in record["mesh"])
+    return mesh if record["style"] == "Gamma" else f"monkhorst {mesh}"
+
+
+def _resolve_kpoints(args: argparse.Namespace, context, technique: str) -> None:
+    """Fill ``args.kpoints`` when it was not typed, and record where it came
+    from (``args._kpoints_record``, for the provenance sidecar).
+
+    With ``--from-json``, on the VASP route of a technique in
+    ``from_doped.KPOINTS_INHERITED_TECHNIQUES``, an untyped mesh is the
+    entry's source calculation's: writing Gamma-only for a cell relaxed at
+    2x2x2 changed the calculation without saying so. Otherwise the parser's
+    fallback (``gamma``, or ``None`` where the technique needs it typed)."""
+    if not hasattr(args, "_kpoints_fallback"):
+        return  # a parser with no --kpoints of this kind (required, or none)
+    from .from_doped import KPOINTS_INHERITED_TECHNIQUES
+
+    typed = vars(args).setdefault("_kpoints_typed", args.kpoints is not None)
+    source = getattr(context, "source_kpoints", None) if context is not None else None
+    source_text = (f"{' x '.join(str(n) for n in source['mesh'])} {source['style']}" if source else None)
+    vasp = getattr(args, "backend", "vasp") == "vasp"
+    if typed:
+        record = {"value": args.kpoints, "from": "--kpoints"}
+        if source_text and _parse_kpoints(args.kpoints).as_dict() != _parse_kpoints(_kpoints_spec(source)).as_dict():
+            record["source_calculation"] = f"{source_text} (differs: --kpoints chosen over it)"
+    elif source and vasp and technique in KPOINTS_INHERITED_TECHNIQUES and args._kpoints_fallback is not None:
+        args.kpoints = _kpoints_spec(source)
+        record = {"value": args.kpoints, "from": f"the source calculation's mesh ({source_text}), "
+                                                  "doped run_metadata defect_kpoints"}
+    else:
+        args.kpoints = args._kpoints_fallback
+        why = ("the entry records no automatic mesh" if context is not None and not source
+               else "not taken from the entry for this technique or backend" if context is not None
+               else "no --from-json entry")
+        record = {"value": args.kpoints, "from": f"default ({why})"}
+    if context is not None:
+        args._kpoints_record = record
 
 
 def _parse_frac_coords(values: Sequence[float] | None):
@@ -697,7 +753,7 @@ def _print_dry_run_tree(tmp_root: Path, display_root: str) -> None:
             print(f"  {line}")
 
 
-def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
+def _write_doped_provenance(args: argparse.Namespace, output_dir: Path, *, wrote_incar: bool = True):
     """Record what came from the source calculation and what came from
     this package's defaults, as a sidecar beside the technique manifest.
 
@@ -711,6 +767,10 @@ def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
     default" is exactly as useful to know afterwards as a list of
     inherited tags, and is the case that produced a silently
     non-spin-polarised NMR run.
+
+    ``wrote_incar``: ``False`` for a backend that writes no INCAR (FEFF,
+    GPAW), whose record then says no INCAR tag was used rather than listing
+    tags as inherited into a file that does not exist.
     """
     context = getattr(args, "_defect_context", None)
     if context is None:
@@ -719,11 +779,8 @@ def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
     import yaml
 
     state, reason = context.magnetism
-    payload = {
-        "defect_entry": context.label,
-        "charge_state": context.charge_state,
-        "magnetism": {"state": state, "evidence": reason},
-        "incar": {
+    if wrote_incar:
+        incar = {
             "inherited_from_source_calculation": {
                 tag: {"value": context.inherited_incar[tag],
                       "why": context.incar_provenance["inherited"][tag]}
@@ -734,11 +791,22 @@ def _write_doped_provenance(args: argparse.Namespace, output_dir: Path):
             # LDAUPRINT (from_doped.defect_incar_settings): decided for
             # this entry, not copied from its source.
             "set_for_this_entry": getattr(args, "_doped_incar_record", None) or {},
-        },
+        }
+    else:
+        incar = {"not_applicable": "no INCAR was written: this backend takes the structure (and its own "
+                                   "settings), so none of the source calculation's INCAR tags is used"}
+    payload = {
+        "defect_entry": context.label,
+        "charge_state": context.charge_state,
+        "magnetism": {"state": state, "evidence": reason},
+        "incar": incar,
         # The charge state as VASP reads it: which NELECT was written (or
         # left to VASP's neutral default) and on what evidence.
         "electron_count": getattr(args, "_electron_count", None),
     }
+    if wrote_incar:
+        payload["kpoints"] = getattr(args, "_kpoints_record", None)
+        payload["potcar"] = getattr(args, "_potcar_record", None) or {"status": "not checked: no POTCAR given"}
     path = Path(output_dir) / "doped_provenance.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(payload, sort_keys=False, default_flow_style=False))
@@ -938,6 +1006,27 @@ def _only_spectrum_json(directory: Path) -> Path:
 
 
 def _dispatch(args: argparse.Namespace) -> int:
+    """``_dispatch_command``, with ``--allow-unconverged`` applied to every
+    VASP output the command reads (``_convergence.scf_gate``: each parser's
+    own gate inherits it, and records what it let through)."""
+    from ._convergence import scf_gate
+
+    with scf_gate(getattr(args, "allow_unconverged", False)):
+        return _dispatch_command(args)
+
+
+def _add_allow_unconverged(parser: argparse.ArgumentParser) -> None:
+    """``--allow-unconverged`` for a command that reads VASP output."""
+    parser.add_argument(
+        "--allow-unconverged", action="store_true",
+        help="Read VASP runs whose electronic SCF stopped at NELM short of EDIFF. VASP exits "
+             "normally then, so the job looks finished, and they are refused by default. With this "
+             "flag they are warned about and listed under scf_convergence in the output "
+             "(docs/pitfalls.md, 'VASP exits 0 at NELM')",
+    )
+
+
+def _dispatch_command(args: argparse.Namespace) -> int:
     """``args.func(args)``, or the U sweep around it."""
     sweep = getattr(args, "u_sweep", None)
     if not sweep:
@@ -1018,7 +1107,8 @@ def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict],
         return 0
 
     manifest_path = info.get("manifest_path")
-    sidecar = _write_doped_provenance(args, output_dir)
+    wrote_incar = output_dir.is_dir() and next(output_dir.rglob("INCAR*"), None) is not None
+    sidecar = _write_doped_provenance(args, output_dir, wrote_incar=wrote_incar)
     print(f"Wrote {output_dir}/" + (f" (manifest: {manifest_path})" if manifest_path else ""))
     if sidecar is not None:
         print(f"  inherited-INCAR provenance: {sidecar}")
@@ -1029,6 +1119,11 @@ def _run_setup(args: argparse.Namespace, setup_callable: Callable[[Path], dict],
         }
         if decided:
             print("  set for this entry: " + ", ".join(f"{t} = {v}" for t, v in decided.items()))
+        kpoints = getattr(args, "_kpoints_record", None)
+        if wrote_incar and kpoints:
+            print(f"  k-points: {kpoints['value']}, from {kpoints['from']}"
+                  + (f"; source calculation {kpoints['source_calculation']}" if kpoints.get("source_calculation")
+                     else ""))
     if forced_note:
         print(f"  {forced_note}")
     if "nbands" in info:
@@ -1259,12 +1354,19 @@ def _add_common_setup_args(
     )
     parser.add_argument("--output-dir", default=".", help="Where to write the inputs (default: current directory)")
     if not include_vasp_flags:
-        parser.set_defaults(potcar=None, kpoints="gamma", encut=None, ispin=None, incar=None, force_ispin2=False)
+        parser.set_defaults(potcar=None, kpoints="gamma", encut=None, ispin=None, incar=None, force_ispin2=False,
+                            allow_potcar_mismatch=False)
         parser.add_argument("--dry-run", action="store_true", help="Show what would be written, without writing it")
         parser.add_argument("--verbose", action="store_true", help="Show derived defaults as they're resolved")
         return
 
     parser.add_argument("--potcar", default=None, help="POTCAR to copy verbatim into the output directory")
+    parser.add_argument(
+        "--allow-potcar-mismatch", action="store_true",
+        help="With --from-json and --potcar: go ahead although the POTCAR is not the one the entry's "
+             "source calculation ran with (another variant or date of an element); refused by "
+             "default, recorded when allowed",
+    )
     if kpoints_required:
         parser.add_argument(
             "--kpoints", required=True,
@@ -1274,9 +1376,14 @@ def _add_common_setup_args(
                  "deliberately here (see optical.py/photoemission.py's module docstrings)",
         )
     else:
+        # None until resolved (_resolve_kpoints): with --from-json an untyped
+        # mesh is the entry's source calculation's, else this fallback.
+        parser.set_defaults(_kpoints_fallback=kpoints_default)
         parser.add_argument(
-            "--kpoints", default=kpoints_default,
-            help=("'gamma' (default) or three integers, e.g. '4 4 4'" if kpoints_default else
+            "--kpoints", default=None,
+            help=("'gamma', three integers for a Gamma-centred mesh (e.g. '4 4 4'), or 'monkhorst 4 4 4'. "
+                  "Default: with --from-json, the entry's source calculation's mesh (VASP route), else gamma"
+                  if kpoints_default else
                   "VASP requires an explicit mesh: 'gamma' or e.g. '4 4 4'; GPAW uses kpts in its JSON settings"),
         )
     parser.add_argument("--encut", type=float, default=None, help="Shortcut for --incar ENCUT=...")
@@ -1628,6 +1735,70 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup, structure)
 
 
+def _provider_from_args(args: argparse.Namespace):
+    """The force provider ``--backend nep`` takes force constants from.
+
+    Deliberately routed through ``mlip.load_model``, which knows every way
+    a model can be named: a GPUMD ``nep.txt`` (recognised by its own
+    header), a MACE checkpoint, a name from ``KNOWN_MODELS``, or
+    ``module:function``. So ``--backend nep`` is the *route* -- the whole
+    cell's force constants from a model rather than from VASP -- and not a
+    restriction to NEP models; MACE through the same route is a legitimate
+    and sometimes useful thing to ask for. The record travels with the
+    provider so the spectrum's provenance names what produced it.
+
+    Only call this after ``_check_model_options``: it loads the model.
+    """
+    from .backends._providers import AseForceProvider
+    from .backends.mlip import load_model
+
+    if not args.model:
+        raise CLIError(f"--backend {args.backend} needs --model")
+    try:
+        calculator, record = load_model(args.model, device=_device(args), head=getattr(args, "model_head", None))
+    except ValueError as exc:
+        raise CLIError(str(exc)) from None
+    provider = AseForceProvider(calculator, name=record.get("name"))
+    provider.record = record
+    return provider
+
+
+def _device(args: argparse.Namespace) -> str:
+    return getattr(args, "device", None) or "cpu"
+
+
+def _check_model_options(args: argparse.Namespace, *, fill: str, backend: str) -> None:
+    """Refuse every model/filler option that the chosen mode source would
+    not use, before anything is loaded or computed. ``fill`` and
+    ``backend`` are the mode source: ``--fill`` (what completes a
+    ``--displace-within`` calculation) and ``--backend`` (``nep``: the
+    whole cell from ``--model``)."""
+    if fill != "clamped" and backend != "vasp":
+        raise CLIError(
+            f"--fill {fill} and --backend {backend} are two mode sources, not a pair: --fill completes the "
+            f"atoms a --displace-within run left out, --backend {backend} computes every atom from --model. "
+            "Give one"
+        )
+    if fill != "bulk" and (args.bulk_fc or args.cutoff is not None):
+        raise CLIError("--bulk-fc and --cutoff belong to --fill bulk")
+    model_route = fill == "mlip" or backend != "vasp"
+    if fill != "mlip" and getattr(args, "mlip_relax", False):
+        raise CLIError("--mlip-relax belongs to --fill mlip")
+    if not model_route and (args.mlip_validation or args.no_conservative_check):
+        raise CLIError("--mlip-validation and --no-conservative-check belong to --fill mlip or --backend nep")
+    # --model is shared: the potential a filler uses outside R, or the model
+    # --backend nep takes the whole cell's force constants from.
+    if not model_route and args.model:
+        raise CLIError("--model belongs to --fill mlip or --backend nep")
+    if getattr(args, "device", None) is not None and not args.model:
+        raise CLIError("--device is where --model runs: give --model (with --fill mlip or --backend nep)")
+    if getattr(args, "model_head", None) is not None and not args.model:
+        raise CLIError("--model-head picks a head of --model: give --model (with --fill mlip or --backend nep)")
+    # Only the hybrid Hessian joins the potential to the DFT at a seam (R).
+    if fill != "mlip" and getattr(args, "allow_level_mismatch", False):
+        raise CLIError("--allow-level-mismatch belongs to --fill mlip")
+
+
 def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True):
     """The hybrid-Hessian filler ``--fill`` asks for (``hessian.py``), or
     ``None`` for the clamped partial Hessian. ``directory_check``: refuse a
@@ -1638,11 +1809,8 @@ def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True)
     from .hessian import BulkFiller
 
     fill = getattr(args, "fill", "clamped") or "clamped"
-    if fill != "bulk" and (args.bulk_fc or args.cutoff is not None):
-        raise CLIError("--bulk-fc and --cutoff belong to --fill bulk")
-    mlip_flags = args.model or args.mlip_validation or args.mlip_relax or args.no_conservative_check
-    if fill != "mlip" and mlip_flags:
-        raise CLIError("--model, --mlip-validation, --mlip-relax and --no-conservative-check belong to --fill mlip")
+    backend = getattr(args, "backend", "vasp") or "vasp"
+    _check_model_options(args, fill=fill, backend=backend)
     if fill == "clamped":
         return None
     directory = getattr(args, "dir", None) or getattr(args, "ir_dir", None)
@@ -1662,15 +1830,49 @@ def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True)
     if not args.model:
         raise CLIError(
             "--fill mlip needs --model: a potential by name (mace-mpa-0, mattersim-v1-5m, ...), "
-            "a model file, or module:function"
+            "a model file (a MACE checkpoint, or a GPUMD nep.txt), or module:function"
         )
     from .backends.mlip import load_model
     from .hessian import MLIPFiller
 
-    calculator, model = load_model(args.model, device=args.device)
-    validation = json.loads(Path(args.mlip_validation).read_text()) if args.mlip_validation else None
+    validation = _validation_from_args(args)
+    try:
+        calculator, model = load_model(args.model, device=_device(args), head=args.model_head)
+    except ValueError as exc:
+        raise CLIError(str(exc)) from None
     return MLIPFiller(calculator, model=model, check=not args.no_conservative_check,
-                      relax=args.mlip_relax, validation=validation)
+                      relax=args.mlip_relax, validation=validation,
+                      allow_level_mismatch=args.allow_level_mismatch)
+
+
+def _validation_from_args(args: argparse.Namespace) -> dict | None:
+    if not args.mlip_validation:
+        return None
+    try:
+        return json.loads(Path(args.mlip_validation).read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CLIError(f"--mlip-validation {args.mlip_validation}: {exc}") from None
+
+
+def _mode_source_from_args(args: argparse.Namespace, directory) -> dict:
+    """``gamma_modes``' keywords for the mode source the flags ask for, the
+    options checked first and the model loaded last: ``fill`` (a hybrid
+    Hessian), or ``backend``/``provider``/``backend_options`` (the whole
+    cell from ``--model``), or neither (the directory's own DFT modes)."""
+    fill = getattr(args, "fill", "clamped") or "clamped"
+    backend = getattr(args, "backend", "vasp") or "vasp"
+    _check_model_options(args, fill=fill, backend=backend)
+    if backend == "vasp":
+        saved, args.dir = getattr(args, "dir", None), directory
+        try:
+            return {"fill": _filler_from_args(args)}
+        finally:
+            args.dir = saved
+    if not args.model:
+        raise CLIError(f"--backend {backend} needs --model")
+    validation = _validation_from_args(args)
+    return {"backend": backend, "provider": _provider_from_args(args),
+            "backend_options": {"validation": validation, "check": not args.no_conservative_check}}
 
 
 def _print_hybrid_summary(provenance: dict) -> None:
@@ -1709,9 +1911,10 @@ def _print_hybrid_summary(provenance: dict) -> None:
 def _cmd_ir_parse(args: argparse.Namespace) -> int:
     from . import ir
 
+    source = _mode_source_from_args(args, args.dir)
     spectrum = ir.gamma_point_ir_spectrum(
         args.dir, drop_below_cm1=args.drop_below, nac=args.nac, born_from=args.born_from,
-        check_eps_ion=not args.no_eps_ion_check, fill=_filler_from_args(args),
+        check_eps_ion=not args.no_eps_ion_check, **source,
     )
     output = args.output or str(Path(args.dir) / "ir_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -1742,15 +1945,42 @@ def _add_fill_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--model", default=None, metavar="NAME|PATH|module:function",
-        help="--fill mlip: the potential, by name (mace-mpa-0, mace-mp-0-medium, mace-omat-0, "
-             "mattersim-v1-5m, ...), a MACE model file, or module:function returning an ASE "
-             "calculator. Its name, version, weights hash and licence are recorded",
+        help="The force model of --fill mlip (atoms outside R) or --backend nep (the whole cell): by "
+             "name (mace-mpa-0, mace-omat-0, mace-matpes-pbe-0, mace-matpes-r2scan-0, mace-mh-0, mace-mh-1, "
+             "mattersim-v1-5m, ...; 'spec info' lists them with the level each was fitted to), a MACE model "
+             "file, a GPUMD nep.txt potential, or module:function returning an ASE calculator. Its name, head, "
+             "version, weights hash, licence and level are recorded. A force model gives modes only, never "
+             "intensities",
     )
-    parser.add_argument("--device", default="cpu", help="--fill mlip: where the potential runs (cpu, cuda)")
+    parser.add_argument(
+        "--model-head", default=None, metavar="HEAD",
+        help="With --model: the head of a multi-head model, required for one (mace-mh-0/1: omat_pbe, "
+             "matpes_r2scan, omol)",
+    )
+    parser.add_argument(
+        "--allow-level-mismatch", action="store_true",
+        help="--fill mlip: accept a potential fitted to another level of theory than the DFT runs "
+             "(another functional, or other Hubbard U values), and record the difference; otherwise "
+             "it is refused, since the hybrid Hessian's seam at R would join two energy surfaces",
+    )
+    parser.add_argument(
+        "--backend", choices=("vasp", "nep"), default="vasp",
+        help="Where the force constants come from. 'vasp' (default): this directory's own "
+             "finite-displacement or DFPT output. 'nep': the whole cell's force constants from "
+             "--model instead -- any force model load_model takes, not only NEP (the name is kept "
+             "for compatibility) -- which is what makes a 208-atom cell affordable (6N force calls in "
+             "seconds rather than 1,248 statics). Born charges still come from DFT either way. "
+             "An alternative to --fill, not a companion: --fill completes the atoms a "
+             "--displace-within run left out, --backend nep replaces all of them"
+    )
+    parser.add_argument("--device", default=None,
+                        help="With --model: where it is asked to run (cpu, cuda; default cpu). Recorded as "
+                             "requested; a NEP model always runs on the CPU (calorine's CPUNEP) whatever is asked")
     parser.add_argument(
         "--mlip-validation", default=None, metavar="FILE",
-        help="--fill mlip: the record 'spec ir mlip-validate' wrote for this model. Only a passing "
-             "one marks the spectrum validated",
+        help="--fill mlip or --backend nep: the record 'spec ir mlip-validate' wrote for this model. Only "
+             "a passing one for the same weights (by hash), within its recorded charge state and species, "
+             "marks the spectrum validated; anything else is recorded with the reason",
     )
     parser.add_argument(
         "--mlip-relax", action="store_true",
@@ -1759,8 +1989,9 @@ def _add_fill_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--no-conservative-check", action="store_true",
-        help="--fill mlip: use the potential even if its forces are not its energy's gradient "
-             "(recorded)",
+        help="--fill mlip or --backend nep: use the model even if its finite-difference force "
+             "constants fail the reciprocity check (Phi_ij = Phi_ji^T, necessary for forces that are an "
+             "energy gradient; recorded as bypassed)",
     )
     parser.add_argument(
         "--bulk-fc", default=None, metavar="DIR",
@@ -1833,6 +2064,7 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_ir_parse)
 
     data = stages.add_parser(
@@ -1853,6 +2085,7 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     data.add_argument("--max-force", type=float, default=2.0,
                       help="Drop frames with any force above this, eV/A (default 2, Turiansky et al.)")
     data.add_argument("--seed", type=int, default=0)
+    _add_allow_unconverged(data)
     data.set_defaults(func=_cmd_ir_mlip_data)
 
     validate = stages.add_parser(
@@ -1862,6 +2095,9 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
     )
     validate.add_argument("--dir", required=True, help="A finished --displace-within calculation")
     validate.add_argument("--model", required=True, metavar="NAME|PATH|module:function")
+    validate.add_argument("--model-head", default=None, metavar="HEAD",
+                          help="The head of a multi-head model (mace-mh-0/1); recorded, and the "
+                               "validation applies to that head only")
     validate.add_argument("--device", default="cpu")
     validate.add_argument("--held-out", default=None, metavar="XYZ", help="test.xyz from 'spec ir mlip-data'")
     validate.add_argument("--output", default=None, help="Record to write (default: <dir>/mlip_validation.json)")
@@ -1878,6 +2114,7 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
                             ("--min-overlap", "overlap_min", "")):
         validate.add_argument(flag, type=float, default=None, dest=key,
                               help=f"Threshold {unit} (default in backends.mlip.VALIDATION_THRESHOLDS)")
+    _add_allow_unconverged(validate)
     validate.set_defaults(func=_cmd_ir_mlip_validate)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -1904,7 +2141,10 @@ def _cmd_ir_mlip_data(args: argparse.Namespace) -> int:
 def _cmd_ir_mlip_validate(args: argparse.Namespace) -> int:
     from .backends.mlip import load_model, validate_model
 
-    calculator, model = load_model(args.model, device=args.device)
+    try:
+        calculator, model = load_model(args.model, device=args.device, head=args.model_head)
+    except ValueError as exc:
+        raise CLIError(str(exc)) from None
     thresholds = {key: getattr(args, key) for key in ("force_rmse_ev_per_ang", "frequency_mae_cm1",
                                                       "frequency_max_cm1", "overlap_median", "overlap_min")
                   if getattr(args, key) is not None}
@@ -2127,6 +2367,7 @@ def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
     sample_stage.add_argument("--max-dropped", type=float, default=None)
     sample_stage.add_argument("--output-dir", default=".")
     _add_xrd_pattern_args(sample_stage)
+    _add_allow_unconverged(sample_stage)
     sample_stage.set_defaults(func=_cmd_xrd_sample)
 
     plot = stages.add_parser("plot", help="Plot a pattern, or a sample's against its bulk with a zoom on the "
@@ -2143,31 +2384,50 @@ def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
 # ---------------------------------------------------------------------------
 
 #: Which ``spec sample`` flags each technique takes; the rest are refused.
+#: The filler flags (--fill and what goes with it) are IR and Raman only,
+#: and checked together by ``_check_model_options``.
+_FILL_FLAGS = {"fill", "bulk_fc", "cutoff", "model", "device", "mlip_validation", "mlip_relax",
+               "no_conservative_check", "model_head", "allow_level_mismatch"}
 _SAMPLE_FLAGS = {
-    "optical": {"component"},
-    "ir": {"linewidth", "refractive_index", "fill"},
-    "raman": {"linewidth", "fill", "bulk_tensors"},
-    "photoemission": set(),
+    "optical": {"component", "perturbed_radius"},
+    "ir": {"linewidth", "refractive_index", "perturbed_radius", *_FILL_FLAGS},
+    "raman": {"linewidth", "bulk_tensors", "perturbed_radius", *_FILL_FLAGS},
+    "photoemission": {"perturbed_radius"},
     "nmr": {"linewidth", "species", "radius"},
     "xps": {"linewidth", "species", "level", "radius"},
     "xas": {"radius"},
 }
 _SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refractive-index", "fill": "--fill",
                       "bulk_tensors": "--bulk-tensors", "species": "--species", "level": "--level",
-                      "radius": "--radius", "component": "--component"}
+                      "radius": "--radius", "component": "--component", "perturbed_radius": "--perturbed-radius",
+                      "bulk_fc": "--bulk-fc", "cutoff": "--cutoff", "model": "--model", "device": "--device",
+                      "mlip_validation": "--mlip-validation", "mlip_relax": "--mlip-relax",
+                      "no_conservative_check": "--no-conservative-check", "model_head": "--model-head",
+                      "allow_level_mismatch": "--allow-level-mismatch"}
 
 
 def _sample_options(args: argparse.Namespace) -> dict:
     """The builder options of ``--technique`` from the flags, refusing
-    flags that belong to another technique and missing ones it needs."""
+    flags that belong to another technique and missing ones it needs.
+    Every flag accepted here reaches the builder; none is dropped."""
     technique = args.technique
+    if (getattr(args, "backend", "vasp") or "vasp") != "vasp":
+        raise CLIError(
+            f"spec sample does not take --backend {args.backend}: whole-cell model modes need one force model "
+            "per defect and charge state, which a single --model cannot be. For an MLIP-completed "
+            "--displace-within calculation use --fill mlip --model M (the model fills the atoms outside R); "
+            "for whole-cell model spectra run 'spec ir parse --backend nep' per state"
+        )
     allowed = _SAMPLE_FLAGS[technique]
     given = {key for key in _SAMPLE_FLAG_NAMES
              if getattr(args, key, None) not in (None, False, "clamped") and not (key == "component" and
                                                                                   args.component == "isotropic")}
     stray = sorted(given - allowed)
     if stray:
-        raise CLIError(f"{', '.join(_SAMPLE_FLAG_NAMES[k] for k in stray)} do not apply to --technique {technique}")
+        why = (" (their radius R is the perturbed radius: give --radius)" if "perturbed_radius" in stray
+               and technique in ("nmr", "xps", "xas") else "")
+        raise CLIError(f"{', '.join(_SAMPLE_FLAG_NAMES[k] for k in stray)} do not apply to --technique "
+                       f"{technique}{why}")
     needed = {"ir": ["linewidth"], "raman": ["linewidth"], "nmr": ["linewidth", "species"],
               "xps": ["linewidth", "species", "level"]}.get(technique, [])
     missing = [_SAMPLE_FLAG_NAMES[k] for k in needed if getattr(args, k, None) is None]
@@ -2304,12 +2564,19 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
         help="A spectrum at real defect concentrations: the bulk plus each defect and charge state at its "
              "concentration (docs/techniques.md)",
     )
-    parser.add_argument("--technique", required=True, choices=(*TECHNIQUES, "pl", "tas"))
+    # pl and tas stay accepted so they get their own explanation, but they
+    # are not sample mixtures and the help does not list them as such.
+    parser.add_argument("--technique", required=True, choices=(*TECHNIQUES, "pl", "tas"),
+                        metavar="{" + ",".join(TECHNIQUES) + "}",
+                        help="The technique to mix: " + ", ".join(TECHNIQUES) + ". Not 'pl' or 'tas': PL is not "
+                             "a sum over defects, and TAS at real concentrations is 'spec tas defect --defects "
+                             "FILE' (both are refused here with that explanation)")
     parser.add_argument("--bulk", required=True, help="The bulk calculation of that technique")
     parser.add_argument(
         "--defects", required=True, metavar="FILE",
         help="The --defects file of 'spec tas defect' (YAML/JSON): per defect a concentration or a doped block, "
-             "and dirs: {q: DIR} (or dirs: {technique: {q: DIR}}); paths relative to the file",
+             "and dirs: {q: DIR} (or dirs: {technique: {q: DIR}}); for IR, optionally born_from: {q: DIR}, the "
+             "neutral Born-charge donor of each charged state; paths relative to the file (docs/cookbook.md)",
     )
     parser.add_argument("--temperature", type=float, default=300.0, help="Measurement temperature, K")
     parser.add_argument("--max-dropped", type=float, default=None,
@@ -2339,6 +2606,7 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--output-dir", default=".")
     _add_fill_args(parser)
     _add_figure_style_args(parser)
+    _add_allow_unconverged(parser)
     parser.set_defaults(func=_cmd_sample)
 
 
@@ -2368,9 +2636,11 @@ def _build_mode_filter(args: argparse.Namespace, structure):
     if args.defect_frac_coords is not None:
         from .geometry import sites_within
 
-        site_indices = sites_within(structure, args.defect_frac_coords, args.localization_radius)
+        radius = 5.0 if args.localization_radius is None else args.localization_radius
+        min_weight = 0.3 if args.min_weight is None else args.min_weight
+        site_indices = sites_within(structure, args.defect_frac_coords, radius)
         description_parts.append(
-            f"localization_ratio(sites within {args.localization_radius:g} Ang of defect) > {args.min_weight:g}"
+            f"localization_ratio(sites within {radius:g} Ang of defect) > {min_weight:g}"
         )
 
     def _mode_filter(index: int, freq_cm1: float) -> bool:
@@ -2380,11 +2650,51 @@ def _build_mode_filter(args: argparse.Namespace, structure):
             from .phonons import localization_ratio
 
             eigendisplacement = args.__eigendisplacements__[index]
-            if localization_ratio(eigendisplacement, site_indices) <= args.min_weight:
+            if localization_ratio(eigendisplacement, site_indices) <= min_weight:
                 return False
         return True
 
     return _mode_filter, " AND ".join(description_parts)
+
+
+def _require_mode_cell(ir_dir, structure, ir_flag: str, what: str) -> None:
+    """Refuse a structure that is not the cell the modes were computed on:
+    same atom count, same species in the same order, same lattice
+    (component by component, as the Born-charge donor check), and the same
+    positions within ``ir.MODE_CELL_POSITION_TOLERANCE_ANG``. Equal counts
+    alone do not make two cells the same: the eigendisplacements are
+    applied per atom, by index."""
+    from . import ir
+
+    try:
+        ir.require_same_cell(ir.mode_cell(ir_dir), structure, f"{ir_flag} {ir_dir}", what)
+    except ValueError as exc:
+        raise CLIError(str(exc)) from None
+
+
+def _check_localisation_flags(args: argparse.Namespace) -> None:
+    """--localization-radius and --min-weight shape the localisation cut,
+    which only exists with --defect-frac-coords."""
+    if args.defect_frac_coords is None:
+        given = [flag for flag, key in (("--localization-radius", "localization_radius"),
+                                        ("--min-weight", "min_weight")) if getattr(args, key) is not None]
+        if given:
+            raise CLIError(f"{', '.join(given)} set the localisation cut, which needs --defect-frac-coords")
+
+
+def _print_model_summary(provenance: dict) -> None:
+    """The whole-cell model route's checks, wherever its modes are used."""
+    record = provenance[provenance["backend"]]
+    model = record.get("model") or {}
+    raw = record.get("raw") or {}
+    print(f"  Whole-cell model modes: {model.get('name', record.get('provider'))} "
+          f"(device {model.get('device_effective', 'unknown')}); {record['n_force_calls_total']} force calls")
+    print(f"  raw reciprocity {raw.get('largest_asymmetry_ev_per_ang2', float('nan')):.3g} eV/A^2 "
+          f"({record['reciprocity_check']['status']}); raw acoustic sum rule "
+          f"{raw.get('acoustic_sum_rule_residual_ev_per_ang2', float('nan')):.3g} eV/A^2; residual force "
+          f"{record['residual_force_max_ev_per_ang']:.3g} eV/A")
+    print(f"  charge: {record['charge_check']['status']}; validated: {record['validated']} "
+          f"({record['validation_status']})")
 
 
 def _cmd_raman_setup(args: argparse.Namespace) -> int:
@@ -2394,12 +2704,12 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
     kpoints = _parse_kpoints(args.kpoints)
     raman_incar_settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args))
 
-    freqs_cm1, eigendisplacements, mode_source = ir.gamma_modes(args.ir_dir, fill=_filler_from_args(args))
-    if eigendisplacements.shape[1] != len(structure):
-        raise CLIError(
-            f"--ir-dir {args.ir_dir} has modes for {eigendisplacements.shape[1]} atoms, "
-            f"but the structure being set up has {len(structure)}: they must be the same cell"
-        )
+    _check_localisation_flags(args)
+    # Same cell first (cheap), then the mode-source options, and only then
+    # is a model loaded or a Hessian built.
+    _require_mode_cell(args.ir_dir, structure, "--ir-dir", "the structure being set up")
+    freqs_cm1, eigendisplacements, mode_source = ir.gamma_modes(
+        args.ir_dir, **_mode_source_from_args(args, args.ir_dir))
     args.__eigendisplacements__ = eigendisplacements  # threaded into the mode_filter closure
     mode_filter, mode_filter_description = _build_mode_filter(args, structure)
     _vprint(args, f"({freqs_cm1.size} Gamma-point modes available from {args.ir_dir}, "
@@ -2410,6 +2720,8 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
     if mode_source["mode_source"] == "hybrid_hessian":
         print(f"Modes from a hybrid Hessian ({args.ir_dir}):")
         _print_hybrid_summary(mode_source)
+    if mode_source.get("backend", "vasp") != "vasp":
+        _print_model_summary(mode_source)
 
     def _setup(output_dir: Path) -> dict:
         return raman.generate_raman_calculation(
@@ -2422,19 +2734,44 @@ def _cmd_raman_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup, structure)
 
 
+#: The flags of the tensor-model route only: the displacement step and the
+#: mode filter it evaluates eps for (``tensor_raman_spectrum``).
+_TENSOR_ROUTE_FLAGS = (("--step", "parse_step"), ("--freq-min", "freq_min"), ("--freq-max", "freq_max"),
+                       ("--defect-frac-coords", "defect_frac_coords"),
+                       ("--localization-radius", "localization_radius"), ("--min-weight", "min_weight"))
+
+
+def _refuse_given(args: argparse.Namespace, flags, why: str) -> None:
+    given = [flag for flag, key in flags if getattr(args, key, None) not in (None, False)]
+    if given:
+        raise CLIError(f"{', '.join(given)} {why}")
+
+
 def _cmd_raman_parse(args: argparse.Namespace) -> int:
     from . import raman
 
+    backend = getattr(args, "backend", "vasp") or "vasp"
+    if backend != "vasp":
+        return _raman_parse_from_tensor_model(args, backend)
+    if args.tensor_model:
+        raise CLIError("--tensor-model belongs to --backend nep")
     if bool(args.dir) == bool(args.ir_dir):
         raise CLIError(
             "give --dir (a 'spec raman setup' directory, per-mode Raman) or --ir-dir (a "
             "'spec ir setup --with-epsilon' directory: every mode from atomic Raman tensors, "
             "or with --projection from the bulk's Gamma modes)"
         )
+    _refuse_given(args, _TENSOR_ROUTE_FLAGS,
+                  "belong to --backend nep (a tensor model evaluated at chosen modes); a DFT route parses "
+                  "the eps runs that were set up, for the modes chosen at setup")
     if args.ir_dir:
         return _raman_parse_from_ir(args)
-    if args.projection or args.bulk_tensors or args.fill != "clamped" or args.bulk_fc:
-        raise CLIError("--projection, --bulk-tensors and --fill go with --ir-dir, not --dir")
+    if args.projection or args.bulk_tensors or args.fill != "clamped" or args.bulk_fc or args.modes_from:
+        raise CLIError("--projection, --bulk-tensors, --modes-from and --fill go with --ir-dir, not --dir")
+    _refuse_given(args, (("--model", "model"), ("--device", "device"), ("--mlip-validation", "mlip_validation"),
+                         ("--mlip-relax", "mlip_relax"), ("--no-conservative-check", "no_conservative_check"),
+                         ("--cutoff", "cutoff"), ("--projection-threshold", "projection_threshold")),
+                  "do not apply to --dir: its modes were fixed at 'spec raman setup'")
     structure = _read_structure(args.structure) if args.structure else None
     spectrum = raman.parse_raman_calculation(args.dir, structure=structure)
     output = args.output or str(Path(args.dir) / "raman_spectrum.json")
@@ -2443,11 +2780,110 @@ def _cmd_raman_parse(args: argparse.Namespace) -> int:
     return 0
 
 
+def _raman_parse_from_tensor_model(args: argparse.Namespace, backend: str) -> int:
+    """``spec raman parse --backend nep``: eps at the +/-Q displacements from
+    a rank-2 TNEP model instead of two LEPSILON runs per mode.
+
+    Two independent choices. The **response** is always the tensor model
+    (``--tensor-model``). The **modes** are one of:
+
+    - the IR calculation's own DFT modes (default);
+    - the whole cell from a force model (``--model``, no ``--fill``);
+    - a hybrid Hessian (``--fill bulk --bulk-fc DIR`` or ``--fill mlip
+      --model M``) of a ``--displace-within`` calculation.
+
+    ``--model`` with ``--fill bulk`` is refused: it would name a second mode
+    source. DFT modes with a model susceptibility is the useful
+    intermediate, and the one to validate first.
+    """
+    from . import ir, raman
+    from .backends.nep import load_nep_model
+
+    if not args.ir_dir:
+        raise CLIError(
+            f"--backend {backend} needs --ir-dir: the IR calculation whose cell and modes the "
+            "Raman tensors are computed for"
+        )
+    if args.dir:
+        raise CLIError(f"--dir is a 'spec raman setup' directory of LEPSILON runs, which "
+                       f"--backend {backend} replaces; give --ir-dir alone")
+    if args.projection or args.bulk_tensors:
+        raise CLIError(
+            f"--projection and --bulk-tensors describe the atoms a DFT eps run did not cover; "
+            f"--backend {backend} evaluates every displaced cell with the model instead"
+        )
+    _refuse_given(args, (("--projection-threshold", "projection_threshold"),),
+                  "goes with --projection, not with a tensor model")
+    _refuse_given(args, (("--structure", "structure"),),
+                  "is the POSCAR-hash check of a --dir route; the tensor route takes the cell from --ir-dir")
+    if not args.tensor_model:
+        raise CLIError(
+            f"--backend {backend} needs --tensor-model: the rank-2 TNEP model that gives eps. "
+            "--model, if given, is the force model the modes come from -- a NEP model declares "
+            "one role, so these are two files"
+        )
+    _check_localisation_flags(args)
+    fill = args.fill or "clamped"
+    if fill == "bulk" and args.model:
+        raise CLIError("--model with --fill bulk names two sources for the atoms outside R: give --fill bulk "
+                       "--bulk-fc DIR, or --fill mlip --model M, or --model alone for whole-cell model modes")
+    modes_dir = args.modes_from or args.ir_dir
+    # Mode source: the hybrid filler, the whole-cell model, or DFT. Every
+    # option is checked before the tensor model or a force model is loaded.
+    mode_backend = backend if (args.model and fill == "clamped") else "vasp"
+    _check_model_options(args, fill=fill, backend=mode_backend)
+    if fill != "clamped" and not ir.is_partial_hessian_directory(modes_dir):
+        raise CLIError(f"--fill {fill} completes a 'spec ir setup --displace-within' calculation, and "
+                       f"{modes_dir} is not one")
+
+    tensor_provider, tensor_record = load_nep_model(args.tensor_model)
+    if "susceptibility" not in tuple(getattr(tensor_provider, "provides", ())):
+        raise CLIError(
+            f"--tensor-model {args.tensor_model} is a {tensor_record.get('model_type')} model and gives "
+            f"{tuple(getattr(tensor_provider, 'provides', ())) or 'no dielectric quantity'}; Raman needs "
+            "the susceptibility of a rank-2 (polarizability) TNEP model. A force model is not a "
+            "susceptibility provider, and a rank-1 dipole model is not a rank-2 response"
+        )
+    saved_backend, args.backend = args.backend, mode_backend
+    try:
+        source = _mode_source_from_args(args, modes_dir)
+    finally:
+        args.backend = saved_backend
+    freqs, vectors, mode_metadata = ir.gamma_modes(modes_dir, **source)
+    structure = ir.mode_cell(modes_dir)
+
+    # The same frequency/localisation filter 'spec raman setup' builds, from
+    # the same flags: a model being cheap is a reason to afford more modes,
+    # not a reason to stop recording which were chosen and why.
+    args.__eigendisplacements__ = vectors
+    mode_filter, mode_filter_description = _build_mode_filter(args, structure)
+
+    spectrum = raman.tensor_raman_spectrum(
+        structure, freqs, vectors, tensor_provider, step=0.01 if args.parse_step is None else args.parse_step,
+        mode_filter=mode_filter, mode_filter_description=mode_filter_description,
+        metadata={"backend": backend, "modes_from": str(modes_dir), "response_source": "tensor_model",
+                  **mode_metadata},
+    )
+    output = args.output or str(Path(args.ir_dir) / "raman_spectrum.json")
+    _write_spectrum_json(spectrum, output)
+    print(f"Wrote {output} ({spectrum.positions.size} modes)")
+    print(f"  eps from {tensor_record['name']} ({tensor_record['model_type']}, "
+          f"{tensor_record['weights_sha256'][:12]})")
+    print(f"  modes from {mode_metadata['mode_source']} ({modes_dir})")
+    if "hybrid_hessian" in mode_metadata:
+        _print_hybrid_summary(mode_metadata)
+    if mode_metadata.get("backend", "vasp") != "vasp":
+        _print_model_summary(mode_metadata)
+    return 0
+
+
 def _raman_parse_from_ir(args: argparse.Namespace) -> int:
     """``spec raman parse --ir-dir``: every mode, from atomic Raman tensors
     or by projection (atomic_raman.py)."""
     from . import atomic_raman
 
+    _refuse_given(args, (("--structure", "structure"),),
+                  "is the POSCAR-hash check of a --dir route; --ir-dir's own manifest fixes the cell")
     # --fill completes the calculation the modes come from; _filler_from_args
     # reads that directory from args.dir.
     args.dir = args.modes_from or args.ir_dir
@@ -2461,9 +2897,11 @@ def _raman_parse_from_ir(args: argparse.Namespace) -> int:
                 "calculation whose Gamma modes and Raman tensors the modes are projected onto"
             )
         spectrum = atomic_raman.projected_raman_spectrum(
-            args.ir_dir, args.bulk_tensors, fill=fill, threshold=args.projection_threshold,
+            args.ir_dir, args.bulk_tensors, fill=fill,
+            threshold=0.8 if args.projection_threshold is None else args.projection_threshold,
         )
     else:
+        _refuse_given(args, (("--projection-threshold", "projection_threshold"),), "goes with --projection")
         spectrum = atomic_raman.atomic_raman_spectrum(
             args.ir_dir, fill=fill, bulk_tensors=args.bulk_tensors, modes_from=args.modes_from,
         )
@@ -2509,8 +2947,9 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--freq-min", type=float, default=None, help="Minimum mode frequency to include (cm^-1)")
     setup.add_argument("--freq-max", type=float, default=None, help="Maximum mode frequency to include (cm^-1)")
     setup.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="Defect site (fractional) for the localisation cut")
-    setup.add_argument("--localization-radius", type=float, default=5.0, help="Radius (Angstrom) defining 'near the defect' for the localisation cut")
-    setup.add_argument("--min-weight", type=float, default=0.3, help="Minimum localization_ratio to include a mode (needs --defect-frac-coords)")
+    setup.add_argument("--localization-radius", type=float, default=None, help="Radius (Angstrom) defining 'near the defect' for the localisation cut (default 5; needs --defect-frac-coords)")
+    setup.add_argument("--min-weight", type=float, default=None, help="Minimum localization_ratio to include a mode (default 0.3; needs --defect-frac-coords)")
+    _add_allow_unconverged(setup)
     setup.set_defaults(func=_cmd_raman_setup)
 
     parse = stages.add_parser("parse", help="Parse a completed calculation into a Spectrum JSON")
@@ -2538,10 +2977,28 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
              "finite-displacement or DFPT run), and the Raman tensors from --ir-dir's eps runs",
     )
     parse.add_argument(
-        "--projection-threshold", type=float, default=0.8,
+        "--projection-threshold", type=float, default=None,
         help="With --projection: the captured weight below which a mode is not described (default 0.8)",
     )
     _add_fill_args(parse)
+    parse.add_argument(
+        "--tensor-model", default=None, metavar="PATH",
+        help="--backend nep: the rank-2 TNEP model (nep.in's model_type 2) that gives eps at each "
+             "+/-Q displacement, in place of two LEPSILON runs per mode. A separate file from "
+             "--model on purpose: a NEP model declares one role in its own header, so the "
+             "potential that gives the modes and the susceptibility model that gives eps are "
+             "always two models (backends/nep.py)",
+    )
+    parse.add_argument(
+        "--step", type=float, default=None, dest="parse_step",
+        help="--backend nep: the normal-coordinate displacement for the central difference "
+             "(the same meaning as 'spec raman setup --step')",
+    )
+    parse.add_argument("--freq-min", type=float, default=None, help="--backend nep: minimum mode frequency to include (cm^-1)")
+    parse.add_argument("--freq-max", type=float, default=None, help="--backend nep: maximum mode frequency to include (cm^-1)")
+    parse.add_argument("--defect-frac-coords", type=float, nargs=3, metavar=("X", "Y", "Z"), default=None, help="--backend nep: defect site (fractional) for the localisation cut")
+    parse.add_argument("--localization-radius", type=float, default=None, help="--backend nep: radius (Angstrom) defining 'near the defect' for the localisation cut (default 5; needs --defect-frac-coords)")
+    parse.add_argument("--min-weight", type=float, default=None, help="--backend nep: minimum localization_ratio to include a mode (default 0.3; needs --defect-frac-coords)")
     parse.add_argument("--structure", default=None, help="Undisplaced structure, for a POSCAR-hash integrity check")
     parse.add_argument("--output", default=None, help="Spectrum JSON to write (default: <dir>/raman_spectrum.json)")
     parse.add_argument(
@@ -2549,6 +3006,7 @@ def _add_raman_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_raman_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -2943,6 +3401,7 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_nmr_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON, or a distance-table JSON (--mode distance)")
@@ -3209,6 +3668,7 @@ def _add_xps_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_xps_parse)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON, or a distance-table JSON (--mode distance)")
@@ -3960,6 +4420,7 @@ def _add_xas_region_parser(
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_xas_parse, region=region)
 
     if is_generic:
@@ -4185,6 +4646,7 @@ def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_optical_parse)
 
     das = stages.add_parser(
@@ -4209,6 +4671,7 @@ def _add_optical_parser(techniques: argparse._SubParsersAction) -> None:
                      help="Default: <defect>/optical_cross_section.json (or optical_defect_absorption.json)")
     das.add_argument("--verbose", action="store_true",
                      help="Show the supercell's own defect concentration and how linear it is")
+    _add_allow_unconverged(das)
     das.set_defaults(func=_cmd_optical_das)
 
     plot = stages.add_parser("plot", help="Plot a Spectrum JSON (optionally vs. a bulk one)")
@@ -4889,6 +5352,7 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
+    _add_allow_unconverged(parse)
     parse.set_defaults(func=_cmd_tas_parse)
 
     defect = stages.add_parser(
@@ -4901,6 +5365,7 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
                         help="Electron-hole pairs per cm^3 the pump made, before any were captured")
     defect.add_argument("--output", default=None, help="Default: <host>/tas_defect_spectrum.json")
     defect.add_argument("--verbose", action="store_true", help="Show the dark state, the SRH steady state, and the captured and free carrier densities")
+    _add_allow_unconverged(defect)
     defect.set_defaults(func=_cmd_tas_defect)
 
     kinetics = stages.add_parser(
@@ -4922,6 +5387,7 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
                           help="Auger coefficient for hhe (cm^6/s; default: 0)")
     kinetics.add_argument("--output", default=None, help="Default: <host>/tas_kinetics_map.json")
     kinetics.add_argument("--verbose", action="store_true", help="Show the dark state and how many pairs are left")
+    _add_allow_unconverged(kinetics)
     kinetics.set_defaults(func=_cmd_tas_kinetics)
 
     plot = stages.add_parser("plot", help="Plot a TAS Spectrum JSON (the total and its channels), or a TAS map from 'tas kinetics'")
@@ -5219,6 +5685,7 @@ def _add_report_parser(subparsers: argparse._SubParsersAction) -> None:
     # `report` writes figures too, so the same flags apply -- and the
     # transparent default reaches them either way, via styled_plot.
     _add_figure_style_args(report)
+    _add_allow_unconverged(report)
     report.set_defaults(func=_cmd_report)
 
 
@@ -5296,20 +5763,40 @@ def _feff_status() -> str:
 
 def _cmd_info(args: argparse.Namespace) -> int:
     from . import __version__
+    from ._code_identity import code_identity, describe
     from .backends import available_backends, get_capabilities
     from .ir import _require_phonopy
     from .photoemission import _require_galore
 
     print(f"doped-spectra {__version__}")
+    print(f"  {describe(code_identity())}")
     print()
     print(_dependency_status("phonopy", "phonopy", _require_phonopy))
     print(_dependency_status("galore", "galore", _require_galore))
     print(_feff_status())
     from .backends.mlip import mlip_status
 
-    print("Interatomic potentials for '--fill mlip' (optional; 'mlip' extra or pip install mattersim):")
+    print("Interatomic potentials for '--fill mlip' and '--backend nep' (optional; 'mlip' extra or pip install mattersim):")
     for line in mlip_status():
         print(f"  {line}")
+    print()
+    from .backends.nep import nep_status
+
+    print("GPUMD's neuroevolution potentials, NEP and TNEP (optional; 'nep' extra). Loading and")
+    print("evaluating a model needs calorine only, and runs on the CPU (CPUNEP) whatever --device")
+    print("asks; GPUMD's own CUDA binaries are only for training and MD, which this package does")
+    print("not run -- see backends/nep.py:")
+    for line in nep_status():
+        print(f"  {line}")
+    print()
+    from .backends import ROUTES
+
+    print("IR and Raman routes (implemented: setup and parse; 'needs' is to run the parse here;")
+    print("'evidence' is what has been checked, not a validation of your system):")
+    for route in ROUTES:
+        print(f"  {route.technique}: modes from {route.modes}; response from {route.response}")
+        needs = ", ".join(route.requires) + (", a trained model you supply" if route.model_input else "")
+        print(f"    {route.command} -- needs {needs}; evidence ({route.evidence}): {route.validation}")
     print()
     print("Implemented backend capabilities (setup and parse):")
     for name in available_backends():
@@ -5320,7 +5807,10 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print()
     print("Techniques needing phonopy ('phonons' extra): ir, raman")
     print("Techniques needing galore ('photoemission' extra): photoemission")
-    print("Always available (core dependencies only): nmr, xps, xas/xanes/exafs, optical, tas, pl")
+    print("Core dependencies only: nmr, xps, xas/xanes/exafs, optical, tas, pl (pl needs doped>=3.2.1)")
+    print("Workflow families: ten complete (IR, Raman, NMR, XPS, XAS/XANES/EXAFS, UV-Vis/EELS,")
+    print("  photoemission, PL, TAS, XRD) plus the partial Mossbauer observable. That counts commands;")
+    print("  scientific validation is per route, above, and per material.")
     print("  ... but the XAS family's FEFF backend needs the external FEFF binary above")
     print("      to *run* (setup and parse do not); its VASP backend needs no extra code,")
     print("      and is currently problematic -- see docs/xas-diagnosis.md.")
@@ -5328,7 +5818,9 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print("      scripts requires GPAW, ASE and PAW datasets on the compute host")
     print("      (docs/gpaw.md and docs/gpaw-optical.md).")
     print()
-    print('Install everything with:  pip install -e ".[all]"')
+    print('The Python extras this checks:  pip install -e ".[all]"  (phonons, photoemission, magres,')
+    print('  notebooks, tests). Not included: mlip (mace-torch), nep (calorine), MatterSim, and the')
+    print('  external engines -- VASP, FEFF, GPAW -- which are installed and licensed separately.')
     return 0
 
 
@@ -5475,6 +5967,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sample_parser(subparsers)
     _add_info_parser(subparsers)
     _add_list_parser(subparsers)
+    from .agent._cli import add_agent_parser
+
+    add_agent_parser(subparsers)
     _add_warning_flag_everywhere(parser)
     return parser
 

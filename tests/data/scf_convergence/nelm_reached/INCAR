@@ -1,0 +1,8 @@
+SYSTEM = synthetic: SCF stopped at NELM
+ALGO = All
+EDIFF = 1E-06
+ISMEAR = 0
+SIGMA = 0.05
+NELM = 12
+IBRION = -1
+NSW = 0

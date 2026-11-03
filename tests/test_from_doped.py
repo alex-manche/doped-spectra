@@ -931,3 +931,98 @@ def test_a_generated_entry_inherits_nothing_and_says_so(entry):
     assert settings == {}
     assert provenance["source"] is None
     assert "*" in provenance["skipped"]
+
+
+# ---------------------------------------------------------------------------
+# What else the source calculation decided: its k-mesh and its POTCARs
+# (found on the group's Li2NiO3, 2026-11-03: a 2x2x2 source written as
+# Gamma-only, and a Ni POTCAR of another date accepted, both silently)
+# ---------------------------------------------------------------------------
+
+
+def _with_run_metadata(entry, **run_metadata):
+    entry.calculation_metadata = {"run_metadata": dict(run_metadata)}
+
+
+def test_source_kpoints_reads_an_unshifted_automatic_mesh_only(entry):
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    _with_run_metadata(entry, defect_kpoints=Kpoints.gamma_automatic((2, 2, 2)).as_dict())
+    assert from_doped.source_kpoints(entry) == {"style": "Gamma", "mesh": (2, 2, 2)}
+    _with_run_metadata(entry, defect_kpoints=Kpoints.monkhorst_automatic((3, 3, 2)))  # the object, as loadfn gives
+    assert from_doped.source_kpoints(entry) == {"style": "Monkhorst", "mesh": (3, 3, 2)}
+    _with_run_metadata(entry, defect_kpoints=Kpoints.gamma_automatic((2, 2, 2), shift=(0.5, 0.5, 0.5)).as_dict())
+    assert from_doped.source_kpoints(entry) is None  # a shifted mesh is not three integers
+    explicit = Kpoints(comment="list", num_kpts=2, style=Kpoints.supported_modes.Reciprocal,
+                       kpts=[[0, 0, 0], [0.5, 0, 0]], kpts_weights=[1, 1])
+    _with_run_metadata(entry, defect_kpoints=explicit.as_dict())
+    assert from_doped.source_kpoints(entry) is None
+    _with_run_metadata(entry)
+    assert from_doped.source_kpoints(entry) is None
+
+
+def test_for_calculation_takes_the_source_mesh_unless_one_is_given(entry, tmp_path):
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    from doped_spectra.xps import generate_xps_calculation
+
+    _with_run_metadata(entry, defect_incar={"ISPIN": 1}, defect_kpoints=Kpoints.gamma_automatic((2, 2, 2)).as_dict())
+    from_doped.for_calculation(entry, generate_xps_calculation, technique="xps", output_dir=tmp_path / "a")
+    assert Kpoints.from_file(tmp_path / "a" / "KPOINTS").kpts == [(2, 2, 2)]
+    from_doped.for_calculation(entry, generate_xps_calculation, technique="xps", output_dir=tmp_path / "b",
+                               kpoints=Kpoints.gamma_automatic((1, 1, 1)))
+    assert Kpoints.from_file(tmp_path / "b" / "KPOINTS").kpts == [(1, 1, 1)]
+
+
+def test_a_potcar_of_another_variant_than_the_source_is_refused(entry, tmp_path, potcar):
+    _with_run_metadata(entry, defect_incar={"ISPIN": 1}, defect_potcar_symbols=[
+        {"titel": "PAW_PBE Cd 06Sep2000", "hash": "x"}, {"titel": "PAW_PBE Te 08Apr2002", "hash": "y"}])
+    context = from_doped.defect_context(entry)
+    assert context.check_potcar(potcar)["status"] == "same as the source calculation's"
+
+    other = tmp_path / "POTCAR_other"
+    other.write_text(_FAKE_CDTE_POTCAR.replace("Cd 06Sep2000", "Cd 02Aug2007"))  # same ZVAL
+    with pytest.raises(ValueError, match="Cd: PAW_PBE Cd 02Aug2007 given, PAW_PBE Cd 06Sep2000 in the source"):
+        context.check_potcar(other)
+    with pytest.warns(UserWarning, match="not the one its source calculation ran with"):
+        record = context.check_potcar(other, allow_mismatch=True)
+    assert record["status"].startswith("differs") and set(record["differ"]) == {"Cd"}
+
+    from doped_spectra.xps import generate_xps_calculation
+
+    with pytest.raises(ValueError, match="not the one its source calculation ran with"):
+        from_doped.for_calculation(entry, generate_xps_calculation, technique="xps", potcar_path=other,
+                                   output_dir=tmp_path / "xps")
+    _with_source_incar(entry, ISPIN=1)  # no POTCAR record: nothing to check against
+    assert from_doped.defect_context(entry).check_potcar(other)["status"].startswith("not checked")
+
+
+def test_potcar_titels_reads_titel_lines_or_each_datasets_first_line(tmp_path, potcar):
+    assert from_doped.potcar_titels(potcar) == ("PAW_PBE Cd 06Sep2000", "PAW_PBE Te 08Apr2002")
+    real = tmp_path / "POTCAR_real"
+    real.write_text("  PAW_PBE Ni_pv 02Aug2007\n 10.0\n   TITEL  = PAW_PBE Ni_pv 02Aug2007\n End of Dataset\n")
+    assert from_doped.potcar_titels(real) == ("PAW_PBE Ni_pv 02Aug2007",)
+
+
+def test_an_odd_electron_count_without_spin_polarisation_is_refused():
+    with pytest.raises(ValueError, match="half-filled band"):
+        from_doped.check_spin_constraint(677, 1, ispin=1)
+    from_doped.check_spin_constraint(676, None, ispin=1)  # even: fine
+    from_doped.check_spin_constraint(677, 1, ispin=2)  # spin-polarised, right parity: fine
+
+
+def test_an_inherited_nupdown_is_dropped_at_ispin_1_and_a_typed_one_kept():
+    settings = {"ISPIN": 1, "NUPDOWN": 1, "NELECT": 676}
+    assert "ISPIN=1" in from_doped.drop_nupdown_without_spin(settings)
+    assert "NUPDOWN" not in settings
+    typed = {"ISPIN": 1, "NUPDOWN": 0}
+    assert from_doped.drop_nupdown_without_spin(typed, {"NUPDOWN": 0}) is None and typed["NUPDOWN"] == 0
+    polarised = {"ISPIN": 2, "NUPDOWN": 1}
+    assert from_doped.drop_nupdown_without_spin(polarised) is None and polarised["NUPDOWN"] == 1
+
+
+def test_a_fixed_moment_or_an_odd_count_is_read_as_magnetic():
+    assert from_doped.magnetic_state({"ISPIN": 2, "NUPDOWN": 1})[0] == "magnetic"
+    assert from_doped.magnetic_state({"ISPIN": 2, "NELECT": 677})[0] == "magnetic"
+    # NUPDOWN = 0 decides nothing: an antiferromagnet has it too.
+    assert from_doped.magnetic_state({"ISPIN": 2, "NUPDOWN": 0, "NELECT": 676})[0] == "unknown"

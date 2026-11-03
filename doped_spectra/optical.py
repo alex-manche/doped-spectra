@@ -238,6 +238,7 @@ import numpy as np
 from pymatgen.core import Structure
 from pymatgen.io.vasp.inputs import Kpoints
 
+from ._convergence import scf_gate
 from ._files import poscar_sha256
 from ._manifest import read_manifest
 from .backends import get_optical_backend
@@ -414,6 +415,7 @@ def parse_optical_calculation(
     metadata: dict | None = None,
     *,
     local_field_effects: bool | None = None,
+    allow_unconverged: bool = False,
 ) -> DielectricFunction:
     """Parse a completed ``generate_optical_calculation`` directory into a
     ``DielectricFunction``.
@@ -432,6 +434,12 @@ def parse_optical_calculation(
     ``False`` selects the exported GPAW response without LFE. ``True`` is
     rejected for the VASP independent-particle OUTCAR data. Uncomputed GPAW
     off-diagonal components are NaN; diagonal and isotropic analysis is shared.
+
+    A VASP run whose SCF stopped at NELM short of EDIFF is refused;
+    ``allow_unconverged=True`` reads it anyway, recorded in
+    ``metadata["scf_convergence"]`` (``_convergence.py``). The ALGO = Exact,
+    NELM = 1 stage of a two-stage run is not refused, and its ``*.stage1``
+    ground state is checked.
     """
     root = Path(root)
     manifest_path = root / "optical_manifest.yaml"
@@ -439,7 +447,8 @@ def parse_optical_calculation(
     backend = manifest["provenance"].get("backend", "vasp") if manifest else "vasp"
     if local_field_effects is not None and type(local_field_effects) is not bool:
         raise ValueError("local_field_effects must be a boolean or None")
-    data = get_optical_backend(backend).read_optical(root, manifest, outcar_name, local_field_effects)
+    with scf_gate(allow_unconverged) as gate:
+        data = get_optical_backend(backend).read_optical(root, manifest, outcar_name, local_field_effects)
     if structure is None:
         structure = data.structure
     if structure is not None and manifest is not None:
@@ -463,7 +472,7 @@ def parse_optical_calculation(
         metadata={
             "technique": "optical", "backend": backend,
             "optical_manifest_path": str(manifest_path) if manifest is not None else None,
-            **data.metadata, **(metadata or {}),
+            **data.metadata, **gate.provenance(), **(metadata or {}),
         },
     )
 

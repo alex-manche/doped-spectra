@@ -389,6 +389,28 @@ def test_the_elastic_tensor_from_strained_statics(tmp_path):
         xrd.elastic_tensor_from_strains(runs, 0.01)
 
 
+def test_an_unconverged_strained_static_is_refused_unless_allowed(tmp_path):
+    """#32's SCF gate on #30's tensor: a strained static that stopped at NELM
+    short of EDIFF puts an unconverged stress into one column of the
+    tensor. Refused; allowed, it is read and recorded."""
+    import shutil
+
+    scf = Path(__file__).parent / "data" / "scf_convergence" / "nelm_reached"
+    elastic = np.diag([120.0, 105.0, 90.0, 41.0, 33.0, 52.0])
+    runs = _strained_runs(tmp_path, elastic, 0.01, np.zeros(6))
+    bad = tmp_path / "unconverged"
+    bad.mkdir()
+    runs[(1, 1)] = Path(shutil.copy(runs[(1, 1)], bad / "OUTCAR"))
+    for name in ("INCAR", "OSZICAR"):
+        shutil.copy(scf / name, bad / name)
+    with pytest.raises(ValueError, match="strained statics"):
+        xrd.elastic_tensor_from_strains(runs, 0.01)
+    with pytest.warns(UserWarning):
+        tensor, record = xrd.elastic_tensor_from_strains(runs, 0.01, allow_unconverged=True)
+    assert tensor == pytest.approx(elastic, abs=1e-6)
+    assert record["scf_convergence"]["allow_unconverged"] and len(record["scf_convergence"]["unconverged"]) == 1
+
+
 def test_a_voigt_strain_moves_the_lattice_as_its_tensor_says():
     lattice = np.diag([6.0, 9.0, 12.0])
     stretched = xrd.strained_lattice(lattice, 1, 0.01)
