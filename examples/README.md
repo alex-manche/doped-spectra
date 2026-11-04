@@ -43,8 +43,9 @@ as well.
   (Apptainer container) once per `site-*/` directory written by
   `spec xanes setup`/`spec exafs setup` (or `spec xas setup --backend
   feff`), then tells you the `parse` command to read the results back.
-  Guards against being pointed at a VASP (`ICORELEVEL=2`) directory by
-  mistake. See
+  Exits 1, naming them, if any site is left without `xmu.dat`, so a failed
+  site fails the job. Guards against being pointed at a VASP
+  (`ICORELEVEL=2`) directory by mistake. See
   [`../docs/backends.md`](../docs/backends.md) for what the FEFF backend
   does and why it exists alongside the VASP one.
 

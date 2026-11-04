@@ -1150,10 +1150,29 @@ def xas_excess_from_sites(
     the defect cell has not (a vacancy, the site a substitution took), is
     taken away. The mean is right only where the bulk's absorbers are all
     one site: otherwise each absorber's own site's difference from the
-    mean shows as defect signal (``xas_excess`` pairs them)."""
+    mean shows as defect signal (``xas_excess`` pairs them).
+
+    Every absorber within ``radius`` must have its own calculation. One
+    set up beyond the setup's ``max_radius`` reads the shared far-site
+    calculation (``shares_dir_with``), whose spectrum may be another site
+    altogether, so a ``radius`` past the setup's is refused."""
     from .charge import manual_alignment
     from .xas import require_aligned
 
+    borrowed = sorted((float(s.metadata["distance_to_defect"]), index, s.metadata["shares_dir_with"])
+                      for index, s in sites.items()
+                      if s.metadata.get("shares_dir_with") is not None
+                      and s.metadata.get("distance_to_defect") is not None
+                      and float(s.metadata["distance_to_defect"]) <= radius)
+    if borrowed:
+        listed = ", ".join(f"{index} at {distance:.3g} A reads site {source}'s"
+                           for distance, index, source in borrowed[:5])
+        raise ValueError(
+            f"{len(borrowed)} absorber(s) within R = {radius:g} A of the defect have no calculation of their own "
+            f"({listed}{', ...' if len(borrowed) > 5 else ''}): they lie beyond the max_radius the defect was set "
+            f"up with and read the shared far-site calculation. Sum with a radius below {borrowed[0][0]:.3g} A, or "
+            f"set the defect up again with --max-radius {radius:g} or more."
+        )
     sites = dict(sites)
     if alignment_eV is not None:
         alignment = manual_alignment(float(alignment_eV), source="defects file")

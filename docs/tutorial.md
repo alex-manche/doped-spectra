@@ -516,7 +516,10 @@ apptainer exec --bind "$PWD:/work" "$FEFF_SIF" bash -c "cd /work && $FEFF_BIN"
 inside each one (FEFF reads `feff.inp` from the working directory and
 writes `xmu.dat` beside it), skips sites that already have output, and
 checks for `xmu.dat` rather than trusting FEFF's exit status — FEFF can
-exit 0 having written no spectrum at all.
+exit 0 having written no spectrum at all (a self-consistent potential that
+stops on "Bad counts found repeatedly" does exactly that). Once every site
+has been tried, it exits 1 naming the sites still without `xmu.dat`, so a
+batch or array task with a hole in it shows as FAILED rather than COMPLETED.
 
 ### 4.3 Why it's worth the trouble: the CdTe test case
 
