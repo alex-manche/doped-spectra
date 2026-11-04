@@ -24,6 +24,12 @@
 #   ./feff_bluebear_submit.sh <xas-output-dir>          # run locally/interactively
 #   sbatch feff_bluebear_submit.sh <xas-output-dir>     # or as a batch job
 #
+# Every site is tried, then the script exits 1 if any of them is left
+# without xmu.dat (FEFF failed, or exited 0 without a spectrum), naming
+# them: a batch or array task with a hole in it shows as FAILED, not
+# COMPLETED, so sacct says which tasks to look at before parse refuses
+# the directory. Sites that already have xmu.dat count as done.
+#
 # Then parse the results back with:
 #   spec xanes parse --dir <xas-output-dir>     # or `spec exafs parse`
 #   spec xas   parse --dir <xas-output-dir>     # generic: takes either region
@@ -76,10 +82,13 @@ fi
 
 echo "Running FEFF on ${#site_dirs[@]} site directory/ies under $XAS_DIR"
 
+missing=()  # sites left without xmu.dat
+
 for site in "${site_dirs[@]}"; do
     site="${site%/}"
     if [[ ! -f "$site/feff.inp" ]]; then
         echo "  skipping $site (no feff.inp)" >&2
+        missing+=("$site")
         continue
     fi
     if [[ -f "$site/xmu.dat" ]]; then
@@ -94,6 +103,7 @@ for site in "${site_dirs[@]}"; do
     ( cd "$site" && apptainer exec --bind "$PWD:/work" "$SIF" \
           bash -c "cd /work && $FEFF_BIN" > feff.log 2>&1 ) || {
         echo "  $site: FEFF failed -- see $site/feff.log" >&2
+        missing+=("$site")
         continue
     }
 
@@ -104,8 +114,17 @@ for site in "${site_dirs[@]}"; do
         # card it only complains about in the log), so success is checked
         # on the actual output file, not on the exit status alone.
         echo "  $site: FEFF exited 0 but wrote no xmu.dat -- see $site/feff.log" >&2
+        missing+=("$site")
     fi
 done
+
+if [[ ${#missing[@]} -gt 0 ]]; then
+    echo >&2
+    echo "error: ${#missing[@]} of ${#site_dirs[@]} site(s) have no xmu.dat:" >&2
+    printf '  %s\n' "${missing[@]}" >&2
+    echo "       parse will refuse $XAS_DIR until they do; see each feff.log." >&2
+    exit 1
+fi
 
 echo
 echo "Done. Parse the results with:"

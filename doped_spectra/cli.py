@@ -2589,7 +2589,8 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--species", default=None, help="NMR, XPS: the element observed")
     parser.add_argument("--level", default=None, help="XPS: the core level, e.g. 3d")
     parser.add_argument("--radius", type=float, default=None,
-                        help="NMR, XPS, XAS: the sites within R of the defect are its own (A, default 6)")
+                        help="NMR, XPS, XAS: the sites within R of the defect are its own (A, default 6; XAS: "
+                             "at most the setup's --max-radius)")
     parser.add_argument("--perturbed-radius", type=float, default=None,
                         help="For the overlap check: the radius each defect perturbs (A; default half its "
                              "supercell's smallest width, or --radius)")

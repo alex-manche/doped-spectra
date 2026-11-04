@@ -100,7 +100,12 @@ truncated-out sites should sit close to the representative's spectrum if
 the radius was large enough). Every site still gets a manifest entry
 (``is_representative``/``shares_dir_with`` say which directory its spectrum
 actually comes from); the truncation only reduces the number of expensive
-ICORELEVEL=2 calculations, not the reported site list.
+ICORELEVEL=2 calculations, not the reported site list. Where the host's
+absorbers are several inequivalent sites, the representative is one of
+them, so a far site of another kind reads the wrong kind's spectrum: the
+cell total is then only as good as that substitution, and
+``sample.xas_excess`` refuses a summation radius that takes in any site
+without its own calculation.
 
 NELECT / excited-electron treatment
 --------------------------------------

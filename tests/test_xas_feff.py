@@ -822,6 +822,34 @@ def test_a_feff_setup_writes_its_cell_and_its_spectra_can_be_summed(cdte, vcd, t
     assert np.all(np.isfinite(per_absorber.intensities))
 
 
+def test_a_feff_sum_past_the_setup_radius_is_refused(tmp_path):
+    """End to end, from FEFF setups: a Te vacancy set up with max_radius
+    4.5 A in a bulk whose Te are two inequivalent sites. Summed within that
+    radius it goes through; summed at 9 A, absorbers at 7.07 and 8.28 A
+    would read the far-site calculation, which may be the other bulk site,
+    so it is refused rather than counted against their own bulk sites."""
+    from doped_spectra import sample
+
+    cell = Structure(Lattice.orthorhombic(5.0, 5.0, 7.0), ["Te", "Te", "Cd"],
+                     [[0, 0, 0], [0.5, 0.5, 0.35], [0, 0, 0.5]])
+    bulk = cell * (3, 3, 1)
+    vacancy = [float(x) for x in bulk[0].frac_coords]
+    defect = bulk.copy()
+    defect.remove_sites([0])
+    bulk_dir, defect_dir = tmp_path / "bulk", tmp_path / "defect"
+    generate_xas_calculation(bulk, None, "Te", bulk_dir, edge="K", backend="feff", cluster_radius=4.0)
+    generate_xas_calculation(defect, None, "Te", defect_dir, edge="K", backend="feff", cluster_radius=4.0,
+                             defect_frac_coords=vacancy, max_radius=4.5)
+    for directory in (bulk_dir, defect_dir):
+        _run_fake_feff(directory)
+
+    excess, _ = sample.xas_excess(defect_dir, bulk_dir, radius=4.5)
+    assert excess.metadata["referenced_to"] == "each absorber's own bulk site"
+    with pytest.raises(ValueError, match=r"within R = 9 A of the defect have no calculation of their own.*"
+                                         r"below 7\.07 A, or set the defect up again with --max-radius 9"):
+        sample.xas_excess(defect_dir, bulk_dir, radius=9.0)
+
+
 def test_feff_folders_sum_site_by_site_against_their_own_bulk_sites(tmp_path):
     """End to end, from FEFF setups: a bulk whose Te are two inequivalent
     sites, and a Te vacancy in it. With the same spectrum at every site, an

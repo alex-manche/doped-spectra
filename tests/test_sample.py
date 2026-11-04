@@ -652,6 +652,22 @@ def test_each_xas_absorber_moves_from_its_own_bulk_site_and_a_removed_one_takes_
     assert np.abs(against_mean.intensities * density - (a_moved - 2 * a)).max() > 0.5
 
 
+def test_an_xas_absorber_within_r_that_reads_the_far_site_calculation_is_refused():
+    """A site set up beyond max_radius reads the shared far-site calculation
+    (shares_dir_with): summing it as if it were its own would compare
+    another site's spectrum with this one's bulk site."""
+    bulk_sites = {0: _edge(0.0, multiplicity=2), 2: _edge(2.0, multiplicity=2)}
+    near = _edge(0.3, distance=3.0)
+    shared = _edge(0.0, distance=7.1)
+    shared.metadata["shares_dir_with"] = 5
+    sites = {1: near, 4: shared}
+    with pytest.raises(ValueError, match=r"1 absorber\(s\) within R = 9 A .*4 at 7.1 A reads site 5's.*below 7.1 A"):
+        sample.xas_excess_from_sites(sites, bulk_sites, radius=9.0, absorber_density_cm3=1e22, defect_volume_a3=1e3)
+    excess, _ = sample.xas_excess_from_sites(sites, bulk_sites, radius=6.0, absorber_density_cm3=1e22,
+                                             defect_volume_a3=1e3)
+    assert excess.metadata["distances_ang"] == [3.0]
+
+
 def test_per_site_xas_refuses_a_bulk_on_another_cell():
     cell, _, defect = _two_site_te()
     bulk_sites = {0: _edge(0.0), 1: _edge(2.0)}
