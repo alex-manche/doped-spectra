@@ -195,6 +195,43 @@ def test_the_manifest_records_the_scf_card(ti_in_feo, tmp_path):
     assert "transition metal" in provenance["scf_why"]
 
 
+def _cards(feff_inp: Path) -> list[str]:
+    """``feff.inp``'s card lines, comments and the ATOMS/POTENTIALS tables aside."""
+    return [line.strip() for line in feff_inp.read_text().splitlines()
+            if line[:1].isalpha() and line.split()[0].isupper()]
+
+
+def test_a_xanes_input_is_pymatgens_without_its_ldos_card(cdte, tmp_path):
+    """LDOS (one FMS pass per potential type, never read here) is left out
+    of a XANES input, and nothing else changes: the rest is pymatgen's own
+    set, card for card."""
+    from pymatgen.io.feff.sets import MPXANESSet
+
+    info = write_feff_input(cdte, 4, tmp_path / "ours", cluster_radius=5.0)
+    MPXANESSet(4, cdte, edge="K", radius=5.0, user_tag_settings={"COREHOLE": "FSR"}).write_input(
+        str(tmp_path / "pymatgen"))
+    ours, theirs = (tmp_path / "ours" / "feff.inp").read_text(), (tmp_path / "pymatgen" / "feff.inp").read_text()
+    assert info["dropped_cards"] == ["LDOS"] and "LDOS" not in info["tags"]
+    assert not [card for card in _cards(tmp_path / "ours" / "feff.inp") if card.startswith("LDOS")]
+    assert [line for line in theirs.splitlines() if not line.startswith("LDOS")] == ours.splitlines()
+
+
+def test_a_user_ldos_tag_puts_it_back_and_exafs_drops_nothing(cdte, tmp_path):
+    info = write_feff_input(cdte, 4, tmp_path / "ldos", cluster_radius=5.0, user_tags={"LDOS": "-30. 15. .1"})
+    assert info["dropped_cards"] == [] and "LDOS -30. 15. .1" in _cards(tmp_path / "ldos" / "feff.inp")
+    info = write_feff_input(cdte, 4, tmp_path / "exafs", cluster_radius=5.0, spectrum="EXAFS")
+    assert info["dropped_cards"] == []
+
+
+def test_the_manifest_records_the_cards_left_out(cdte, tmp_path):
+    for region, tags, dropped in (("XANES", None, ["LDOS"]), ("EXAFS", None, []),
+                                  ("XANES", {"LDOS": "-30. 15. .1"}, [])):
+        out = tmp_path / f"{region}_{bool(tags)}"
+        generate_xas_calculation(cdte, None, "Te", out, backend="feff", cluster_radius=5.0,
+                                 feff_spectrum=region, feff_tags=tags)
+        assert yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]["dropped_cards"] == dropped
+
+
 def test_write_feff_input_rejects_a_bad_site_index(cdte, tmp_path):
     with pytest.raises(IndexError):
         write_feff_input(cdte, len(cdte), tmp_path / "site")

@@ -165,7 +165,7 @@ S02: 0.0                      # amplitude reduction factor -- 0.0 = let FEFF est
 EXCHANGE: 0 0.0 0.0 2         # Hedin-Lundqvist self-energy (ixc=0), no real/imaginary shift, both output potentials
 SCF: 4.5 0 30 .2 1            # 4.5 Angstrom self-consistency radius, 30 iterations, 0.2 mixing
 FMS: 7.5 0                    # 7.5 Angstrom full-multiple-scattering radius for XANES
-LDOS: -30. 15. .1
+LDOS: -30. 15. .1             # l-projected DOS -- left out by this package (below)
 XANES: 3.7 .04 .1             # k_max=3.7, grid=0.04, core-hole lifetime broadening=0.1
 
 # EXAFS (same COREHOLE/S02/SCF, different tail)
@@ -179,6 +179,13 @@ Ti and Mo K edges in an Fe-rich phosphate (NFPP) failed to converge,
 with "bad counts" and "corval: reduce ca1"; the gentler mixing converged.
 `--scf-radius` still sets the first field, `--feff-tag SCF=...` replaces
 the whole card, and the manifest records the card used as `scf`.
+
+A second departure: a **XANES setup leaves out `LDOS`**.
+- The card makes FEFF compute the l-projected density of states, one FMS pass per potential type, and nothing in this package reads it.
+- In a 208-atom NFPP cell, it took 33.5 of a Na K-edge site's 53 minutes.
+- `xmu.dat` came out identical without it (max |Δμ| 0.0000).
+
+`--feff-tag LDOS='-30. 15. .1'` puts it back. The manifest lists what was left out as `dropped_cards`.
 
 None of these are FEFF-internal implementation details -- they are
 exactly the kind of physical choice `xas_sch_incar`'s own docstring

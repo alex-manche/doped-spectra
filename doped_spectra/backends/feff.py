@@ -58,8 +58,16 @@ Card                 XANES set                    EXAFS set
 ``XANES`` / ``EXAFS``  ``XANES 3.7 .04 .1``       ``EXAFS 20`` (k_max, A^-1)
 Scattering           ``FMS 7.5 0``                *absent*
 Path expansion       *absent*                     ``RPATH 10`` (A)
-``LDOS``             ``-30. 15. .1``              *absent*
+``LDOS``             *left out* (see below)       *absent*
 ===================  ===========================  =========================
+
+pymatgen's XANES set also asks for ``LDOS -30. 15. .1``, the l-projected
+density of states: one FMS pass per potential type, whose output nothing
+here reads. This backend leaves it out (``DROPPED_CARDS``). In a 208-atom
+NFPP cell it was 33.5 of a Na K-edge site's 53 minutes, and ``xmu.dat``
+came out identical without it. ``--feff-tag LDOS='-30. 15. .1'``
+(``feff_tags={"LDOS": "-30. 15. .1"}``) puts it back, and the manifest
+records what was left out as ``dropped_cards``.
 
 ``FMS`` (full multiple scattering) solves the scattering problem exactly
 within its radius by inverting the full scattering matrix; ``RPATH``
@@ -218,6 +226,7 @@ def prepare_xas(structure, edge: str, options: XASOptions,
         "exchange": list(options.exchange) if options.exchange is not None else None,
         "feff_spectrum": str(options.feff_spectrum).strip().upper(),
         "feff_tags": dict(options.feff_tags) if options.feff_tags else None,
+        "dropped_cards": dropped_cards(options.feff_spectrum, options.feff_tags),
     }
     if dropped_charge:
         provenance["net_charge_dropped"] = dropped_charge
@@ -319,6 +328,16 @@ def normalise_corehole(corehole: str) -> str:
 # default would have converged anyway.
 TRANSITION_METAL_SCF_MIXING = ("100", "0.05", "3")
 
+#: Cards of pymatgen's input sets this backend leaves out, per region:
+#: nothing here reads their output (module docstring, "XANES vs EXAFS").
+DROPPED_CARDS = {"XANES": ("LDOS",), "EXAFS": ()}
+
+
+def dropped_cards(spectrum: str, user_tags: dict | None) -> list[str]:
+    """The cards ``DROPPED_CARDS`` leaves out of ``spectrum``'s input, less
+    any that ``user_tags`` sets."""
+    return [card for card in DROPPED_CARDS[str(spectrum).strip().upper()] if card not in (user_tags or {})]
+
 
 def _input_set_scf(spectrum_key: str) -> str:
     """The input set's own SCF card, as a whitespace-separated string.
@@ -389,8 +408,9 @@ def write_feff_input(
     (``inputs.Atoms``), the unique-potential (``ipot``) table
     (``inputs.Potential``), and the Materials Project's own tuned defaults
     for everything this function doesn't expose (``CONTROL``/``PRINT``/
-    ``S02``/``FMS``/``LDOS``, and the ``XANES``/``EXAFS`` card's own grid
-    parameters).
+    ``S02``/``FMS``, and the ``XANES``/``EXAFS`` card's own grid
+    parameters), less the cards ``DROPPED_CARDS`` leaves out (``LDOS``
+    for XANES) unless ``user_tags`` sets them.
 
     Parameters
     ----------
@@ -456,8 +476,9 @@ def write_feff_input(
     radius actually pulled in, including the absorber -- the number worth
     watching when sweeping the radius, since cost scales with it),
     ``corehole`` (as written to ``feff.inp``, i.e. post-alias), ``edge``,
-    ``spectrum``, and ``tags`` (the fully-merged card dict actually
-    written, for the manifest's provenance).
+    ``spectrum``, ``tags`` (the fully-merged card dict actually
+    written, for the manifest's provenance), and ``dropped_cards`` (the
+    input set's cards left out, ``DROPPED_CARDS``).
     """
     from pymatgen.io.feff.sets import MPEXAFSSet, MPXANESSet
 
@@ -481,6 +502,9 @@ def write_feff_input(
     if scf_card != _input_set_scf(spectrum_key):
         overrides["SCF"] = scf_card
     overrides.update(user_tags or {})
+    dropped = dropped_cards(spectrum_key, user_tags)
+    if dropped:  # pymatgen's own way to take a card out of its input set
+        overrides["_del"] = sorted(set(overrides.get("_del", ())) | set(dropped))
 
     input_set = set_class(
         absorbing_site_index,
@@ -501,6 +525,7 @@ def write_feff_input(
         "edge": edge,
         "spectrum": spectrum_key,
         "tags": {k: v for k, v in input_set.tags.items()},
+        "dropped_cards": dropped,
     }
 
 

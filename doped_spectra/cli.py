@@ -4381,7 +4381,9 @@ def _add_xas_region_parser(
             if feff_only else
             "FEFF backend only: extra feff.inp card, repeatable -- the FEFF-side "
             "equivalent of --incar (e.g. --feff-tag FMS=9.0, the "
-            "full-multiple-scattering radius)"
+            "full-multiple-scattering radius). A XANES setup leaves out pymatgen's "
+            "LDOS card (never read, most of the run time): --feff-tag "
+            "LDOS='-30. 15. .1' puts it back"
         ),
     )
     setup.set_defaults(func=_cmd_xas_setup, region=region, default_backend=default_backend)
