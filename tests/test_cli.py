@@ -2154,6 +2154,18 @@ def test_xanes_setup_dry_run_writes_feff_not_vasp_inputs(cdte_contcar, tmp_path,
     assert "RPATH" not in out
 
 
+def test_xanes_setup_leaves_ldos_out_unless_a_feff_tag_puts_it_back(cdte_contcar, tmp_path):
+    def cards(*extra):
+        output_dir = tmp_path / f"xanes_{len(extra)}"
+        assert cli.main(["xanes", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+                         "--cluster-radius", "5.0", "--output-dir", str(output_dir), *extra]) == 0
+        site = next(output_dir.glob("site-*"))
+        return [line.split()[0] for line in (site / "feff.inp").read_text().splitlines() if line[:1].isupper()]
+
+    assert "LDOS" not in cards() and "FMS" in cards()
+    assert "LDOS" in cards("--feff-tag", "LDOS=-30. 15. .1")
+
+
 def test_exafs_setup_dry_run_uses_the_path_expansion(cdte_contcar, tmp_path, capsys):
     """The mirror image, and the reason the two regions are separate
     commands at all: different cards, i.e. different FEFF modules."""
