@@ -1015,15 +1015,25 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _dispatch_command(args)
 
 
-def _add_allow_unconverged(parser: argparse.ArgumentParser) -> None:
-    """``--allow-unconverged`` for a command that reads VASP output."""
-    parser.add_argument(
-        "--allow-unconverged", action="store_true",
-        help="Read VASP runs whose electronic SCF stopped at NELM short of EDIFF. VASP exits "
-             "normally then, so the job looks finished, and they are refused by default. With this "
-             "flag they are warned about and listed under scf_convergence in the output "
-             "(docs/pitfalls.md, 'VASP exits 0 at NELM')",
-    )
+_ALLOW_UNCONVERGED_HELP = (
+    "Read VASP runs whose electronic SCF stopped at NELM short of EDIFF. VASP exits "
+    "normally then, so the job looks finished, and they are refused by default. With this "
+    "flag they are warned about and listed under scf_convergence in the output "
+    "(docs/pitfalls.md, 'VASP exits 0 at NELM')"
+)
+
+# FEFF writes xmu.dat after an SCF that ran out of iterations, as VASP
+# writes its outputs at NELM: backends/feff.py reads the site's log.
+_ALLOW_UNCONVERGED_FEFF_HELP = (
+    "Read FEFF sites whose log says the SCF ran out of iterations. FEFF writes the "
+    "spectrum anyway and exits 0, and they are refused by default. With this flag they are "
+    "warned about and listed under scf_convergence in the output (docs/backends.md)"
+)
+
+
+def _add_allow_unconverged(parser: argparse.ArgumentParser, help: str = _ALLOW_UNCONVERGED_HELP) -> None:
+    """``--allow-unconverged`` for a command that reads VASP (or FEFF) output."""
+    parser.add_argument("--allow-unconverged", action="store_true", help=help)
 
 
 def _dispatch_command(args: argparse.Namespace) -> int:
@@ -4427,7 +4437,12 @@ def _add_xas_region_parser(
         help="--dir is a --u-sweep root: parse every U point and also write "
              "u_sweep_spectra.json, the {label: Spectrum} overlay",
     )
-    _add_allow_unconverged(parse)
+    _add_allow_unconverged(
+        parse,
+        _ALLOW_UNCONVERGED_FEFF_HELP if feff_only
+        else _ALLOW_UNCONVERGED_HELP + ". The same for FEFF sites whose log says the SCF ran "
+                                       "out of iterations (docs/backends.md)",
+    )
     parse.set_defaults(func=_cmd_xas_parse, region=region)
 
     if is_generic:

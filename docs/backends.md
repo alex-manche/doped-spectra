@@ -187,6 +187,37 @@ A second departure: a **XANES setup leaves out `LDOS`**.
 
 `--feff-tag LDOS='-30. 15. .1'` puts it back. The manifest lists what was left out as `dropped_cards`.
 
+**Parsing reads each site's FEFF log, not only `xmu.dat`.** FEFF ends its
+SCF in one of three ways and exits 0 after each (FEFF10
+`src/POT/potsub.f90`):
+
+| Log line | What FEFF did | `spec xas parse` |
+|---|---|---|
+| `Convergence reached in N iterations.` | spectrum from self-consistent potentials | reads it, `feff_scf = "converged"` |
+| `:WARNING Convergence not reached; ran out of iterations.` | spectrum anyway, from the last iteration's potentials | **refuses it**, unless `--allow-unconverged` |
+| `Bad counts found repeatedly - pot will exit now.` | gave up: no `pot.bin`, no spectrum | the missing-`xmu.dat` error quotes this line |
+
+- The log is `feff.log` (what `examples/feff_bluebear_submit.sh` captures),
+  else `log1.dat` (FEFF's own log of its potentials module). The last SCF
+  line in it decides, since FEFF can run the SCF more than once.
+- The check runs over every site before any spectrum is read, and goes
+  through the same gate as VASP's NELM check (`_convergence.py`).
+  `--allow-unconverged` (`allow_unconverged=True`) reads the sites anyway,
+  warns, and lists each under `scf_convergence` in the spectra's metadata,
+  with FEFF's line and the last charge distance. `spec sample` and
+  `spec report` inherit both.
+- A site with no log, or no SCF line in it, cannot be checked. It is read
+  as before (hand-made folders and test fixtures have none) and marked
+  `feff_scf = "not_checked"`. The total's `feff_scf` is one outcome when
+  every site shares it, and otherwise lists the site directories by outcome.
+- A spectrum beside a log that says "Bad counts" is left from another run
+  and is refused like an unconverged one.
+
+Seen in the NFPP campaign (1,114 sites): one site,
+`Ti_Fe_C1_O2.04_+1/P/site-071`, ran out of iterations (30 of 30, charge
+distance <= 0.0008 over the last six) and was parsed and summed before
+this check existed; 22 gave up on bad counts.
+
 None of these are FEFF-internal implementation details -- they are
 exactly the kind of physical choice `xas_sch_incar`'s own docstring
 already treats `method`/`cl_z`/`nbands` as (real trade-offs, not

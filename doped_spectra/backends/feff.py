@@ -142,6 +142,43 @@ still want a rigid shift. What the stamp asserts is only the thing that
 matters for this package's actual deliverable -- FEFF-vs-FEFF, bulk vs
 defect, same edge, same settings -- not agreement with a beamline.
 
+Did the SCF converge? FEFF says so only in its log
+-------------------------------------------------
+FEFF's potentials module ends its SCF loop in one of three ways, each
+with a line of its own in the log (FEFF10 ``src/POT/potsub.f90``):
+
+- ``Convergence reached in N iterations.``
+- ``:WARNING Convergence not reached; ran out of iterations.`` FEFF then
+  carries on with the potentials of the last iteration and writes
+  ``xmu.dat`` (and ``chi.dat``) as usual, exiting 0. Nothing in the
+  spectrum shows it. One site of the 1,114 in the NFPP campaign
+  (``Ti_Fe_C1_O2.04_+1/P/site-071``, 30 of 30 iterations) ended this way
+  and was parsed and summed before this check existed.
+- ``Bad counts found repeatedly - pot will exit now.`` FEFF gave up: no
+  ``pot.bin``, so no spectrum, and still exit 0 (22 sites of that
+  campaign).
+
+So the parser reads each site's log (``feff_scf_check``): ``feff.log``,
+the output ``examples/feff_bluebear_submit.sh`` captures, then
+``log1.dat``, which FEFF's potentials module writes itself, for a folder
+run some other way. The last of those lines in the log decides, since
+FEFF can run its SCF more than once. Before any spectrum is read, a site
+whose SCF ran out of iterations is **refused**, as a VASP run stopped at
+NELM is (``_convergence.py``): ``allow_unconverged=True`` (CLI
+``--allow-unconverged``) reads it anyway, with a warning, and lists it
+under ``scf_convergence`` in the spectra's metadata. A site that gave up
+on "bad counts" normally has no spectrum, and the reader's error quotes
+FEFF's line rather than suggesting FEFF was never run; if it does have
+one (left from an earlier run), that spectrum is not from this log's run
+and is refused like an unconverged one.
+
+A site with neither log, or with no SCF line in it (no ``SCF`` card at
+all), cannot be checked. It is read as before, as a VASP directory with
+no OSZICAR/OUTCAR/vasprun.xml is, since hand-made folders and test
+fixtures look like that; each spectrum records ``feff_scf =
+"not_checked"`` (``"converged"`` when the log says so), and the total
+lists the sites by outcome when they differ.
+
 Running FEFF
 ------------
 This module only writes inputs and reads outputs; it never runs FEFF
@@ -159,7 +196,9 @@ current directory and writes ``xmu.dat`` beside it).
 
 from __future__ import annotations
 
+import re
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
@@ -172,11 +211,15 @@ REQUIRE_PAIRED_REGION = True
 __all__ = [
     "COREHOLE_CHOICES",
     "SPECTRUM_CHOICES",
+    "SCF_LOGS",
+    "FeffScfCheck",
     "normalise_corehole",
     "write_feff_input",
     "read_xmu_spectrum",
     "read_chi_spectrum",
     "chi_source",
+    "feff_scf_check",
+    "require_feff_scf_converged",
 ]
 
 # What FEFF itself accepts, plus this module's own "NOHOLE" alias for
@@ -285,17 +328,35 @@ def xas_parser(root: Path, manifest: dict, outcar_name: str) -> XASParser:
             ),
         }
 
+    # Every site's log, before any spectrum is read (module docstring, "Did
+    # the SCF converge?"). parse_xas_calculation calls this under its
+    # scf_gate, which records the sites allow_unconverged lets through. A
+    # site with no spectrum is left to its reader, whose error quotes the
+    # log: there is nothing to allow.
+    scf = {name: feff_scf_check(root / name) for name in dict.fromkeys(e["dir"] for e in manifest["entries"])}
+    output = ("chi.dat", "xmu.dat") if is_exafs else ("xmu.dat",)
+    require_feff_scf_converged(
+        [check for name, check in scf.items() if any((root / name / f).exists() for f in output)],
+        len(scf),
+    )
+
     def read_site(entry: dict) -> XASCurve:
         directory = root / entry["dir"]
+        outcome = {"feff_scf": scf[entry["dir"]].outcome}
         if is_exafs:
-            return XASCurve(*read_chi_spectrum(directory), metadata={"chi_source": chi_source(directory)})
-        return XASCurve(*read_xmu_spectrum(directory))
+            return XASCurve(*read_chi_spectrum(directory),
+                            metadata={"chi_source": chi_source(directory), **outcome})
+        return XASCurve(*read_xmu_spectrum(directory), metadata=outcome)
 
     def total_metadata(entries: list[dict], curves: dict[str, XASCurve]) -> dict:
+        by_outcome: dict[str, list[str]] = {}
+        for name in curves:
+            by_outcome.setdefault(scf[name].outcome, []).append(name)
+        record = {"feff_scf": next(iter(by_outcome)) if len(by_outcome) == 1 else by_outcome}
         if not is_exafs:
-            return {}
+            return record
         sources = sorted({curve.metadata["chi_source"] for curve in curves.values()})
-        return {"chi_source": sources[0] if len(sources) == 1 else sources}
+        return {"chi_source": sources[0] if len(sources) == 1 else sources, **record}
 
     return XASParser(
         read_site=read_site, total_metadata=total_metadata, metadata=metadata,
@@ -582,7 +643,8 @@ def read_xmu_spectrum(
     feff_inp_path = site_dir / feff_inp_name
     if not xmu_path.exists():
         raise FileNotFoundError(
-            f"{xmu_path} not found -- run FEFF in this directory first "
+            _gave_up(site_dir, f"{xmu_path} not found")
+            or f"{xmu_path} not found -- run FEFF in this directory first "
             "(see examples/feff_bluebear_submit.sh)"
         )
     if not feff_inp_path.exists():
@@ -654,7 +716,8 @@ def read_chi_spectrum(
     feff_inp_path = site_dir / feff_inp_name
     if not xmu_path.exists():
         raise FileNotFoundError(
-            f"Neither {chi_path} nor {xmu_path} found -- run FEFF in this "
+            _gave_up(site_dir, f"Neither {chi_path} nor {xmu_path} found")
+            or f"Neither {chi_path} nor {xmu_path} found -- run FEFF in this "
             "directory first (see examples/feff_bluebear_submit.sh)"
         )
     if not feff_inp_path.exists():
@@ -671,3 +734,130 @@ def chi_source(site_dir: str | Path, chi_name: str = "chi.dat") -> str:
     ``"chi.dat"`` or ``"xmu.dat"`` -- so the caller can record it in the
     spectrum's metadata without duplicating the preference logic."""
     return chi_name if (Path(site_dir) / chi_name).exists() else "xmu.dat"
+
+
+# ---------------------------------------------------------------------------
+# SCF convergence, from FEFF's log (module docstring, "Did the SCF converge?")
+# ---------------------------------------------------------------------------
+
+#: The logs a site's SCF outcome is read from, in order: what
+#: examples/feff_bluebear_submit.sh captures of FEFF's output, then the log
+#: FEFF's potentials module writes itself.
+SCF_LOGS = ("feff.log", "log1.dat")
+
+# How FEFF10's potentials module ends an SCF loop, in its own words
+# (src/POT/potsub.f90).
+_SCF_ENDINGS = (
+    ("Convergence reached in", "converged"),
+    ("Convergence not reached", "ran_out_of_iterations"),
+    ("Bad counts found repeatedly", "bad_counts"),
+)
+# "New Fermi level:    mu=  -6.984 eV  Charge distance=  0.0008 (partial c.d.=  0.0002)"
+_CHARGE_DISTANCE_RE = re.compile(r"Charge distance=\s*(\S+)")
+
+
+@dataclass(frozen=True)
+class FeffScfCheck:
+    """What one FEFF site's log says about its SCF.
+
+    ``outcome`` is ``"converged"``, ``"ran_out_of_iterations"`` (FEFF went
+    on to the spectrum with its last iteration's potentials),
+    ``"bad_counts"`` (FEFF gave up, writing no potentials) or
+    ``"not_checked"`` (no log, or no SCF line in it). ``log`` names the
+    log in ``run`` that says so, ``line`` is FEFF's line, and
+    ``charge_distance`` the last iteration's before it."""
+
+    run: Path
+    outcome: str
+    log: str | None = None
+    line: str | None = None
+    charge_distance: float | None = None
+
+    @property
+    def source(self) -> Path:
+        """The log, for ``_convergence.ScfGate``'s record of the runs it let through."""
+        return self.run / self.log if self.log else self.run
+
+    @property
+    def unconverged(self) -> bool:
+        return self.outcome in ("ran_out_of_iterations", "bad_counts")
+
+    def describe(self) -> str:
+        """``<site>: FEFF's SCF ran out of iterations, last charge distance
+        0.0008 (feff.log: ":WARNING Convergence not reached; ...")``."""
+        what = {
+            "ran_out_of_iterations": "FEFF's SCF ran out of iterations",
+            "bad_counts": "FEFF's SCF gave up, so the spectrum here is not from this log's run",
+        }.get(self.outcome, f"FEFF's SCF: {self.outcome}")
+        distance = "" if self.charge_distance is None else f", last charge distance {self.charge_distance:g}"
+        said = f' ({self.log}: "{self.line}")' if self.line else ""
+        return f"{self.run}: {what}{distance}{said}"
+
+    def record(self) -> dict:
+        """JSON-ready, for the provenance of what is built from this site."""
+        return {
+            "run": str(self.run), "source": self.log, "code": "FEFF", "outcome": self.outcome,
+            "line": self.line, "last_charge_distance": self.charge_distance,
+        }
+
+
+def feff_scf_check(site_dir: str | Path) -> FeffScfCheck:
+    """How ``site_dir``'s FEFF SCF ended: the last SCF ending in the first
+    of ``SCF_LOGS`` that has one (FEFF can run its SCF more than once, and
+    only the last one made the potentials), or ``"not_checked"``."""
+    site_dir = Path(site_dir)
+    for name in SCF_LOGS:
+        path = site_dir / name
+        if not path.is_file():
+            continue
+        ending = None
+        distance = None
+        with open(path, errors="replace") as handle:
+            for line in handle:
+                if (match := _CHARGE_DISTANCE_RE.search(line)) is not None:
+                    try:
+                        distance = float(match.group(1))
+                    except ValueError:  # Fortran's "********" for an overflowing field
+                        distance = None
+                    continue
+                for phrase, outcome in _SCF_ENDINGS:
+                    if phrase in line:
+                        ending = (outcome, line.strip(), distance)
+                        break
+        if ending is not None:
+            return FeffScfCheck(site_dir, ending[0], name, ending[1], ending[2])
+    return FeffScfCheck(site_dir, "not_checked")
+
+
+def require_feff_scf_converged(checks: Sequence[FeffScfCheck], sites: int) -> list[FeffScfCheck]:
+    """Refuse (``ValueError``) when any of ``checks`` (out of ``sites``)
+    says FEFF's SCF ran out of iterations or gave up, or, inside a
+    ``scf_gate(allow_unconverged=True)`` block, warn and record them there:
+    ``_convergence.refuse_or_let_through``, as for VASP runs."""
+    from .._convergence import refuse_or_let_through
+
+    return refuse_or_let_through(
+        [check for check in checks if check.unconverged],
+        lambda runs: (
+            f"FEFF's SCF did not converge in {runs} of {sites} FEFF sites, and a spectrum is there "
+            "to read: FEFF writes one anyway when its SCF runs out of iterations, from the "
+            "potentials of the last iteration, which are not self-consistent."
+        ),
+        "FEFF exits 0 either way, and only its log says so. Rerun these with more iterations or "
+        "gentler mixing (the SCF card, --feff-tag SCF=...; docs/backends.md), or read them anyway "
+        "with allow_unconverged=True (CLI: --allow-unconverged), which is recorded.",
+    )
+
+
+def _gave_up(site_dir: Path, missing: str) -> str:
+    """The error for a site with no spectrum whose log says FEFF's SCF gave
+    up on "bad counts" -- FEFF did run, and says why it wrote nothing --
+    or ``""`` when it does not say so."""
+    check = feff_scf_check(site_dir)
+    if check.outcome != "bad_counts":
+        return ""
+    return (
+        f'{missing}: FEFF ran here, but its SCF gave up ({check.log}: "{check.line}"), so it '
+        "wrote no potentials and no spectrum. Running it again with the same SCF card fails the "
+        "same way; change the card (--feff-tag SCF=...; docs/backends.md)."
+    )

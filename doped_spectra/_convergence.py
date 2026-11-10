@@ -77,6 +77,13 @@ as ``numpy.errstate`` does for floating-point errors, and the runs let
 through come back to it for its provenance. So a parse function that
 owns the provenance does not have to know which of its readers read
 which run.
+
+FEFF sites go through the same gate. FEFF writes ``xmu.dat`` after an
+SCF that ran out of iterations, and says so only in its log;
+``backends/feff.py`` reads that log and hands the sites to
+``refuse_or_let_through``, as ``require_scf_converged`` does with VASP
+runs. So ``--allow-unconverged`` and the ``scf_convergence`` record
+cover both.
 """
 
 from __future__ import annotations
@@ -86,7 +93,7 @@ import re
 import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from ._outcar import _FLOAT, _float
 
@@ -97,6 +104,7 @@ __all__ = [
     "scf_convergence",
     "scf_gate",
     "require_scf_converged",
+    "refuse_or_let_through",
     "UnconvergedScfWarning",
 ]
 
@@ -489,9 +497,9 @@ def scf_convergence(path: str | Path) -> list[ScfCheck]:
 
 
 class ScfGate:
-    """What ``require_scf_converged`` does inside a ``with`` block of this
-    gate: refuse, or (``allow``) let unconverged runs through into
-    ``overridden``.
+    """What ``require_scf_converged`` (and the FEFF backend's log check)
+    does inside a ``with`` block of this gate: refuse, or (``allow``) let
+    unconverged runs through into ``overridden``.
 
     A gate can be entered more than once, so a function whose readers sit
     in several places wraps each and reports once. An enclosing gate that
@@ -553,7 +561,31 @@ def require_scf_converged(
     checks = [check for path in paths for check in scf_convergence(path)]
     if final_only:
         checks = [replace(check, loops=check.loops[-1:]) for check in checks]
-    failed = [check for check in checks if not check.converged]
+    return refuse_or_let_through(
+        [check for check in checks if not check.converged],
+        lambda runs: (
+            f"The electronic SCF did not converge in {runs} of {len(paths)} {what}: "
+            "VASP stopped at NELM short of EDIFF, so what they print belongs to an "
+            "unfinished density."
+        ),
+        "VASP exits normally at NELM, so the job looks finished. Rerun these with "
+        "an SCF that converges (docs/pitfalls.md, 'VASP exits 0 at NELM'), or read them anyway "
+        "with allow_unconverged=True (CLI: --allow-unconverged), which is recorded.",
+    )
+
+
+def refuse_or_let_through(failed: list, headline: Callable[[int], str], remedy: str) -> list:
+    """The end of every SCF check: refuse ``failed`` (``ValueError``), or,
+    inside a ``scf_gate(allow_unconverged=True)`` block, warn and keep
+    them on the gate for its provenance.
+
+    ``require_scf_converged`` ends here, and so does the FEFF backend's
+    check of its sites' logs (``backends.feff.require_feff_scf_converged``),
+    so one gate and one ``--allow-unconverged`` cover both codes. Each of
+    ``failed`` needs ``source`` (a path), ``run``, ``describe()`` and
+    ``record()``, as ``ScfCheck`` has. ``headline(runs)`` opens the
+    message, for the number of runs left once those the gate already let
+    through are dropped; ``remedy`` closes a refusal."""
     gate = _GATE.get()
     if failed and gate is not None and gate.allow:
         # A run already let through by this gate is not warned about twice.
@@ -561,22 +593,13 @@ def require_scf_converged(
         failed = [check for check in failed if check.source.resolve() not in seen]
     if not failed:
         return []
-    runs = len({check.run for check in failed})
     lines = [check.describe() for check in failed[:_LISTED]]
     if len(failed) > _LISTED:
         lines.append(f"... and {len(failed) - _LISTED} more")
-    summary = (
-        f"The electronic SCF did not converge in {runs} of {len(paths)} {what}: "
-        "VASP stopped at NELM short of EDIFF, so what they print belongs to an "
-        "unfinished density.\n  " + "\n  ".join(lines)
-    )
+    summary = headline(len({check.run for check in failed})) + "\n  " + "\n  ".join(lines)
     if gate is None or not gate.allow:
-        raise ValueError(
-            summary + "\nVASP exits normally at NELM, so the job looks finished. Rerun these with "
-            "an SCF that converges (docs/pitfalls.md, 'VASP exits 0 at NELM'), or read them anyway "
-            "with allow_unconverged=True (CLI: --allow-unconverged), which is recorded."
-        )
+        raise ValueError(summary + "\n" + remedy)
     warnings.warn(summary + "\nRead anyway (allow_unconverged=True); recorded.",
-                  UnconvergedScfWarning, stacklevel=2)
+                  UnconvergedScfWarning, stacklevel=3)
     gate.overridden.extend(failed)
     return failed
