@@ -1155,7 +1155,16 @@ def xas_excess_from_sites(
     Every absorber within ``radius`` must have its own calculation. One
     set up beyond the setup's ``max_radius`` reads the shared far-site
     calculation (``shares_dir_with``), whose spectrum may be another site
-    altogether, so a ``radius`` past the setup's is refused."""
+    altogether, so a ``radius`` past the setup's is refused.
+
+    The sum is on the energies every spectrum it uses covers: the bulk's
+    sites, the absorbers within ``radius`` and the removed ones. FEFF writes
+    each site on its own absolute window, which moves with its edge (NFPP:
+    55 eV windows up to 0.6 eV apart), so the grid is the first bulk site's
+    points within that common range, and ``energy_range_eV`` and
+    ``trimmed_eV`` record what was kept. Spectra that share less than half
+    the bulk's window are not on one energy scale and are refused. A given
+    ``grid_eV`` must be covered by all of them."""
     from .charge import manual_alignment
     from .xas import require_aligned
 
@@ -1183,18 +1192,23 @@ def xas_excess_from_sites(
     require_aligned({f"site {i}": s for i, s in sites.items()}, caller="sample.xas_excess")
     references = list(bulk_sites.values())
     weights = np.array([float(s.metadata.get("multiplicity", 1)) for s in references])
-    grid = np.asarray(references[0].positions if grid_eV is None else grid_eV, dtype=float)
-    mean_bulk = sum(w * np.interp(grid, s.positions, s.intensities) for w, s in zip(weights, references)) / weights.sum()
-    moved, distances, affected = np.zeros_like(grid), [], 0.0
+    within = {}
     for index, spectrum in sites.items():
         distance = spectrum.metadata.get("distance_to_defect")
         if distance is None:
             raise ValueError(f"site {index} has no distance_to_defect: set the calculation up with --defect-frac-coords")
-        if float(distance) > radius:
-            continue
-        lo, hi = float(np.min(spectrum.positions)), float(np.max(spectrum.positions))
-        if grid.min() < lo - 1e-9 or grid.max() > hi + 1e-9:
-            raise ValueError(f"site {index} covers {lo:.4g}-{hi:.4g} eV, not the bulk's grid")
+        if float(distance) <= radius:
+            within[index] = spectrum
+    if not within:
+        raise ValueError(f"no absorber within {radius:g} A of the defect")
+    used = {f"bulk site {i}": s for i, s in bulk_sites.items()}
+    used.update({f"site {i}": s for i, s in within.items()})
+    used.update({f"removed absorber {k}": s for k, s in enumerate(removed)})
+    grid, energy_record = _common_xas_grid(used, references[0], grid_eV)
+    mean_bulk = sum(w * np.interp(grid, s.positions, s.intensities) for w, s in zip(weights, references)) / weights.sum()
+    moved, distances, affected = np.zeros_like(grid), [], 0.0
+    for index, spectrum in within.items():
+        distance = spectrum.metadata["distance_to_defect"]
         multiplicity = float(spectrum.metadata.get("multiplicity", 1))
         if own is None:
             reference = mean_bulk
@@ -1207,9 +1221,8 @@ def xas_excess_from_sites(
         affected += multiplicity
     for spectrum in removed:
         moved -= np.interp(grid, spectrum.positions, spectrum.intensities)
-    if not distances:
-        raise ValueError(f"no absorber within {radius:g} A of the defect")
     record = {"technique": "XAS", "species": references[0].metadata.get("species"), "radius_ang": radius,
+              **energy_record,
               "absorbers_within_radius": affected, "distances_ang": distances,
               "affected_per_defect_cm3": affected / absorber_density_cm3,
               "absorber_density_cm-3": absorber_density_cm3, "alignment_eV": alignment_eV,
@@ -1221,6 +1234,34 @@ def xas_excess_from_sites(
                              metadata={"quantity": "bulk_xas_per_absorber", "intensity_units": "per absorber",
                                        "aligned": True, **record})
     return excess, bulk_spectrum
+
+
+def _common_xas_grid(spectra: dict, first_bulk, grid_eV) -> tuple[np.ndarray, dict]:
+    """The energies an XAS sum is on (``xas_excess_from_sites``): ``grid_eV``
+    if given, which every spectrum must cover, else the first bulk site's
+    points within the range every spectrum covers."""
+    ranges = {name: (float(np.min(s.positions)), float(np.max(s.positions))) for name, s in spectra.items()}
+    if grid_eV is not None:
+        grid = np.asarray(grid_eV, dtype=float)
+        for name, (lo, hi) in ranges.items():
+            if grid.min() < lo - 1e-9 or grid.max() > hi + 1e-9:
+                raise ValueError(f"{name} covers {lo:.4g}-{hi:.4g} eV, not the grid asked for "
+                                 f"({grid.min():.4g}-{grid.max():.4g} eV)")
+        return grid, {"energy_range_eV": [float(grid.min()), float(grid.max())], "trimmed_eV": None}
+    lo = max(r[0] for r in ranges.values())
+    hi = min(r[1] for r in ranges.values())
+    base = np.asarray(first_bulk.positions, dtype=float)
+    grid = base[(base >= lo - 1e-9) & (base <= hi + 1e-9)]
+    width = float(base.max() - base.min())
+    if len(grid) < 2 or float(grid.max() - grid.min()) < 0.5 * width:
+        narrowest = max(ranges, key=lambda name: ranges[name][0])
+        raise ValueError(
+            f"the spectra share only {max(hi - lo, 0.0):.3g} eV of the bulk's {width:.3g} eV window "
+            f"({narrowest} starts at {ranges[narrowest][0]:.4g} eV): they are not on one energy scale. "
+            "Align them first (a charged VASP cell needs its alignment), or set them up on one window."
+        )
+    return grid, {"energy_range_eV": [float(grid.min()), float(grid.max())],
+                  "trimmed_eV": [float(grid.min() - base.min()), float(base.max() - grid.max())]}
 
 
 #: What ``spec sample`` refuses, and why (module docstring, part 2).
