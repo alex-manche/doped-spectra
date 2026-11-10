@@ -668,6 +668,43 @@ def test_an_xas_absorber_within_r_that_reads_the_far_site_calculation_is_refused
     assert excess.metadata["distances_ang"] == [3.0]
 
 
+def test_xas_sites_on_shifted_feff_windows_are_summed_on_the_range_they_all_cover():
+    """FEFF writes each site on its own absolute window, moved with its edge
+    (NFPP: 55 eV windows up to 0.6 eV apart). The sum took the first bulk
+    site's grid and refused every site that did not cover it, which refused
+    all 14 NFPP XANES sums, and read the other bulk sites clamped at its
+    ends. It now sums where every spectrum it uses has values."""
+    from doped_spectra.core import Spectrum as S
+
+    def window(start, offset, distance=None, multiplicity=1):
+        # A ramp, which linear interpolation reproduces exactly on any grid.
+        energies = start + np.linspace(0.0, 40.0, 81)
+        return S(positions=energies, intensities=1 + 0.02 * energies + offset, kind="xas", units="eV",
+                 is_stick=False, metadata={"distance_to_defect": distance, "aligned": True,
+                                           "multiplicity": multiplicity, "species": "Te"})
+
+    bulk = {0: window(-10.0, 0.0, multiplicity=2), 2: window(-10.3, 0.0, multiplicity=2)}
+    # Site 1 lies beyond R, so its window (to 29.6 eV) does not narrow the range.
+    sites = {0: window(-9.6, 0.3, distance=3.0), 1: window(-10.4, 0.0, distance=8.0)}
+    excess, per_absorber = sample.xas_excess_from_sites(sites, bulk, radius=6.0, absorber_density_cm3=1e22,
+                                                        defect_volume_a3=1e3)
+    e = per_absorber.positions
+    assert (e[0], e[-1]) == (pytest.approx(-9.5), pytest.approx(29.5))  # bulk site 0's points in -9.6..29.7
+    assert per_absorber.intensities == pytest.approx(1 + 0.02 * e, abs=1e-12)  # neither bulk site clamped
+    assert excess.intensities * 1e22 == pytest.approx(np.full_like(e, 0.3), abs=1e-12)
+    assert excess.metadata["energy_range_eV"] == [pytest.approx(-9.5), pytest.approx(29.5)]
+    assert excess.metadata["trimmed_eV"] == [pytest.approx(0.5), pytest.approx(0.5)]
+
+    # Windows that share under half the bulk's are not on one energy scale.
+    with pytest.raises(ValueError, match=r"share only 14.7 eV of the bulk's 40 eV window \(site 0 starts at 15"):
+        sample.xas_excess_from_sites({0: window(15.0, 25.0, distance=3.0)}, bulk, radius=6.0,
+                                     absorber_density_cm3=1e22, defect_volume_a3=1e3)
+    # A grid asked for must still be covered by every spectrum.
+    with pytest.raises(ValueError, match=r"site 0 covers -9.6-30.4 eV, not the grid asked for"):
+        sample.xas_excess_from_sites(sites, bulk, np.linspace(-10.0, 0.0, 11), radius=6.0,
+                                     absorber_density_cm3=1e22, defect_volume_a3=1e3)
+
+
 def test_per_site_xas_refuses_a_bulk_on_another_cell():
     cell, _, defect = _two_site_te()
     bulk_sites = {0: _edge(0.0), 1: _edge(2.0)}
