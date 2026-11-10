@@ -1349,8 +1349,9 @@ Lumabi (Bouquiaux *et al.*, JOSS 11, 9145 (2026)) computes
 phonon-resolved luminescence with ABINIT. Its method is being brought to
 VASP in packages. **Done so far: the four-point 1D model and the ΔSCF
 stages (P1a), the multi-phonon lineshape (P1b), and the embedding of
-force constants into a larger cell (P1c).** Not done: the CLI, the plots
-and the doped route. No ΔSCF run of VASP has been parsed yet, and the
+force constants into a larger cell (P1c), and `spec pl` with the doped
+route, the plots and the report section (P2a).** Not done: the guards
+across calculations and the pitfalls (P2b), the tutorial (P2c). No ΔSCF run of VASP has been parsed yet, and the
 lineshape has not been run on real defect phonons; see "What is not
 validated" below.
 
@@ -1595,8 +1596,90 @@ lattice (it removed nearest-neighbour bonds and produced modes at
 246i cm⁻¹), so it was set out of reach and `r_bulk` has no AbiPy
 counterpart in the tests.
 
+### From the command line
+
+A transition between two charge states doped has relaxed. `--defect-entry`
+is the state after the emission, `--excited-entry` the state before it:
+
+```bash
+spec pl setup --transition charge --from-json thermo.json \
+    --defect-entry v_Cd_-1 --excited-entry v_Cd_0 --ispin 2 --potcar POTCAR \
+    --phonons defect --output-dir pl
+# run pl/Ag_star, pl/Ae and pl/phonons/phonon_displacements/disp-*
+spec pl parse --dir pl                                     # 1D model, four points
+spec pl parse --dir pl --model multid --zpl-width 0.001 --broadening 0.006 --temperature 10 300
+spec pl parse --dir pl --model multid --zpl-width 0.001 \
+    --bulk-phonons bulk_ir --embed-into 3 3 3 --radii 3.0 6.0     # embedded: the force route
+spec pl plot --what lineshapes --dir pl --output band.png          # or spectral-function, relaxation, diagram
+spec report --defect pl=pl --output-dir report
+```
+
+- Only the two cross statics are written: `Ag_star` (the initial charge at
+  the final geometry) and `Ae` (the final charge at the initial one). The
+  two relaxed points take doped's own supercell energies, which is only
+  right if the new statics run with the same code, settings and POTCARs;
+  `--all-four` runs them instead.
+- The zero-phonon line is doped's: the difference of the two named
+  entries' formation energies at E_F = 0, charge corrections included,
+  against the band edge the carrier comes from. On doped's CdTe example,
+  v_Cd ε(0/−1) is 0.483 eV above the VBM, so electron capture by v_Cd(0)
+  has E_ZPL = 1.016 eV in a 1.499 eV gap. Without a `DefectThermodynamics`
+  the line must be given at parse time (`--e-zpl`), and is recorded as
+  given.
+- The entries used are the ones named. Other configurations of either
+  charge state within 0.1 eV are printed and recorded; none is chosen for
+  you.
+- Each state's INCAR is inherited from its entry, with NELECT from the
+  charge-state guards, written for both states so that the parse can check
+  which charge each static ran at. Any other tag that differs between the
+  two is refused: on the CdTe example the neutral entry ran with ISPIN = 1
+  and the charged one did not say, so `--ispin 2` has to be given for
+  both.
+- doped's two relaxations need not list their atoms in the same order or
+  image (in the CdTe example the vacancy is at the origin in one cell and
+  at the centre in the other). The excited cell is re-indexed onto the
+  ground one with doped's `orient_s2_like_s1`, and the manifest records
+  the largest displacement before and after (11.2 Å and 0.78 Å there).
+- `--phonons defect` (or `embedded`) writes the displacement runs of the
+  final state under `phonons/`, with that state's NELECT and no Born step;
+  `--displace-within R` displaces only the atoms near the defect, and the
+  parse then needs `--bulk-phonons`.
+
+An internal transition by ΔSCF, in stages (each reads the one before;
+`--dry-run` makes every check and writes nothing):
+
+```bash
+spec pl setup --transition dscf --stage ground  --from-json thermo.json --defect-entry NAME --output-dir pl
+spec pl setup --transition dscf --stage excited --output-dir pl --excitation down 126 127
+spec pl setup --transition dscf --stage statics --output-dir pl
+spec pl setup --transition dscf --stage check   --output-dir pl     # optional
+spec pl parse --dir pl --defect-frac-coords 0.5 0.5 0.5 --radius 3.0
+```
+
+The sampled path (`--ground-structure`, `--excited-structure`) is still
+the default of `spec pl setup` and parses as before. `spec pl parse
+--cc-dir DIR` puts its fit beside the four-point model.
+
+`spec pl parse` writes `pl_spectrum.json` (and one file per temperature
+when several are given), `pl_huang_rhys.json` (multid) and
+`pl_summary.json`: the four-point table, each atom's displacement and
+force with its distance from the defect, the state checks, and the
+multi-phonon diagnostics. The multi-phonon model needs a width for the
+zero-phonon line and has no default: `--zpl-width`, or
+`--inhomogeneous-width`. A band of which less than half lies at positive
+photon energy is refused: the relaxation energy then exceeds the
+transition energy and there is no such band.
+
+`spec report --defect pl=DIR` gives PL a section of its own (no bulk to
+compare with): the four-point table, the state checks, the 1D band and the
+diagram, and the multi-phonon numbers when `spec pl parse --model multid`
+has been run in that directory.
+
 ### What is not validated
 
+- `spec pl` has been run end to end on written outputs only: doped's real
+  CdTe thermodynamics for the entries and the level, a spring model for
+  the statics' energies and forces and for the phonons.
 - The embedding has been run on spring models and on bulk CdTe only, not
   on a real defect.
 - The lineshape has been run on synthetic phonons only. Its first real
