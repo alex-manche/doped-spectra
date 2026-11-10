@@ -146,6 +146,9 @@ _XLABELS = {
     # per-call choice the photoemission functions make.
     "tas": "Photon energy (eV)",
     "xrd": r"2$\theta$ (°)",
+    # The Huang-Rhys spectral function of lineshape.py: sticks at the phonon
+    # energies, in meV, not a photon-energy axis.
+    "huang_rhys": "Phonon energy (meV)",
 }
 # This used to silently drift from core.SpectrumKind (it once had "pl" but
 # was missing "optical", while SpectrumKind had "optical" but was missing

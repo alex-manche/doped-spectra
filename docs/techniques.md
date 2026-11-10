@@ -1348,9 +1348,11 @@ cells.
 Lumabi (Bouquiaux *et al.*, JOSS 11, 9145 (2026)) computes
 phonon-resolved luminescence with ABINIT. Its method is being brought to
 VASP in packages. **Done so far: the four-point 1D model and the ΔSCF
-stages (P1a).** Not done: the multi-phonon lineshape, the embedding of
-force constants into a larger cell, the CLI and the doped route. No ΔSCF
-run of VASP has been parsed yet; see "What is not validated" below.
+stages (P1a), and the multi-phonon lineshape (P1b).** Not done: the
+embedding of force constants into a larger cell, the CLI, the plots and
+the doped route. No ΔSCF run of VASP has been parsed yet, and the
+lineshape has not been run on real defect phonons; see "What is not
+validated" below.
 
 ### The four points
 
@@ -1400,7 +1402,7 @@ otherwise.
 | Inputs generated as the flow runs | AbiPy flow | staged setup: `generate_dscf_excited`, then `generate_dscf_statics` once the relaxation's CONTCAR exists | doped-spectra prepares, the user submits. The statics stage checks the relaxation before writing anything |
 | Bulk phonons on a dense q-mesh, folded | DFPT at any q (DDB), interpolated | *not done (P1c)*: VASP DFPT is Γ-only, so bulk force constants come from a supercell and are Fourier-interpolated | A real difference between the codes |
 | Defect phonons in a small cell | DFPT or finite differences | *not wired (P2a)*: the existing finite-displacement IR setup, full or `--displace-within R` | |
-| Interchange format | phonopy objects | phonopy objects | *P1b, P1c* |
+| Interchange format | phonopy objects | phonopy objects | `lineshape.PhononModes.from_phonopy`; the package's own modes (`ir.gamma_modes`) go in through `from_eigendisplacements`. Embedding: *P1c* |
 
 ### ΔSCF in stages
 
@@ -1440,7 +1442,87 @@ and every occupied level above an empty one.
 eigenvalue, occupations to match, restart with `LDIAG = .TRUE.`; a run
 already converged at its first step confirms the state.
 
+### The multi-phonon lineshape
+
+`lineshape.py`, from Alkauskas *et al.*, New J. Phys. 16, 073026 (2014)
+and Jin *et al.*, Phys. Rev. Materials 5, 084603 (2021). With e_ν the
+orthonormal eigenvectors at Γ of the final electronic state, and
+ΔR = R_e − R_g:
+
+- from displacements: ΔQ_ν = Σ_a √m_a e_ν,a · ΔR_a;
+- from forces: ΔQ_ν = ∓ ω_ν⁻² Σ_a (F_a / √m_a) · e_ν,a. The sign is minus
+  for the ground-state force at the excited geometry (A_e, F = −K_g ΔR)
+  and plus for the excited-state force at the ground geometry (A_g*,
+  F = +K_e ΔR), so that ΔQ_ν is the projection of ΔR either way;
+- S_ν = ω_ν ΔQ_ν² / 2ħ, S = Σ S_ν, S(ħω) = Σ S_ν δ(ħω − ħω_ν);
+- G(τ) = exp[s(τ) − s(0)], s(τ) = Σ_ν S_ν [(n_ν + 1) e^{−iω_ν τ} + n_ν e^{+iω_ν τ}],
+  with n_ν the Bose occupation; A(ε) is its Fourier transform with a
+  Lorentzian of full width `zpl_width_eV`. ε is the energy given to the
+  lattice. Emission is ∝ E³ A(E_ZPL − E), absorption ∝ E A(E − E_ZPL),
+  each at unit area.
+
+```python
+from doped_spectra import lineshape as ls
+
+modes = ls.PhononModes.from_phonopy(phonon)                # the defect cell, as one unit
+mapping = ls.map_onto_phonon_cell(dscf_structure, modes.structure)
+factors = ls.huang_rhys_factors(modes, delta_R=model["delta_R_vectors"], forces=four_points.forces_Ae,
+                                forces_at="Ae", mapping=mapping, e_fc_eV=model["E_FC_g_eV"])
+band = ls.multiphonon_spectrum(model["E_ZPL_eV"], factors, zpl_width_eV=0.001,
+                               broadening_fwhm_eV=0.006, temperature=300)
+```
+
+Emission uses the phonons of the ground state and the force at A_e.
+Absorption uses the excited state's phonons and the force at A_g*;
+with ground-state phonons it needs `equal_mode_approximation=True`, which
+is recorded.
+
+Displacements are refused when the phonon cell is not the ΔSCF cell. In a
+larger cell only the forces are used, on the atoms the small cell maps to
+and zero elsewhere. A mapping that fails or is ambiguous is refused.
+
+Three widths, all the caller's, all recorded: `zpl_width_eV` (Lorentzian,
+every line), `broadening_fwhm_eV` (Gaussian on S(ħω): smooths the sideband
+and leaves the zero-phonon line alone), `inhomogeneous_fwhm_eV` (Gaussian
+on the whole band). There is no default.
+
+The three rigid translations are found by their overlap with a uniform
+shift and excluded. Any other mode below 5 cm⁻¹, or imaginary, is refused:
+the forces route divides by ω², so S_ν grows as ω⁻³. 5 cm⁻¹ is the
+tolerance the hybrid Hessian already uses for a rigid translation.
+`allow_soft_modes=True` drops such modes and records them.
+
+Every result carries: Σ S_ν ħω_ν against the four-point E_FC (the harmonic
+identity; the difference measures anharmonicity or inconsistent
+settings), the two routes side by side when both are given, the
+localisation ratio β_ν = N / IPR_ν of each mode, and the time grid with
+the change at its last refinement.
+
+Checked: one mode gives the Poisson progression at T = 0 and the Bessel
+closed form at finite T; A integrates to 1 and its mean is Σ S_ν ħω_ν at
+any T; on a spring network with exact force constants the two routes
+agree to rounding and the harmonic identity is exact. On harmonic
+surfaces the many-mode S is *below* the 1D S of the same pair of
+geometries, because S = ΔQ² ⟨ω⟩ / 2ħ and the 1D model uses √⟨ω²⟩.
+
+Against Lumabi, with the same Phonopy object and the same ΔR and ΔF (NV⁻
+geometry and forces from AbiPy's data, synthetic force constants): S_ν
+and S agree to 10⁻⁷, S(ħω) to 10⁻⁴, and A and L at 0 and 300 K to
+2 × 10⁻⁴ of the peak, once four conventions are matched:
+
+- AbiPy's `w` is a Gaussian FWHM in meV on the whole band:
+  `inhomogeneous_fwhm_eV` here, not `broadening_fwhm_eV`;
+- AbiPy's `lamb` gives a Lorentzian of full width `lamb / π` meV;
+- AbiPy's `A_hw` is not normalised, and its integral changes with
+  temperature; the comparison is at unit area;
+- AbiPy's localisation ratio is 3N Σ e⁴ over the 3N Cartesian
+  components, which depends on the orientation of the axes. Here it is
+  the per-atom form of Alkauskas *et al.*, N Σ_a |e_a|⁴.
+
 ### What is not validated
+
+- The lineshape has been run on synthetic phonons only. Its first real
+  case is CdTe v_Cd(0), whose full Hessian exists (P3b).
 
 - No constrained-occupation run of VASP 6.6.0 has been made. The OUTCAR
   reader is tested on this repository's real OUTCARs; the ΔSCF checks on

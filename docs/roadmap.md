@@ -33,10 +33,10 @@ Moved here from the README so the README itself stays a one-page overview.
    al.'s published CC-diagram data once the (4.8 GB) Zenodo archive is
    fetched.
    **Phonon-resolved PL by Lumabi's method (Bouquiaux et al. 2026), on
-   VASP**: the four-point 1D model and the ΔSCF stages are written
-   (`photoluminescence.four_point_model`, `dscf.py`; checked against
-   AbiPy's own NV⁻ numbers). Next, in order: the multi-phonon lineshape
-   (generating function), force-constant embedding into a larger cell on
+   VASP**: the four-point 1D model, the ΔSCF stages and the multi-phonon
+   lineshape are written (`photoluminescence.four_point_model`, `dscf.py`,
+   `lineshape.py`; checked against AbiPy's `DeltaSCF` and `Lineshape`).
+   Next, in order: force-constant embedding into a larger cell on
    the hybrid Hessian's code path, the CLI and doped route, then the
    pilots: ΔSCF on NV⁻ with VASP 6.6.0 (everything `dscf` depends on it),
    CdTe v_Cd by the charge-state route, NV⁻ against the literature. See
