@@ -751,6 +751,7 @@ def test_pl_parse_forwards_n_max_xmin_xmax_and_broadening(tmp_path, monkeypatch)
 
     monkeypatch.setattr(pl, "parse_cc_calculation", lambda *a, **k: fake_cc_result)
     monkeypatch.setattr(pl, "pl_spectrum", _fake_pl_spectrum)
+    (tmp_path / "cc_manifest.yaml").write_text("")  # what says this directory is a sampled path
 
     rc = cli.main(
         [
@@ -1901,12 +1902,21 @@ def test_report_rejects_an_unrecognised_technique_key(tmp_path):
 
 
 def test_report_rejects_a_technique_with_no_adapter(tmp_path, capsys):
-    """`pl` is a real `spec` technique but report.py has no adapter for it,
-    so it was silently dropped -- the error must name the usable set."""
-    rc = cli.main(["report", "--defect", "pl=some/dir", "--output-dir", str(tmp_path)])
+    """`tas` is a real `spec` technique but report.py has no adapter for it,
+    so it was silently dropped -- the error must name the usable set. (`pl`
+    was this test's example until it got a report section of its own.)"""
+    rc = cli.main(["report", "--defect", "tas=some/dir", "--output-dir", str(tmp_path)])
     assert rc == 2
     err = capsys.readouterr().err
-    assert "xps" in err and "nmr" in err  # names what *is* analysable
+    assert "xps" in err and "nmr" in err and "pl" in err  # names what *is* analysable
+
+
+def test_report_takes_pl_and_reports_a_directory_that_is_not_one(tmp_path, capsys):
+    """A PL directory with no manifest is a skipped technique (exit 1), not
+    a usage error: the flag was fine."""
+    rc = cli.main(["report", "--defect", f"pl={tmp_path}", "--output-dir", str(tmp_path / "out")])
+    assert rc == 1
+    assert "holds no photoluminescence manifest" in capsys.readouterr().err
 
 
 def test_report_rejects_a_bulk_without_a_matching_defect(tmp_path):

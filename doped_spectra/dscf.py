@@ -603,7 +603,7 @@ def _write_incar(settings: dict, path: Path) -> None:
     path.write_text(text)
 
 
-def _copy_wavecar(source_dir: Path, target_dir: Path) -> str:
+def _copy_wavecar(source_dir: Path, target_dir: Path, copy: bool = True) -> str:
     """Copy ``source_dir/WAVECAR`` into ``target_dir`` when it is there.
     A copy, not a link: these runs write their own WAVECAR, and through a
     link that would overwrite the one they started from. The return value
@@ -613,6 +613,8 @@ def _copy_wavecar(source_dir: Path, target_dir: Path) -> str:
     if target.is_symlink() or target.exists():
         target.unlink()
     if source.exists() and source.stat().st_size > 0:
+        if not copy:
+            return f"to be copied from {source} (not copied: copy_wavecar=False)"
         shutil.copy(source, target)
         return f"copied from {source}"
     return (
@@ -667,6 +669,7 @@ def generate_dscf_excited(
     nsw: int = 200,
     potcar_path: str | Path | None = None,
     user_incar_settings: dict | None = None,
+    copy_wavecar: bool = True,
 ) -> dict:
     """Stage 1: the relaxation in the excited state, from the ground
     geometry and WAVECAR. Writes ``output_dir/excited_relax`` and
@@ -741,7 +744,7 @@ def generate_dscf_excited(
         copy_potcar_if_needed(potcar, relax_dir / "POTCAR")
         potcar_record = f"copied from {potcar}"
         charge = neutral_nelect(structure, potcar) - ground.nelect
-    wavecar = _copy_wavecar(ground_dir, relax_dir)
+    wavecar = _copy_wavecar(ground_dir, relax_dir, copy_wavecar)
 
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
@@ -799,7 +802,8 @@ def _changed_bands(manifest: dict) -> dict[str, list[int]]:
     return out
 
 
-def generate_dscf_statics(output_dir: str | Path, user_incar_settings: dict | None = None) -> dict:
+def generate_dscf_statics(output_dir: str | Path, user_incar_settings: dict | None = None,
+                          copy_wavecar: bool = True) -> dict:
     """Stage 2: the four statics, with ``LORBIT = 11``.
 
     ``Ag`` and ``Ae`` run the ground state's own INCAR; ``Ag_star`` and
@@ -859,7 +863,7 @@ def generate_dscf_statics(output_dir: str | Path, user_incar_settings: dict | No
         if potcar is not None and potcar.exists():
             copy_potcar_if_needed(potcar, directory / "POTCAR")
         records[name] = {"dir": name, "what": what, "poscar_sha256": poscar_sha256(structure),
-                         "wavecar": _copy_wavecar(wavecar_from, directory)}
+                         "wavecar": _copy_wavecar(wavecar_from, directory, copy_wavecar)}
     manifest["stages"]["statics"] = records
     manifest["provenance"]["excited_poscar_sha256"] = poscar_sha256(excited_structure)
     manifest_path = _dump_manifest(output_dir, manifest)
@@ -867,7 +871,7 @@ def generate_dscf_statics(output_dir: str | Path, user_incar_settings: dict | No
             "stage_dirs": [output_dir / name for name in points]}
 
 
-def generate_dscf_check(output_dir: str | Path, nsw: int = 5) -> dict:
+def generate_dscf_check(output_dir: str | Path, nsw: int = 5, copy_wavecar: bool = True) -> dict:
     """The reordering check of module docstring part 4, from ``Ae_star``.
     Writes ``check/``; reorders the WAVECAR too when ``Ae_star/WAVECAR``
     is there, and otherwise records the permutation for
@@ -899,7 +903,7 @@ def generate_dscf_check(output_dir: str | Path, nsw: int = 5) -> dict:
     target = directory / "WAVECAR"
     if target.is_symlink() or target.exists():
         target.unlink()
-    if wavecar.exists() and wavecar.stat().st_size > 0:
+    if copy_wavecar and wavecar.exists() and wavecar.stat().st_size > 0:
         reorder_wavecar(wavecar, target, order)
         wavecar_record = f"reordered from {wavecar}"
     else:

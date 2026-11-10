@@ -330,10 +330,15 @@ def _kept_modes(modes: PhononModes, exclude_translations: bool, allow_soft_modes
         weights = modes.translation_weights()
         translations = np.argsort(weights)[-3:]
         if weights[translations].min() < 0.9:
+            unstable = int((modes.frequencies_cm1 < -SOFT_MODE_CM1).sum())
             raise ValueError(
                 "The three rigid translations could not be told from the other modes (the third most "
-                f"translation-like mode is only {weights[translations].min():.0%} a translation). The acoustic "
-                "sum rule is badly broken in these force constants."
+                f"translation-like mode is only {weights[translations].min():.0%} a translation). "
+                + (f"{unstable} modes are imaginary, down to {modes.frequencies_cm1.min():.0f} cm^-1: these force "
+                   "constants are not those of a minimum. When they were embedded, look at the seam between the "
+                   "two sources (the radii, a cutoff on long-range force constants, two calculations with "
+                   "different settings)." if unstable else
+                   "The acoustic sum rule is badly broken in these force constants.")
             )
         worst = float(np.abs(modes.frequencies_cm1[translations]).max())
         if worst > SOFT_MODE_CM1:
@@ -663,6 +668,14 @@ def multiphonon_spectrum(
     order = np.argsort(photon)
     photon, bare = photon[order], shape["A"][order]
     positive = photon > 0
+    kept = float(np.sum(bare[positive]) * shape["grid"]["energy_step_eV"])
+    if kept < 0.5:
+        raise ValueError(
+            f"Only {kept:.0%} of the band lies at positive photon energy: the lattice takes "
+            f"{shape['mean_eps_eV']:.2f} eV on average and the zero-phonon line is {e_zpl_eV:.2f} eV. With a "
+            "relaxation energy above the transition energy the two surfaces cross below the excited minimum; "
+            "there is no such band to draw, and the harmonic model is far outside its range."
+        )
     photon, bare = photon[positive], bare[positive]
     intensity = photon ** (3 if process == "emission" else 1) * bare
     intensity = intensity / (np.sum(intensity) * shape["grid"]["energy_step_eV"])
@@ -683,6 +696,7 @@ def multiphonon_spectrum(
         "equal_mode_approximation": bool(equal_mode_approximation),
         "grid": shape["grid"],
         "lineshape_integral": shape["integral"],
+        "fraction_at_positive_photon_energy": kept,
         "zpl_weight": shape["zpl_weight"],
         "lineshape_A_per_eV": bare,
         "approximations": [
