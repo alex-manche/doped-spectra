@@ -197,6 +197,17 @@ notebooks = ["ipywidgets>=8.0"]
 # read_magres/write_magres pair this uses; 3.29.0 is the version actually
 # checked against.
 magres = ["ase>=3.22"]
+# AbiPy, whose Lumabi modules (abipy.lumi, abipy.embedding) are the
+# reference the photoluminescence port is checked against: optional parity
+# tests feed both codes the same inputs (tests/test_pl_four_point.py).
+# IMPORTANT (licence): AbiPy is **GPL-2.0**. It is imported by tests only,
+# never at runtime, never vendored, and no line of it was copied or
+# translated: the port is written from the papers and the AbiPy Book
+# (docs/licence.md). Left out of "all", like mlip and nep, so the suite
+# does not need a GPL package; its tests skip without it. netCDF4 reads the
+# GSR.nc reference files AbiPy ships. >=1.0.0 is the version checked
+# against, the first whose abipy.data holds the NV-centre Delta-SCF files.
+parity = ["abipy>=1.0.0", "netCDF4>=1.6"]
 # An interatomic potential as the mlip force engine (backends/mlip.py):
 # MACE, whose MACE-MP-0 and MACE-MPA-0 weights are MIT (MACE documentation,
 # foundation models). >=0.3.10 because MACE-MPA-0 needs it (same page).

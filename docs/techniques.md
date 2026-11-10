@@ -1343,3 +1343,113 @@ end to end.
 fixtures; diffuse scattering; anomalous dispersion; Bruneval's correction for charged
 cells.
 
+## PL from four points: Lumabi's method, on VASP
+
+Lumabi (Bouquiaux *et al.*, JOSS 11, 9145 (2026)) computes
+phonon-resolved luminescence with ABINIT. Its method is being brought to
+VASP in packages. **Done so far: the four-point 1D model and the ΔSCF
+stages (P1a).** Not done: the multi-phonon lineshape, the embedding of
+force constants into a larger cell, the CLI and the doped route. No ΔSCF
+run of VASP has been parsed yet; see "What is not validated" below.
+
+### The four points
+
+A_g and A_e are the ground state at the ground and excited geometries;
+A_g* and A_e* the excited state at the same two. "Excited" and "ground"
+are the initial and final states of the emission. From the AbiPy Book's
+theory page, Eqs. 28-29 and 43-48 (`photoluminescence.four_point_model`):
+
+- E_abs = E(A_g*) − E(A_g); E_em = E(A_e*) − E(A_e); E_ZPL = E(A_e*) − E(A_g);
+- E_FC,e = E(A_g*) − E(A_e*); E_FC,g = E(A_e) − E(A_g);
+- ΔQ² = Σ_a m_a |R_e,a − R_g,a|², with pymatgen's atomic masses;
+- Ω² = 2 E_FC / ΔQ² for each state; S_em = E_FC,g / ħΩ_g, S_abs = E_FC,e / ħΩ_e.
+
+This is the harmonic limit of the sampled path that `spec pl` already
+fits. On two quadratic surfaces the two give the same Ω and S;
+`compare_four_point_with_fit` reports their difference on real ones,
+which measures anharmonicity along the path. A Franck-Condon shift that
+is not positive is refused: the "relaxed" geometry is then not that
+state's minimum.
+
+Two kinds of transition give the same four points:
+
+- `dscf`: an internal transition in one charge state, by constrained
+  occupations (`dscf.py`);
+- `charge`: a transition between charge states q and q − 1 with the
+  carrier at a band edge (Alkauskas *et al.*, PRL 109, 267401 (2012)). The
+  two geometries are the two relaxed charge states. Total energies of
+  different charge states are never subtracted; the ZPL is doped's
+  transition level against the band edge (`charge_transition_zpl`), and
+  the doped route that fetches it is still to be written (P2a).
+
+Checked against Lumabi itself: on the NV⁻ files AbiPy ships (63 atoms),
+every energy, ΔQ and ΔR agree with `abipy.lumi.deltaSCF.DeltaSCF` to
+rounding, and ħΩ and S to 1.4 × 10⁻⁸, the two codes' values of ħ and the
+atomic mass unit.
+
+### The ABINIT → VASP map
+
+Each VASP entry was read on the VASP wiki on 2026-11-10, unless it says
+otherwise.
+
+| Lumabi step | ABINIT mechanism | VASP equivalent | Notes |
+|---|---|---|---|
+| Constrained occupations (LumiWork) | occupations given per band and spin | `ISMEAR = -2` with `FERWE` (up) and `FERDO` (down), one value per band per k-point, band index fastest; `NBANDS` written explicitly | If VASP raises NBANDS for the parallel layout it stops on the FERWE count and prints the NBANDS it used. Run on a number of ranks that divides NBANDS. Written run-length encoded (`125*1 1*0 1*1 65*0`), as the wiki's example is |
+| Keeping the excited state | ABINIT's own handling | `LDIAG = .FALSE.` with `ALGO = All` (default here) or `Damped`; restart from the ground-state WAVECAR | The wiki allows LDIAG = .FALSE. with Damped and All only, and says All "tends to reorder" during the minimisation. It also says LDIAG = .FALSE. was broken from 5.4.1 to 6.4. Xiong & Hautier (arXiv:2505.04748) found that 6.2.1 dropped the constraint during a relaxation and that 6.4.2/6.4.3 did not converge, with HSE06. **6.6.0 is untested here** |
+| Four-point outputs | `GSR.nc`, `HIST.nc` | `OUTCAR`: energy, forces, and the eigenvalues and occupations of *every* ionic step; `PROCAR` for the character of the orbitals | pymatgen keeps the last step's eigenvalues only, so `dscf.read_outcar_run` reads the OUTCAR itself |
+| Inputs generated as the flow runs | AbiPy flow | staged setup: `generate_dscf_excited`, then `generate_dscf_statics` once the relaxation's CONTCAR exists | doped-spectra prepares, the user submits. The statics stage checks the relaxation before writing anything |
+| Bulk phonons on a dense q-mesh, folded | DFPT at any q (DDB), interpolated | *not done (P1c)*: VASP DFPT is Γ-only, so bulk force constants come from a supercell and are Fourier-interpolated | A real difference between the codes |
+| Defect phonons in a small cell | DFPT or finite differences | *not wired (P2a)*: the existing finite-displacement IR setup, full or `--displace-within R` | |
+| Interchange format | phonopy objects | phonopy objects | *P1b, P1c* |
+
+### ΔSCF in stages
+
+```python
+from doped_spectra import dscf
+
+dscf.generate_dscf_excited("v_X_0/vasp_std", "pl", ("down", 126, 127))   # or "homo-lumo:down"
+# ... run pl/excited_relax ...
+dscf.generate_dscf_statics("pl")        # refuses if the relaxation left the state
+# ... run pl/Ag, pl/Ag_star, pl/Ae_star, pl/Ae ...
+result = dscf.parse_dscf_calculation("pl", defect_frac_coords=[0.5, 0.5, 0.5], radius=3.0)
+result["model"]["E_ZPL_eV"], result["model"]["S_em"]
+```
+
+The ground run must be spin-polarised and at the Γ point. A k-mesh is
+refused unless occupations are given for every k-point; "HOMO → LUMO" is
+refused when either level is degenerate, because which orbital is meant is
+then the user's choice. NUPDOWN is not written with `ISMEAR = -2`; the
+electron count and the moment of the occupations are checked instead, and
+a spin flip needs `allow_spin_flip=True`.
+
+A_g* is run as a static although the relaxation's first ionic step has
+the same geometry and occupations: PROCAR exists for the last ionic step
+only, and the character check needs the orbitals at the ground geometry.
+The two energies are compared.
+
+The parse refuses: a changed NBANDS, an unconverged SCF, a relaxation that
+ran out of steps, occupations that differ from the ones asked for at any
+ionic step, a static more than 2 meV from the relaxation at the same
+geometry, and a constrained orbital whose atomic weights changed between
+A_g* and A_e* (cosine similarity below 0.8, a provisional threshold).
+`allow_state_mismatch=True` reads on and records what failed. It reports,
+without refusing, eigenvalues out of index order near the changed bands
+and every occupied level above an empty one.
+
+`generate_dscf_check` prepares Xiong & Hautier's test: orbitals sorted by
+eigenvalue, occupations to match, restart with `LDIAG = .TRUE.`; a run
+already converged at its first step confirms the state.
+
+### What is not validated
+
+- No constrained-occupation run of VASP 6.6.0 has been made. The OUTCAR
+  reader is tested on this repository's real OUTCARs; the ΔSCF checks on
+  files written by the tests in the same format.
+- The manifest names `vasp_std`: whether `vasp_gam` honours FERWE/FERDO
+  is not known.
+- `reorder_wavecar` has never seen a WAVECAR written by VASP.
+- The 0.8 and 2 meV thresholds are estimates, to be set from the NV⁻
+  pilot.
+- Not modelled at all: excitonic effects beyond ΔSCF, Herzberg-Teller
+  terms, Duschinsky rotation, Jahn-Teller dynamics.
+
