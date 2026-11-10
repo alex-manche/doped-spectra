@@ -1348,9 +1348,9 @@ cells.
 Lumabi (Bouquiaux *et al.*, JOSS 11, 9145 (2026)) computes
 phonon-resolved luminescence with ABINIT. Its method is being brought to
 VASP in packages. **Done so far: the four-point 1D model and the ΔSCF
-stages (P1a), and the multi-phonon lineshape (P1b).** Not done: the
-embedding of force constants into a larger cell, the CLI, the plots and
-the doped route. No ΔSCF run of VASP has been parsed yet, and the
+stages (P1a), the multi-phonon lineshape (P1b), and the embedding of
+force constants into a larger cell (P1c).** Not done: the CLI, the plots
+and the doped route. No ΔSCF run of VASP has been parsed yet, and the
 lineshape has not been run on real defect phonons; see "What is not
 validated" below.
 
@@ -1400,9 +1400,9 @@ otherwise.
 | Keeping the excited state | ABINIT's own handling | `LDIAG = .FALSE.` with `ALGO = All` (default here) or `Damped`; restart from the ground-state WAVECAR | The wiki allows LDIAG = .FALSE. with Damped and All only, and says All "tends to reorder" during the minimisation. It also says LDIAG = .FALSE. was broken from 5.4.1 to 6.4. Xiong & Hautier (arXiv:2505.04748) found that 6.2.1 dropped the constraint during a relaxation and that 6.4.2/6.4.3 did not converge, with HSE06. **6.6.0 is untested here** |
 | Four-point outputs | `GSR.nc`, `HIST.nc` | `OUTCAR`: energy, forces, and the eigenvalues and occupations of *every* ionic step; `PROCAR` for the character of the orbitals | pymatgen keeps the last step's eigenvalues only, so `dscf.read_outcar_run` reads the OUTCAR itself |
 | Inputs generated as the flow runs | AbiPy flow | staged setup: `generate_dscf_excited`, then `generate_dscf_statics` once the relaxation's CONTCAR exists | doped-spectra prepares, the user submits. The statics stage checks the relaxation before writing anything |
-| Bulk phonons on a dense q-mesh, folded | DFPT at any q (DDB), interpolated | *not done (P1c)*: VASP DFPT is Γ-only, so bulk force constants come from a supercell and are Fourier-interpolated | A real difference between the codes |
+| Bulk phonons on a dense q-mesh, folded | DFPT at any q (DDB), interpolated | VASP DFPT (`IBRION = 7/8`) is Γ-only. Bulk force constants come from a supercell (finite displacements, or Γ DFPT in a supercell) and `Phonopy.ph2ph` Fourier-interpolates them to the q-points commensurate with the target cell (`embedding.bulk_in_target_cell`) | A real difference between the codes. The bulk force constants reach half the width of the supercell they were computed in; beyond it the interpolation adds nothing. The record gives that range |
 | Defect phonons in a small cell | DFPT or finite differences | *not wired (P2a)*: the existing finite-displacement IR setup, full or `--displace-within R` | |
-| Interchange format | phonopy objects | phonopy objects | `lineshape.PhononModes.from_phonopy`; the package's own modes (`ir.gamma_modes`) go in through `from_eigendisplacements`. Embedding: *P1c* |
+| Interchange format | phonopy objects | phonopy objects | `lineshape.PhononModes.from_phonopy`; the package's own modes (`ir.gamma_modes`) go in through `from_eigendisplacements`. `embedding.embed_force_constants` returns a Phonopy object |
 
 ### ΔSCF in stages
 
@@ -1519,8 +1519,86 @@ and S agree to 10⁻⁷, S(ħω) to 10⁻⁴, and A and L at 0 and 300 K to
   components, which depends on the orientation of the axes. Here it is
   the per-atom form of Alkauskas *et al.*, N Σ_a |e_a|⁴.
 
+### Embedding into a larger cell
+
+`embedding.py`: defect force constants near the defect, bulk force
+constants elsewhere, in a target cell of any size (Alkauskas *et al.*
+2014; Razinkovas *et al.*, PRB 104, 045303 (2021), Sec. V). It is the
+hybrid Hessian taken to a larger cell, on the same code: the bulk source,
+the site mapping with doped's tools and its refusals, the symmetrisation,
+the cutoff and the acoustic sum rule are `hessian.py`'s. With the target
+equal to the defect cell and `pair_rule="either"` it returns
+`assemble_hybrid_force_constants` exactly (tested to 10⁻¹⁰).
+
+```python
+from doped_spectra import embedding, lineshape as ls
+
+embedded = embedding.embed_force_constants(
+    defect_phonon, "bulk_ir_dir", defect_frac_coords, r_defect=3.0, r_bulk=6.0, target=(3, 3, 3))
+modes = ls.PhononModes.from_phonopy(embedded.phonon)
+factors = ls.huang_rhys_factors(modes, forces=four_points.forces_Ae, forces_at="Ae", mapping=embedded.mapping())
+```
+
+For each pair of atoms, in this order: farther apart than `r_bulk` (R_b),
+zero; both within `r_defect` (R_d) of the defect, the defect cell's
+value; otherwise the bulk value. R_d is a distance from the defect in the
+defect cell, R_b a distance between the two atoms. `pair_rule="either"`
+takes the defect value when one of the two is within R_d, the hybrid
+Hessian's rule, which needs only the rows of a `--displace-within` run.
+
+Two limits, both from the defect cell being periodic, and neither applies
+when the target is the defect cell itself:
+
+- R_d must be below half the cell's smallest perpendicular width;
+- a pair that takes a defect value must be closer than that half width,
+  because the cell's force constant for a more distant pair is that of a
+  nearer image. Two atoms within R_d can be 2 R_d apart, so either R_d is
+  below a quarter of the width or R_b is below half of it. Razinkovas
+  *et al.* use the second (5.6 Å and 7 Å in a 14.2 Å cell). Lumabi's
+  automatic radius, the inscribed sphere with no second radius, is
+  refused here.
+
+The embedded cell is the pristine target cell with every mapped
+defect-cell atom at its relaxed position, the unoccupied bulk sites
+removed, and the atoms with no bulk site added. A substituent keeps the
+bulk force constants of the site it sits on for its far pairs; an
+interstitial has none. A defect site outside R_d is refused, and the
+record gives the largest distance between an atom and its bulk site.
+
+Polar hosts: with Born charges and a dielectric tensor on the bulk
+object, the non-analytic term enters the interpolation at every
+commensurate q ≠ 0. Nothing is added at q = 0, where a periodic cell has
+no macroscopic field. On the real CdTe force constants in this repository
+(64 atoms) embedded in 128, the top mode is 157.3 cm⁻¹ without the term
+and 161.7 with it; the TO modes at 139.3 are in both.
+
+Cost: dense diagonalisation, (3N)³ operations and 3 (3N)² doubles: 0.5 GB
+at 1500 atoms, 3.6 GB at 4096. Above 4000 atoms it is refused unless
+`max_atoms` is raised.
+
+Checked: bulk force constants interpolated into a larger cell are the
+exact ones of a nearest-neighbour spring model; pristine into pristine
+gives the bulk modes folded to Γ for any R_d; a substituent, a vacancy and
+an interstitial embedded into cells of 1, 2 and 8 defect cells give that
+model's force constants in the target cell to 10⁻⁸; three translations at
+zero; the Huang-Rhys factor of a fixed force moves less at each step
+from 63 to 511 to 1727 atoms.
+
+Against Lumabi's `Embedded_phonons`, on the same two Phonopy objects with
+R_d = `rc_2`: frequencies agree to 10⁻³ cm⁻¹, and S and the localisation
+ratios with them, when the force constants' row sums have no off-diagonal
+part. Otherwise the two sum rules differ: AbiPy corrects the α = α
+components of the self-terms and leaves the translations at up to
+3 cm⁻¹; here the whole self-block is set and they are at zero. AbiPy's
+`rc_1` did not behave as a cutoff on the pair separation on the test
+lattice (it removed nearest-neighbour bonds and produced modes at
+246i cm⁻¹), so it was set out of reach and `r_bulk` has no AbiPy
+counterpart in the tests.
+
 ### What is not validated
 
+- The embedding has been run on spring models and on bulk CdTe only, not
+  on a real defect.
 - The lineshape has been run on synthetic phonons only. Its first real
   case is CdTe v_Cd(0), whose full Hessian exists (P3b).
 
