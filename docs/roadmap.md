@@ -37,8 +37,10 @@ Moved here from the README so the README itself stays a one-page overview.
    stages, the multi-phonon lineshape and the force-constant embedding
    into a larger cell (`photoluminescence.four_point_model`, `dscf.py`,
    `lineshape.py`, `embedding.py`; checked against AbiPy's `DeltaSCF`,
-   `Lineshape` and `Embedded_phonons`). Next, in order: the CLI, plots,
-   report and doped route, then the
+   `Lineshape` and `Embedded_phonons`), and so is its integration: `spec
+   pl` for ΔSCF and charge-state transitions, the doped route, the guards
+   across calculations, the report section, and a tutorial notebook on an
+   exact model. Next: the
    pilots: ΔSCF on NV⁻ with VASP 6.6.0 (everything `dscf` depends on it),
    CdTe v_Cd by the charge-state route, NV⁻ against the literature. See
    [`techniques.md`](techniques.md), "PL from four points".

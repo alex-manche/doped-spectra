@@ -2320,21 +2320,24 @@ def plot_huang_rhys_spectral_function(
     one; ``spectrum.metadata["localisation_ratio"]``). With ``fwhm_meV``
     the Gaussian-broadened S(hbar omega) is drawn on a second axis; no
     width is chosen for you."""
-    from matplotlib.colors import LogNorm
+    from matplotlib.colors import LogNorm, Normalize
 
     if ax is None:
         _, ax = plt.subplots()
     energies, factors = spectrum.positions, spectrum.intensities
     beta = np.asarray(spectrum.metadata.get("localisation_ratio", np.ones_like(energies)), dtype=float)
     cmap = plt.get_cmap(colormap or "viridis")
-    norm = LogNorm(vmin=max(beta.min(), 1.0), vmax=max(beta.max(), 1.0 + 1e-9) if beta.max() > beta.min() else beta.min() * 10)
+    low, high = max(float(beta.min()), 1.0), max(float(beta.max()), 1.0)
+    if high <= low:
+        high = low + 1.0
+    # A log scale only when the ratios span more than a decade; on a narrow range its ticks are unreadable.
+    norm = LogNorm(vmin=low, vmax=high) if high / low > 20 else Normalize(vmin=low, vmax=high)
     order = np.argsort(beta)
     ax.vlines(energies[order], 0, factors[order], colors=cmap(norm(beta[order])), lw=1.2)
     ax.set_ylim(bottom=0)
     ax.set_xlabel(_XLABELS["huang_rhys"])
     ax.set_ylabel(r"Partial Huang-Rhys factor $S_\nu$")
-    mappable = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
-    ax.figure.colorbar(mappable, ax=ax, label=r"Localisation ratio $\beta_\nu$")
+    panels = [ax]
     if fwhm_meV:
         x = np.linspace(0.0, energies.max() + 4 * fwhm_meV, 2000)
         _, y = spectrum.broadened(x=x, fwhm=fwhm_meV, shape="gaussian")
@@ -2342,6 +2345,12 @@ def plot_huang_rhys_spectral_function(
         twin.plot(x, y, color="0.3", lw=1.0)
         twin.set_ylim(bottom=0)
         twin.set_ylabel(r"$S(\hbar\omega)$ (1/meV)")
+        twin.spines["right"].set_visible(True)
+        panels.append(twin)
+    # After the second axis exists, and with room for its labels.
+    mappable = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+    ax.figure.colorbar(mappable, ax=panels, pad=0.13 if fwhm_meV else 0.04,
+                       label=r"Localisation ratio $\beta_\nu$")
     if xlim is not None:
         ax.set_xlim(*xlim)
     else:

@@ -406,6 +406,66 @@ not uniquely defined.
 [`techniques.md`](techniques.md#xrd-the-average-crystal-not-the-supercell)
 has the formulas and what is left out.
 
+### 3.7 Photoluminescence: a band with its phonons
+
+A defect's luminescence band needs two electronic states of the same
+defect, not a bulk reference. For v_Cd the natural case is a transition
+between two charge states that doped has already relaxed: an electron
+from the conduction band captured by v_Cd(0), leaving v_Cd(−1).
+`--defect-entry` is the state after the emission.
+
+```bash
+spec pl setup --transition charge --from-json CdTe_thermo.json \
+    --defect-entry v_Cd_-1 --excited-entry v_Cd_0 --ispin 2 --potcar POTCAR \
+    --phonons defect --output-dir vCd/pl
+# -> vCd/pl/Ag_star, vCd/pl/Ae: the two cross statics
+#    vCd/pl/phonons/phonon_displacements/disp-*: the final state's phonons
+# ... run them ...
+
+spec pl parse --dir vCd/pl                     # four points, 1D model
+spec pl parse --dir vCd/pl --model multid --zpl-width 0.001 --broadening 0.006 --temperature 10 300
+spec pl plot --what lineshapes --dir vCd/pl --output vCd_pl.png
+```
+
+Setup prints the zero-phonon line it took from doped: ε(0/−1) is 0.483 eV
+above the VBM in doped's CdTe example, so the line is at 1.016 eV in a
+1.499 eV gap (the gap in that example's data). It also tells you that the two entries
+had to be put in the same atom order, and refuses until `--ispin 2` is
+given, because the neutral entry ran with ISPIN = 1 and the charged one
+did not say.
+
+The first parse gives the four-point table: E_ZPL, the two Franck-Condon
+shifts, ΔQ, the effective frequencies and S. The second shares the
+relaxation among every phonon mode of the final state and draws the band
+at each temperature. It needs a width for the zero-phonon line and has no
+default. To check the cell size, give bulk phonons and several targets:
+
+```bash
+spec pl parse --dir vCd/pl --model multid --zpl-width 0.001 \
+    --bulk-phonons bulk/ir --embed-atoms 500 1700 --radii 3.0 6.0 --spin-settings-equivalent
+```
+
+`--spin-settings-equivalent` is needed here only because the bulk IR runs
+of section 3.1 are ISPIN = 1 and the statics ISPIN = 2; give it after
+checking that the two give the same forces, not before.
+
+Two warnings specific to this defect. v_Cd(0) relaxes into a Te dimer,
+20.8 amu^½ Å from v_Cd(−1): with such a displacement the relaxation energy
+can exceed the transition energy, and the parse then refuses to draw a
+band, which is the right answer for a strongly anharmonic centre (see
+`photoluminescence.py`, part 4). And nothing in this section has been run
+on VASP output yet.
+
+An internal transition of one charge state (NV⁻ in diamond is the
+standard example) goes through ΔSCF: `spec pl setup --transition dscf`,
+in `--stage ground`, `excited`, `statics`.
+[`examples/05_photoluminescence.ipynb`](../examples/05_photoluminescence.ipynb)
+walks through the whole method on a model with exact answers;
+[`techniques.md`](techniques.md#pl-from-four-points-lumabis-method-on-vasp)
+has the equations, and
+[`pitfalls.md`](pitfalls.md#photoluminescence-a-run-that-finishes-in-the-wrong-state)
+what goes wrong without an error.
+
 ## 4. XAS: the FEFF backend, and why it's worth installing
 
 XAS is the one technique here with **two backends**, and they are not two

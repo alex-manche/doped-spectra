@@ -37,6 +37,13 @@ as well.
   actionable validation cell right after it, pre-filled with a small
   example so it runs before you touch anything.
 
+- **[`05_photoluminescence.ipynb`](05_photoluminescence.ipynb)** — a
+  defect's luminescence band from four energies and its phonons, on a
+  spring model with exact answers (no fixture, no VASP): the four-point 1D
+  model, Huang-Rhys factors from displacements and from forces, the band
+  at several temperatures, and the same defect embedded in a 511-atom
+  cell. Ends with the `spec pl` commands for real calculations.
+
 ## Scripts
 
 - **[`feff_bluebear_submit.sh`](feff_bluebear_submit.sh)** — runs FEFF10
