@@ -54,6 +54,9 @@ __all__ = [
     "load_modes",
     "huang_rhys",
     "embed_multiples",
+    "run_settings",
+    "check_consistent_settings",
+    "static_directories",
 ]
 
 PL_MANIFEST = "pl_manifest.yaml"
@@ -386,6 +389,14 @@ def parse_four_points(
     return _parse_charge(root, e_zpl, zpl_source, defect_frac_coords, allow_unconverged)
 
 
+def static_directories(root: str | Path) -> dict:
+    """``{point: directory}`` of the statics a ``dscf`` or ``charge``
+    directory holds, for ``check_consistent_settings``."""
+    root = Path(root)
+    # The ground state's statics first: the first run is the reference of the comparison.
+    return {name: root / name for name in ("Ae", "Ag", "Ag_star", "Ae_star") if (root / name / "INCAR").exists()}
+
+
 def embed_multiples(n_defect_atoms: int, *, into=None, atoms: int | None = None) -> tuple[int, int, int]:
     """The target cell in defect cells: ``into`` as given, or the smallest
     n x n x n holding at least ``atoms`` atoms."""
@@ -573,3 +584,137 @@ def _offsets(structure: Structure, defect_frac_coords) -> np.ndarray:
         _, image = lattice.get_distance_and_image(centre, site.frac_coords)
         out[i] = lattice.get_cartesian_coords(site.frac_coords + image - centre)
     return out
+
+
+# ---------------------------------------------------------------------------
+# One level of theory for everything that is combined
+# ---------------------------------------------------------------------------
+
+
+def _representative_run(directory: Path) -> Path:
+    """A run of ``directory`` to read settings from: the directory itself
+    when it holds an INCAR or a vasprun.xml, else its first such
+    subdirectory (a displacement run of an IR root)."""
+    def usable(path: Path) -> bool:
+        return (path / "INCAR").exists() or any((path / name).exists() for name in ("vasprun.xml", "vasprun.xml.gz"))
+
+    if usable(directory):
+        return directory
+    for candidate in sorted(p for p in directory.rglob("*") if p.is_dir()):
+        if usable(candidate):
+            return candidate
+    raise FileNotFoundError(f"{directory}: no INCAR or vasprun.xml to read the calculation's settings from.")
+
+
+def run_settings(directory: str | Path) -> dict:
+    """What decides whether two runs may be combined: functional and
+    Hubbard U (``backends.mlip.run_level``), ENCUT, ISPIN, whether a moment
+    was set, and the POTCAR TITEL of each element when a POTCAR is there."""
+    from .backends import mlip
+    from .from_doped import _potcar_element, potcar_titels
+
+    run = _representative_run(Path(directory))
+    if (run / "INCAR").exists() and (run / "POSCAR").exists():
+        from pymatgen.io.vasp.inputs import Incar
+
+        incar = {str(k).upper(): v for k, v in Incar.from_file(run / "INCAR").items()}
+    else:
+        vasprun = run / "vasprun.xml"
+        incar, _ = mlip._vasprun_incar_and_species(vasprun)
+        incar = {str(k).upper(): v for k, v in incar.items()}
+    level = mlip.run_level(run)
+
+    def numbers(value) -> list[float]:
+        if value is None:
+            return []
+        items = value if isinstance(value, (list, tuple)) else str(value).replace("*", " ").split()
+        out = []
+        for item in items:
+            try:
+                out.append(float(item))
+            except (TypeError, ValueError):
+                pass
+        return out
+
+    ispin = int(float(str(incar.get("ISPIN", 1)).split()[0]))
+    moment = ispin == 2 and (any(abs(m) > 1e-6 for m in numbers(incar.get("MAGMOM")))
+                             or any(abs(m) > 1e-6 for m in numbers(incar.get("NUPDOWN"))))
+    potcar = None
+    if (run / "POTCAR").exists():
+        potcar = {_potcar_element(titel): titel for titel in potcar_titels(run / "POTCAR")}
+    encut = numbers(incar.get("ENCUT"))
+    return {"read_from": str(run), "functional": level["functional"], "hubbard_u": level["hubbard_u"],
+            "encut_eV": encut[0] if encut else None, "ispin": ispin, "moment_set": bool(moment), "potcar": potcar}
+
+
+def check_consistent_settings(runs: dict, *, spin_settings_equivalent: bool = False,
+                              spin_exempt: tuple = ("Ag_star", "Ae_star")) -> dict:
+    """Refuse to combine runs at different levels of theory.
+
+    ``runs`` maps a label ("statics", "defect phonons", "bulk phonons",
+    ...) to a directory. The first is the reference. Refused, each with
+    what to do: another functional, another U on an element both have,
+    another ENCUT (a missing ENCUT is the POTCAR's default and is not
+    assumed equal to anything), another POTCAR for an element both have.
+
+    ISPIN, or a moment set in one and not the other, is refused too,
+    unless ``spin_settings_equivalent`` says the two were shown to give the
+    same forces (the check of the validation brief): then it is recorded.
+    The runs labelled in ``spin_exempt`` are left out of that comparison:
+    the excited-state statics are another electronic state by design
+    (another electron count, or constrained occupations), and what must
+    agree in spin treatment is the ground state's static, its phonons and
+    the bulk's.
+    Returns the record: every run's settings and what was not compared.
+    """
+    settings = {label: run_settings(directory) for label, directory in runs.items()}
+    (reference_label, reference), *others = settings.items()
+    not_compared: list[str] = []
+    spin_differences: list[str] = []
+    for label, other in others:
+        pair = f"{reference_label} ({reference['read_from']}) and {label} ({other['read_from']})"
+        if other["functional"] != reference["functional"]:
+            raise ValueError(
+                f"{pair} use different functionals: {reference['functional']} and {other['functional']}. Energies, "
+                "forces and force constants of two functionals do not belong to one potential-energy surface."
+            )
+        for element in sorted(set(reference["hubbard_u"]) | set(other["hubbard_u"])):
+            in_both = reference["potcar"] is None or other["potcar"] is None or (
+                element in reference["potcar"] and element in other["potcar"])
+            a, b = reference["hubbard_u"].get(element, 0.0), other["hubbard_u"].get(element, 0.0)
+            if in_both and abs(a - b) > 1e-6:
+                raise ValueError(f"{pair} use different U on {element}: {a:g} and {b:g} eV.")
+        if reference["encut_eV"] is None or other["encut_eV"] is None:
+            if reference["encut_eV"] != other["encut_eV"]:
+                which = reference_label if reference["encut_eV"] is None else label
+                raise ValueError(
+                    f"{pair}: {which} sets no ENCUT, so it ran at its POTCARs' default, and the other at "
+                    f"{reference['encut_eV'] or other['encut_eV']:g} eV. Set the same ENCUT in both."
+                )
+        elif abs(reference["encut_eV"] - other["encut_eV"]) > 1e-6:
+            raise ValueError(f"{pair} use different ENCUT: {reference['encut_eV']:g} and {other['encut_eV']:g} eV.")
+        if reference["potcar"] is None or other["potcar"] is None:
+            not_compared.append(f"POTCARs of {reference_label} and {label}: no POTCAR file in one of them")
+        else:
+            for element in sorted(set(reference["potcar"]) & set(other["potcar"])):
+                if reference["potcar"][element] != other["potcar"][element]:
+                    raise ValueError(
+                        f"{pair} use different POTCARs for {element}: {reference['potcar'][element]!r} and "
+                        f"{other['potcar'][element]!r}."
+                    )
+        exempt = label in spin_exempt or reference_label in spin_exempt
+        if not exempt and (other["ispin"], other["moment_set"]) != (reference["ispin"], reference["moment_set"]):
+            def spin(s):
+                return f"ISPIN = {s['ispin']}" + (" with a moment" if s["moment_set"] else "")
+
+            message = (f"{pair} differ in spin treatment: {spin(reference)} and {spin(other)}")
+            if not spin_settings_equivalent:
+                raise ValueError(
+                    message + ". They may still give the same forces (a closed shell does), but that has to be "
+                    "shown, not assumed: on one VASP 6.6.0 build ISPIN = 1 total energies are wrong "
+                    "(docs/pitfalls.md). Rerun one displacement pair with the other setting and compare the "
+                    "forces; if they agree, pass --spin-settings-equivalent, which is recorded."
+                )
+            spin_differences.append(message)
+    return {"runs": settings, "not_compared": not_compared,
+            "spin_differences_declared_equivalent": spin_differences}

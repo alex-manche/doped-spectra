@@ -5513,7 +5513,7 @@ def _pl_dscf_stage(args: argparse.Namespace) -> int:
                 ground_dir, target, _pl_excitation(args),
                 occupations=args.occupations, algo=args.algo, allow_spin_flip=args.allow_spin_flip,
                 nsw=args.nsw, potcar_path=args.potcar, user_incar_settings=user or None,
-                copy_wavecar=copy_wavecar,
+                copy_wavecar=copy_wavecar, allow_magnetic=args.allow_magnetic,
             )
         if args.dscf_stage == "statics":
             return dscf.generate_dscf_statics(target, user_incar_settings=user or None, copy_wavecar=copy_wavecar)
@@ -5757,6 +5757,27 @@ def _cmd_pl_parse(args: argparse.Namespace) -> int:
         raise CLIError(str(exc)) from exc
     model = parsed["model"]
     _pl_print_model(model)
+    statics = pl_workflow.static_directories(args.dir)
+    combined = dict(statics)
+    if args.model == "multid":
+        phonons_dir = Path(args.phonons_dir) if args.phonons_dir else Path(args.dir) / "phonons"
+        if phonons_dir.is_dir():  # a missing one is load_modes's to explain
+            combined["defect phonons"] = phonons_dir
+        if args.bulk_phonons:
+            combined["bulk phonons"] = Path(args.bulk_phonons)
+    try:
+        settings = pl_workflow.check_consistent_settings(
+            combined, spin_settings_equivalent=args.spin_settings_equivalent) if combined else None
+    except (ValueError, FileNotFoundError) as exc:
+        raise CLIError(str(exc)) from exc
+    if settings is not None:
+        functional = next(iter(settings["runs"].values()))["functional"]
+        print(f"Functional: {functional}. The transition energy is a total-energy difference at this level"
+              + ("" if "hybrid" in functional.lower() else
+                 "; from a semilocal functional the band's position is not a prediction. Its shape is the result")
+              + ".")
+        for message in settings["spin_differences_declared_equivalent"]:
+            print(f"  declared equivalent (--spin-settings-equivalent): {message}")
     if args.defect_frac_coords is None and parsed["metadata"].get("defect_frac_coords") is not None:
         args.defect_frac_coords = parsed["metadata"]["defect_frac_coords"]  # the setup's, from the entry
     comparison = None
@@ -5769,6 +5790,7 @@ def _cmd_pl_parse(args: argparse.Namespace) -> int:
                   f"({100 * row['relative_difference']:+.1f}%: anharmonicity along the path)")
 
     factors = loaded = None
+    sizes: list[dict] = []
     if args.model == "1d":
         use = ("S_em", "hbar_Omega_g_eV") if args.process == "emission" else ("S_abs", "hbar_Omega_e_eV")
         if args.process == "absorption":
@@ -5789,22 +5811,29 @@ def _cmd_pl_parse(args: argparse.Namespace) -> int:
                 "--zpl-width EV (Lorentzian, every line) or --inhomogeneous-width EV (Gaussian, whole band). "
                 "--broadening EV smooths the phonon sideband only."
             )
-        multiples = None
-        if args.embed_into is not None or args.embed_atoms is not None:
-            multiples = pl_workflow.embed_multiples(len(parsed["four_points"].ground_structure),
-                                                    into=args.embed_into, atoms=args.embed_atoms)
+        n_defect = len(parsed["four_points"].ground_structure)
+        targets: list = [None]
+        if args.embed_into is not None:
+            targets = [pl_workflow.embed_multiples(n_defect, into=args.embed_into)]
+        elif args.embed_atoms is not None:
+            targets = sorted({pl_workflow.embed_multiples(n_defect, atoms=n) for n in args.embed_atoms},
+                             key=lambda m: m[0] * m[1] * m[2])
         radii = None if args.radii is None else (args.radii[0], args.radii[1] if len(args.radii) > 1 else None)
         try:
-            loaded = pl_workflow.load_modes(
-                args.phonons_dir or Path(args.dir) / "phonons", bulk_phonons=args.bulk_phonons, multiples=multiples,
-                radii=radii, defect_frac_coords=args.defect_frac_coords, max_atoms=args.max_atoms,
-                allow_unconverged=args.allow_unconverged,
-            )
-            factors = pl_workflow.huang_rhys(
-                parsed, loaded, process=args.process, route=args.route,
-                defect_frac_coords=args.defect_frac_coords,
-                equal_mode_approximation=args.equal_mode_approximation, allow_soft_modes=args.allow_soft_modes,
-            )
+            for multiples in targets:  # ascending: the largest target gives the spectrum
+                loaded = pl_workflow.load_modes(
+                    args.phonons_dir or Path(args.dir) / "phonons", bulk_phonons=args.bulk_phonons,
+                    multiples=multiples, radii=radii, defect_frac_coords=args.defect_frac_coords,
+                    max_atoms=args.max_atoms, allow_unconverged=args.allow_unconverged,
+                )
+                factors = pl_workflow.huang_rhys(
+                    parsed, loaded, process=args.process, route=args.route,
+                    defect_frac_coords=args.defect_frac_coords,
+                    equal_mode_approximation=args.equal_mode_approximation, allow_soft_modes=args.allow_soft_modes,
+                )
+                sizes.append({"target": list(multiples) if multiples else [1, 1, 1],
+                              "atoms": loaded["record"]["phonon_atoms"], "S_total": factors["S_total"],
+                              "route": factors["route"], "embedded": loaded["record"]["embedded"]})
             spectra = {temperature: lineshape.multiphonon_spectrum(
                 model["E_ZPL_eV"], factors, zpl_width_eV=args.zpl_width or 0.0,
                 broadening_fwhm_eV=args.broadening, inhomogeneous_fwhm_eV=args.inhomogeneous_width or 0.0,
@@ -5822,13 +5851,29 @@ def _cmd_pl_parse(args: argparse.Namespace) -> int:
         if "routes" in factors:
             print(f"  displacement route S = {factors['routes']['S_total_displacements']:.3f}, force route "
                   f"S = {factors['routes']['S_total_forces']:.3f}")
+        if len(sizes) > 1:
+            print("S against the size of the phonon cell:")
+            for row in sizes:
+                print(f"  {row['atoms']:6d} atoms ({'x'.join(str(n) for n in row['target'])}): S = {row['S_total']:.3f}")
+            last, before = sizes[-1]["S_total"], sizes[-2]["S_total"]
+            print(f"  last step {last - before:+.3f} ({100 * (last - before) / last:+.1f}%). The spectrum is the "
+                  "largest cell's; judge the convergence from the trend, not from one step.")
+        elif not loaded["record"]["embedded"]:
+            print(f"  note: S is that of the {loaded['record']['phonon_atoms']}-atom defect cell alone. Couplings to "
+                  "long-wavelength and, in a polar host, LO phonons converge slowly with cell size: embed "
+                  "(--bulk-phonons DIR --embed-atoms N1 N2 ...) and watch S before trusting the sideband.")
         spectral_path = Path(output).with_name("pl_huang_rhys.json")
         _write_spectrum_json(lineshape.spectral_function(factors), spectral_path)
         print(f"Wrote {spectral_path}")
 
     write_all(spectra)
     summary_path = Path(output).with_name("pl_summary.json")
-    summary_path.write_text(json.dumps(_pl_summary(parsed, factors, loaded, comparison), indent=2, default=_json_default))
+    summary = _pl_summary(parsed, factors, loaded, comparison)
+    if settings is not None:
+        summary["settings_of_the_runs_combined"] = settings
+    if sizes:
+        summary["S_against_cell_size"] = sizes
+    summary_path.write_text(json.dumps(summary, indent=2, default=_json_default))
     print(f"Wrote {summary_path}")
     return 0
 
@@ -5934,7 +5979,9 @@ def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--defect-frac-coords", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"))
     setup.add_argument("--distance", type=float, default=0.01, help="--phonons: displacement in Angstrom")
     setup.add_argument("--allow-charged", action="store_true", help=argparse.SUPPRESS)
-    setup.add_argument("--allow-magnetic", action="store_true", help=argparse.SUPPRESS)
+    setup.add_argument("--allow-magnetic", action="store_true",
+                       help="dscf --stage excited: go ahead on a host with d or f moments of 0.5 mu_B or more "
+                            "(refused by default: not a validated case); recorded")
     setup.add_argument("--allow-mixed-theory", action="store_true", help=argparse.SUPPRESS)
     setup.add_argument("--allow-potcar-mismatch", action="store_true",
                        help="With --from-json and --potcar: go ahead although the POTCAR is not the source's")
@@ -5983,8 +6030,12 @@ def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
     target = parse.add_mutually_exclusive_group()
     target.add_argument("--embed-into", type=int, nargs=3, default=None, metavar=("N1", "N2", "N3"),
                         help="multid: the target cell, in defect cells")
-    target.add_argument("--embed-atoms", type=int, default=None, metavar="N",
-                        help="multid: the smallest n x n x n target with at least N atoms")
+    target.add_argument("--embed-atoms", type=int, nargs="+", default=None, metavar="N",
+                        help="multid: the smallest n x n x n target with at least N atoms. Several values: S is "
+                             "reported for each size, and the spectrum is the largest's")
+    parse.add_argument("--spin-settings-equivalent", action="store_true",
+                       help="The runs combined differ in ISPIN or in whether a moment is set, and were shown to "
+                            "give the same forces: go ahead; recorded")
     parse.add_argument("--radii", type=float, nargs="+", default=None, metavar="R",
                        help="multid embedding: R_d [R_b] in Angstrom. Within R_d of the defect the defect cell's "
                             "force constants; pairs farther apart than R_b are zero")

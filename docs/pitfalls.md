@@ -869,6 +869,196 @@ wrong input this package refuses to produce.
 
 Scalars are untouched, so `--incar ENCUT=520` needs no thought.
 
+## Photoluminescence: a run that finishes in the wrong state
+
+`spec pl` combines several calculations into one lineshape
+([`techniques.md`](techniques.md#pl-from-four-points-lumabis-method-on-vasp)).
+Most of what can go wrong produces no error from VASP. What is enforced,
+and with which flag it can be overridden, is said for each.
+
+### ΔSCF converges, exits 0, and is in another state
+
+Constrained occupations (`ISMEAR = -2`, `FERWE`/`FERDO`) fix how many
+electrons each band *slot* holds. They do not fix which orbital sits in
+the slot. If the orbitals reorder, the run converges to another state with
+the occupations it was given.
+
+- **Versions.** The VASP wiki says `LDIAG = .FALSE.` did not preserve the
+  order between ionic steps from 5.4.1 to 6.4. Xiong & Hautier
+  (arXiv:2505.04748, HSE06) found 6.2.1 dropping the constraint during a
+  relaxation, and 6.4.2/6.4.3 not converging. **6.6.0, this project's
+  build, has not been tested**: run the NV⁻ pilot before any series.
+- **Enforced at parse** (`dscf.parse_dscf_calculation`), and already
+  before the statics are written: the occupations VASP printed equal the
+  ones asked for at every ionic step; a static and the relaxation agree
+  within 2 meV at the same geometry; the constrained orbitals keep their
+  atomic character between A_g* and A_e* (cosine similarity ≥ 0.8, a
+  provisional threshold). `--allow-state-mismatch` reads on and records
+  what failed.
+- **Reported, not refused:** eigenvalues out of index order near the
+  changed bands, and any occupied level above an empty one that the
+  excitation did not make. The excitation itself always makes one such
+  pair; that one is expected.
+- **A degenerate level.** "HOMO → LUMO" is refused when either level is
+  degenerate (the e levels of NV⁻): which orbital is emptied is your
+  choice, and the excited state will be Jahn-Teller active, so run it
+  without symmetry.
+- **The optional check** (`--stage check`): sort the orbitals by
+  eigenvalue, give the occupations in that order, restart with
+  `LDIAG = .TRUE.`. A run already converged at its first step confirms
+  the state. Its WAVECAR reordering has never seen a WAVECAR from VASP.
+
+### NBANDS changed under FERWE/FERDO
+
+VASP may raise NBANDS to suit the parallel layout. With fixed occupations
+the count of FERWE entries then no longer matches and VASP stops, printing
+the NBANDS it used. Run on a number of MPI ranks (and NPAR) that divides
+the NBANDS in the INCAR; the manifest says which. The parse compares the
+NBANDS VASP used with the one written and refuses a difference, since the
+occupations were written band by band.
+
+### ISTART = 1 with no WAVECAR starts from scratch, silently
+
+Every constrained run restarts from a WAVECAR. Without it VASP begins from
+random orbitals and says nothing, and the occupations then land on
+whatever orbitals come out. Setup copies the WAVECAR when it is there and
+writes `NOT PRESENT` into the manifest when it is not; the job script must
+test for a non-empty WAVECAR before it starts VASP. The copy is a copy,
+not a link: these runs write their own WAVECAR, and through a link they
+would overwrite the ground state's.
+
+### Hybrid-functional ΔSCF
+
+Allowed, recorded, never defaulted. A hybrid in the ground-state INCAR is
+inherited by the constrained runs, with a warning: Xiong & Hautier found
+wrong states with HSE06 on every VASP 6 version they tried, and reliable
+ones only on a patched 5.4.4 restarted from PBE orbitals. Converge the
+constrained state with PBE first, restart the hybrid from that WAVECAR,
+and run the reordering check.
+
+### Magnetic hosts
+
+`--transition dscf` is refused when the ground state has a d or f moment
+of 0.5 μB or more on any atom (from the OUTCAR's magnetization table, else
+the INCAR's MAGMOM). Among dozens of open d shells, usually with +U, the
+constrained orbital has near-degenerate neighbours of the same character,
+and the state checks cannot tell them apart. This is not a validated case;
+`--allow-magnetic` goes ahead and records it. NFPP is such a host. A
+paramagnetic defect in a closed-shell host (NV⁻) is not: its moment is in
+p orbitals.
+
+### Mixing calculations at different settings
+
+The four points, the defect phonons and the bulk phonons must lie on one
+potential-energy surface. `spec pl parse` reads each run's settings and
+refuses, before computing anything:
+
+- another functional, or another U on an element both runs contain;
+- another ENCUT. **A missing ENCUT is not assumed equal to anything**: it
+  is the POTCARs' default. This project's own prepared displacement runs
+  once carried no ENCUT and ran at 274 eV beside fixtures at 450;
+- another POTCAR for an element both contain, when both runs have a POTCAR
+  file (otherwise recorded as not compared);
+- another ISPIN, or a moment set in one and not the other. Two such runs
+  can still give the same forces (a closed shell does), but that has to be
+  shown: rerun one ± displacement pair with the other setting and compare
+  the forces. Then `--spin-settings-equivalent` goes ahead and records the
+  difference. On the VASP 6.6.0 build of "Known issues" above, ISPIN = 1
+  total energies are wrong while forces looked right on bulk CdTe; do not
+  extend that to a defect cell without the check.
+
+The excited-state statics are exempt from the spin comparison: they are
+another electronic state by design.
+
+At setup of a charge-state transition the two entries' inherited INCARs
+are compared the same way, apart from the electron count and the moment.
+On doped's CdTe example this fires at once: the neutral v_Cd ran with
+ISPIN = 1, the charged one did not record ISPIN.
+
+### Two relaxations of one defect are not in the same order
+
+doped's entries for two charge states of a defect need not list their
+atoms in the same order, or keep the defect at the same place. In doped's
+CdTe example the vacancy is at the origin in v_Cd(−1) and at the cell
+centre in v_Cd(0): taken atom by atom the two are 11.2 Å apart, ΔQ = 229.
+Setup re-indexes the excited cell onto the ground one with doped's
+`orient_s2_like_s1`, after which the largest displacement is 0.78 Å and
+ΔQ = 20.8 amu^½ Å, and writes every static from the result. The manifest
+records both numbers. A largest displacement of several Å after
+re-indexing means the two are different configurations, not one relaxing
+into the other; the 1D harmonic model does not describe that.
+
+### Doped's relaxation energy is not your static's
+
+By default a charge-state transition runs only the two cross statics and
+takes the two relaxed points' energies from doped's entries. E_FC is then
+a difference between a new static and an old relaxation. That is right
+only if both ran with the same code version, settings and POTCARs. If the
+old runs are ISPIN = 1 on the build with the energy anomaly, or come from
+another VASP version, use `--all-four`: two more statics, and no such
+assumption.
+
+### The defect cell's S is not the defect's S
+
+A Huang-Rhys factor from the phonons of the defect cell alone samples the
+bulk phonons at that cell's Γ point only. Couplings to long-wavelength
+acoustic modes, and in a polar host to LO modes, converge slowly with cell
+size (Alkauskas *et al.* 2014 needed thousands of atoms for NV⁻). `spec pl
+parse --model multid` says so when it is given no bulk phonons. With
+`--bulk-phonons DIR --embed-atoms N1 N2 ...` it reports S for each target
+size; judge the trend, not one step.
+
+In a larger cell only the **forces** are used. The displacement field of a
+small cell is cut by its periodic images, while the forces die out within
+a few Å; `--displacement-route` is refused there.
+
+### Embedding: a cutoff at the seam
+
+The embedding joins two force-constant sets
+(`techniques.md`, "Embedding into a larger cell"). Two things beyond the
+settings:
+
+- **The radii are limited by the defect cell.** Two atoms within R_d of
+  the defect can be 2 R_d apart, and a periodic cell's force constant for
+  a pair farther apart than half its width is that of a nearer image. So
+  R_d must be below a quarter of the width, or R_b below half of it. Lumabi's
+  automatic radius (the inscribed sphere, no second radius) is refused.
+- **A hard R_b can destabilise the seam.** On a test joining a spring
+  model near a vacancy to the real CdTe force constants, R_b = 6 Å in a
+  128-atom target gave eight imaginary modes, down to 70i cm⁻¹; pristine
+  CdTe with the same cutoff, and the same defect with no cutoff, were both
+  stable. The two models there were unrelated, so this says nothing about
+  real data, except that it can happen and how it shows: imaginary modes,
+  which the lineshape refuses, naming the seam. Check the frequencies of
+  an embedded cell before using it.
+
+### A relaxation energy above the transition energy
+
+If Σ S_ν ħω_ν exceeds E_ZPL, the harmonic ground-state surface crosses the
+excited one below its minimum and the emission band would sit at negative
+photon energy. `spec pl parse` refuses a band with less than half its
+weight at positive energy instead of returning an empty spectrum. With
+real data this means strong anharmonicity or a non-radiative crossing
+(v_Cd(0) in CdTe, with its Te dimer, is a candidate), not a spectrum.
+
+### The band's position is not a prediction
+
+E_ZPL is a total-energy difference between two self-consistent
+calculations, or a transition level against a band edge. With a semilocal
+functional the gap is too small and the level's position against the edge
+is uncertain by tenths of an eV. The parse prints the functional and says
+so. What the calculation gives is the shape: S, the sideband, its
+temperature dependence.
+
+### What is not modelled
+
+Excitonic effects beyond ΔSCF, Herzberg-Teller terms, different modes in
+the two states (Duschinsky rotation), Jahn-Teller dynamics, anharmonicity.
+The harmonic identity (Σ S_ν ħω_ν against the four-point E_FC, same cell,
+displacement route) and the four-point frequency against a sampled path
+(`--cc-dir`) are the two numbers that show how much the harmonic model is
+leaving out.
+
 ## What surprises people in production
 
 In roughly the order they tend to bite:

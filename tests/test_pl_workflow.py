@@ -404,7 +404,7 @@ def test_charge_parse_multid_embedded_in_a_larger_cell(tmp_path, capsys):
     _finish_charge(root, with_phonons=True)
     capsys.readouterr()
     common = ["pl", "parse", "--dir", str(root), "--model", "multid", "--zpl-width", "0.004",
-              "--defect-frac-coords", *CENTRE, "--bulk-phonons", str(bulk)]
+              "--defect-frac-coords", *CENTRE, "--bulk-phonons", str(bulk), "--spin-settings-equivalent"]
     assert cli.main([*common, "--embed-into", "2", "1", "1"]) != 0
     assert "--radii R_d [R_b]" in capsys.readouterr().err
     assert cli.main([*common, "--embed-into", "2", "1", "1", "--radii", "3.0", "--displacement-route"]) != 0
@@ -427,3 +427,99 @@ def test_charge_parse_multid_embedded_in_a_larger_cell(tmp_path, capsys):
     assert multi["route"] == "forces" and multi["same_cell"] is False and "routes" not in multi
     assert "note" in multi["harmonic_identity"] and multi["mapping_max_residual_ang"] < 0.3
     assert json.loads((root / "pl_spectrum.json").read_text())["metadata"]["phonons"]["embedded"] is True
+
+
+# ---------------------------------------------------------------------------
+# Guards across the runs that are combined (P2b)
+# ---------------------------------------------------------------------------
+
+
+def _run_dir(path: Path, structure: Structure, **tags) -> Path:
+    from pymatgen.io.vasp.inputs import Poscar
+
+    path.mkdir(parents=True)
+    Poscar(structure).write_file(path / "POSCAR")
+    Incar({"ENCUT": 450, "ISPIN": 2, **tags}).write_file(path / "INCAR")
+    return path
+
+
+def test_runs_at_different_levels_are_not_combined(tmp_path):
+    from doped_spectra.from_doped import defect_context, load_defect_entries
+
+    structure = defect_context(load_defect_entries(THERMO)["v_Cd_-1"]).structure
+    reference = _run_dir(tmp_path / "Ae", structure)
+    check = pl_workflow.check_consistent_settings
+
+    same = check({"Ae": reference, "defect phonons": _run_dir(tmp_path / "same" / "disp-001", structure).parent})
+    assert same["runs"]["defect phonons"]["read_from"].endswith("disp-001")  # a displacement run stands for its root
+    assert same["runs"]["Ae"] | {"read_from": ""} == same["runs"]["defect phonons"] | {"read_from": ""}
+    assert same["not_compared"] == ["POTCARs of Ae and defect phonons: no POTCAR file in one of them"]
+
+    cases = {
+        "functionals: PBE and PBEsol": dict(GGA="PS"),
+        "functionals: PBE and hybrid": dict(LHFCALC=True, HFSCREEN=0.2),
+        "different U on Cd: 0 and 3 eV": dict(LDAU=True, LDAUU=[3, 0], LDAUL=[2, -1], LDAUJ=[0, 0]),
+        "different ENCUT: 450 and 400 eV": dict(ENCUT=400),
+        "differ in spin treatment: ISPIN = 2 and ISPIN = 1": dict(ISPIN=1),
+        "differ in spin treatment: ISPIN = 2 and ISPIN = 2 with a moment": dict(NUPDOWN=1),
+    }
+    for i, (message, tags) in enumerate(cases.items()):
+        with pytest.raises(ValueError, match=message):
+            check({"Ae": reference, "defect phonons": _run_dir(tmp_path / f"case{i}", structure, **tags)})
+
+    # No ENCUT is the POTCARs' default, not 450 eV (this project's own displacement runs once ran at 274).
+    bare = tmp_path / "bare"
+    _run_dir(bare, structure)
+    Incar({"ISPIN": 2}).write_file(bare / "INCAR")
+    with pytest.raises(ValueError, match="defect phonons sets no ENCUT, so it ran at its POTCARs' default"):
+        check({"Ae": reference, "defect phonons": bare})
+
+    # Spin treatment: declared equivalent, and recorded; the excited statics are exempt by design.
+    spin = _run_dir(tmp_path / "spin", structure, ISPIN=1)
+    declared = check({"Ae": reference, "bulk phonons": spin}, spin_settings_equivalent=True)
+    assert "ISPIN = 2 and ISPIN = 1" in declared["spin_differences_declared_equivalent"][0]
+    check({"Ae": reference, "Ag_star": _run_dir(tmp_path / "Ag_star", structure, NUPDOWN=1)})
+
+    # POTCARs, when both runs have one.
+    for directory, titel in ((reference, "PAW_PBE Cd 06Sep2000"), (spin, "PAW_PBE Cd_sv_GW 05Dec2012")):
+        (directory / "POTCAR").write_text(f"  TITEL  = {titel}\n End of Dataset\n  TITEL  = PAW_PBE Te 08Apr2002\n End of Dataset\n")
+    with pytest.raises(ValueError, match="different POTCARs for Cd"):
+        check({"Ae": reference, "bulk phonons": spin}, spin_settings_equivalent=True)
+    with pytest.raises(FileNotFoundError, match="no INCAR or vasprun.xml"):
+        check({"Ae": reference, "bulk phonons": tmp_path / "nowhere"})
+
+
+def test_parse_checks_the_runs_it_combines_and_reports_s_against_size(tmp_path, capsys):
+    """The real bulk CdTe runs were ISPIN = 1 and the transition's are
+    ISPIN = 2: refused until declared. Then S for two target sizes."""
+    bulk = Path(__file__).parent / "data" / "CdTe_bulk_IR"
+    root = _setup_charge(tmp_path, "--phonons", "embedded", "--excited-structure", str(_small_relaxation(tmp_path)))
+    _finish_charge(root, with_phonons=True)
+    capsys.readouterr()
+    # --e-zpl: springs near the defect and DFT elsewhere give a relaxation energy of about 1 eV in the
+    # larger cells, above the real 1.02 eV line; the line is moved out of its way.
+    common = ["pl", "parse", "--dir", str(root), "--model", "multid", "--zpl-width", "0.004", "--e-zpl", "5.0",
+              "--bulk-phonons", str(bulk), "--radii", "3.0"]
+    assert cli.main([*common, "--embed-atoms", "100"]) != 0
+    assert "differ in spin treatment: ISPIN = 2 and ISPIN = 1" in capsys.readouterr().err
+    assert cli.main([*common, "--embed-atoms", "60", "100", "--spin-settings-equivalent"]) == 0
+    out = capsys.readouterr().out
+    assert "Functional: PBE." in out and "not a prediction" in out and "declared equivalent" in out
+    assert "S against the size of the phonon cell:" in out
+    summary = json.loads((root / "pl_summary.json").read_text())
+    sizes = summary["S_against_cell_size"]
+    assert [row["atoms"] for row in sizes] == [63, 511] and [row["target"] for row in sizes] == [[1, 1, 1], [2, 2, 2]]
+    assert summary["phonons"]["phonon_atoms"] == 511 and summary["multi_phonon"]["S_total"] == sizes[-1]["S_total"]
+    assert set(summary["settings_of_the_runs_combined"]["runs"]) == {"Ae", "Ag_star", "defect phonons", "bulk phonons"}
+    assert len(summary["settings_of_the_runs_combined"]["spin_differences_declared_equivalent"]) == 1
+
+    # In the defect cell alone, the result says what it is.
+    assert cli.main(["pl", "parse", "--dir", str(root), "--model", "multid", "--zpl-width", "0.004"]) == 0
+    assert "note: S is that of the 63-atom defect cell alone" in capsys.readouterr().out
+    # A phonon calculation at another cutoff than the statics is refused.
+    disp = sorted((root / "phonons" / "phonon_displacements").glob("disp-*"))[0]  # the run the settings are read from
+    incar = Incar.from_file(disp / "INCAR")
+    incar["ENCUT"] = 300
+    incar.write_file(disp / "INCAR")
+    assert cli.main(["pl", "parse", "--dir", str(root), "--model", "multid", "--zpl-width", "0.004"]) != 0
+    assert "different ENCUT: 450 and 300 eV" in capsys.readouterr().err

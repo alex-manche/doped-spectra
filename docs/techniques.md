@@ -1350,8 +1350,9 @@ phonon-resolved luminescence with ABINIT. Its method is being brought to
 VASP in packages. **Done so far: the four-point 1D model and the ΔSCF
 stages (P1a), the multi-phonon lineshape (P1b), and the embedding of
 force constants into a larger cell (P1c), and `spec pl` with the doped
-route, the plots and the report section (P2a).** Not done: the guards
-across calculations and the pitfalls (P2b), the tutorial (P2c). No ΔSCF run of VASP has been parsed yet, and the
+route, the plots and the report section (P2a), and the guards across
+calculations (P2b; [`pitfalls.md`](pitfalls.md), "Photoluminescence").**
+Not done: the tutorial (P2c). No ΔSCF run of VASP has been parsed yet, and the
 lineshape has not been run on real defect phonons; see "What is not
 validated" below.
 
