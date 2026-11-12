@@ -1,4 +1,4 @@
-# Do atomic Raman tensors reproduce v_Cd(0)'s per-mode Raman? (prepared, not submitted)
+# Do atomic Raman tensors reproduce v_Cd(0)'s per-mode Raman? (run 2026-10-18)
 
 ## What
 

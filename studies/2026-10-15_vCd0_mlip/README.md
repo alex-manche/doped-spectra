@@ -1,4 +1,4 @@
-# Does a fine-tuned potential reproduce v_Cd(0)'s modes? (prepared, not submitted)
+# Does a fine-tuned potential reproduce v_Cd(0)'s modes? (run 2026-10-18)
 
 ## What
 

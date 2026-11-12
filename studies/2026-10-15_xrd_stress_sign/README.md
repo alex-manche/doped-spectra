@@ -1,4 +1,4 @@
-# Which way does VASP print stress, and what is v_Cd(0)'s elastic dipole? (prepared, not submitted)
+# Which way does VASP print stress, and what is v_Cd(0)'s elastic dipole? (run 2026-10-17)
 
 ## What
 
@@ -85,3 +85,19 @@ shell's variables. Any POTCAR but the fixtures' (PAW_PBE Cd 06Sep2000, Te
 double it); 2×2×2 taken as eight times that. The 2-atom runs are minutes
 each; IBRION = 6 on 2 atoms is about 25 such calculations. Stage 1 is a
 tenth of one 208-atom NFPP static.
+
+## Result (stage 1, run 2026-10-17 on BlueBEAR)
+
+VASP 6.6.0 at ISPIN = 2 prints pressure: the cell at 0.99 a0 prints the
+larger mean. At a0 the print, +13.27 kB, agrees with −dE/dV from the three
+energies, +14.58 kB, inside the pass criterion. So `xrd.VASP_STRESS_SIGN` is
+−1, and `tests/test_xrd.py` reads the 0.99 and 1.01 a0 OUTCARs and the
+IBRION = 6 one, kept as fixtures (`tests/data/README.md`).
+
+- C11, C12, C44 = 52.5, 35.8, 19.2 GPa: (C11 + 2 C12)/3 = 41.4 GPa against
+  41.8 from E(V), inside 10%.
+- v_Cd(0) at Γ: Tr P = −14.79 eV, relaxation volume −19.11 Å³, δa/a =
+  −6.4 × 10⁻⁷ at 10¹⁷ cm⁻³. Its OUTCARs are not fixtures.
+
+Stage 2 (the 2×2×2 pair) is not run. `docs/techniques.md` ("XRD: the
+average crystal, not the supercell") has what it means.
