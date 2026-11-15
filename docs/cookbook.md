@@ -178,8 +178,8 @@ spec exafs plot --input exafs/exafs.json --output exafs.png --k-weight 2
 FEFF is a neutral real-space cluster: it does not carry an imported charged
 electronic state. GPAW here is closed shell, neutral, K edge only; a GPAW
 XAS without DKS energies (`--gpaw-dks-energies`) is not aligned and is not a
-usable physical line shape. The VASP XAS fixture is NBANDS-starved
-([`xas-diagnosis.md`](xas-diagnosis.md)).
+usable physical line shape. The VASP XAS fixture's spectrum is empty, and
+not from `NBANDS` alone ([`xas-diagnosis.md`](xas-diagnosis.md)).
 
 ## UV-Vis / EELS, and the per-defect cross-section
 
