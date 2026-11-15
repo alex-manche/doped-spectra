@@ -10,9 +10,10 @@ Three kinds of evidence are kept apart in this repository:
    reference.
 
 Most routes have (1); several have (2); few have (3). Each protocol below
-is what (3) would take for one gap. **Status of every protocol: written,
-not executed.** Writing one does not validate anything. None runs in the
-test suite; each would need separate authorisation for its compute.
+is what (3) would take for one gap. **Status: written, not executed,
+except part of P4** (below). Writing one does not validate anything. Only
+that part of P4 runs in the test suite; every other part would need
+separate authorisation for its compute.
 
 Every protocol records, with its result: the commands run, the
 doped-spectra commit, the engine and version, input hashes (POSCAR, POTCAR
@@ -84,6 +85,17 @@ titles, model weights SHA-256), and the `spec info` output.
   between 0.005 and 0.01 A.
 - **Cost.** Each R step adds 6 statics per new atom; a few hundred
   core-hours in total at 64 atoms.
+- **Status: partly executed** (2026-10-18), at no new cost: the 64-atom
+  R series, from the full 378-static v_Cd^0 run (ISPIN = 2, 0.01 A) that
+  already existed, with the bulk filler at R = 5.1, 5.5 and 6 A against
+  the full Hessian (`docs/techniques.md`, "On the real v_Cd(0)"; 5.1 and
+  6 A pinned by `tests/test_vcd0_hybrid_scripts.py`). The Te-Te dimer
+  stretch is within 0.05 cm^-1 of the full result from 5.1 A, and moves by
+  at most 0.02 cm^-1 between successive R; below 5.1 A the bulk filler
+  refuses the cell, as two Cd sit over 0.5 A off their bulk sites. The IR
+  spectrum is not converged by 6 A (L1 difference 0.31 against the full
+  run). Not done: the 216-atom cell and the displacement sizes; the bulk
+  cutoff's effect is not recorded here.
 
 ## P5. Projected-DOS photoemission on a real fixture
 

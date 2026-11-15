@@ -1,4 +1,4 @@
-# Do atomic Raman tensors reproduce v_Cd(0)'s per-mode Raman? (prepared, not submitted)
+# Do atomic Raman tensors reproduce v_Cd(0)'s per-mode Raman? (run 2026-10-18)
 
 ## What
 
@@ -102,3 +102,29 @@ is written into the full run's directory: `compare.py` reads it through
 symlinks. `runs/` and `dirs.txt` are not in git: `generate.py` writes
 them. The `born_charges/` directories `generate.py` also writes are not in
 `dirs.txt`: Raman does not need them.
+
+## Result (run 2026-10-18 on BlueBEAR)
+
+`compare.py` at R = 5.1 Å: **FAIL**. The dimer over the strongest other
+line is 6.11, against the reference's 9.61; the top three lines are in
+the same order. The dimer line is 0.805 of its per-mode intensity, and
+the sum rule misses by 50.3%. Line by line, and what it means, is in
+`docs/techniques.md` ("On real v_Cd(0) output"). R = 3 Å is refused, as
+expected.
+
+Stages 2 and 3 (lines 99–170), run after: R = 5.5 Å fails (dimer over the
+strongest other line 10.86, top three in another order; sum rule 86%).
+**R = 6 Å passes**: 10.03 against 9.61, top three the same, the dimer at
+0.955 of its per-mode intensity. The sum rule still misses by 47%, and
+the weak lines are off by factors.
+
+The first submission (job 57850579) failed in 20 s: `vasp_gam` refuses
+LEPSILON. The rerun used `vasp_std`.
+
+`sum_rule.py` (run 2026-10-18) found why the sum rule fails. The bulk
+tensors are right: 0.85% over their own cell, and their norm (0.101 Å⁻¹)
+matches the noise study's independent measurement. But every DFT atom's
+tensor differs from its site's bulk tensor by 1.4–2.6 times the bulk's,
+out to 5.66 Å, without decaying. In this 63-atom cell no atom is
+bulk-like, so the bulk tensors outside R are wrong at any R
+(`docs/techniques.md`).

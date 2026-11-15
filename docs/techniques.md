@@ -346,11 +346,30 @@ nothing is lost by refusing it.
   exact answer, from the same cell and from a bulk cell half the size,
   and three modes lie within 1 cm⁻¹ of zero.
 
-**Not yet checked on a real defect.** The target is v_Cd(0)'s Te–Te
-dimer stretch at 153.6 cm⁻¹: how it and the IR spectrum converge with R
-for each filler, against the full finite-displacement set of 378
-statics. `scripts/vCd0_hybrid_hessian/` extracts the compact fixture
-that needs from those runs.
+**On the real v_Cd(0).** The full finite-displacement run is 378 ISPIN = 2
+statics (BlueBEAR, `cdte_ir/pbe/v_Cd_0/_IR`). `scripts/vCd0_hybrid_hessian/`
+keeps the 168 within 6 Å and the full result as
+`tests/data/CdTe_vCd0_IR_near`, and `convergence.py` gives:
+
+| R (Å) | atoms / statics | filler | dimer stretch (cm⁻¹) | weight on the dimer | IR L1 difference (3 cm⁻¹ Gaussian) |
+|---|---|---|---|---|---|
+| 3 | 4 / 24 | clamped | 49.63 (another mode) | 1.000 | 0.99 |
+| 3 | 4 / 24 | bulk | refused: two Cd sit 0.51 and 0.57 Å off their bulk sites | | |
+| 5.1 | 16 / 96 | clamped | 153.52 | 0.893 | 0.99 |
+| 5.1 | 16 / 96 | bulk | 153.61 | 0.895 | 0.46 |
+| 5.5 | 26 / 156 | bulk | 153.63 | 0.847 | 0.32 |
+| 6 | 28 / 168 | bulk | 153.62 | 0.853 | 0.31 |
+| full | 63 / 378 | | 153.58 | 0.891 | 0 |
+
+- With the bulk filler the dimer stretch is within 0.05 cm⁻¹ of the full
+  result from 5.1 Å, and the three translations are at zero.
+- Its weight on the two Te is not monotonic in R. The line sits among
+  CdTe's optical phonons, where it mixes with bulk-like modes, and small
+  changes move that mixing. This is our reading, not a test.
+- The IR spectrum is not converged by 6 Å: half to a third of its L1
+  difference remains. The bulk-like modes far from the vacancy are only
+  as good as the bulk force constants there.
+- `tests/test_vcd0_hybrid_scripts.py` pins these numbers.
 
 ### What it costs
 
@@ -383,8 +402,9 @@ Statics per defect state against R. Each is one VASP run with forces.
 - **CdTe** is costed at 0.82–1.64 core-h per static. 0.82 is measured: a
   64-atom static, `CdTe_bulk_ICORELEVEL1_OUTCAR`, took 123 s on 24 cores
   at ISPIN=1, 33 SCF steps to EDIFF = 1e-8. New runs go at ISPIN=2
-  (`docs/pitfalls.md`, "Known issues"), which is *estimated* to double
-  it. The extraction script reads the v_Cd(0) runs' own timings.
+  (`docs/pitfalls.md`, "Known issues"). The real v_Cd(0) statics, at
+  ISPIN=2, took 1.73 core-h each (median of 378; the extraction script
+  reads their timings), the top of that range.
 - **Every route also needs one Born-charge LEPSILON run.** On 64-atom
   CdTe that took 5.2 core-h (`CdTe_bulk_IR/born_charges/OUTCAR`, 1,560 s
   on 12 cores). On NFPP it is about 45–280 core-h, *an estimate*: a
@@ -586,9 +606,38 @@ CPU), against the real CdTe force constants of `tests/data/CdTe_bulk_IR`
   and moves atoms up to 0.70 Å. A universal potential need not know a
   defect's own bonding: keep the defect inside R, where the DFT rows are,
   or fine-tune.
-- Not run: MatterSim (it needs Python ≥ 3.12), fine-tuning, and the
-  v_Cd(0) check (`studies/2026-10-15_vCd0_mlip/`, with a GPU job for
-  BlueBEAR's A100s).
+- Not run: MatterSim (it needs Python ≥ 3.12).
+
+**Fine-tuned on v_Cd(0)** (`studies/2026-10-15_vCd0_mlip/`, 2026-10-18):
+MACE-MPA-0 fine-tuned on one A100 with 40 rattled ISPIN = 2 statics (0.04
+Å), 10 held out. Its force RMSE on the held-out statics is 0.7 meV/Å. The
+check against the full 378-static result, criteria written before the run:
+
+| filler outside R | R | dimer stretch (cm⁻¹) | weight on the dimer |
+|---|---|---|---|
+| full finite displacement | | 153.58 | 0.891 |
+| fine-tuned | 3 Å | 153.56 | 0.771 |
+| fine-tuned | 5.1 Å | 153.57 | 0.864 |
+| MACE-MPA-0 | 3 Å | 153.17 | 0.630 |
+| MACE-MPA-0 | 5.1 Å | 153.53 | 0.859 |
+| bulk | 5.1 Å | 153.61 | 0.895 |
+
+- The fine-tuned model passes the gate at 5.1 Å (forces, frequencies,
+  mode overlaps). MACE-MPA-0 fails it on all four.
+- The dimer stretch is within 0.02 cm⁻¹ at both R, and the translations
+  are at zero.
+- **It fails on the dimer's weight**: 0.12 low at 3 Å, 0.027 at 5.1 Å,
+  against a tolerance of 0.02. Fine-tuning closes more than half of
+  MACE-MPA-0's gap at 3 Å.
+- The tolerance was tighter than the route itself: DFT rows with the bulk
+  filler give 0.847 and 0.853 at 5.5 and 6 Å (previous section).
+- **Where the bulk filler is accepted, use it**: at 5.1 Å it is closer
+  than the potential. At 3 Å, where it is refused, the potential gives
+  the frequency but not the mode's shape.
+- Training on the region further out, not only on rattles of the defect
+  cell, is the next thing to try; it is not done.
+- A model trained on a GPU loads only on a GPU: check it there
+  (`--device cuda`).
 
 ### Which model, which head, and which level of theory
 
@@ -721,11 +770,25 @@ spec raman parse --ir-dir vCd0/ir_near --fill bulk --bulk-fc bulk/ir --bulk-tens
   signal-to-noise below 3 warns. On the noiseless model it is about 100,
   set by the curvature at u = 0.01 Å.
 
-**The displacement is provisional.** 0.01 Å is Phonopy's default for
-forces. Whether ε differences rise far enough above the SCF noise at that
-size is to be measured, not assumed:
-`studies/2026-10-15_eps_displacement_noise/` is prepared to set the
-default and EDIFF from real output.
+**The displacement, measured.** On 64-atom bulk CdTe at ISPIN = 2
+(`studies/2026-10-15_eps_displacement_noise/`, 2026-10-18), dε_yz/du_x
+from ± pairs:
+
+| method | EDIFF | u (Å) | dε_yz/du_x (Å⁻¹) | noise | signal-to-noise |
+|---|---|---|---|---|---|
+| LEPSILON | 1e-8 | 0.005 | 0.04123 | 7.5e-5 | 550 |
+| LEPSILON | 1e-8 | 0.01 | 0.04123 | 1.7e-5 | 2,420 |
+| LEPSILON | 1e-8 | 0.02 | 0.04122 | 3.7e-5 | 1,130 |
+| LEPSILON | 1e-8 | 0.04 | 0.04116 | 9.5e-6 | 4,330 |
+| LEPSILON | 1e-6 | 0.005 | 0.04123 | 4.9e-4 | 84 |
+| LEPSILON | 1e-6 | 0.01 | 0.04123 | 6.1e-4 | 68 |
+| LCALCEPS | 1e-8 | 0.01 | 0.03838 | 0.034 | 1.1 |
+| LCALCEPS | 1e-8 | 0.02 | 0.03831 | 0.012 | 3.4 |
+
+- LEPSILON is well above the noise at the default, 0.01 Å and EDIFF = 1e-8.
+  EDIFF = 1e-6 agrees to 1% at 0.005 Å, with fewer SCF steps.
+- **LCALCEPS at these displacements is mostly noise**, and 7% below
+  LEPSILON. Those four runs used `vasp_gam`; the others `vasp_std`.
 
 **What it costs.** Six dielectric runs per displaced atom, against two per
 mode for per-mode Raman, so per-mode Raman stays cheaper for up to
@@ -775,10 +838,103 @@ the dimer's among them, are within 2%, but the sum rule warns (17.4% at
 13% off. The atoms bonded to the two displaced Cd are not bulk-like
 either. So the sum rule is worth reading before the weak lines are.
 
-**Not yet checked on real output**: whether the 9 per-mode v_Cd(0) lines
-come back with the dimer's intensity relative to the host modes
-(`studies/2026-10-15_vCd0_atomic_raman/`, staged to R = 5.1, 5.5 and
-6.0 Å), and the noise test above.
+**On real v_Cd(0) output** (`studies/2026-10-15_vCd0_atomic_raman/`,
+2026-10-18). DFT tensors from LEPSILON runs within R, bulk tensors
+outside, the modes of the full 378-static run, against the 9 per-mode
+lines. Each cell is the atomic route's intensity over the per-mode one:
+
+| mode (cm⁻¹) | per-mode | R = 5.1 Å | 5.5 Å | 6 Å |
+|---|---|---|---|---|
+| 32.34 | 108.3 | 2.19 | 1.68 | 0.80 |
+| 42.96 | 78.1 | 0.65 | 0.66 | 0.72 |
+| 60.29 | 70.3 | 1.22 | 1.09 | 1.12 |
+| 102.28 | 26.1 | 0.00 | 0.005 | 0.045 |
+| 111.12 | 242.8 | 1.27 | 0.71 | 0.92 |
+| 122.42 | 7.1 | 0.28 | 0.16 | 0.19 |
+| 123.88 | 26.6 | 1.56 | 1.06 | 0.96 |
+| 124.58 | 0.03 | 58 | 18 | 10 |
+| 153.58 (dimer) | 2,334 | 0.81 | 0.85 | 0.96 |
+| dimer / strongest other (9.61) | | 6.11 | 10.86 | 10.03 |
+| sum rule | | 50% | 86% | 47% |
+| verdict | | FAIL | FAIL (top three differ) | **PASS** |
+
+- **At 6 Å it passes the criterion set before the run**: the dimer over
+  the strongest other line within 10% (4% here), the top three in order.
+  168 runs, against 18 for the 9 lines per mode.
+- That criterion tests the strong lines only. The weak ones are still off
+  by factors (102 cm⁻¹ at 5%, 124.6 cm⁻¹ ten times too strong), and the
+  convergence is not monotonic: 5.5 Å fails.
+- **The sum rule misses by 47% at 6 Å**, where the bond-polarisability
+  model gave 8%. Noise does not explain it: these runs are at 0.01 Å and
+  EDIFF = 1e-8.
+
+**Why: in this 63-atom cell no atom is bulk-like**
+(`studies/2026-10-15_vCd0_atomic_raman/sum_rule.py`). With each atom
+outside R on its site's bulk tensor, the residual splits exactly into the
+bulk tensors summed over every site (minus the missing Cd's tensor) and
+the vacancy's change D = T_DFT − T_bulk to each DFT atom's tensor:
+
+- **The bulk tensors are right.** They sum to 0.85% over their own cell.
+  Their norm, 0.101 Å⁻¹, is √6 times the 0.04123 Å⁻¹ the noise study
+  measured independently in the same cell.
+- **The vacancy changes every DFT atom's tensor, and the change does not
+  decay with distance:**
+
+  | atoms | distance (Å) | \|T_DFT\| / \|T_bulk\| |
+  |---|---|---|
+  | the four Te around the vacancy (two form the dimer) | 2.1–2.6 | 6.8–7.7 |
+  | second-shell Cd | 4.5–5.1 | 1.9–3.6 |
+  | Te | 5.3–5.7 | 1.7–2.7 |
+
+- So the 35 atoms outside 6 Å cannot be bulk-like either. Their bulk
+  tensors are wrong by as much, and no R inside this cell closes the sum
+  rule. The cumulative change swings between −1.5 and +3.4 times what it
+  must reach, shell by shell, instead of converging.
+- In a 13.1 Å cell, an atom 6 Å from the vacancy is nearly halfway to the
+  vacancy's next image.
+- **The runs are consistent.** Atoms the vacancy makes equivalent get
+  equal tensors (the four Te at 5.3–5.4 Å: 0.177 Å⁻¹ each), and the
+  dimer line comes out at 0.955 of its per-mode intensity. An overall
+  scale error would show there, squared.
+- **Ruled out:**
+  - **A defect state:** the vacancy cell is closed-shell, its gap 0.704 eV
+    against the bulk's 0.668, ε∞ 8.53 against 8.72, and no partly
+    occupied state.
+  - **One tensor added to every far atom,** signed by its charge or not: it
+    explains 3–5% of the changes beyond 4 Å.
+  - **The relaxation of each atom:** atoms 0.05–0.06 Å off their bulk sites
+    change by 1.4 to 2.6 times the bulk tensor.
+- **The change decays, but not to bulk within the cell**
+  (`studies/2026-10-18_vCd0_far_atom_tensors/`, 2026-10-19). The two
+  atoms furthest from the vacancy, 12 more LEPSILON runs:
+
+  | atom | distance (Å) | \|T − T_bulk\| / \|T_bulk\| |
+  |---|---|---|
+  | Te, 5.3–5.7 Å (the R = 6 Å runs) | 5.3–5.7 | 1.4–2.6 |
+  | Te 51 | 8.56 | 0.48 |
+  | Cd 0 | 11.28, equidistant from the vacancy and its image | 0.44 |
+
+  The criterion, written before the runs, called below 0.2 bulk-like and
+  above 0.5 not: both are in between.
+- **The change is in what cubic symmetry forbids.** The defect cell is mm2,
+  the dimer along [1̄1̄0], the twofold axis along z. For Te 51 the bulk
+  components of the x and y displacements are kept to 1% (0.0408 against
+  0.0412 Å⁻¹). The change is in the z displacement, which now moves ε_xx,
+  ε_yy and ε_zz, and in components zero in the bulk. So the far change is
+  the defect's lowered symmetry felt across the cell, not each atom's
+  local geometry. A long-range coupling to the dimer, which is 7.8 times
+  as polarisable, fits; it is not proven.
+- **For this cell**: the bulk tensors outside R are wrong by 45% even at
+  the furthest atom, so no R closes the sum rule. The strong lines,
+  carried by atoms inside R, are reliable. For the weak lines, per-mode
+  Raman (2 runs per line) is cheaper than DFT tensors for all 63 atoms
+  (198 more runs). Whether a larger cell reaches bulk-like atoms is not
+  known.
+- **What it means for the 6 Å pass**: the dimer line rests on the dimer
+  Te, which are inside R and DFT. The weak lines, made of motion further
+  out, take the wrong bulk tensors, which is why they are off by factors.
+  For this cell, correct weak lines need DFT tensors for all 63 atoms
+  (210 more LEPSILON runs), or a larger cell.
 
 ## Sorting Raman-candidate modes by frequency is not enough
 
@@ -1220,8 +1376,8 @@ and the substituted site.
 
 **Not done:** EXAFS (the site-resolved pattern of XAS, on χ(k)); a
 visibility table or scan for TAS; Raman absolute cross-sections; the local
-field; and any check on real defect data, which waits for the prepared
-runs of package A.
+field; and a check of the sample sum on real defect spectra beyond the NMR
+shieldings.
 
 ## XRD: the average crystal, not the supercell
 

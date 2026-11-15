@@ -1,0 +1,1627 @@
+schema_version: 1
+provenance:
+  generated_by: scripts/vCd0_hybrid_hessian/extract_fixture.py, from a full finite-displacement
+    run
+  displace_within_ang: 6.0
+  defect_frac_coords:
+  - 0.5
+  - 0.5
+  - 0.5
+  distance_ang: 0.01
+  displaced_atoms:
+  - 11
+  - 12
+  - 13
+  - 14
+  - 17
+  - 18
+  - 21
+  - 22
+  - 24
+  - 26
+  - 28
+  - 30
+  - 33
+  - 35
+  - 37
+  - 38
+  - 40
+  - 43
+  - 44
+  - 46
+  - 48
+  - 49
+  - 50
+  - 54
+  - 55
+  - 56
+  - 57
+  - 59
+  note: 'frequencies of a partial Hessian: only the atoms within the radius were displaced,
+    and every other atom is held fixed, so these are the local modes of the defect
+    and its neighbours against a clamped crystal, not the modes of the whole cell'
+  poscar_sha256: 1aa2c51db2bd5e2454a1069edef759965fbd6634a7b918c2437b43fcef30c6c6
+  structure:
+    '@module': pymatgen.core.structure
+    '@class': Structure
+    charge: 0.0
+    lattice:
+      matrix:
+      - - 13.086768
+        - 0.0
+        - 0.0
+      - - 0.0
+        - 13.086768
+        - 0.0
+      - - 0.0
+        - 0.0
+        - 13.086768
+      pbc:
+      - true
+      - true
+      - true
+      a: 13.086768
+      b: 13.086768
+      c: 13.086768
+      alpha: 90.0
+      beta: 90.0
+      gamma: 90.0
+      volume: 2241.2856479961474
+    properties: {}
+    sites:
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.004382126245209
+      - 3.3056802383e-05
+      - 0.996771675883582
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 0.05734786951776129
+      - 0.0004326067036081681
+      - 13.044519671259632
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.004305149394731
+      - 0.999948218871752
+      - 0.498358353718892
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 0.05634049133418501
+      - 13.08609035238784
+      - 6.5219001559810765
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.00443813203299
+      - 0.500010460902583
+      - 0.008107158450823
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 0.05808080426910847
+      - 6.543520899405174
+      - 0.10609650178516
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.004379505938462
+      - 0.500018267546863
+      - 0.486784901774281
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 0.057313578171274464
+      - 6.543623063147725
+      - 6.370441075422804
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.504366240870523
+      - 7.4521867022e-05
+      - 0.008102108430282
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 6.600523981304652
+      - 0.0009752503846437649
+      - 0.10603041333794469
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.504364042373109
+      - 3.4715730609e-05
+      - 0.486781866567944
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 6.600495210079046
+      - 0.00045431671243048165
+      - 6.370401354381639
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.504385533925753
+      - 0.500042348223353
+      - 0.989369675970209
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 6.6007764650424585
+      - 6.543938201374233
+      - 12.9476514156573
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.001182395586157
+      - 0.254988316413875
+      - 0.250513527556729
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 0.01547373672026067
+      - 3.3369729396189736
+      - 3.2784124159965193
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.005838006935963
+      - 0.25218454237552
+      - 0.749147686635503
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 0.07640064235333864
+      - 3.300280599254599
+      - 9.803921972735528
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.007578793697921
+      - 0.745072162092725
+      - 0.250537810977925
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 0.0991819148445542
+      - 9.750586528565886
+      - 3.2787302074959572
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.002926860120143
+      - 0.747866773236842
+      - 0.749140660701486
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 0.038303139360763565
+      - 9.78715895625916
+      - 9.803830025967065
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.509566850563997
+      - 0.265494461801779
+      - 0.248995652461185
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 6.6685831538216975
+      - 3.4744644268847433
+      - 3.2585483367681567
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.51472320078129
+      - 0.258239724405662
+      - 0.74753194509308
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 6.73606311284216
+      - 3.3795233616808362
+      - 9.782777138021876
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.499234063524435
+      - 0.734662742205952
+      - 0.24891521984356
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 6.533360367041543
+      - 9.6143608654931
+      - 3.2574957337616657
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.493998331760916
+      - 0.7418729057077
+      - 0.747601313360506
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 6.464841560142139
+      - 9.708718602482545
+      - 9.783684944444241
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.259330629522608
+      - 0.996839240058998
+      - 0.25051512929555
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 3.393799783856321
+      - 13.045403867948414
+      - 3.278433377580866
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.256538431307355
+      - 0.001502066905933
+      - 0.749141143387521
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 3.3572589336032914
+      - 0.019657201118422996
+      - 9.803836342767221
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.269851018898884
+      - 0.505211517605971
+      - 0.248996667277026
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 3.5314776788933107
+      - 6.611585921837258
+      - 3.2585616174276306
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.262575326122144
+      - 0.510377957156369
+      - 0.747535121387572
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 3.436262375484838
+      - 6.679197917619341
+      - 9.782818705450993
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.749437067131744
+      - 0.00322380931391
+      - 0.250540263432971
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 9.807709028153559
+      - 0.042189244567379346
+      - 3.2787623022061747
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.752207209226124
+      - 0.998579999149405
+      - 0.74913824311923
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 9.843961235069745
+      - 13.06818477830846
+      - 9.803798387628959
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.739011893423507
+      - 0.494885314392877
+      - 0.248913729106566
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 9.671277198474161
+      - 6.476449296066641
+      - 3.2574762248324762
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.746234155043544
+      - 0.489647863812649
+      - 0.747607218813937
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 9.76579326073089
+      - 6.407907995411733
+      - 9.783762227743228
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.255094614327841
+      - 0.250734652603979
+      - 0.002631710323538
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 3.3383640357579307
+      - 3.2813062281888685
+      - 0.03444058244734674
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.232843466393187
+      - 0.228508383101217
+      - 0.527457890629986
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 3.047168425003435
+      - 2.990436195700747
+      - 6.902719044444001
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.247388383899634
+      - 0.75699319068404
+      - 0.992332951268537
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 3.2375143859894453
+      - 9.906594264061793
+      - 12.986431112006649
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.260204318111955
+      - 0.744216389370349
+      - 0.514282127674257
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 3.4052335437293526
+      - 9.739387229487422
+      - 6.73029089141938
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.761329448520096
+      - 0.243038578877236
+      - 0.992334525970315
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 9.963341864350438
+      - 3.180589496816088
+      - 12.986451719763487
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.748568200803944
+      - 0.25585045153708
+      - 0.514284053957988
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 9.796338376098628
+      - 3.3482555019610096
+      - 6.730316100247671
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.753692331073363
+      - 0.749340760636025
+      - 0.002599572520119
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 9.863396680136292
+      - 9.80644868738719
+      - 0.034020002469972686
+    - species:
+      - element: Cd
+        occu: 1
+      abc:
+      - 0.775719048675398
+      - 0.77137413011443
+      - 0.527494562598767
+      properties:
+        phonopy_masses: 112.411
+      label: Cd
+      xyz:
+      - 10.15165522319564
+      - 10.094794282009358
+      - 6.903198961991541
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.129844818865187
+      - 0.125501807422893
+      - 0.371657663549475
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 1.6992490204907256
+      - 1.6424130373240784
+      - 4.8637976182940355
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.131048438379879
+      - 0.126699125573198
+      - 0.874756546845122
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 1.7150005098397723
+      - 1.6580820621793093
+      - 11.447735985043243
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.137404922525646
+      - 0.62609583796762
+      - 0.374620083718268
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 1.7981863431511034
+      - 8.193570977247834
+      - 4.9025661237615505
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.125915834912829
+      - 0.622826176451244
+      - 0.874982271198106
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 1.6478313190304934
+      - 8.150781675544494
+      - 11.450689987282695
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.630453432579826
+      - 0.133050649162646
+      - 0.374618394600313
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 8.250597806975824
+      - 1.7412029778409424
+      - 4.902544018666749
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.627166419415925
+      - 0.121570968301794
+      - 0.87497721927534
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 8.207581428286906
+      - 1.590971057700932
+      - 11.450623873941502
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.580902428800448
+      - 0.576552948201838
+      - 0.378413809636322
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 7.60213531634798
+      - 7.54521467283347
+      - 4.95221373470671
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.632198551148597
+      - 0.627846843993882
+      - 0.871300897556293
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 8.273435768817823
+      - 8.216485986880127
+      - 11.402512704510974
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.13544148371032
+      - 0.377596995875995
+      - 0.132529733006796
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 1.7724912748927368
+      - 4.941524282526103
+      - 1.7343858689618814
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.128048405647544
+      - 0.383573385036792
+      - 0.625092026361554
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 1.675739777479298
+      - 5.019735900951168
+      - 8.18043432764354
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.127436635915225
+      - 0.876961005327584
+      - 0.125986232645372
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 1.6677336889230172
+      - 11.476585221768856
+      - 1.6487525978240096
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.128733124477969
+      - 0.875678600317577
+      - 0.626018860180082
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 1.6847005339583014
+      - 11.459802684920856
+      - 8.192563586801171
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.632437302946801
+      - 0.37198877878465
+      - 0.108465834782914
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 8.2765602582105
+      - 4.868130846558036
+      - 1.4194672157303256
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.615558769131151
+      - 0.388911366171712
+      - 0.613705909837439
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 8.055674801984935
+      - 5.089592821652243
+      - 8.03142686227148
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.626835041610055
+      - 0.869048301996049
+      - 0.132453119308412
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 8.203244763821136
+      - 11.37303350901623
+      - 1.733383243265508
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.620787233879995
+      - 0.876371212993879
+      - 0.625117906644032
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 8.124098507149235
+      - 11.468866746329478
+      - 8.180773016896104
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.381954467509232
+      - 0.131081616084571
+      - 0.132528425155754
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 4.998549502856857
+      - 1.715434698763849
+      - 1.7343687534187164
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.387919657386138
+      - 0.123716737007038
+      - 0.6250815694525
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 5.076614558851874
+      - 1.6190522349281207
+      - 8.180297480500755
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.376332968328883
+      - 0.628093923952794
+      - 0.108466959682003
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 4.92498224727144
+      - 8.219719464979857
+      - 1.4194819370237268
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.393255384216659
+      - 0.61119747118679
+      - 0.613705044295012
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 5.146441977994278
+      - 7.998599507608205
+      - 8.031415535118546
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.881309274709833
+      - 0.123091986592628
+      - 0.125982734499699
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 11.53349001437585
+      - 1.6108762711968332
+      - 1.6487068184031566
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.880029070595184
+      - 0.124375601595361
+      - 0.626016825645695
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 11.516736280134793
+      - 1.6276746429389193
+      - 8.192536961321661
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.873400571077372
+      - 0.622478642228126
+      - 0.132448895328262
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 11.429990644757076
+      - 8.146233575794488
+      - 1.7333279650172486
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.880720276959686
+      - 0.616446173006723
+      - 0.625120438852629
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 11.525781937467155
+      - 8.067288050626846
+      - 8.180806155322541
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.428024330061767
+      - 0.423668802029835
+      - 0.378499956795356
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 5.60145510587377
+      - 5.5444553210023795
+      - 4.953341122590847
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.37657023513905
+      - 0.37222720694135
+      - 0.871306766170086
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 4.928087302970195
+      - 4.871251100529436
+      - 11.402589505698163
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.378307140325011
+      - 0.867013855068078
+      - 0.374595391356264
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 4.950817778176863
+      - 11.346409174061561
+      - 4.902242980548633
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.381545499707199
+      - 0.878529855154531
+      - 0.875030610773817
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 4.9931974361121805
+      - 11.497116395480951
+      - 11.451322596095244
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.871360157281627
+      - 0.373961134329415
+      - 0.374597243499252
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 11.403288222788163
+      - 4.89394260598589
+      - 4.9022672191142185
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.882880048342316
+      - 0.377194454130937
+      - 0.875042669370675
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 11.554046364484673
+      - 4.936256312098214
+      - 11.45148040415473
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.878755802390222
+      - 0.874396957727132
+      - 0.371689301465291
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 11.50007331453468
+      - 11.443030125680783
+      - 4.864211656358323
+    - species:
+      - element: Te
+        occu: 1
+      abc:
+      - 0.87772749578949
+      - 0.873384055880282
+      - 0.874726190321935
+      properties:
+        phonopy_masses: 127.6
+      label: Te
+      xyz:
+      - 11.486616104618033
+      - 11.429774514204286
+      - 11.447338716267009
+    '@version': null
+displacements:
+- dir: phonon_displacements/disp-001
+  atom: 11
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-002
+  atom: 11
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-003
+  atom: 11
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-004
+  atom: 11
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-005
+  atom: 11
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-006
+  atom: 11
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-007
+  atom: 12
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-008
+  atom: 12
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-009
+  atom: 12
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-010
+  atom: 12
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-011
+  atom: 12
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-012
+  atom: 12
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-013
+  atom: 13
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-014
+  atom: 13
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-015
+  atom: 13
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-016
+  atom: 13
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-017
+  atom: 13
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-018
+  atom: 13
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-019
+  atom: 14
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-020
+  atom: 14
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-021
+  atom: 14
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-022
+  atom: 14
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-023
+  atom: 14
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-024
+  atom: 14
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-025
+  atom: 17
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-026
+  atom: 17
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-027
+  atom: 17
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-028
+  atom: 17
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-029
+  atom: 17
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-030
+  atom: 17
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-031
+  atom: 18
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-032
+  atom: 18
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-033
+  atom: 18
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-034
+  atom: 18
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-035
+  atom: 18
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-036
+  atom: 18
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-037
+  atom: 21
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-038
+  atom: 21
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-039
+  atom: 21
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-040
+  atom: 21
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-041
+  atom: 21
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-042
+  atom: 21
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-043
+  atom: 22
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-044
+  atom: 22
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-045
+  atom: 22
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-046
+  atom: 22
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-047
+  atom: 22
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-048
+  atom: 22
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-049
+  atom: 24
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-050
+  atom: 24
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-051
+  atom: 24
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-052
+  atom: 24
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-053
+  atom: 24
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-054
+  atom: 24
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-055
+  atom: 26
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-056
+  atom: 26
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-057
+  atom: 26
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-058
+  atom: 26
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-059
+  atom: 26
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-060
+  atom: 26
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-061
+  atom: 28
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-062
+  atom: 28
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-063
+  atom: 28
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-064
+  atom: 28
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-065
+  atom: 28
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-066
+  atom: 28
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-067
+  atom: 30
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-068
+  atom: 30
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-069
+  atom: 30
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-070
+  atom: 30
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-071
+  atom: 30
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-072
+  atom: 30
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-073
+  atom: 33
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-074
+  atom: 33
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-075
+  atom: 33
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-076
+  atom: 33
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-077
+  atom: 33
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-078
+  atom: 33
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-079
+  atom: 35
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-080
+  atom: 35
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-081
+  atom: 35
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-082
+  atom: 35
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-083
+  atom: 35
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-084
+  atom: 35
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-085
+  atom: 37
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-086
+  atom: 37
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-087
+  atom: 37
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-088
+  atom: 37
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-089
+  atom: 37
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-090
+  atom: 37
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-091
+  atom: 38
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-092
+  atom: 38
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-093
+  atom: 38
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-094
+  atom: 38
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-095
+  atom: 38
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-096
+  atom: 38
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-097
+  atom: 40
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-098
+  atom: 40
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-099
+  atom: 40
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-100
+  atom: 40
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-101
+  atom: 40
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-102
+  atom: 40
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-103
+  atom: 43
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-104
+  atom: 43
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-105
+  atom: 43
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-106
+  atom: 43
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-107
+  atom: 43
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-108
+  atom: 43
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-109
+  atom: 44
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-110
+  atom: 44
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-111
+  atom: 44
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-112
+  atom: 44
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-113
+  atom: 44
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-114
+  atom: 44
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-115
+  atom: 46
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-116
+  atom: 46
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-117
+  atom: 46
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-118
+  atom: 46
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-119
+  atom: 46
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-120
+  atom: 46
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-121
+  atom: 48
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-122
+  atom: 48
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-123
+  atom: 48
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-124
+  atom: 48
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-125
+  atom: 48
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-126
+  atom: 48
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-127
+  atom: 49
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-128
+  atom: 49
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-129
+  atom: 49
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-130
+  atom: 49
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-131
+  atom: 49
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-132
+  atom: 49
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-133
+  atom: 50
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-134
+  atom: 50
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-135
+  atom: 50
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-136
+  atom: 50
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-137
+  atom: 50
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-138
+  atom: 50
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-139
+  atom: 54
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-140
+  atom: 54
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-141
+  atom: 54
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-142
+  atom: 54
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-143
+  atom: 54
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-144
+  atom: 54
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-145
+  atom: 55
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-146
+  atom: 55
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-147
+  atom: 55
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-148
+  atom: 55
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-149
+  atom: 55
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-150
+  atom: 55
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-151
+  atom: 56
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-152
+  atom: 56
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-153
+  atom: 56
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-154
+  atom: 56
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-155
+  atom: 56
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-156
+  atom: 56
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-157
+  atom: 57
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-158
+  atom: 57
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-159
+  atom: 57
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-160
+  atom: 57
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-161
+  atom: 57
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-162
+  atom: 57
+  axis: z
+  sign: -1
+- dir: phonon_displacements/disp-163
+  atom: 59
+  axis: x
+  sign: 1
+- dir: phonon_displacements/disp-164
+  atom: 59
+  axis: x
+  sign: -1
+- dir: phonon_displacements/disp-165
+  atom: 59
+  axis: y
+  sign: 1
+- dir: phonon_displacements/disp-166
+  atom: 59
+  axis: y
+  sign: -1
+- dir: phonon_displacements/disp-167
+  atom: 59
+  axis: z
+  sign: 1
+- dir: phonon_displacements/disp-168
+  atom: 59
+  axis: z
+  sign: -1
