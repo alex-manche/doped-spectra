@@ -218,6 +218,34 @@ Seen in the NFPP campaign (1,114 sites): one site,
 distance <= 0.0008 over the last six) and was parsed and summed before
 this check existed; 22 gave up on bad counts.
 
+#### When a site gives up on bad counts
+
+FEFF ends a site with "Bad counts found repeatedly", and no spectrum,
+when its SCF keeps counting more electrons in one angular-momentum channel
+than the channel can hold.
+
+- **The cause in NFPP.** The first Broyden step overshoots: the charge
+  distance jumps from 0.17–0.84 to 1.55–1.94. In the next iteration the
+  4p level of a Mo or Nb in the cluster drops out of the valence window,
+  and FEFF's retry moves the window's floor to where Fe 3p and Na 2s are
+  counted inconsistently. The same event hit 280 of the 1,114 sites; 258
+  recovered on their own.
+- **The fix: linear mixing before Broyden**, `SCF 4.5 0 100 0.1 20`. It
+  converged all 22 sites (11 XANES and the same 11 as EXAFS, jobs 61388083
+  and 61551513), each to a physical configuration. On three sites that
+  had converged without it, it moved the XANES by at most 0.0002 in μ,
+  with no edge shift. It adds about 9 minutes a site (25 against 16).
+- **What did not work**: fixing the window's floor at −87 eV failed all
+  11 sites and one that had converged before.
+- **Checked for XANES only.** On one Na K EXAFS site that had converged
+  without it, the card moved χ(k) by 3.4% of its maximum, all below
+  k = 2 Å⁻¹, against a 1% criterion; on a Nb K site, by 0.03%. Rerun a
+  whole EXAFS edge with one card if its sites are to be summed.
+- **Setting it.** `--feff-tag SCF='4.5 0 100 0.1 20'` sets the card for a
+  whole folder at setup. The campaign changed only the failed sites'
+  `feff.inp` and recorded each change in a `scf_override.yaml` beside it;
+  the manifest holds one card a folder.
+
 None of these are FEFF-internal implementation details -- they are
 exactly the kind of physical choice `xas_sch_incar`'s own docstring
 already treats `method`/`cl_z`/`nbands` as (real trade-offs, not

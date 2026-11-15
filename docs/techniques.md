@@ -9,8 +9,8 @@ wired up, what's pinned against real VASP output, and what's still open
 |-----------|------------|--------|--------|
 | IR | Phonopy phonons + LEPSILON Born charges | `ir.py` | setup (`generate_ir_calculation`, now also writing `ir_manifest.yaml` for `vasp_binary` provenance) + parse (`parse_force_sets`/`parse_born_charges`/`gamma_point_ir_spectrum`) wired; **pinned against a real VASP 6.6.0 calculation** (`tests/data/CdTe_bulk_IR/`, CdTe bulk 64 atoms) — Z*(Cd) = +2.335 (isotropic), eps_inf = 8.72, exactly one triply-degenerate IR-active mode (139.3 cm⁻¹, intensity 2.92) with the other 186 modes exactly IR-silent (zinc-blende T2 selection rule); ISPIN=1 and ISPIN=2 reruns give identical forces and Born charges; `parse_born_charges` gained an `OUTCAR` fallback (`pymatgen.io.vasp.outputs.Outcar.read_lepsilon()`) alongside its original `vasprun.xml` path, since the real fixture ships an `OUTCAR` for the Born-charges step; **charged cells**: `born_charge_sum` checks the acoustic sum rule on every parse (an integer-scale signal that LEPSILON ran on a charged cell), and `born_from=` / `--born-from` takes the Born charges + eps_inf from a *separate* IR directory (charged-cell modes + neutral-cell Z\*), refusing any donor whose atom count, species sequence or lattice differs — see [`pitfalls.md`](pitfalls.md); **large defect cells**: `--displace-within R` displaces only the atoms near the defect, and `--fill bulk` completes the rest of the cell from bulk force constants, a hybrid Hessian (see below) |
 | Raman | Finite-diff d(eps)/dQ via vendored Phonopy-Spectroscopy maths | `raman.py` | array layer (`generate_raman_displacements`/`collect_dielectric_tensors`/`raman_spectrum`) + setup/parse layer (`generate_raman_calculation` writes `raman_manifest.yaml` for `parse_raman_calculation` to reload, mirroring `ir.py`'s `phonopy_disp.yaml`) wired; mode filtering via `phonons.localization_ratio`/`participation_ratio`/`geometry.sites_within`, plus **mode-character analysis** (`phonons.mode_character`/`rank_modes_by_character`/`geometry.find_shortest_pair`, `raman.character_filter`) — see below for why frequency/localisation alone aren't enough; **checked against a real VASP 6.6.0 output** (CdTe v_Cd neutral, 63 atoms, 9 selected modes, 32–154 cm⁻¹; not a `tests/data/` fixture). The strongest line, 153.6 cm⁻¹, lies inside the bulk phonon band (bulk maximum 157.3 cm⁻¹ in the same 64-atom cell; bulk TO 139.3 cm⁻¹): consistent with a zone-boundary optical mode folded to Γ by the supercell and made Raman-active by the vacancy |
-| NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; **shielding (LCHIMAG) parsing is pinned against a real VASP 6.6.0 `OUTCAR`** (`tests/data/CdTe_bulk_LCHIMAG_OUTCAR`, CdTe bulk 64 atoms) via a hand-rolled parser of VASP's own "CSA tensor" block — this replaced pymatgen's `Outcar.read_chemical_shielding()`, which crashes (`IndexError`) against real output; an ISPIN=2 rerun gives identical shieldings (< 0.01 ppm); EFG (LEFG) parsing goes through pymatgen and is **pinned against a real VASP 6.6.0 `OUTCAR`** too (`tests/data/NFPP_bulk_LEFG_OUTCAR`, NFPP bulk 208 atoms, `QUAD_EFG` set — see `tests/data/README.md`); only the `LEFG`-without-`QUAD_EFG` layout still lacks a real fixture. `spec nmr parse` now reads an EFG-only run without referencing (it used to demand shielding-referencing flags, then fail in `nmr_shifts`) — that route is to be checked on the real run (see the NMR section below) |
-| XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0**, and a real `ICORELEVEL=2` `OUTCAR` (`tests/data/CdTe_bulk_XAS_TeK_OUTCAR`) confirmed the parser reads real output cleanly but also surfaced a real bug: left at VASP's ground-state-default `NBANDS`, the spectrum was 998/1000 exactly zero (too few empty conduction-band states) — `generate_xas_calculation` now defaults `NBANDS` generously via `resolve_nbands` (shared with `optical.py`, not duplicated) and warns on a Gamma-only k-mesh too, both documented in the module docstring; see `tests/data/README.md` for the fixture's full story and what's still *not* pinned (real spectrum values, since this specific fixture's spectrum isn't physically meaningful). **A second backend, `backend="feff"`, is also wired** (`_feff.py`, via `pymatgen.io.feff`): a finite real-space cluster per absorber instead of a periodic supercell, so no core-hole periodic images, no POTCAR/NBANDS/k-mesh, and `xmu.dat` energies that are already absolute (hence stamped `aligned=True`, unlike the VASP route) -- everything technique-level (site enumeration, distance truncation, manifest, multiplicity weighting, the returned `Spectrum`) is shared between the two, see `docs/backends.md`. On the CLI the two spectral *regions* are their own front doors -- `spec xanes` (FMS, mu(E)) and `spec exafs` (RPATH, chi(k)/chi(R)), both over the same handlers as the generic `spec xas` -- and `spec info` reports whether a FEFF binary is actually present, since FEFF is not a pip dependency (see `docs/tutorial.md` section 4); **potential alignment** (`charge.py`): `--alignment` / `--alignment-from-outcars` (neutral cells) / `--alignment-from-entry` (charged, via a doped entry's `corrections_metadata`), with the route chosen by the cell's charge rather than by the user — see [`pitfalls.md`](pitfalls.md#potential-alignment-on-a-charged-supercell) |
+| NMR | LCHIMAG shieldings, LEFG quadrupolar | `nmr.py` | setup (`generate_nmr_calculation`, writing `nmr_manifest.yaml`) + parse (`parse_nmr_calculation` -> `NMRResult`) wired for both routes; referencing (`nmr_shifts`, internal/self or absolute) and the distance-to-defect analysis (`shifts_vs_distance` + `plotting.plot_shifts_vs_distance`) done; **shielding (LCHIMAG) parsing is pinned against a real VASP 6.6.0 `OUTCAR`** (`tests/data/CdTe_bulk_LCHIMAG_OUTCAR`, CdTe bulk 64 atoms) via a hand-rolled parser of VASP's own "CSA tensor" block — this replaced pymatgen's `Outcar.read_chemical_shielding()`, which crashes (`IndexError`) against real output; an ISPIN=2 rerun gives identical shieldings (< 0.01 ppm); EFG (LEFG) parsing goes through pymatgen and is **pinned against a real VASP 6.6.0 `OUTCAR`** too (`tests/data/NFPP_bulk_LEFG_OUTCAR`, NFPP bulk 208 atoms, `QUAD_EFG` set — see `tests/data/README.md`); only the `LEFG`-without-`QUAD_EFG` layout still lacks a real fixture. `spec nmr parse` now reads an EFG-only run without referencing (it used to demand shielding-referencing flags, then fail in `nmr_shifts`) — and read the 17 real EFG runs of doped NFPP that way (PBE+U, 208 atoms; see "Run on real defects" under [Spectra at real defect concentrations](#spectra-at-real-defect-concentrations)) |
+| XAS | Supercell core-hole (ICORELEVEL=2) | `xas.py` | setup (`generate_xas_calculation`, writing split-absorber `POSCAR`/`POTCAR` + `xas_manifest.yaml`, with distance-to-defect truncation) + parse (`parse_xas_calculation` -> per-site + multiplicity-weighted total `Spectrum`) + mandatory energy alignment (`align_spectra`; `plotting.plot_xas_comparison`/`plot_xas_vs_distance` warn rather than silently plot unaligned spectra) wired; **written and tested against VASP 6.6.0**, and a real `ICORELEVEL=2` `OUTCAR` (`tests/data/CdTe_bulk_XAS_TeK_OUTCAR`) confirmed the parser reads real output cleanly, though its spectrum is 998/1000 exactly zero. The run was left at VASP's ground-state-default `NBANDS` (too few empty conduction-band states), so `generate_xas_calculation` now defaults `NBANDS` generously via `resolve_nbands` (shared with `optical.py`, not duplicated) and warns on a Gamma-only k-mesh too, both documented in the module docstring. **`NBANDS` is not the whole cause**: the spectrum stayed empty at `NBANDS` 864 on a 2×2×2 mesh, and `CH_NEDOS` and `CH_AMPLIFICATION` are the open suspects ([`xas-diagnosis.md`](xas-diagnosis.md)); see `tests/data/README.md` for the fixture's full story and what's still *not* pinned (real spectrum values, since this specific fixture's spectrum isn't physically meaningful). **A second backend, `backend="feff"`, is also wired** (`_feff.py`, via `pymatgen.io.feff`): a finite real-space cluster per absorber instead of a periodic supercell, so no core-hole periodic images, no POTCAR/NBANDS/k-mesh, and `xmu.dat` energies that are already absolute (hence stamped `aligned=True`, unlike the VASP route) -- everything technique-level (site enumeration, distance truncation, manifest, multiplicity weighting, the returned `Spectrum`) is shared between the two, see `docs/backends.md`. On the CLI the two spectral *regions* are their own front doors -- `spec xanes` (FMS, mu(E)) and `spec exafs` (RPATH, chi(k)/chi(R)), both over the same handlers as the generic `spec xas` -- and `spec info` reports whether a FEFF binary is actually present, since FEFF is not a pip dependency (see `docs/tutorial.md` section 4); **potential alignment** (`charge.py`): `--alignment` / `--alignment-from-outcars` (neutral cells) / `--alignment-from-entry` (charged, via a doped entry's `corrections_metadata`), with the route chosen by the cell's charge rather than by the user — see [`pitfalls.md`](pitfalls.md#potential-alignment-on-a-charged-supercell) |
 | XPS | Core-level eigenvalues: `ICORELEVEL=1` (initial-state, one cheap calc) or `ICORELEVEL=2` (final-state, core-hole per site) | `xps.py` | setup (`generate_xps_calculation`) + parse (`parse_xps_calculation` -> `XPSResult`) wired for both routes; the `final_state` route *calls* `xas.generate_xas_calculation` directly rather than re-implementing the supercell-core-hole machinery (site enumeration, split-absorber `POSCAR`/`POTCAR`, distance truncation) a second time. Built around **core-level shifts**, not absolute binding energies (`core_level_shifts`/`shifts_vs_distance` + `plotting.plot_core_level_shifts`) — see below and `xps.py`'s module docstring part 1; also **written and tested against VASP 6.6.0**, and `ICORELEVEL=1` (initial-state) is now **pinned against a real OUTCAR** (`tests/data/CdTe_bulk_ICORELEVEL1_OUTCAR`: identical core levels across every site of a species, Cd 3d = 387.5652 eV, Te 3d = 551.7828 eV) — `ICORELEVEL=2` (final-state) is not yet separately pinned, and a ΔSCF binding energy from those runs is a total-energy difference, wrong at ISPIN=1 on one VASP 6.6.0 build: `generate_xps_calculation` warns when it would write ISPIN=1, and `--force-ispin2` avoids it (see [`pitfalls.md`](pitfalls.md#known-issues)); **potential alignment** (`charge.py`): `--alignment` / `--alignment-from-outcars` (neutral cells) / `--alignment-from-entry` (charged, via a doped entry's `corrections_metadata`), with the route chosen by the cell's charge rather than by the user — see [`pitfalls.md`](pitfalls.md#potential-alignment-on-a-charged-supercell) |
 | UV-Vis / EELS | Frequency-dependent dielectric function (`LOPTICS`) | `optical.py` | setup (`generate_optical_calculation`, `NBANDS`/k-mesh treated as convergence parameters, not cosmetic defaults — see below) + parse (`parse_optical_calculation` -> `DielectricFunction`) wired; absorption coefficient/reflectivity/EELS loss function (`absorption_coefficient`/`reflectivity`/`energy_loss_function`) all derived from the same parsed tensor via `dielectric.py` (shared with `xas.py`'s SCH intensities, not duplicated); the deliverable is **sub-gap absorption** from defect in-gap states (`subgap_absorption` + `plotting.plot_subgap_absorption`), and, independent of the supercell, the **per-defect absorption cross-section** (`absorption_cross_section`, `defect_absorption` at a real concentration, `spec optical das`, `plotting.plot_differential_absorption`) — independent-particle approximation only, no excitons (BSE not implemented, see `optical.py`'s module docstring part 6); **written and tested against VASP 6.6.0**, and **checked against a complete real VASP 6.6.0 LOPTICS run** (CdTe, 64 atoms, Γ-centred 2×2×2; not a `tests/data/` fixture): eps1(0) = 9.43 against the DFPT independent-particle head 8.99 (5 %), and an absorption onset of ~0.54 eV (5 % of max) for a 0.68 eV gap with CSHIFT = 0.1. The coarse k-point sampling makes eps2 spiky: the parser is validated, the spectrum itself is not converged |
 | Transient absorption (TAS) | Ground-state `LOPTICS` (+ `LVEL`): the `WAVEDER`'s interband matrix elements, re-weighted with pump-on and pump-off occupations | `tas.py` | setup (`generate_tas_calculation`, `inputs.tas_incar`: LOPTICS + LVEL, symmetry left on, required k-mesh) + parse (`parse_tas_calculation` -> `OpticalTransitions`, which **rebuilds VASP's own LOPTICS eps2 from the WAVEDER on every parse and refuses a mismatch above 1%**) + `transient_absorption(transitions, temperature, carrier_density)` -> a signed `Spectrum(kind="tas")` of Delta alpha in cm^-1, decomposed exactly into bleach / stimulated emission / hole / electron absorption and into band pairs, plus `plotting.plot_tas`. The method is PyTASER's (Aggarwal et al., JOSS 9, 5999 (2024)), reimplemented rather than wrapped; PyTASER is a test-only reference, reproduced to 1e-7 where the two agree. **Bulk host**, with defects added in the dilute limit (`defect_transient_absorption`, `spec tas defect`: the host at the free-carrier densities plus the charge states' cross-sections). Pinned against PyTASER's own VASP 6.3.0 CdTe fixtures (`tests/data/CdTe_prim_LOPTICS/`); VASP 6.6.x's WAVEDER is not yet checked |
@@ -126,6 +126,22 @@ spectrum came back 998/1000 exactly zero. `xas.resolve_nbands` (shared with
 generous default the same way for both, and `generate_xas_calculation`
 warns if the k-mesh in use resolves to a single Gamma point too — see
 `tests/data/README.md` for the full fixture story.
+
+**More bands did not fill that spectrum.** Rerun at `NBANDS=864` on a
+2×2×2 mesh, it is still 998/1000 zero
+([`xas-diagnosis.md`](xas-diagnosis.md)). What is left:
+
+- **The grid.** The fixture's 1,000 points span 28,459–31,645 eV, 3.19 eV
+  apart, and only rows 994 and 995 are non-zero. The package writes
+  `CH_NEDOS` at VASP's default, 1,000; VASP's own tutorial uses 5,000. More
+  bands stretch the same points over a wider span.
+- **`CH_AMPLIFICATION`**, which the tutorial scales with the number of
+  cells (8, 27, 64) and the package never sets.
+- **Not tested yet.** `scripts/xas_diagnostics/` holds nine 2-atom
+  variants, seconds each, that change `CH_NEDOS`, `NBANDS`, `CH_SIGMA` and
+  the k-mesh one at a time. They have not been run, so no default has
+  changed. Until they are, treat a VASP XAS spectrum from this package as
+  unvalidated; the FEFF route does not have this problem.
 
 ## Which VASP binary a calculation needs is now derivable, not guessed
 
@@ -375,14 +391,14 @@ keeps the 168 within 6 Å and the full result as
 
 Statics per defect state against R. Each is one VASP run with forces.
 
-| R (Å) | v_Cd(0), 63 atoms: atoms / statics | v_Cd(0) core-h | NFPP, 208 atoms, around an Fe: atoms / statics | NFPP core-h |
+| R (Å) | v_Cd(0), 63 atoms: atoms / statics | v_Cd(0) core-h | NFPP, 208 atoms, around an Fe: atoms / statics | NFPP core-h, at the measured rate |
 |---|---|---|---|---|
-| 3 | 4 / 24 | 20–39 | 7–9 / 42–54 | 970–1,890 |
-| 3.5 | 4 / 24 | 20–39 | 16–17 / 96–102 | 2,210–3,570 |
-| 4 | 4 / 24 | 20–39 | 25–27 / 150–162 | 3,450–5,670 |
-| 5 | 16 / 96 | 79–157 | 41–43 / 246–258 | 5,660–9,030 |
-| 6 | 28 / 168 | 138–276 | 70–75 / 420–450 | 9,660–15,750 |
-| full | 63 / 378 | 310–620 | 208 / 1,248 | 28,700–43,700 |
+| 3 | 4 / 24 | 20–39 | 7–9 / 42–54 | 450–1,800 |
+| 3.5 | 4 / 24 | 20–39 | 16–17 / 96–102 | 1,030–3,410 |
+| 4 | 4 / 24 | 20–39 | 25–27 / 150–162 | 1,600–5,410 |
+| 5 | 16 / 96 | 79–157 | 41–43 / 246–258 | 2,630–8,620 |
+| 6 | 28 / 168 | 138–276 | 70–75 / 420–450 | 4,490–15,030 |
+| full | 63 / 378 | 310–620 | 208 / 1,248 | 13,350–41,680 |
 
 - **The counts** are from the bulk geometries in `tests/data`: the
   64-atom CdTe cell around one Cd site, and NFPP around each of its 24 Fe
@@ -396,28 +412,67 @@ Statics per defect state against R. Each is one VASP run with forces.
   as it should: those two are not bulk. R = 5.1 Å holds the 4 Te and all
   12 Cd, 96 statics; 5.5 Å, 26 atoms; 6 Å, 28. Every atom beyond 5.1 Å sits
   within 0.25 Å of its bulk site.
-- **NFPP** is costed at the cost plan's 23–35 core-h per 208-atom static.
-  The one real 208-atom NFPP static here, `NFPP_bulk_LEFG_OUTCAR`, took
-  23.4 core-h (3,006 s on 28 cores, ISPIN=2), the low end.
+- **NFPP** is costed at 10.7–33.4 core-h per displacement static, both
+  measured on the three dopant cells (next table): the median run and the
+  mean of all 126, failed attempts included. The whole array cost the
+  mean. The cost plan's 23–35 core-h, used here before, matches the mean
+  and is two to three times the median. The bulk static in `tests/data`,
+  `NFPP_bulk_LEFG_OUTCAR`, took 23.4 core-h (3,006 s on 28 cores,
+  ISPIN=2).
 - **CdTe** is costed at 0.82–1.64 core-h per static. 0.82 is measured: a
   64-atom static, `CdTe_bulk_ICORELEVEL1_OUTCAR`, took 123 s on 24 cores
   at ISPIN=1, 33 SCF steps to EDIFF = 1e-8. New runs go at ISPIN=2
   (`docs/pitfalls.md`, "Known issues"). The real v_Cd(0) statics, at
   ISPIN=2, took 1.73 core-h each (median of 378; the extraction script
-  reads their timings), the top of that range.
+  reads their timings), just above that range.
 - **Every route also needs one Born-charge LEPSILON run.** On 64-atom
   CdTe that took 5.2 core-h (`CdTe_bulk_IR/born_charges/OUTCAR`, 1,560 s
-  on 12 cores). On NFPP it is about 45–280 core-h, *an estimate*: a
-  twentieth of the cost plan's 900–5,600 core-h for 20 LEPSILON runs.
+  on 12 cores). On NFPP it is not measured: no dielectric run has
+  finished on a 208-atom cell. The cost plan's 45–280 core-h (a twentieth
+  of its 900–5,600 for 20 LEPSILON runs) is too low, going by what has
+  run (next table).
 - **The bulk force constants are paid once per material**, not per
   defect: 2 statics for zinc-blende CdTe, by symmetry
   (`tests/data/CdTe_bulk_IR/`). For NFPP's 208-atom cell, Phonopy finds 8
   symmetry operations at `--symprec 0.01` and generates 156
-  displacements, 3,590–5,460 core-h. At the default `--symprec 1e-5` the
-  relaxed cell keeps only 2 operations, and 624. The 104-atom DFPT run
-  costs nothing more, with its 3.24 Å limit.
+  displacements, 1,670–5,210 core-h at the defect cells' rate. At the
+  default `--symprec 1e-5` the relaxed cell keeps only 2 operations, and
+  624. The 104-atom DFPT run costs nothing more, with its 3.24 Å limit.
 - The mlip filler needs no extra DFT beyond fitting or checking the
   potential: the next section has its cost.
+
+**Measured on NFPP.** 208 atoms, PBE+U, ISPIN=2, Γ only, 72 cores on
+BlueBEAR, from `sacct` and the OUTCAR timings. The runs are on the
+`feat/nfpp-spectra` branch, under `studies/2026-10-23_nfpp_tier1` and
+`studies/2026-10-24_nfpp_irloc_rerun`.
+
+| run | median core-h | range | runs |
+|---|---|---|---|
+| displacement static, chained from the reference WAVECAR (EDIFF 1e-8) | 9.2 | 4.2–22.9 | 104 |
+| displacement static from scratch with ALGO = All, where chaining failed | 76 | 25–190 | 22 |
+| every displacement static, failed attempts included | 10.7 (mean 33.4) | | 126; 4,213 core-h in all |
+| reference cell to EDIFF 1e-8 | 56–61 (Mo 142, with its NELM retry) | | 3 |
+| XPS static (ALGO = All, EDIFF 1e-6, from scratch) | 46 | 23–92 | 17 |
+| EFG static | 29 | 19–132 | 17 |
+| hyperfine, two stages | 25 | 18–90 | 17 |
+| optical, two stages with LOPTICS | 185 (stage 2, ALGO = Exact, alone 111) | 123–389 | 17 |
+| a static that stopped unconverged at NELM = 200 (56 cores) | 108 | 96–127 | 129; 13,703 core-h in all |
+
+- **A displacement is cheap only when it starts from the reference
+  WAVECAR.** From scratch these cells converge only with ALGO = All, at
+  eight times the cost.
+- **An unconverged static costs more than a converged one and gives
+  nothing.** The first array ran the default algorithm; 123 of its 126
+  displacement statics stopped at NELM. `spec ir parse` now refuses such a
+  run ([`pitfalls.md`](pitfalls.md#vasp-exits-0-at-nelm)).
+- **No dielectric run has finished on these cells.** The three
+  Born-charge donors have no gap at PBE+U, so only their ground states ran,
+  at 98–315 core-h each. One LCALCEPS run on the 104-atom host was
+  cancelled at 688 core-h, before its first field direction finished; its
+  README extrapolates 1,500–2,000 core-h a run. The 104-atom DFPT run
+  (IBRION 8) took 9,860 core-h.
+- The 17 cells' XPS, EFG, hyperfine and optical runs cost 6,227 core-h in
+  all, reruns included.
 
 ## The mlip filler: a potential for the far field
 
@@ -639,6 +694,22 @@ check against the full 378-static result, criteria written before the run:
 - A model trained on a GPU loads only on a GPU: check it there
   (`--device cuda`).
 
+**As downloaded, on three other systems** (MACE-MPA-0, an A100 on
+BlueBEAR, job 60706188, 2026-11-04; the outputs are on BlueBEAR, not in
+this repository). It fails every screen:
+
+| system | result |
+|---|---|
+| an 11-atom oxychalcogenide from the group's store, whole cell | 4 modes below −20 cm⁻¹; 0.60 eV/Å left on the atoms at the DFT geometry |
+| a second one, whole cell | modes 43.7 cm⁻¹ from DFT on average, 138.7 at worst (screen: 5 and 15) |
+| NFPP bulk, 208 atoms, whole cell | refused by the reciprocity guard: 0.0231 eV/Å² against 0.01 |
+| NFPP with Ti, Nb, Mo on Fe: the gate | force RMSE 98.6, 89.8, 98.0 meV/Å (20); frequencies 56.7, 42.2, 18.1 cm⁻¹ on average (2); overlaps 0 |
+
+- For NFPP the gate also names a level mismatch: the model's training
+  data used other U values for Fe and the dopant than the PBE+U runs.
+- So no potential is validated as the filler on any system yet. On CdTe
+  the fine-tuned one is the nearest.
+
 ### Which model, which head, and which level of theory
 
 `--model` takes a name, a MACE model file or `module:function`; `spec info`
@@ -678,14 +749,16 @@ record applies to its head only.
 
 | step | v_Cd(0), 63 atoms, R = 5.1 Å | NFPP, 208 atoms, R = 4 Å |
 |---|---|---|
-| displacement statics (needed by every filler) | 96, 79–157 core-h | 150–162, 3,450–5,670 core-h |
-| rattled statics, 40 to train and 10 held out | 50, 41–82 core-h | 50, 1,150–1,750 core-h |
+| displacement statics (needed by every filler) | 96, 79–157 core-h | 150–162, 1,600–5,410 core-h |
+| rattled statics, 40 to train and 10 held out | 50, 41–82 core-h | 50, 540–1,670 core-h |
 | relaxation steps | already run | already run |
 | fine-tuning | under 1 GPU-h | under 1 GPU-h |
 | force calls per parse: 1 + 6 per atom outside R, + up to 24 for the guard | up to 307 | up to 1,123 |
 
 - The core-h per static are the hybrid Hessian's (previous section):
-  0.82–1.64 for 63-atom CdTe, 23–35 for 208-atom NFPP.
+  0.82–1.64 for 63-atom CdTe, 10.7–33.4 for 208-atom NFPP. The NFPP rate
+  is measured on single displacements chained from the reference WAVECAR.
+  Whether a rattled cell converges from it as well is not measured.
 - **On a CPU**, one MACE-MPA-0 force call on 64-atom CdTe took 0.83 s
   (float64, an Intel i5-10210U laptop with 4 threads): a v_Cd(0) parse at
   R = 5.1 Å is about 4 minutes. For 208 atoms, *estimated* linear in the
@@ -795,11 +868,14 @@ mode for per-mode Raman, so per-mode Raman stays cheaper for up to
 3 × (displaced atoms) modes. On v_Cd(0) at R = 5 Å: 96 LEPSILON runs,
 ≈ 500 core-h at the 5.2 core-h a 64-atom CdTe LEPSILON took at ISPIN=1
 (`CdTe_bulk_IR/born_charges/OUTCAR`; *about twice that* at the ISPIN=2 new
-runs need), against ≈ 94 core-h for the 9 modes done per mode. On NFPP at R = 4 Å: 150–162 runs, ≈ 6,750–45,000 core-h, an
-*estimate* at the cost plan's 45–280 core-h per LEPSILON, against
-900–5,600 for 10 modes. It pays when more modes are wanted than that, or
-when nobody knows in advance which modes carry the defect: then it gives
-all of them, and IR, from one set of runs.
+runs need), against ≈ 94 core-h for the 9 modes done per mode. On NFPP at
+R = 4 Å it is 150–162 dielectric runs, against 20 for 10 modes. Their cost
+is not measured: no dielectric run has finished on a 208-atom NFPP cell,
+and what has run puts one far above the cost plan's 45–280 core-h
+("Measured on NFPP", above). At the 1,500–2,000 core-h extrapolated for
+the 104-atom host, 150 runs are over 225,000 core-h. It pays when more
+modes are wanted than that, or when nobody knows in advance which modes
+carry the defect: then it gives all of them, and IR, from one set of runs.
 
 **Without any defect DFT: projection onto bulk Γ modes.** `spec raman
 parse --ir-dir D --projection --bulk-tensors B` follows Hashemi et al.,
@@ -1374,10 +1450,54 @@ species is one site, the result is the one-line route's. `pair_sites`
 finds each atom's own site in a shuffled, relaxed cell, and the vacancy
 and the substituted site.
 
-**Not done:** EXAFS (the site-resolved pattern of XAS, on χ(k)); a
-visibility table or scan for TAS; Raman absolute cross-sections; the local
-field; and a check of the sample sum on real defect spectra beyond the NMR
-shieldings.
+**Run on real defects: doped NFPP.** Ti, Nb and Mo on Fe and the Na
+vacancy: 16 defect states and the bulk, 208 atoms each, PBE+U, summed at
+x = 0.05 in the reducing and the oxidising limit. The runs and
+their results are on the `feat/nfpp-spectra` branch
+(`studies/2026-10-23_nfpp_tier1`, `studies/2026-10-23_nfpp_xas`).
+None is compared with a measured spectrum yet.
+
+- **These samples are not dilute.** P(overlap) is 0.12–0.26 for UV-Vis and
+  0.25–0.49 at R = 6 Å for XPS and XANES, against the 0.05 the sum warns
+  at. The spectra are the independent-defect model past where it holds.
+- **UV-Vis.** The oxidising samples gain a band at 1.0–1.4 eV, about five
+  times the bulk's tail there, from the neutral Na vacancy. Nb's reducing
+  sample has a band at 1.9–2.6 eV from Nb on Fe.
+- **XPS**, each site against its own bulk site. The Na 1s, P 2p and O 1s
+  lines move by at most 16 meV and change by 2–8% of the bulk's peak. The
+  oxidising Fe 2p line gains a shoulder at +4.6 eV, 2.2–2.4% of the line:
+  the Fe that holds the neutral Na vacancy's hole. It is an initial-state
+  shift, so a measured one would be smaller.
+- **XANES** (FEFF), the 18 sums at the host edges. The largest change in
+  each sample, as a fraction of the bulk's maximum:
+
+  | sample | Na K | P K | Fe K |
+  |---|---|---|---|
+  | Ti, reducing | 1.9% | 0.5% | 2.1% |
+  | Ti, oxidising | 4.3% | 1.5% | 2.8% |
+  | Nb, reducing | 2.0% | 1.1% | 2.1% |
+  | Nb, oxidising | 5.6% | 3.3% | 3.2% |
+  | Mo, reducing | 1.9% | 0.9% | 2.0% |
+  | Mo, oxidising | 4.2% | 1.9% | 2.7% |
+
+  FEFF gives each site its own energy window, shifted by up to 0.6 eV, so
+  the sum keeps the range every site has: it trimmed 0.46 eV at the bottom
+  and 1.13 eV at the top. Mo's Na and Fe sums needed 22 sites rerun
+  ([`backends.md`](backends.md#when-a-site-gives-up-on-bad-counts)).
+- **The dopants' own K edges are parsed, not summed.** The bulk has no Ti,
+  Nb or Mo site to take the excess against, so `spec sample` has no route
+  for them. Compare a dopant edge between cells, or with a reference
+  compound.
+- **EFG.** `spec nmr parse` read all 17 cells. `spec sample` has no route
+  for quadrupolar parameters, so they are not summed. The ⁵⁷Fe quadrupole
+  splittings are 2.45–3.46 mm/s, except for one Fe in each neutral
+  Na-vacancy cell at 0.83 and 0.85 mm/s: the same Fe as the XPS shoulder.
+
+**Not done:** a comparison of any sample sum with a measured spectrum; a
+sum for a species the bulk does not have (a dopant's own XPS line or
+edge); routes for EFG, hyperfine and Mössbauer parameters, EELS, and EXAFS
+(the site-resolved pattern of XAS, on χ(k)); a visibility table or scan
+for TAS; Raman absolute cross-sections; and the local field.
 
 ## XRD: the average crystal, not the supercell
 
