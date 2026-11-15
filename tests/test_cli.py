@@ -2420,6 +2420,30 @@ def doped_json(tmp_path):
     return path
 
 
+def test_xanes_setup_from_a_magnetic_doped_entry_records_feff_ran_without_spin(doped_json, tmp_path):
+    """The FEFF route takes no INCAR, so a magnetic source's spin is not
+    inherited: the setup warns, and the manifest carries the record."""
+    import yaml
+    from monty.serialization import dumpfn, loadfn
+
+    entries = loadfn(str(doped_json))
+    entries["v_Cd_0"].calculation_metadata = {
+        "run_metadata": {"defect_incar": {"ISPIN": 2, "MAGMOM": [0.0] * 31 + [1.0] * 32}}
+    }
+    dumpfn(entries, str(doped_json))
+
+    out = tmp_path / "xanes"
+    with pytest.warns(UserWarning, match="without spin"):
+        assert cli.main([
+            "xanes", "setup", "--from-json", str(doped_json), "--defect-entry", "v_Cd_0",
+            "--absorber-species", "Te", "--cluster-radius", "4.0", "--max-radius", "3.0",
+            "--output-dir", str(out),
+        ]) == 0
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"] == "none"
+    assert provenance["source_magnetism"] == "magnetic"
+
+
 def test_list_shows_the_names_to_pass_to_defect_entry(doped_json, capsys):
     assert cli.main(["list", "--from-json", str(doped_json)]) == 0
     out = capsys.readouterr().out

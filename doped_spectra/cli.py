@@ -3785,6 +3785,9 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
             )
 
         _default_max_radius(args, structure, args.absorber_species, "feff")
+        # FEFF takes no INCAR: what a doped entry's source calculation did
+        # about spin goes in as a fact for the manifest, and a warning.
+        context = getattr(args, "_defect_context", None)
 
         def _setup_feff(output_dir: Path) -> dict:
             return xas.generate_xas_calculation(
@@ -3794,6 +3797,7 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
                 exchange=args.exchange, scf_radius=args.scf_radius,
                 feff_spectrum=args.feff_spectrum,
                 feff_tags=_parse_incar_overrides(args.feff_tag) or None,
+                source_magnetism=context.magnetism if context is not None else None,
             )
 
         return _run_setup(args, _setup_feff, structure)

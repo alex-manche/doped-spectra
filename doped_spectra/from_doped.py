@@ -1551,6 +1551,11 @@ def for_calculation(
     if "defect_frac_coords" in parameters and context.defect_frac_coords is not None:
         supplied["defect_frac_coords"] = context.defect_frac_coords
 
+    # FEFF takes no INCAR, so what the source did about spin reaches it as
+    # a fact to record, and to warn on, rather than as ISPIN and MAGMOM.
+    if "source_magnetism" in parameters and kwargs.get("backend", "vasp") == "feff":
+        supplied["source_magnetism"] = context.magnetism
+
     for key, value in supplied.items():
         kwargs.setdefault(key, value)
 

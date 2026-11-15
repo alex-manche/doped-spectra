@@ -38,6 +38,22 @@ charge is dropped from the FEFF input, with a warning, because a cluster
 of neutral-atom potentials has no counterpart for it; the manifest
 records it as `net_charge_dropped`.
 
+FEFF is run **without spin**, whatever the source calculation did. Its
+spin-dependent mode takes a `SPIN` card and a spin amplitude for each
+potential (the `spinph` column of `POTENTIALS`); this backend writes no
+`SPIN` card, and pymatgen's `POTENTIALS` has `spinph = 0` on every row.
+Every FEFF manifest therefore records `spin_treatment: none`, beside what
+is known of the source: `source_magnetism` is `magnetic`, `non_magnetic`
+or `unknown`, read from a doped entry's source INCAR (ISPIN and MAGMOM)
+or from `magmom` site properties on the structure, never guessed from the
+composition. A magnetic source gets a warning at setup, since whatever in
+the spectrum depends on the exchange splitting of the valence states is
+then that of a spin-averaged calculation. A bare `--structure` file
+carries neither, so it is recorded as `unknown` and not warned about.
+`--feff-tag SPIN=...` is passed through and recorded, but the spin
+amplitudes stay zero. The parsed spectra carry `spin_treatment` in their
+metadata.
+
 `spec xanes` is the near-edge region's own subcommand: it defaults to
 `--backend feff` (the route this page recommends) and fixes the region, so
 the `--backend feff --feff-spectrum XANES` pair above is implied rather

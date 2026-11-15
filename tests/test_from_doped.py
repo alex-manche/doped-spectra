@@ -961,6 +961,27 @@ def test_for_calculation_feff_takes_no_incar_and_drops_the_net_charge(entry, tmp
     assert info["entries"]
 
 
+def test_for_calculation_tells_feff_what_the_source_did_about_spin(entry, tmp_path):
+    """FEFF takes no INCAR, so the source's ISPIN and MAGMOM cannot be
+    inherited; they arrive as the fact that FEFF is being run without the
+    spin the source had, which is warned about and recorded."""
+    import yaml
+
+    from doped_spectra.xas import generate_xas_calculation
+
+    _with_source_incar(entry, **MAGNETIC_INCAR)
+    with pytest.warns(UserWarning, match="without spin"):
+        from_doped.for_calculation(
+            entry, generate_xas_calculation, technique="xas",
+            potcar_path=None, absorber_species="Te", backend="feff",
+            max_radius=3.0, cluster_radius=4.0, output_dir=tmp_path / "feff",
+        )
+    provenance = yaml.safe_load((tmp_path / "feff" / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"] == "none"
+    assert provenance["source_magnetism"] == "magnetic"
+    assert provenance["source_magnetism_why"] == from_doped.magnetic_state(MAGNETIC_INCAR)[1]
+
+
 def test_a_generated_entry_inherits_nothing_and_says_so(entry):
     """The common case, and it must not pretend: an entry that was never
     parsed from output carries no INCAR, so every setting is a default
