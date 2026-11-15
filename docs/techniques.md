@@ -786,13 +786,31 @@ from ± pairs:
 | LEPSILON | 1e-8 | 0.04 | 0.04116 | 9.5e-6 | 4,330 |
 | LEPSILON | 1e-6 | 0.005 | 0.04123 | 4.9e-4 | 84 |
 | LEPSILON | 1e-6 | 0.01 | 0.04123 | 6.1e-4 | 68 |
+| LEPSILON | 1e-6 | 0.02 | 0.04122 | 8.4e-4 | 49 |
+| LEPSILON | 1e-6 | 0.04 | 0.04116 | 2.6e-4 | 157 |
 | LCALCEPS | 1e-8 | 0.01 | 0.03838 | 0.034 | 1.1 |
 | LCALCEPS | 1e-8 | 0.02 | 0.03831 | 0.012 | 3.4 |
 
-- LEPSILON is well above the noise at the default, 0.01 Å and EDIFF = 1e-8.
-  EDIFF = 1e-6 agrees to 1% at 0.005 Å, with fewer SCF steps.
+- **The defaults are 0.01 Å and EDIFF = 1e-6** on the `--with-epsilon`
+  statics (`ir.WITH_EPSILON_EDIFF`; the force-only statics and
+  `born_charges/` keep 1e-8). At 0.01 Å, EDIFF = 1e-6 gives the dε/du of
+  1e-8 to five figures and the same forces to 2e-6 eV/Å (the moved Cd's
+  force constants to 1.5e-4 eV/Å², 3e-5 of its self term), and the eight
+  runs took 104 core-h against 180. What it costs is noise: 6e-4 Å⁻¹ on
+  each component instead of 2e-5, a signal-to-noise of 68 instead of
+  2,420. That clears the bar the study set before the run (30) on CdTe's
+  0.041 Å⁻¹; a defect mode whose atomic tensors are much weaker wants
+  `--incar EDIFF=1e-8`, which the setup records (`ediff`, `ediff_from` in
+  the manifest). One non-magnetic cell was measured; the parse's own
+  signal-to-noise is the check on any other.
 - **LCALCEPS at these displacements is mostly noise**, and 7% below
-  LEPSILON. Those four runs used `vasp_gam`; the others `vasp_std`.
+  LEPSILON, so the setup warns at a `--distance` below 0.02 Å
+  (`ir.LCALCEPS_MIN_DISTANCE_ANG`). At 0.02 Å it is 3.4 times the noise,
+  just above the parse's warning level, and nothing larger was measured.
+  Those four runs used `vasp_gam`; the others `vasp_std`.
+- The twenty tensors are a fixture
+  (`tests/data/CdTe_eps_displacement_noise.json`), and the table is
+  recomputed from them in `tests/test_atomic_raman.py`.
 
 **What it costs.** Six dielectric runs per displaced atom, against two per
 mode for per-mode Raman, so per-mode Raman stays cheaper for up to

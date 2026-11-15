@@ -388,16 +388,28 @@ def test_fill_flags_are_checked_before_any_parse(tmp_path, capsys):
 
 def test_ir_setup_with_epsilon_writes_dielectric_statics(cdte_supercell_contcar, tmp_path, capsys):
     out = tmp_path / "ir"
-    assert cli.main([
-        "ir", "setup", "--structure", str(cdte_supercell_contcar), "--displace-within", "3",
-        "--defect-frac-coords", "0", "0", "0", "--with-epsilon", "--epsilon-method", "lcalceps",
-        "--output-dir", str(out),
-    ]) == 0
-    assert "also computes eps (lcalceps)" in capsys.readouterr().out
+    setup = ["ir", "setup", "--structure", str(cdte_supercell_contcar), "--displace-within", "3",
+             "--defect-frac-coords", "0", "0", "0", "--with-epsilon"]
+    # LCALCEPS at the default 0.01 A: written, with a warning that it was
+    # 1.1 times the noise there (studies/2026-10-15_eps_displacement_noise)
+    with pytest.warns(UserWarning, match="LCALCEPS at a displacement of 0.01 A"):
+        assert cli.main([*setup, "--epsilon-method", "lcalceps", "--output-dir", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "also computes eps (lcalceps)" in printed and "EDIFF = 1e-06" in printed
     incar = (out / "phonon_displacements" / "disp-001" / "INCAR").read_text()
-    assert "LCALCEPS = True" in incar and "NCORE = 1" in incar
+    assert "LCALCEPS = True" in incar and "NCORE = 1" in incar and "EDIFF = 1e-06" in incar
+    assert "EDIFF = 1e-08" in (out / "born_charges" / "INCAR").read_text()
     provenance = yaml.safe_load((out / "partial_hessian.yaml").read_text())["provenance"]
     assert provenance["with_epsilon"] is True and provenance["epsilon_method"] == "lcalceps"
+    assert provenance["ediff"] == pytest.approx(1e-6) and provenance["ediff_from"] == "the --with-epsilon default"
+
+    # an EDIFF typed with --incar is the one written, on both steps
+    tight = tmp_path / "tight"
+    assert cli.main([*setup, "--incar", "EDIFF=1e-8", "--output-dir", str(tight)]) == 0
+    assert "EDIFF = 1e-08" in capsys.readouterr().out
+    assert "EDIFF = 1e-08" in (tight / "phonon_displacements" / "disp-001" / "INCAR").read_text()
+    provenance = yaml.safe_load((tight / "partial_hessian.yaml").read_text())["provenance"]
+    assert provenance["ediff"] == pytest.approx(1e-8) and provenance["ediff_from"] == "phonon_incar_settings"
 
     assert cli.main([
         "ir", "setup", "--structure", str(cdte_supercell_contcar), "--epsilon-method", "lcalceps",

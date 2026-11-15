@@ -133,6 +133,19 @@ _IDENTITY = np.eye(3, dtype=int)
 
 _MANIFEST_SCHEMA_VERSION = 1
 
+# The SCF convergence of the ``with_epsilon`` statics where EDIFF is not
+# given, and the displacement below which LCALCEPS warns. Both measured, on
+# 64-atom CdTe with one Cd moved along x
+# (studies/2026-10-15_eps_displacement_noise). At 0.01 A, EDIFF 1e-6
+# gives the d(eps)/du of 1e-8 to five figures and forces within 2e-6 eV/A
+# of it, for 0.58 of the compute. What it costs is noise: each component of
+# d(eps)/du scatters by 6e-4 per A instead of 2e-5, 68 times below CdTe's
+# signal instead of 2,400 times, so a weakly Raman-active defect mode wants
+# EDIFF 1e-8 back. LCALCEPS at EDIFF 1e-8 gave a d(eps)/du 1.1 times its
+# noise at 0.01 A and 3.4 times at 0.02 A, 7% below LEPSILON's at both.
+WITH_EPSILON_EDIFF = 1e-6
+LCALCEPS_MIN_DISTANCE_ANG = 0.02
+
 # How far Sum_a Z*_a may sit from zero before ``_warn_if_born_sum_nonzero``
 # says so, in units of e. The quantity it guards is an integer away from
 # zero when it is wrong (see ``born_charge_sum``), so this only has to
@@ -348,7 +361,12 @@ def generate_ir_calculation(
     forces are there as before, so the one set of runs gives the force
     constants for IR and d(eps)/du for every displaced atom, from which
     ``atomic_raman.py`` builds the Raman tensor of any mode. Recorded in
-    ``ir_manifest.yaml`` (and ``partial_hessian.yaml``).
+    ``ir_manifest.yaml`` (and ``partial_hessian.yaml``). These statics
+    converge to ``WITH_EPSILON_EDIFF`` (1e-6) unless ``phonon_incar_settings``
+    gives an EDIFF, where the force-only statics, the rattled ones and
+    ``born_charges/`` keep 1e-8; the manifest records which
+    (``ediff``, ``ediff_from``). LCALCEPS at a ``distance`` below
+    ``LCALCEPS_MIN_DISTANCE_ANG`` (0.02 A) warns: see the constants.
 
     ``displace_within`` (Angstrom, with ``defect_frac_coords``): displace
     only the atoms within that distance of the defect, +/- along x, y and
@@ -411,7 +429,8 @@ def generate_ir_calculation(
     dict with keys ``phonon`` (the ``Phonopy`` object, dataset populated but
     *not* force constants — that needs ``parse_force_sets``),
     ``phonopy_yaml``, ``manifest_path`` (``ir_manifest.yaml``),
-    ``displacement_dirs``, ``born_charges_dir``.
+    ``displacement_dirs``, ``born_charges_dir``, ``epsilon`` (what the
+    manifest records of ``with_epsilon``).
     """
     _require_phonopy()
     from phonopy.interface.vasp import write_vasp
@@ -426,18 +445,35 @@ def generate_ir_calculation(
             "the displacement statics compute forces and no dielectric tensor"
         )
     method = str(epsilon_method).strip().lower() if with_epsilon else None
-    incar = (
-        raman_dielectric_incar(phonon_incar_settings, method=method)
-        if with_epsilon else phonon_incar(phonon_incar_settings)
-    )
-    born_incar = born_charges_incar(born_incar_settings)
     epsilon_record = {"with_epsilon": bool(with_epsilon), "epsilon_method": method}
+    if with_epsilon:
+        settings = dict(phonon_incar_settings or {})
+        given = any(str(tag).strip().upper() == "EDIFF" for tag in settings)
+        if not given:
+            settings["EDIFF"] = WITH_EPSILON_EDIFF
+        incar = raman_dielectric_incar(settings, method=method)
+        epsilon_record["ediff"] = float(incar["EDIFF"])
+        epsilon_record["ediff_from"] = "phonon_incar_settings" if given else "the --with-epsilon default"
+        if method == "lcalceps" and distance < LCALCEPS_MIN_DISTANCE_ANG - 1e-9:
+            warnings.warn(
+                f"LCALCEPS at a displacement of {distance:g} A, below {LCALCEPS_MIN_DISTANCE_ANG:g} A: "
+                "on 64-atom CdTe its d(eps)/du was 1.1 times the noise at 0.01 A and 3.4 times at "
+                "0.02 A, and 7% below LEPSILON's at both "
+                "(studies/2026-10-15_eps_displacement_noise). Use a displacement of "
+                f"{LCALCEPS_MIN_DISTANCE_ANG:g} A or more (--distance), or LEPSILON where the "
+                "functional allows it; the parse measures the signal-to-noise of the runs either way.",
+                stacklevel=2,
+            )
+    else:
+        incar = phonon_incar(phonon_incar_settings)
+    born_incar = born_charges_incar(born_incar_settings)
 
     if displace_within is not None:
         info = _generate_partial_ir_calculation(
             structure, output_dir, distance, displace_within, defect_frac_coords,
             incar, born_incar, kpts, potcar_path, epsilon_record,
         )
+        info["epsilon"] = dict(epsilon_record)
         return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
                             phonon_incar_settings, kpts, potcar_path)
 
@@ -498,6 +534,7 @@ def generate_ir_calculation(
         "manifest_path": manifest_path,
         "displacement_dirs": disp_dirs,
         "born_charges_dir": born_dir,
+        "epsilon": dict(epsilon_record),
     }
     return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
                         phonon_incar_settings, kpts, potcar_path)

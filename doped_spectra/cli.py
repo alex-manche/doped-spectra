@@ -1731,7 +1731,8 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
             print(f"Rattled statics: {args.rattled}, every atom moved within {args.rattle_amplitude:g} A, "
                   "for training a potential ('spec ir mlip-data').")
         if args.with_epsilon:
-            print(f"Every displacement static also computes eps ({args.epsilon_method}): the same runs "
+            print(f"Every displacement static also computes eps ({args.epsilon_method}), at "
+                  f"EDIFF = {info['epsilon']['ediff']:g} ({info['epsilon']['ediff_from']}): the same runs "
                   "give the force constants and d(eps)/du of every displaced atom, for Raman "
                   "('spec raman parse --ir-dir').")
         if args.displace_within is not None:
@@ -2042,12 +2043,14 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
         "--with-epsilon", action="store_true",
         help="Compute the dielectric tensor in every displacement static too, so the same runs "
              "give d(eps)/du of each displaced atom: Raman for every mode ('spec raman parse "
-             "--ir-dir'). Each static then costs a LEPSILON (or LCALCEPS) run",
+             "--ir-dir'). Each static then costs a LEPSILON (or LCALCEPS) run, converged to "
+             "EDIFF = 1e-6 unless --incar EDIFF=... says otherwise (born_charges/ keeps 1e-8)",
     )
     setup.add_argument(
         "--epsilon-method", choices=("lepsilon", "lcalceps"), default="lepsilon",
         help="With --with-epsilon: how eps is computed, as for 'spec raman setup' "
-             "(see inputs.raman_dielectric_incar)",
+             "(see inputs.raman_dielectric_incar). lcalceps warns at a --distance below 0.02 A, "
+             "where its eps differences were measured to be noise",
     )
     setup.add_argument(
         "--rattled", type=int, default=0, metavar="N",
