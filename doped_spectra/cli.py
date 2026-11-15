@@ -2215,6 +2215,19 @@ def _read_elastic_tensor(path) -> np.ndarray:
     return tensor
 
 
+def _elastic_tensor_file_cell(path) -> dict | None:
+    """The cell an --elastic-tensor file says its tensor was measured on
+    ('cell', as xrd.elastic_tensor_from_strains records it), or None."""
+    data = json.loads(Path(path).read_text())
+    cell = data.get("cell") if isinstance(data, dict) else None
+    if cell is None:
+        return None
+    lattice = cell.get("lattice_A") if isinstance(cell, dict) else None
+    if not isinstance(cell, dict) or (lattice is not None and np.shape(lattice) != (3, 3)):
+        raise CLIError(f"{path}: 'cell' must be an object with 'lattice_A' (3x3, A) and 'printed_stress_kB'")
+    return {**cell, "from": str(path)}
+
+
 def _cmd_xrd_pattern(args: argparse.Namespace) -> int:
     from . import xrd
     from .hessian import supercell_matrix
@@ -2264,14 +2277,22 @@ def _cmd_xrd_sample(args: argparse.Namespace) -> int:
             sample.technique_dirs(file, name, "xrd")
     except defects_file.DefectsFileError as exc:
         raise CLIError(str(exc)) from None
+    elastic_cell = None
     if args.elastic:
         elastic = xrd.cubic_elastic_constants(*args.elastic)
     elif args.elastic_outcar:
         elastic = xrd.read_elastic_moduli(args.elastic_outcar)
+        elastic_cell = xrd.read_elastic_cell(args.elastic_outcar)
     elif args.elastic_tensor:
         elastic = _read_elastic_tensor(args.elastic_tensor)
+        elastic_cell = _elastic_tensor_file_cell(args.elastic_tensor)
     else:
         elastic = None
+    if args.elastic_cell:
+        if elastic is None:
+            raise CLIError("--elastic-cell with --no-strain: no elastic constants are used, so there is no cell "
+                           "of theirs to compare")
+        elastic_cell = xrd.read_elastic_cell(args.elastic_cell)
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     patterned, reference, record = xrd.sample_from_defects_file(
@@ -2279,6 +2300,7 @@ def _cmd_xrd_sample(args: argparse.Namespace) -> int:
         stress_sign=args.vasp_stress_sign, allow_charged=args.allow_charged, temperature=args.temperature,
         max_dropped=args.max_dropped, wavelength=args.wavelength, two_theta_range=tuple(args.two_theta),
         probe=args.probe, debye_waller=_debye_waller(args.debye_waller), resolution_deg=args.resolution,
+        elastic_cell=elastic_cell,
     )
     _write_spectrum_json(patterned, output / "sample_xrd.json")
     _write_spectrum_json(reference, output / "bulk_xrd.json")
@@ -2287,6 +2309,8 @@ def _cmd_xrd_sample(args: argparse.Namespace) -> int:
         print(f"  {label}: {part['superlattice_reflections_dropped']} superlattice reflections of its cell dropped"
               + (f"; relaxation volume {part['relaxation_volume_A3']:+.3g} A^3" if "relaxation_volume_A3" in part
                  else ""))
+    if "elastic_tensor_cell" in record:
+        print(f"  elastic constants' cell: {record['elastic_tensor_cell']['note']}")
     if record["delta_a_over_a"] is not None:
         print(f"  delta a / a = {record['delta_a_over_a']:+.3e}  ({record['lattice_strain_from']})")
     else:
@@ -2366,9 +2390,16 @@ def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
     elastic.add_argument("--elastic-tensor", default=None, metavar="FILE",
                          help="A JSON file with the host's 6x6 elastic tensor in GPa, Voigt order xx yy zz yz xz xy: "
                               "a bare 6x6 list, or an object with it under 'elastic_gpa' (as "
-                              "xrd.elastic_tensor_from_strains is written out)")
+                              "xrd.elastic_tensor_from_strains is written out; its 'cell' is then compared with "
+                              "the host supercell's)")
     elastic.add_argument("--no-strain", action="store_true",
                          help="Leave the lattice unstrained: only the amplitudes change (recorded)")
+    sample_stage.add_argument(
+        "--elastic-cell", default=None, metavar="FILE",
+        help="The cell the elastic constants were measured on, when they do not say: the OUTCAR of the run they "
+             "came from (its cell and stress), or a structure file. Compared with the host supercell's and "
+             "recorded; --elastic-outcar, and an --elastic-tensor file with 'cell', carry their own",
+    )
     sample_stage.add_argument("--vasp-stress-sign", type=int, choices=(-1, 1), default=None,
                               help="Override the sign of VASP's printed stress (default -1, measured: VASP prints pressure; xrd.VASP_STRESS_SIGN); recorded")
     sample_stage.add_argument("--allow-charged", action="store_true",

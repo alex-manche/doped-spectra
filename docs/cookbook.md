@@ -238,8 +238,14 @@ model; TAS is not a `spec sample` mixture.
 
 ```bash
 spec xrd pattern --structure bulk/CONTCAR --output xrd.json
-spec xrd sample --bulk-structure bulk/CONTCAR --bulk-supercell bulk_sc/CONTCAR --defects defects.yaml --elastic-outcar bulk/elastic/OUTCAR --resolution 0.01 --output-dir xrd
+spec xrd sample --bulk-structure bulk/CONTCAR --bulk-supercell bulk_sc --defects defects.yaml --elastic-outcar bulk/elastic/OUTCAR --resolution 0.01 --output-dir xrd
 ```
+
+`--bulk-supercell` is the pristine supercell's run directory (its OUTCAR
+is read). `--elastic-tensor tensor.json` takes a 6×6 instead of the
+IBRION = 6 OUTCAR; if the file does not say which cell it was measured on,
+add `--elastic-cell` with that run's OUTCAR, so that the cell is compared
+with the host supercell's and the mismatch recorded.
 
 ## Spectra at real concentrations: `spec sample`
 

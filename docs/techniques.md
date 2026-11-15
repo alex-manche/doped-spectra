@@ -1449,12 +1449,31 @@ N_X the mean strain is ε̄_ij = Σ_X N_X S_ijkl P_kl^X; in a cubic host,
   a0 the print, +13.27 kB, agrees with −dE/dV from the three energies,
   +14.58 kB. So `xrd.VASP_STRESS_SIGN` is −1; `--vasp-stress-sign`
   overrides it, recorded.
-- Elastic constants are given (`--elastic C11 C12 C44`, cubic) or read
+- Elastic constants are given (`--elastic C11 C12 C44`, cubic), read
   from a VASP IBRION = 6, ISIF = 3 OUTCAR ("TOTAL ELASTIC MODULI", whose
-  rows VASP orders XX YY ZZ XY YZ ZX; they are put in Voigt order). Cubic
-  constants for a non-cubic host are warned about: that is an isotropic
-  approximation. `--no-strain` leaves the lattice alone and keeps the
-  amplitudes.
+  rows VASP orders XX YY ZZ XY YZ ZX; they are put in Voigt order), or
+  read from a JSON file (`--elastic-tensor`: the 6×6 in GPa, Voigt order,
+  as `xrd.elastic_tensor_from_strains` builds it from ± strained statics
+  when IBRION = 6 is too expensive). Cubic constants for a non-cubic host
+  are warned about: that is an isotropic approximation. `--no-strain`
+  leaves the lattice alone and keeps the amplitudes.
+- **The cell the constants were measured on is compared with the defects'
+  host supercell.** The constants are that cell's, and the stresses are
+  the host's. `--elastic-outcar` carries its cell and stress, and so does
+  an `--elastic-tensor` file written from `elastic_tensor_from_strains`
+  (its `cell`); for constants that come without one, `--elastic-cell`
+  names the OUTCAR of the run they came from, or a structure file. The
+  record's `elastic_tensor_cell` has both cells, the integer supercell
+  matrix between them, the strain from one to the other, the volume
+  change and the pressure difference, and above 0.5% linear strain it
+  warns. That threshold is a choice, not a measurement. NFPP is the case
+  this was written for: its tensor was measured on the DFPT cell (18.39 ×
+  10.77 × 6.60 Å), its defects sit in a host of 18.00 × 10.61 × 6.49 Å,
+  and the two are 2.1% and 5.9 GPa apart. How far that moves the constants
+  is not estimated. Constants given without a cell are not compared, and
+  the record says so; a host that is not an integer supercell of the
+  constants' cell in the same orientation gets lengths, angles and
+  pressures recorded, and no strain.
 
 **Charged defects.** The pressure of a charged periodic cell is not
 uniquely defined (Bruneval, Varvenne, Crocombette & Clouet, PRB 91,
