@@ -734,7 +734,10 @@ def describe_level(level: dict | None) -> str:
 def _physics_tags() -> tuple[str, ...]:
     from ..from_doped import _HYBRID_TAGS, PROPAGATED_INCAR_TAGS
 
-    return ("GGA", "METAGGA", "ENMAX", *PROPAGATED_INCAR_TAGS, *_HYBRID_TAGS, "NELECT")
+    # The functional is among the propagated tags too: each tag once.
+    return tuple(dict.fromkeys(
+        ("GGA", "METAGGA", "ENMAX", *PROPAGATED_INCAR_TAGS, *_HYBRID_TAGS, "NELECT")
+    ))
 
 
 def _vasprun(path: Path):

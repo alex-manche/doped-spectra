@@ -192,8 +192,9 @@ calculation's INCAR had `ISPIN = 2` and
 Both halves are now closed on the `doped` route
 ([`doped_integration.md`](doped_integration.md)):
 
-- **Propagation.** `ISPIN`, `MAGMOM`, `NUPDOWN`, `ENCUT`, the `LDAU*`
-  block and `LMAXMIX` are carried over from the source calculation,
+- **Propagation.** The functional (`GGA`, `METAGGA`), `ISPIN`, `MAGMOM`,
+  `NUPDOWN`, `ENCUT`, the `LDAU*` block and `LMAXMIX` are carried over
+  from the source calculation,
   below any `--incar` override. Relaxation control, per-technique
   numerics, smearing, output flags and parallelisation are deliberately
   not, each recorded with its reason in a `doped_provenance.yaml`

@@ -182,6 +182,16 @@ __all__ = [
 # answer, not a refusal.
 
 PROPAGATED_INCAR_TAGS: dict[str, str] = {
+    "GGA": (
+        "the exchange-correlation functional. Absent, VASP takes the "
+        "POTCAR's own (PBE, for the PBE library), so a PBEsol source would "
+        "be probed with a functional its structure was not relaxed at"
+    ),
+    "METAGGA": (
+        "the meta-GGA, for the same reason: absent, an r2SCAN source gets "
+        "a PBE calculation with nothing to say so. Carried, but untested: "
+        "no route in this package has been run at a meta-GGA"
+    ),
     "ISPIN": (
         "whether the calculation is spin-polarised at all. Absent, VASP "
         "silently uses ISPIN=1, which for a magnetic system is a "
@@ -1181,6 +1191,21 @@ def inherited_incar_settings(entry, structure=None) -> tuple[dict, dict]:
     if "NUPDOWN" in settings:
         _warn_if_nupdown_contradicts_magmom(incar, getattr(entry, "name", None) or "defect")
 
+    if _is_set(settings.get("METAGGA")):
+        warnings.warn(
+            f"The source calculation used a meta-GGA (METAGGA = {settings['METAGGA']}), "
+            "and the tag is carried over, so the INCARs written from this entry "
+            "are at its functional. No route in this package has been run at a "
+            "meta-GGA. VASP's LCALCEPS page says density-functional perturbation "
+            "theory is not implemented for functionals that depend explicitly on "
+            "the orbitals, so a run that sets LEPSILON (the Born charges for IR, "
+            "the dielectric tensors for Raman) may stop: the finite-field route "
+            "(--epsilon-method lcalceps) is the one to try. The POTCARs must also "
+            "carry the core's kinetic-energy density (VASP's METAGGA page). Check "
+            "the first run of each kind before trusting the rest.",
+            stacklevel=3,
+        )
+
     present_hybrid = [tag for tag in _HYBRID_TAGS if incar.get(tag)]
     if present_hybrid:
         provenance["skipped"]["hybrid"] = (
@@ -1204,6 +1229,12 @@ def inherited_incar_settings(entry, structure=None) -> tuple[dict, dict]:
         if present:
             provenance["skipped"][", ".join(present)] = reason
     return settings, provenance
+
+
+def _is_set(value) -> bool:
+    """Whether an INCAR string tag names something: not absent, and not
+    VASP's own way of writing "none" (``METAGGA = None``, ``--``)."""
+    return value is not None and str(value).strip().upper() not in ("", "NONE", "--")
 
 
 def _is_true(value) -> bool:
