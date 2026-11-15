@@ -571,6 +571,11 @@ def test_photoemission_parse_forwards_xmin_xmax_and_broadening(tmp_path, monkeyp
     assert captured["xmax"] == 2.0
     assert captured["gaussian"] is None
     assert captured["lorentzian"] == 0.15
+    assert captured["spin_resolved"] is False
+
+    assert cli.main(["photoemission", "parse", "--dir", str(tmp_path), "--spin-resolved",
+                     "--output", str(tmp_path / "out.json")]) == 0
+    assert captured["spin_resolved"] is True
 
 
 @pytest.mark.parametrize("technique", ["optical", "photoemission"])

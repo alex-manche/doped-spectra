@@ -4735,6 +4735,7 @@ def _cmd_photoemission_parse(args: argparse.Namespace) -> int:
     spectrum = photoemission.photoemission_spectrum(
         vasprun_path, weighting=args.weighting, align_to_efermi=not args.no_align, occupied_only=not args.include_unoccupied,
         gaussian=args.gaussian, lorentzian=args.lorentzian, xmin=args.xmin, xmax=args.xmax,
+        spin_resolved=args.spin_resolved,
     )
     output = args.output or str(Path(args.dir) / "photoemission_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -4767,6 +4768,11 @@ def _add_photoemission_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--xmax", type=float, default=None, help="Upper energy bound (eV), same convention as --xmin")
     parse.add_argument("--gaussian", type=_float_or_none, default=0.3, help="Gaussian broadening FWHM (eV); 'none' disables it (default: 0.3)")
     parse.add_argument("--lorentzian", type=_float_or_none, default=None, help="Lorentzian broadening FWHM (eV) (default: none)")
+    parse.add_argument(
+        "--spin-resolved", action="store_true",
+        help="Also write each spin channel's spectrum (metadata 'intensities_by_spin'). The total is "
+             "their sum either way, and 'spin_treatment' in the metadata says so; needs an ISPIN = 2 run",
+    )
     parse.add_argument("--output", default=None)
     parse.add_argument(
         "--u-sweep", action="store_true",

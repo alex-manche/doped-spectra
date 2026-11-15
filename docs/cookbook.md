@@ -200,6 +200,13 @@ spec photoemission setup --structure CONTCAR --output-dir pes --kpoints "4 4 4" 
 spec photoemission parse --dir pes --weighting alka --gaussian 0.3 --output pes.json
 ```
 
+A spin-polarised PDOS is summed over its two channels, which is what a
+measurement without spin resolution sees; the spectrum's metadata says so
+(`spin_channels`, `spin_treatment`). Add `--spin-resolved` to keep each
+channel as well, in `intensities_by_spin` (`up`, `down`), next to the
+unchanged total. In an antiferromagnet the two labels are the cell's, not
+a sublattice's.
+
 ## PL (1D configuration coordinate)
 
 ```bash
