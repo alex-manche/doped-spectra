@@ -118,6 +118,9 @@ def test_capabilities_list_every_family_and_say_what_the_agent_does_for_each(cap
     route = {r["key"]: r for r in out["data"]["routes"]}
     assert route["ir.whole_cell_model"]["availability"]["needs_trained_model"] is True
     assert route["raman.tensor_model"]["evidence"]["level"] == "not_validated"
+    # No eps(+/-Q) run is stored: the per-mode tests read stored modes and a synthetic response.
+    assert route["raman.per_mode"]["evidence"]["level"] == "analytical"
+    assert route["ir.dft_full"]["evidence"]["level"] == "stored_outputs"
     assert route["ir.dft_full"]["availability"]["external_execution"].startswith("needs VASP")
     # The same data through Python.
     assert agent.capabilities()["data"] == out["data"]
