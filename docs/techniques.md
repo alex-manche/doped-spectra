@@ -648,8 +648,10 @@ models, `mace-mh-0` and `mace-mh-1`, need `--model-head`: `omat_pbe`,
 assumed.
 
 The hybrid Hessian joins the model's force constants to the DFT rows at R,
-so the two should be one energy surface. The levels, from the datasets'
-methods sections:
+so the two should be one energy surface. The whole-cell route has no seam,
+but its cell was relaxed, and its Born charges computed, at the DFT's
+level, so the same holds for it. The levels, from the datasets' methods
+sections:
 
 | model, or head | fitted to |
 |---|---|
@@ -661,8 +663,10 @@ methods sections:
 
 The parse reads the DFT runs' functional and per-element U from their
 INCAR (or vasprun.xml), and refuses a model fitted to another one unless
-`--allow-level-mismatch` is given, which records the difference. A model
-of unknown level is recorded as not checked. `spec ir mlip-validate`
+`--allow-level-mismatch` is given, which records the difference
+(`training_level` in the spectrum's record). `--fill mlip` and
+`--backend nep` both do this. A model of unknown level is recorded as not
+checked. `spec ir mlip-validate`
 records the comparison and measures what it does.
 
 On NFPP (PBE+U, U(Fe) = 4.0 eV) every named model differs: the

@@ -1804,9 +1804,9 @@ def _check_model_options(args: argparse.Namespace, *, fill: str, backend: str) -
         raise CLIError("--device is where --model runs: give --model (with --fill mlip or --backend nep)")
     if getattr(args, "model_head", None) is not None and not args.model:
         raise CLIError("--model-head picks a head of --model: give --model (with --fill mlip or --backend nep)")
-    # Only the hybrid Hessian joins the potential to the DFT at a seam (R).
-    if fill != "mlip" and getattr(args, "allow_level_mismatch", False):
-        raise CLIError("--allow-level-mismatch belongs to --fill mlip")
+    # Both model routes check the model's level of theory against the DFT's.
+    if not model_route and getattr(args, "allow_level_mismatch", False):
+        raise CLIError("--allow-level-mismatch belongs to --fill mlip or --backend nep")
 
 
 def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True):
@@ -1882,7 +1882,8 @@ def _mode_source_from_args(args: argparse.Namespace, directory) -> dict:
         raise CLIError(f"--backend {backend} needs --model")
     validation = _validation_from_args(args)
     return {"backend": backend, "provider": _provider_from_args(args),
-            "backend_options": {"validation": validation, "check": not args.no_conservative_check}}
+            "backend_options": {"validation": validation, "check": not args.no_conservative_check,
+                                "allow_level_mismatch": getattr(args, "allow_level_mismatch", False)}}
 
 
 def _print_hybrid_summary(provenance: dict) -> None:
@@ -1969,9 +1970,10 @@ def _add_fill_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--allow-level-mismatch", action="store_true",
-        help="--fill mlip: accept a potential fitted to another level of theory than the DFT runs "
-             "(another functional, or other Hubbard U values), and record the difference; otherwise "
-             "it is refused, since the hybrid Hessian's seam at R would join two energy surfaces",
+        help="--fill mlip or --backend nep: accept a model fitted to another level of theory than the "
+             "DFT runs (another functional, or other Hubbard U values), and record the difference; "
+             "otherwise it is refused, since the hybrid Hessian's seam at R would join two energy "
+             "surfaces, and the whole cell's modes would be of another surface than the cell's own",
     )
     parser.add_argument(
         "--backend", choices=("vasp", "nep"), default="vasp",

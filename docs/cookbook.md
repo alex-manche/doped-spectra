@@ -321,6 +321,10 @@ nothing was renamed.
 - `--localization-radius`/`--min-weight` need `--defect-frac-coords`;
   `--device` needs `--model`; `--mlip-validation` and
   `--no-conservative-check` now also apply to `--backend nep`.
+- `--backend nep` now refuses a model fitted to another functional or
+  Hubbard U than the directory's DFT runs, as `--fill mlip` does (it
+  used to compute the modes without comparing). `--allow-level-mismatch`
+  accepts the difference on either route and records it.
 - `spec sample` refuses `--backend nep`, model flags without `--fill mlip`,
   `--perturbed-radius` for NMR/XPS/XAS, and a `--fill` that no defect
   directory can use. `pl`/`tas` remain accepted only to be refused with
