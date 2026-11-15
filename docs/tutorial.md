@@ -520,6 +520,9 @@ exit 0 having written no spectrum at all (a self-consistent potential that
 stops on "Bad counts found repeatedly" does exactly that). Once every site
 has been tried, it exits 1 naming the sites still without `xmu.dat`, so a
 batch or array task with a hole in it shows as FAILED rather than COMPLETED.
+It keeps FEFF's output in each site's `feff.log`, which `spec xas parse`
+reads: a site whose SCF ran out of iterations still has an `xmu.dat`, and is
+refused unless `--allow-unconverged` ([backends.md](backends.md)).
 
 ### 4.3 Why it's worth the trouble: the CdTe test case
 

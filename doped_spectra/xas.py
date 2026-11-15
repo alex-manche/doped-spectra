@@ -589,15 +589,20 @@ def parse_xas_calculation(
     outcar_name
         ``backend="vasp"`` only: filename to look for inside each
         ``site-*`` directory. Ignored for FEFF directories, which are read
-        via ``xmu.dat``/``feff.inp`` (see ``backends.feff.read_xmu_spectrum``).
+        via ``xmu.dat``/``feff.inp`` (see ``backends.feff.read_xmu_spectrum``),
+        their SCF outcome from ``feff.log`` (``allow_unconverged``).
     metadata
         Merged into every returned ``Spectrum.metadata``.
     allow_unconverged
-        ``backend="vasp"`` only: read a site whose SCF stopped at NELM
-        short of EDIFF anyway, with a warning, recorded in every
-        ``Spectrum.metadata["scf_convergence"]``. By default it is refused
-        (``_convergence.py``): the density check does not see a run whose
-        density still integrates to NELECT.
+        Read a site whose SCF did not converge anyway, with a warning,
+        recorded in every ``Spectrum.metadata["scf_convergence"]``. By
+        default it is refused. ``backend="vasp"``: a run stopped at NELM
+        short of EDIFF (``_convergence.py``), which the density check does
+        not see while its density still integrates to NELECT.
+        ``backend="feff"``: a site whose log says FEFF's SCF ran out of
+        iterations, after which FEFF writes ``xmu.dat`` anyway
+        (``backends.feff.feff_scf_check``). A FEFF site with no log is
+        read and marked ``feff_scf="not_checked"``.
 
     Returns
     -------
@@ -678,6 +683,8 @@ def parse_xas_calculation(
             caller="parse_xas_calculation", command="spec xas parse",
         )
 
+    # Under the gate: the FEFF backend checks every site's log here, before
+    # any spectrum is read, and records the sites it lets through on it.
     with gate:
         parser = engine.xas_parser(root, manifest, outcar_name)
     is_defect_calculation = (

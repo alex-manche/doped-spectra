@@ -335,6 +335,11 @@ To read unconverged runs anyway, pass `--allow-unconverged`
 (`allow_unconverged=True` in Python). It warns, and lists every run it let
 through under `scf_convergence` in the output's metadata.
 
+FEFF has the same trap: it writes `xmu.dat` after an SCF that ran out of
+iterations and exits 0. `spec xas parse` reads each FEFF site's log and
+refuses such a site the same way, under the same flag
+([backends.md](backends.md), "Parsing reads each site's FEFF log").
+
 Better: check OSZICAR as the first runs of an array finish, before the
 rest run. A job script can exit 1 when a run reaches NELM, so that Slurm
 says FAILED. For a cell that will not converge, find an SCF recipe on one

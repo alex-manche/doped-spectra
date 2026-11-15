@@ -7,7 +7,8 @@ input files via ``pymatgen.io.feff``, then a **synthetic ``xmu.dat``** in
 the format ``pymatgen.io.feff.outputs.Xmu`` parses (six whitespace
 -separated columns plus ``#`` comment lines -- checked against that
 class's own ``np.loadtxt``-based reader while writing this file, the same
-strategy ``tests/test_xas.py`` uses for VASP OUTCAR blocks).
+strategy ``tests/test_xas.py`` uses for VASP OUTCAR blocks), and synthetic
+logs whose SCF endings are FEFF10's own lines (``src/POT/potsub.f90``).
 """
 
 from __future__ import annotations
@@ -20,12 +21,14 @@ from pymatgen.core import Lattice, Structure
 
 yaml = pytest.importorskip("yaml")
 
+from doped_spectra._convergence import UnconvergedScfWarning, scf_gate  # noqa: E402
 from doped_spectra._feff import (  # noqa: E402
     COREHOLE_CHOICES,
     normalise_corehole,
     read_xmu_spectrum,
     write_feff_input,
 )
+from doped_spectra.backends.feff import feff_scf_check  # noqa: E402
 from doped_spectra.xas import (  # noqa: E402
     generate_xas_calculation,
     parse_xas_calculation,
@@ -914,3 +917,236 @@ def test_feff_folders_sum_site_by_site_against_their_own_bulk_sites(tmp_path):
     assert excess.metadata["absorbers_within_radius"] == 3 and excess.metadata["removed_per_defect"] == 1
     assert excess.metadata["pairing"]["removed"] == [1]
     assert excess.intensities * density == pytest.approx(-per_absorber.intensities, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# SCF convergence, from FEFF's log (backends/feff.py, "Did the SCF converge?")
+# ---------------------------------------------------------------------------
+
+# How FEFF10's potentials module ends its SCF loop (src/POT/potsub.f90),
+# with what it writes just before.
+_SCF_ENDINGS = {
+    "converged": [
+        "Electronic configuration", "  type     l     N_el", "     0     0    0.502",
+        "Charge transfer:  type  charge ", "        0   -0.123", "Convergence reached in   22 iterations.",
+        "Done with module: potentials.",
+    ],
+    "ran_out": [":WARNING Convergence not reached; ran out of iterations.", "Done with module: potentials."],
+    "bad_counts": [
+        "Found bad counts.", "  Occupation number in getorb is     6.000",
+        "Core-valence separation energy:  ecv=   -61.500 eV", "Bad counts found repeatedly - pot will exit now.",
+    ],
+}
+_RAN_OUT = ":WARNING Convergence not reached; ran out of iterations."
+_GAVE_UP = "Bad counts found repeatedly - pot will exit now."
+
+
+def _scf_lines(ending: str, distances=(0.83, 0.0102, 0.0008)) -> list[str]:
+    lines = ["Core-valence separation energy:  ecv=   -55.500 eV",
+             "Initial Fermi level:              mu=     3.974 eV"]
+    for iteration, distance in enumerate(distances, 1):
+        lines += [f"     SCF ITERATION NUMBER{iteration:3d}",
+                  f"New Fermi level:    mu=  -6.984 eV  Charge distance={distance:8.4f} "
+                  f"(partial c.d.={distance / 4:8.4f})"]
+    return lines + _SCF_ENDINGS[ending]
+
+
+def _write_fake_feff_log(site_dir: Path, ending: str, name: str = "feff.log") -> None:
+    """The SCF part of a FEFF10 log, ending ``"converged"``, ``"ran_out"``
+    or ``"bad_counts"``, in FEFF's own words."""
+    (site_dir / name).write_text("\n".join(_scf_lines(ending)) + "\n")
+
+
+def _feff_setup(vcd, tmp_path, ending: str = "converged", **kwargs) -> tuple[Path, list[Path]]:
+    """A FEFF setup with a spectrum and a log ending ``ending`` at every site."""
+    out = tmp_path / "xas"
+    generate_xas_calculation(vcd, None, "Te", out, edge="K", backend="feff", cluster_radius=5.0, **kwargs)
+    _run_fake_feff(out)
+    sites = sorted(p for p in out.iterdir() if p.is_dir())
+    for site_dir in sites:
+        _write_fake_feff_log(site_dir, ending)
+    return out, sites
+
+
+def test_a_converged_feff_scf_is_read_and_recorded(vcd, tmp_path):
+    out, sites = _feff_setup(vcd, tmp_path)
+    result = parse_xas_calculation(out)
+    assert {s.metadata["feff_scf"] for s in result["sites"].values()} == {"converged"}
+    assert result["total"].metadata["feff_scf"] == "converged"
+    assert "scf_convergence" not in result["total"].metadata
+
+
+def test_a_feff_scf_that_ran_out_of_iterations_is_refused(vcd, tmp_path):
+    """FEFF writes xmu.dat after ":WARNING Convergence not reached" and
+    exits 0 (NFPP Ti_Fe_C1_O2.04_+1/P/site-071, parsed and summed before
+    this check); only its log says so."""
+    out, sites = _feff_setup(vcd, tmp_path)
+    _write_fake_feff_log(sites[0], "ran_out")
+    with pytest.raises(ValueError) as refused:
+        parse_xas_calculation(out)
+    message = str(refused.value)
+    assert f"did not converge in 1 of {len(sites)} FEFF sites" in message
+    assert f"{sites[0]}: FEFF's SCF ran out of iterations, last charge distance 0.0008" in message
+    assert f'(feff.log: "{_RAN_OUT}")' in message
+    assert "allow_unconverged=True" in message and "--allow-unconverged" in message
+
+
+def test_allow_unconverged_reads_the_feff_site_warns_and_records_it(vcd, tmp_path):
+    out, sites = _feff_setup(vcd, tmp_path)
+    _write_fake_feff_log(sites[0], "ran_out")
+    with pytest.warns(UnconvergedScfWarning, match=f"{sites[0].name}: FEFF's SCF ran out of iterations"):
+        result = parse_xas_calculation(out, allow_unconverged=True)
+
+    total = result["total"]
+    record = total.metadata["scf_convergence"]
+    assert record["allow_unconverged"] is True
+    assert record["unconverged"] == [{
+        "run": str(sites[0]), "source": "feff.log", "code": "FEFF", "outcome": "ran_out_of_iterations",
+        "line": _RAN_OUT, "last_charge_distance": 0.0008,
+    }]
+    assert total.metadata["feff_scf"] == {
+        "ran_out_of_iterations": [sites[0].name], "converged": [s.name for s in sites[1:]],
+    }
+    assert {s.metadata["feff_scf"] for s in result["sites"].values()} == {"ran_out_of_iterations", "converged"}
+    assert all(s.metadata["scf_convergence"] == record for s in result["sites"].values())
+
+
+def test_the_cli_refuses_the_feff_site_and_allow_unconverged_records_it(vcd, tmp_path, capsys):
+    import json
+
+    from doped_spectra import cli
+
+    out, sites = _feff_setup(vcd, tmp_path)
+    _write_fake_feff_log(sites[0], "ran_out")
+    output = tmp_path / "xas_spectrum.json"
+    assert cli.main(["xas", "parse", "--dir", str(out), "--output", str(output)]) == 1
+    assert "FEFF's SCF ran out of iterations" in capsys.readouterr().err
+    assert not output.exists()
+
+    with pytest.warns(UnconvergedScfWarning, match=sites[0].name):
+        assert cli.main(["xas", "parse", "--dir", str(out), "--allow-unconverged", "--output", str(output)]) == 0
+    record = json.loads(output.read_text())["metadata"]["scf_convergence"]
+    assert record["allow_unconverged"] is True
+    assert [(r["run"], r["outcome"]) for r in record["unconverged"]] == [(str(sites[0]), "ran_out_of_iterations")]
+
+
+def test_an_exafs_site_that_ran_out_is_refused_too(vcd, tmp_path):
+    out, sites = _feff_setup(vcd, tmp_path, ending="converged", feff_spectrum="EXAFS")
+    _write_fake_feff_log(sites[-1], "ran_out")
+    with pytest.raises(ValueError, match=rf"{sites[-1].name}: FEFF's SCF ran out of iterations"):
+        parse_xas_calculation(out)
+    with pytest.warns(UnconvergedScfWarning):
+        total = parse_xas_calculation(out, allow_unconverged=True)["total"]
+    assert total.kind == "exafs" and total.metadata["chi_source"] == "xmu.dat"
+    assert total.metadata["feff_scf"]["ran_out_of_iterations"] == [sites[-1].name]
+
+
+def test_a_site_whose_feff_scf_gave_up_names_feffs_reason(vcd, tmp_path):
+    """FEFF exits 0 after "Bad counts found repeatedly" with no pot.bin and
+    no xmu.dat (22 sites of the NFPP campaign). The error says that, not
+    "run FEFF first"; allow_unconverged has nothing to read."""
+    out, sites = _feff_setup(vcd, tmp_path)
+    _write_fake_feff_log(sites[0], "bad_counts")
+    (sites[0] / "xmu.dat").unlink()
+
+    for allow in (False, True):
+        with pytest.raises(FileNotFoundError) as missing:
+            parse_xas_calculation(out, allow_unconverged=allow)
+        message = str(missing.value)
+        assert f'FEFF ran here, but its SCF gave up (feff.log: "{_GAVE_UP}")' in message
+        assert "run FEFF in this directory first" not in message
+    with pytest.raises(FileNotFoundError, match="Bad counts found repeatedly"):
+        read_xmu_spectrum(sites[0])
+
+    (sites[0] / "feff.log").unlink()  # no log: nothing to say but the old advice
+    with pytest.raises(FileNotFoundError, match="run FEFF in this directory first"):
+        parse_xas_calculation(out)
+
+
+def test_a_spectrum_beside_a_log_that_gave_up_is_refused(vcd, tmp_path):
+    """FEFF wrote no potentials in the run that log describes, so an
+    xmu.dat there is left from another run."""
+    out, sites = _feff_setup(vcd, tmp_path)
+    _write_fake_feff_log(sites[0], "bad_counts")
+    with pytest.raises(ValueError, match=rf"{sites[0].name}: FEFF's SCF gave up, so the spectrum here is not "
+                                         r"from this log's run"):
+        parse_xas_calculation(out)
+
+
+def test_a_feff_site_without_a_log_is_read_and_marked_not_checked(vcd, tmp_path):
+    """Hand-made folders and test fixtures have no log: read as before, as a
+    VASP directory with no OSZICAR/OUTCAR/vasprun.xml is, and marked."""
+    out = tmp_path / "xas"
+    generate_xas_calculation(vcd, None, "Te", out, edge="K", backend="feff", cluster_radius=5.0)
+    _run_fake_feff(out)
+    result = parse_xas_calculation(out)
+    assert {s.metadata["feff_scf"] for s in result["sites"].values()} == {"not_checked"}
+    assert result["total"].metadata["feff_scf"] == "not_checked"
+    assert "scf_convergence" not in result["total"].metadata
+
+
+def test_feffs_own_log1_dat_is_read_when_there_is_no_feff_log(vcd, tmp_path):
+    out, sites = _feff_setup(vcd, tmp_path)
+    (sites[0] / "feff.log").unlink()
+    _write_fake_feff_log(sites[0], "ran_out", name="log1.dat")
+    with pytest.raises(ValueError, match=r'\(log1\.dat: ":WARNING Convergence not reached'):
+        parse_xas_calculation(out)
+
+
+def test_the_last_scf_ending_in_the_log_decides(tmp_path):
+    """FEFF can run its SCF more than once (a ramped SCF radius); the last
+    run made the potentials."""
+    (tmp_path / "feff.log").write_text("\n".join(_scf_lines("ran_out") + _scf_lines("converged", (0.5, 0.0001))))
+    check = feff_scf_check(tmp_path)
+    assert (check.outcome, check.log, check.charge_distance) == ("converged", "feff.log", 0.0001)
+    assert check.line == "Convergence reached in   22 iterations."
+
+    (tmp_path / "feff.log").write_text("\n".join(_scf_lines("converged") + _scf_lines("ran_out", (0.5, 0.02))))
+    check = feff_scf_check(tmp_path)
+    assert (check.outcome, check.charge_distance) == ("ran_out_of_iterations", 0.02)
+
+    # A log with no SCF ending (no SCF card, or cut short) defers to FEFF's
+    # own log1.dat; with neither, the site is not checked.
+    (tmp_path / "feff.log").write_text("Calculating atomic potentials ...\n")
+    assert feff_scf_check(tmp_path).outcome == "not_checked"
+    _write_fake_feff_log(tmp_path, "bad_counts", name="log1.dat")
+    check = feff_scf_check(tmp_path)
+    assert (check.outcome, check.log, check.line) == ("bad_counts", "log1.dat", _GAVE_UP)
+
+
+def test_an_overflowing_charge_distance_is_not_a_number(tmp_path):
+    lines = _scf_lines("ran_out")
+    lines[-3] = "New Fermi level:    mu=  -6.984 eV  Charge distance=******** (partial c.d.=  0.0002)"
+    (tmp_path / "feff.log").write_text("\n".join(lines))
+    check = feff_scf_check(tmp_path)
+    assert check.outcome == "ran_out_of_iterations" and check.charge_distance is None
+    assert "charge distance" not in check.describe()
+
+
+def test_a_feff_sample_sum_refuses_an_unconverged_site_unless_allowed(tmp_path):
+    """The sample sum parses inside its own scf_gate (sample.build_excesses),
+    so the FEFF check reaches it: refused by default, and with the gate
+    allowing, the site is listed in the sum's provenance."""
+    from doped_spectra import sample
+
+    cell = Structure(Lattice.orthorhombic(5.0, 5.0, 7.0), ["Te", "Te", "Cd"],
+                     [[0, 0, 0], [0.5, 0.5, 0.35], [0, 0, 0.5]])
+    bulk = cell * (2, 1, 1)
+    vacancy = [float(x) for x in bulk[1].frac_coords]
+    defect = bulk.copy()
+    defect.remove_sites([1])
+    bulk_dir, defect_dir = tmp_path / "bulk", tmp_path / "defect"
+    generate_xas_calculation(bulk, None, "Te", bulk_dir, edge="K", backend="feff", cluster_radius=4.0)
+    generate_xas_calculation(defect, None, "Te", defect_dir, edge="K", backend="feff", cluster_radius=4.0,
+                             defect_frac_coords=vacancy, max_radius=6.0)
+    for directory in (bulk_dir, defect_dir):
+        _run_fake_feff(directory)
+    unconverged = sorted(p for p in defect_dir.iterdir() if p.is_dir())[0]
+    _write_fake_feff_log(unconverged, "ran_out")
+
+    with pytest.raises(ValueError, match="FEFF's SCF ran out of iterations"):
+        sample.xas_excess(defect_dir, bulk_dir, radius=6.0)
+    with scf_gate(True) as gate:
+        sample.xas_excess(defect_dir, bulk_dir, radius=6.0)
+    (record,) = gate.provenance()["scf_convergence"]["unconverged"]
+    assert record["run"] == str(unconverged) and record["outcome"] == "ran_out_of_iterations"
