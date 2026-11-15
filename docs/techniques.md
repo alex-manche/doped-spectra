@@ -1174,9 +1174,9 @@ defects:
 ```
 
 With a `doped:` block (`thermodynamics`, `chempot_limit`,
-`annealing_temperature`, `bulk_dos`, `gap_tolerance`) in place of
-`dark_fermi_level`, every defect's dark state and concentration come from
-doped, at one Fermi level. Every defect has capture coefficients (their
+`annealing_temperature`, `bulk_dos`, `gap_tolerance`,
+`fixed_concentrations`) in place of `dark_fermi_level`, every defect's dark
+state and concentration come from doped, at one Fermi level. Every defect has capture coefficients (their
 shared SRH steady state) or none does (`light_populations`, for `tas
 defect` only). The file is read by `defects_file.py`, which `spec sample`
 shares (next section). It refuses a key it would not use: `transition_levels`
@@ -1211,12 +1211,28 @@ spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
 (cm⁻³, every charge state), the Fermi level's source, the measurement and
 annealing temperatures, equilibrium against frozen-in totals, the population
 dropped with charge states that have no data, and whether neutrality was
-*solved by doped*, *externally imposed*, or *not checked*. A file
-`concentration` given while doped solves the Fermi level replaces doped's
-total without re-solving it (doped's public solver takes chemical
-potentials, not a fixed total): this is warned about and recorded as
-`externally_imposed`, not as a charge-neutral state. Before this version it
-was silent; the numbers are unchanged.
+*solved by doped*, *solved at the fixed totals*, *externally imposed*, or
+*not checked*. A file `concentration` given while doped solves the Fermi
+level replaces doped's total without re-solving it: this is warned about
+and recorded as `externally_imposed`, not as a charge-neutral state. Before
+this version it was silent; the numbers are unchanged.
+
+**A dopant at its measured concentration** goes under the doped block
+instead, `fixed_concentrations: {v_Cd: 1.0e17}` (doped's defect names,
+cm⁻³, every charge state together; `annealing_temperature` is needed).
+Those totals are held during the anneal and after the quench, and the Fermi
+level is solved with them there at both: the other defects freeze in at the
+Fermi level the dopant gives the anneal, and the charge-state fractions are
+the neutral ones. In Te-rich CdTe at 873 K, V_Cd held at 10¹⁷ cm⁻³ (35 times
+its own total) lowers the anneal's Fermi level by 0.246 eV and freezes in
+696 times more of each 2+ donor. doped 3.2.1 itself fixes a concentration
+only after the anneal and only through py-sc-fermi; this is
+`from_doped.anneal_with_fixed_totals`, on doped's public concentrations and
+carrier densities. It returns doped's own anneal and quench when the total
+fixed is doped's own (to 10⁻⁷ eV), and agrees with the py-sc-fermi route to
+10⁻⁷ eV and 7 × 10⁻⁷ of every total. The limit: a fixed defect does not
+crowd the free ones off its site (doped's site competition is the one of
+its unscaled concentrations), an error of the order of its site fraction.
 
 **Charged IR states and their Born charges** (new): `born_from: {q: DIR}`
 per defect names the neutral-count donor of each charged state, relative to
@@ -1235,11 +1251,12 @@ doped:
   thermodynamics: CdTe_thermo.json.gz
   chempot_limit: CdTe-Te
   annealing_temperature: 873        # quenched; leave out for equilibrium
+  # fixed_concentrations: {v_Cd: 1.0e17}   # held at 873 K and after, neutrality solved with it
 defects:
   v_Cd:
     dirs: {0: vCd0/ir, -1: vCd-1/ir, -2: vCd-2/ir}
   Te_Cd:
-    concentration: 1.0e16           # overrides doped's, recorded
+    concentration: 1.0e16           # overrides doped's without re-solving, recorded
     dirs: {2: TeCd+2/ir, 1: TeCd+1/ir, 0: TeCd0/ir}
 ```
 

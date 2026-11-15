@@ -266,6 +266,22 @@ defects:
     dirs: {0: vcd0/ir, -1: vcd-1/ir, -2: vcd-2/ir}
 ```
 
+A measured total with neutrality solved at it (a dopant, say): name it
+under the doped block. It is held during the anneal and after the quench,
+the Fermi level is solved with it there, and the defect takes that
+concentration (`neutrality: solved at the fixed totals`):
+
+```yaml
+doped:
+  thermodynamics: CdTe_thermo.json
+  chempot_limit: CdTe-Te
+  annealing_temperature: 873
+  fixed_concentrations: {v_Cd: 1.0e17}   # doped's defect names, cm^-3, all charge states together
+defects:
+  v_Cd:
+    dirs: {0: vcd0/ir, -1: vcd-1/ir, -2: vcd-2/ir}
+```
+
 Externally imposed populations (a measured total, and fractions at a given
 Fermi level): recorded as `neutrality: not checked`. Giving a
 `concentration` *with* a doped-solved Fermi level replaces doped's total
