@@ -4815,7 +4815,7 @@ def _cmd_tas_parse(args: argparse.Namespace) -> int:
 
     transitions = tas.parse_tas_calculation(
         args.dir, vasprun_name=args.vasprun, waveder_name=args.waveder,
-        check_against_vasp=not args.no_vasp_check,
+        check_against_vasp=not args.no_vasp_check, allow_spin_polarised=args.allow_spin_polarised,
     )
     spectrum = tas.transient_absorption(
         transitions, args.temperature, args.carrier_density, hole_density=args.hole_density,
@@ -4998,7 +4998,7 @@ def _tas_defect_inputs(args: argparse.Namespace, *, defect: bool = True) -> Simp
 
     host = tas.parse_tas_calculation(
         args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
-        check_against_vasp=not args.no_vasp_check,
+        check_against_vasp=not args.no_vasp_check, allow_spin_polarised=args.allow_spin_polarised,
     )
     cross_sections = {q: _read_spectrum_json(path)
                       for q, path in _charge_map(args.cross_section, "--cross-section", str).items()}
@@ -5117,7 +5117,8 @@ def _tas_defects_from_file(args: argparse.Namespace) -> int:
     from . import srh, tas
 
     host = tas.parse_tas_calculation(args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
-                                     check_against_vasp=not args.no_vasp_check)
+                                     check_against_vasp=not args.no_vasp_check,
+                                     allow_spin_polarised=args.allow_spin_polarised)
     inputs = _defects_file(args, host, kinetics=False)
     light = inputs.light
     if inputs.capture:
@@ -5150,7 +5151,8 @@ def _cmd_tas_kinetics(args: argparse.Namespace) -> int:
         raise CLIError(f"--delays MIN MAX needs 0 < MIN < MAX (s), got {start:g} {stop:g}")
     if args.defects:
         host = tas.parse_tas_calculation(args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
-                                         check_against_vasp=not args.no_vasp_check)
+                                         check_against_vasp=not args.no_vasp_check,
+                                         allow_spin_polarised=args.allow_spin_polarised)
         inputs = _defects_file(args, host, kinetics=True)
         trajectory = kinetics.pump_probe_kinetics(
             args.carrier_density, np.geomspace(start, stop, args.n_delays), species=inputs.species,
@@ -5325,6 +5327,7 @@ def _add_tas_defect_args(parser: argparse.ArgumentParser, *, kinetics: bool) -> 
     parser.add_argument("--quasi-fermi-levels", choices=("eigenvalues", "dos"), default="eigenvalues")
     parser.add_argument("--band-window", type=float, default=None, help="As 'parse'")
     parser.add_argument("--no-vasp-check", action="store_true", help="As 'parse'")
+    parser.add_argument("--allow-spin-polarised", action="store_true", help="As 'parse'")
 
 
 def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
@@ -5373,6 +5376,11 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
     )
     parse.add_argument("--band-window", type=float, default=None, help="Keep only bands within this of E_F (eV), as PyTASER's +/-6 eV does; default: every band")
     parse.add_argument("--no-vasp-check", action="store_true", help="Skip rebuilding VASP's own eps2 from the WAVEDER (tas.parse_tas_calculation's self-check)")
+    parse.add_argument(
+        "--allow-spin-polarised", action="store_true",
+        help="Read an ISPIN = 2 run, which is refused by default: no spin-polarised WAVEDER has been "
+             "checked against VASP here. Warns, and records it in the spectrum's metadata",
+    )
     parse.add_argument("--output", default=None, help="Default: <dir>/tas_spectrum.json")
     parse.add_argument("--verbose", action="store_true", help="Show the self-check result and the quasi-Fermi levels")
     parse.add_argument(

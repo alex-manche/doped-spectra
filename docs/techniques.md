@@ -1090,6 +1090,19 @@ eps is divided by the one denominator sqrt(eps_on) + sqrt(eps_off). A
 first-order expansion's residual would grow with density, to 18% at
 1e20 cm^-3 on the fixture.
 
+**A spin-polarised host is refused.** Every check above was made on
+`ISPIN = 1` output. The model carries the spin index throughout, but no
+spin-polarised `WAVEDER` has been compared with VASP's own eps2, so the
+order of its two spin blocks is pymatgen's assumption rather than
+something measured. `spec tas parse`, `defect` and `kinetics` therefore
+stop on `ISPIN = 2` and say why. `--allow-spin-polarised`
+(`allow_spin_polarised=True`) reads the run anyway: it warns, writes
+`spin_polarised: not validated ...` into the spectrum's metadata, and
+leaves the eps2 self-check as the only evidence that the file was read
+correctly, so keep `--no-vasp-check` off with it. A non-magnetic cell
+that was merely run with `ISPIN = 2` is better rerun with `ISPIN = 1`.
+`LNONCOLLINEAR`/`LSORBIT` runs are refused with no waiver.
+
 **Defects: added to the host, never run through it.** A defect
 supercell's in-gap states need occupations of their own, set by capture
 rather than by a quasi-Fermi level. Its defect concentration, ~4-5e20
