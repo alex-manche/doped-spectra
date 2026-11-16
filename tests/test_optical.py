@@ -18,6 +18,8 @@ ir.py/raman.py/nmr.py/xas.py/xps.py). See test_pin_against_real_outcar.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
@@ -274,6 +276,49 @@ def test_legacy_optical_manifest_and_local_field_guard(tmp_path):
     assert diel.metadata["local_field_effects"] is False
     with pytest.raises(ValueError, match="no local-field effects"):
         parse_optical_calculation(tmp_path, local_field_effects=True)
+
+
+def _with_nedos(outcar_text: str, nedos: int) -> str:
+    """The fake OUTCAR with NEDOS in its parameter listing, as VASP prints it."""
+    line = f"   number of dos      NEDOS = {nedos:6d}   number of ions     NIONS =      2\n"
+    return outcar_text.replace(" total plane-waves", line + "\n total plane-waves", 1)
+
+
+def test_an_outcar_with_every_10th_point_is_read_with_a_warning_that_says_so(
+    cdte, fake_potcar_path, dense_kpoints, tmp_path
+):
+    """VASP 6.6.0 prints the LOPTICS table to OUTCAR at every 10th of its
+    NEDOS energies and all of them only to vasprun.xml, which is not read
+    for optics. Found on NFPP's tier-1 runs (2026-10-27): 300 rows for
+    NEDOS = 3000, 0.17 eV apart in the bulk against CSHIFT = 0.1 eV, and
+    nothing said so. The layout here is that one's; the file is synthetic."""
+    root = tmp_path / "optical"
+    generate_optical_calculation(cdte, root, kpoints=dense_kpoints, potcar_path=fake_potcar_path)
+    energies = np.linspace(0.0, 51.0, 300, endpoint=False)  # NEDOS = 3000 over 51 eV, every 10th
+    (root / "OUTCAR").write_text(_with_nedos(_fake_dielectric_outcar(energies, _lorentz_eps(energies)), 3000))
+
+    with pytest.warns(UserWarning, match=r"300 of the run's NEDOS = 3000 energies, 0\.17 eV apart") as caught:
+        diel = parse_optical_calculation(root)
+    message = next(str(w.message) for w in caught if "NEDOS" in str(w.message))
+    assert "CSHIFT = 0.1 eV" in message and "vasprun.xml" in message
+    # Read all the same, on the grid the file holds, and the record says which.
+    assert len(diel.energies_eV) == 300
+    grid = diel.metadata["outcar_energy_grid"]
+    assert (grid["points_read"], grid["nedos"]) == (300, 3000)
+    assert grid["step_eV"] == pytest.approx(0.17)
+
+
+@pytest.mark.parametrize("nedos", [300, None])
+def test_an_outcar_with_every_point_or_no_nedos_line_is_read_without_that_warning(nedos, tmp_path):
+    root = tmp_path / "optical"
+    root.mkdir()
+    energies = np.linspace(0.0, 51.0, 300, endpoint=False)
+    text = _fake_dielectric_outcar(energies, _lorentz_eps(energies))
+    (root / "OUTCAR").write_text(text if nedos is None else _with_nedos(text, nedos))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        diel = parse_optical_calculation(root)
+    assert "outcar_energy_grid" not in diel.metadata
 
 
 # ---------------------------------------------------------------------------

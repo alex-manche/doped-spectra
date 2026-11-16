@@ -1,5 +1,6 @@
 """VASP XAS inputs and output parsing; shared analysis lives in xas.py."""
 
+import re
 import warnings
 from pathlib import Path
 from typing import Sequence
@@ -565,5 +566,41 @@ def read_optical(root: Path, manifest: dict | None, outcar_name: str,
     if not path.exists():
         raise FileNotFoundError(path)
     data = read_frequency_dependent_dielectric_function(path)
-    return OpticalData(data.energies_eV, data.eps, structure,
-                       {"local_field_effects": False, "response_approximation": "independent_particle"})
+    metadata = {"local_field_effects": False, "response_approximation": "independent_particle"}
+    # VASP 6.6.0 prints a LOPTICS table to OUTCAR at every 10th of its NEDOS
+    # energies (300 rows for NEDOS = 3000); vasprun.xml holds them all and
+    # is not read here. Checked here and not in the shared reader: a
+    # core-hole run's table is on CH_NEDOS points, more than its NEDOS.
+    nedos, points = _outcar_nedos(path), len(data.energies_eV)
+    if nedos is not None and 1 < points < nedos:
+        step = float(np.median(np.diff(data.energies_eV)))
+        cshift = ((manifest or {}).get("provenance") or {}).get("cshift")
+        against = "" if cshift is None else f", against the run's broadening of CSHIFT = {float(cshift):g} eV"
+        warnings.warn(
+            f"{path} holds the dielectric function at {points} of the run's NEDOS = {nedos} energies, "
+            f"{step:.3g} eV apart{against}. VASP prints a thinned table to OUTCAR and every point only to "
+            "vasprun.xml, which this package does not read for optics, so the spectrum is on the coarse "
+            "grid: a feature narrower than that step is sampled at a point or two, and a peak position "
+            "is known no better than the step.",
+            UserWarning, stacklevel=2,
+        )
+        metadata["outcar_energy_grid"] = {"points_read": points, "nedos": nedos, "step_eV": step}
+    return OpticalData(data.energies_eV, data.eps, structure, metadata)
+
+
+_OUTCAR_NEDOS_RE = re.compile(r"number of dos\s+NEDOS\s*=\s*(\d+)")
+
+
+def _outcar_nedos(path: Path) -> int | None:
+    """NEDOS as the OUTCAR's parameter listing prints it; None for a file
+    without that line."""
+    from monty.io import zopen
+
+    with zopen(path, "rt", errors="replace") as handle:
+        for line in handle:
+            match = _OUTCAR_NEDOS_RE.search(line)
+            if match:
+                return int(match.group(1))
+            if "DIELECTRIC FUNCTION" in line:  # the listing comes before any table
+                break
+    return None
