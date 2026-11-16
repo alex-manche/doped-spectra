@@ -550,8 +550,9 @@ What it cannot see:
   doped's for that defect; both are recorded.
 - **NMR shifts between two cells.** Each cell adds its own G=0 constant to
   every shielding. Against a separate bulk the two need not agree: 369 ppm
-  apart for bulk CdTe and v_Cd(0) here. The sample records the offset;
-  shifts within one cell (internal referencing) do not carry it.
+  apart for bulk CdTe and v_Cd(0) here. `nmr_shifts` warns with the
+  offset and the sample records it; shifts within one cell (internal
+  referencing) do not carry it.
 
 ## Diffraction from a defect supercell, and the stress of a charged one
 

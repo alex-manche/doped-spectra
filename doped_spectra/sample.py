@@ -790,7 +790,7 @@ def site_shift_excess(
     cells = {d: _structure_of(d) if any((d / n).exists() for n in ("POSCAR", "CONTCAR")) else None
              for d in (defect_dir, bulk_dir)}
     if technique == "nmr":
-        from .nmr import nmr_shifts, parse_nmr_calculation, shifts_vs_distance
+        from .nmr import g0_constant, nmr_shifts, parse_nmr_calculation, shifts_vs_distance
 
         defect = parse_nmr_calculation(defect_dir, structure=cells[defect_dir])
         bulk = parse_nmr_calculation(bulk_dir, structure=cells[bulk_dir])
@@ -805,8 +805,9 @@ def site_shift_excess(
         key, kind, units = "shift_ppm", "nmr", "ppm"
         # Each cell adds its own G=0 term to every shielding (nmr.py, "G=0
         # handling"); against an external bulk they differ, and the
-        # difference sits in every shift as a constant. Recorded.
-        g0_offset = _g0_constant(bulk) - _g0_constant(defect)
+        # difference sits in every shift as a constant. nmr_shifts has
+        # warned of it, through shifts_vs_distance above; recorded here.
+        g0_offset = g0_constant(bulk) - g0_constant(defect)
     elif technique == "xps":
         from .geometry import distance_table
         from .xps import core_level_shifts, parse_xps_calculation
@@ -923,14 +924,6 @@ def _atoms_of_sites(reported: dict[int, int], structure, species: str, directory
             )
         out.update({i: sites[0] for i in group})
     return out
-
-
-def _g0_constant(result) -> float:
-    """sigma_iso including G=0 less excluding it, the cell's one constant
-    (nan where the result carries no G=0 split)."""
-    pairs = [(site.sigma_iso_ppm, site.sigma_iso_ppm_excl_g0) for site in result.sites
-             if site.sigma_iso_ppm is not None and getattr(site, "sigma_iso_ppm_excl_g0", None) is not None]
-    return float(np.mean([a - b for a, b in pairs])) if pairs else float("nan")
 
 
 def site_excess_from_rows(
