@@ -11,7 +11,7 @@ from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
 from ..dielectric import isotropic_average, read_frequency_dependent_dielectric_function
 from .._files import copy_potcar_if_needed
-from ..inputs import optical_incar, xas_sch_incar
+from ..inputs import optical_incar, plain_incar_value, xas_sch_incar
 from ..vasp_binary import is_single_gamma_kpoint, vasp_binary_for
 from ..vasp_electrons import neutral_nelect, resolve_nbands, split_potcar_blocks
 from ._base import OpticalData, OpticalOptions, OpticalSetup, XASCurve, XASOptions, XASParser, XASSetup
@@ -318,7 +318,7 @@ def remap_incar_for_absorber_split(
     tags are permuted. Anything list-valued that is neither, or whose
     kind cannot be told from its length, **raises naming the tag**: this
     package would rather stop than write an INCAR whose numbers refer to
-    a cell that no longer exists.
+    a cell that no longer exists. A tuple or an array is list-valued too.
     """
     from pymatgen.io.vasp.inputs import Incar, Poscar
 
@@ -367,11 +367,10 @@ def remap_incar_for_absorber_split(
 
     remapped: dict = {}
     for tag, value in settings.items():
-        expanded = Incar.proc_val(tag, value) if isinstance(value, str) else value
-        if not isinstance(expanded, (list, tuple)):
+        expanded = Incar.proc_val(tag, value) if isinstance(value, str) else plain_incar_value(value)
+        if not isinstance(expanded, list):
             remapped[tag] = value  # scalar: the split does not touch it
             continue
-        expanded = list(expanded)
 
         if tag in _PER_SPECIES_INCAR_TAGS:
             remapped[tag] = _per_species(tag, expanded)
