@@ -263,8 +263,11 @@ def _outcar_settings(path: Path) -> tuple[int, float] | None:
 # "DAV:   1    -0.425437836349E+03   -0.42544E+03   -0.27495E+04  6496   0.973E+02"
 # The prefix names the algorithm (DAV, RMM, CG, SDA, DMP, ...); its width
 # varies, so it is matched loosely. The numbers are found rather than split,
-# since VASP's fixed-width fields can run into each other.
-_OSZICAR_STEP_RE = re.compile(r"^\s*[A-Za-z][A-Za-z ]{0,3}:\s*(\d+)\s+(.*)$")
+# since VASP's fixed-width fields can run into each other. ALGO = All
+# writes some steps with " trl" in the label's place and no colon
+# (" trl  11 ..."); a reader of labelled steps alone ends such a loop a
+# step or more early, and a run that stopped at NELM on one passes.
+_OSZICAR_STEP_RE = re.compile(r"^\s*(?:[A-Za-z][A-Za-z ]{0,3}:\s*|[A-Za-z]{3}\s+)(\d+)\s+(.*)$")
 _NUMBER_RE = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+)(?:[EeDd][-+]?\d+)?")
 _IONIC_STEP_RE = re.compile(r"\bF=")
 
