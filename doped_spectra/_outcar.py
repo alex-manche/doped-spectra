@@ -108,7 +108,44 @@ if TYPE_CHECKING:
     from pymatgen.io.vasp.outputs import Outcar
 
 __all__ = ["load_outcar_for_reading", "read_optional_table", "read_final_density",
-           "FinalDensity", "NELECT_HEADER_RE"]
+           "FinalDensity", "NELECT_HEADER_RE", "no_core_potentials_message"]
+
+_ICORELEVEL_RE = re.compile(r"\bICORELEVEL\s*=\s*([12])\b")
+_FIRST_ITERATION_RE = re.compile(r"Iteration\s+1\(\s*1\)")
+
+
+def no_core_potentials_message(outcar_path: str | Path) -> str:
+    """What to say of an OUTCAR with no "average (electrostatic) potential
+    at core" block: what kind of run it is, and which run has the block.
+
+    VASP 6.6.0 leaves the block out of a core-level run (ICORELEVEL = 1 or
+    2, so every XPS and core-hole XAS run): both real fixtures of those
+    are complete and have none. The cell's potential then has to come from
+    another run of the same cell.
+    """
+    from monty.io import zopen
+
+    level = None
+    with zopen(Path(outcar_path), "rt", errors="replace") as handle:
+        for line in handle:
+            match = _ICORELEVEL_RE.search(line)
+            if match:
+                level = int(match.group(1))
+                break
+            if _FIRST_ITERATION_RE.search(line):  # past the parameter listing
+                break
+    start = (f"No core-potential data found in {outcar_path}: it has no "
+             '"average (electrostatic) potential at core" block.')
+    if level is None:
+        return (f"{start} VASP prints it once an ionic step's electronic loop has finished, "
+                "so this run stopped before then, or the file is not the whole OUTCAR.")
+    whose = ("which this run's own would equal: an initial-state run leaves the self-consistent potential alone"
+             if level == 1 else "which is the cell's without the core hole this run put in")
+    return (
+        f"{start} This is an ICORELEVEL = {level} run, and VASP 6.6.0 leaves that block out of those. "
+        "Give the OUTCAR of another run of the same cell at the same geometry, one without ICORELEVEL: "
+        f"its EFG (LEFG) or NMR run, or a plain static. That run's potential is the ground state's, {whose}."
+    )
 
 
 def load_outcar_for_reading(outcar_path: str | Path) -> "Outcar":

@@ -128,7 +128,9 @@ def _add_alignment_args(parser: argparse.ArgumentParser, *, with_outcars: bool) 
             metavar=("DEFECT_OUTCAR", "BULK_OUTCAR"),
             help="Compute C from the far field of two OUTCARs. NEUTRAL cells only: "
                  "on a charged cell this route returns C + <V_model> rather than C "
-                 "and is refused",
+                 "and is refused. Runs without ICORELEVEL (an EFG, NMR or plain static "
+                 "run of each cell): VASP 6.6.0 prints no core potentials in a "
+                 "core-level run",
         )
 
 

@@ -611,9 +611,9 @@ identically and the two coincide.
 | `q ≠ 0` | `corrections_metadata`, or a value you supply | the OUTCAR route **refuses**, naming the decomposition |
 
 ```bash
-# neutral: compute C from the two calculations
+# neutral: compute C from a run of each cell that is not the core-level run
 spec xps parse --dir vCd0/xps --reference bulk/xps \
-    --alignment-from-outcars vCd0/xps/OUTCAR bulk/xps/OUTCAR \
+    --alignment-from-outcars vCd0/efg/OUTCAR bulk/efg/OUTCAR \
     --defect-frac-coords 0 0 0 --structure vCd0_CONTCAR
 
 # charged: from a charge-corrected doped entry, or by hand
@@ -625,6 +625,13 @@ spec xps parse --dir vCd-2/xps --reference bulk/xps --alignment -0.31
 This package will not re-implement the Ewald sum that computing
 `V_model` would need. On a charged cell with no `corrections_metadata`,
 it refuses and asks for the number.
+
+The two OUTCARs are not the XPS or XAS runs' own. VASP 6.6.0 leaves the
+"average (electrostatic) potential at core" block out of an `ICORELEVEL`
+run, complete or not, so the route reads another run of each cell at the
+same geometry: its EFG (`LEFG`) or NMR run, or a plain static. Handed a
+core-level OUTCAR it refuses and says so. NFPP's tier 1 took every
+neutral alignment from the cells' EFG runs for this reason.
 
 ### Two alignments are never additive
 

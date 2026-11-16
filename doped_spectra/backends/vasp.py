@@ -479,8 +479,10 @@ def core_level_shift_from_outcar(
     a defect/absorber calculation and a bulk one (Van de Walle &
     Neugebauer's defect-formation-energy alignment trick, reused here
     verbatim; this OUTCAR block ("average (electrostatic) potential at
-    core") is a standard VASP output, not XAS-specific -- present in any
-    calculation, and read via ``pymatgen.io.vasp.outputs.Outcar.
+    core") is a standard VASP output, not XAS-specific -- but VASP 6.6.0
+    leaves it out of an ICORELEVEL run, the core-hole run included, so
+    there it is read from another run of the same cell (the refusal says
+    which). Read via ``pymatgen.io.vasp.outputs.Outcar.
     read_avg_core_poten`` rather than a hand-rolled parser -- via
     ``_outcar.load_outcar_for_reading``, not a bare ``Outcar(outcar_path)``,
     see that module's docstring for why).
@@ -494,14 +496,14 @@ def core_level_shift_from_outcar(
     ``allow_unconverged=True`` (``_convergence.py``).
     """
     from .._convergence import require_scf_converged, scf_gate
-    from .._outcar import load_outcar_for_reading
+    from .._outcar import load_outcar_for_reading, no_core_potentials_message
 
     with scf_gate(allow_unconverged):
         require_scf_converged([outcar_path], "core-potential runs")
     outcar = load_outcar_for_reading(outcar_path)
     core_potentials = outcar.read_avg_core_poten()
     if not core_potentials:
-        raise ValueError(f"No core-potential data found in {outcar_path}")
+        raise ValueError(no_core_potentials_message(outcar_path))
     last_step = core_potentials[-1]
     if not 0 <= reference_site_index < len(last_step):
         raise IndexError(
