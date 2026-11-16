@@ -32,6 +32,7 @@ class XASOptions:
     scf_radius: float | None = None
     feff_spectrum: str = "XANES"
     feff_tags: dict | None = None
+    feff_site_scf: dict | None = None
     gpaw_settings: dict | None = None
     gpaw_core_hole: float = 0.5
     gpaw_fwhm: float = 0.5

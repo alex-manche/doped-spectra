@@ -2166,6 +2166,51 @@ def test_xanes_setup_leaves_ldos_out_unless_a_feff_tag_puts_it_back(cdte_contcar
     assert "LDOS" in cards("--feff-tag", "LDOS=-30. 15. .1")
 
 
+def test_xanes_setup_gives_one_site_its_own_scf_card(cdte_contcar, tmp_path, capsys):
+    import yaml
+
+    def setup(name, *extra):
+        output_dir = tmp_path / name
+        code = cli.main(["xanes", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+                         "--cluster-radius", "5.0", "--output-dir", str(output_dir), *extra])
+        return code, output_dir
+
+    code, plain = setup("plain")
+    assert code == 0
+    capsys.readouterr()
+    entry = yaml.safe_load((plain / "xas_manifest.yaml").read_text())["entries"][0]
+    name, index = entry["dir"], entry["site_index"]
+
+    def card(output_dir):
+        return next(line.split()[1:] for line in (output_dir / name / "feff.inp").read_text().splitlines()
+                    if line.startswith("SCF "))
+
+    assert card(plain) == ["4.5", "0", "30", ".2", "1"]
+    # By folder name, as the parse's refusal prints it, or by site index.
+    for label, site in (("by_name", name), ("by_index", str(index))):
+        code, own = setup(label, "--feff-site-scf", f"{site}=linear")
+        assert code == 0
+        out = capsys.readouterr().out
+        assert card(own) == ["4.5", "0", "100", "0.1", "20"]
+        assert f"{name}: SCF 4.5 0 100 0.1 20" in out and "linear mixing" in out
+        entry = yaml.safe_load((own / "xas_manifest.yaml").read_text())["entries"][0]
+        assert entry["scf"] == "4.5 0 100 0.1 20"
+    code, own = setup("card", "--feff-site-scf", f"{name}=4.5 0 60 0.1 5")
+    assert code == 0 and card(own) == ["4.5", "0", "60", "0.1", "5"]
+    capsys.readouterr()
+
+    # A site with no calculation of its own, and a flag that names no site.
+    assert setup("nowhere", "--feff-site-scf", "999=linear")[0] == 1
+    assert "no FEFF calculation of its own" in capsys.readouterr().err
+    assert setup("malformed", "--feff-site-scf", "linear")[0] == 2
+    assert "SITE=CARD" in capsys.readouterr().err
+    # FEFF's card means nothing to the VASP backend.
+    assert cli.main(["xas", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+                     "--potcar", str(tmp_path / "POTCAR"), "--output-dir", str(tmp_path / "vasp"),
+                     "--feff-site-scf", f"{name}=linear"]) == 2
+    assert "--feff-site-scf" in capsys.readouterr().err
+
+
 def test_exafs_setup_dry_run_uses_the_path_expansion(cdte_contcar, tmp_path, capsys):
     """The mirror image, and the reason the two regions are separate
     commands at all: different cards, i.e. different FEFF modules."""

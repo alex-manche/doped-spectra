@@ -574,6 +574,27 @@ def _parse_incar_overrides(items: list[str] | None) -> dict:
     return overrides
 
 
+def _parse_site_scf(items: list[str] | None) -> dict[int, str]:
+    """``["site-071=linear", "12=4.5 0 60 0.1 5"]`` -> ``{71: "linear",
+    12: "4.5 0 60 0.1 5"}``: a site by its folder's name, as the parse's
+    refusal prints it, or by its index. The card itself is checked where
+    it is used (``backends.feff.site_scf_cards``)."""
+    cards: dict[int, str] = {}
+    for item in items or []:
+        site, separator, card = item.partition("=")
+        site = site.strip()
+        digits = site[len("site-"):] if site.startswith("site-") else site
+        if not separator or not digits.isdigit():
+            raise CLIError(
+                "--feff-site-scf expects SITE=CARD, e.g. site-071=linear or 71='4.5 0 100 0.1 20', "
+                f"got {item!r}"
+            )
+        if int(digits) in cards:
+            raise CLIError(f"--feff-site-scf names site {int(digits)} more than once")
+        cards[int(digits)] = card.strip()
+    return cards
+
+
 def _incar_overrides_with_shortcuts(args: argparse.Namespace) -> dict:
     """``--incar`` overrides, plus the common-case shortcuts (``--encut``,
     ``--ispin``) folded in -- both are just sugar for ``--incar
@@ -3742,6 +3763,7 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
                 exchange=args.exchange, scf_radius=args.scf_radius,
                 feff_spectrum=args.feff_spectrum,
                 feff_tags=_parse_incar_overrides(args.feff_tag) or None,
+                feff_site_scf=_parse_site_scf(args.feff_site_scf) or None,
                 **gpaw_args,
             )
 
@@ -3784,15 +3806,22 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
 
         _default_max_radius(args, structure, args.absorber_species, "feff")
 
+        site_scf = _parse_site_scf(args.feff_site_scf)
+
         def _setup_feff(output_dir: Path) -> dict:
-            return xas.generate_xas_calculation(
+            info = xas.generate_xas_calculation(
                 structure, None, args.absorber_species, output_dir, edge=args.edge,
                 defect_frac_coords=args.defect_frac_coords, max_radius=args.max_radius,
                 backend="feff", cluster_radius=args.cluster_radius, corehole=args.corehole,
                 exchange=args.exchange, scf_radius=args.scf_radius,
                 feff_spectrum=args.feff_spectrum,
                 feff_tags=_parse_incar_overrides(args.feff_tag) or None,
+                feff_site_scf=site_scf or None,
             )
+            for entry in info["entries"]:
+                if "scf_why" in entry:
+                    print(f"{entry['dir']}: SCF {entry['scf']} ({entry['scf_why']})")
+            return info
 
         return _run_setup(args, _setup_feff, structure)
 
@@ -3811,6 +3840,7 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
         "--scf-radius": args.scf_radius is not None,
         "--feff-spectrum": args.feff_spectrum != "XANES",
         "--feff-tag": bool(args.feff_tag),
+        "--feff-site-scf": bool(args.feff_site_scf),
     }
     given_feff = sorted(flag for flag, was_given in feff_only.items() if was_given)
     if given_feff:
@@ -4395,6 +4425,14 @@ def _add_xas_region_parser(
             "LDOS card (never read, most of the run time): --feff-tag "
             "LDOS='-30. 15. .1' puts it back"
         ),
+    )
+    setup.add_argument(
+        "--feff-site-scf", action="append", metavar="SITE=CARD",
+        help=("An" if feff_only else "FEFF backend only: an")
+             + " SCF card for one site, repeatable; the other sites keep the folder's. SITE is the "
+               "site's folder or index (site-071 or 71), CARD a whole card ('4.5 0 100 0.1 20') or "
+               "'linear': the folder's card with 20 iterations of linear mixing before Broyden, for "
+               "a site whose SCF stopped on bad counts. The manifest records each site's card",
     )
     setup.set_defaults(func=_cmd_xas_setup, region=region, default_backend=default_backend)
 
