@@ -1,0 +1,38 @@
+source: /rds/projects/s/scanlodo-nexgenna/nb2o5/doped-spectra-test
+copied: '2026-11-17'
+what: Li1Nb64O160 (T-Nb2O5 with one Li), Nb 3d small polaron on Nb 62 (1-based), PBE+U (Nb d, U = 4),
+  ISPIN 2, NUPDOWN 1; the relaxation's INCAR and CONTCAR, and the INCARs of the nine final-state Nb 3d
+  sites (xps_final/), whose per-species and per-atom tags were corrected by hand after the absorber split,
+  before the package did it itself (ce6f274)
+owner: Alex Manche (agreed 2026-11-17)
+renamed:
+  INCAR: INCAR_relax
+setup:
+  method: final_state
+  absorber_species: Nb
+  level: 3d
+  cl_z: 1.0
+  core_hole_method: xch
+  max_radius: 4.0
+  defect_frac_coords:
+  - 0.362793
+  - 0.783131
+  - 0.759373
+potcars:
+- PAW_PBE Nb_pv 08Apr2002 (ZVAL 11)
+- PAW_PBE O 08Apr2002 (ZVAL 6)
+- PAW_PBE Li_sv 10Sep2004 (ZVAL 3)
+sha256:
+  INCAR: 1ef508894d5826d1a286e0025424b0c46d1323d30ae84529bdda3d07a57bcab8
+  CONTCAR: 043d4d23f9f9399227ead4f9087eed5f990fabdaf72c6d8d2035c1ca2016b7af
+  KPOINTS: 939bd8f02fb32bdcf2c99656d8c8c765d30120dd4e6e6a4884b00f5a19cf4d4b
+  xps_final/site-000/INCAR: d59c08c5ec4aa1c5a65f7f72679c02187e22a11675bd746ed4b7beac333ed8ea
+  xps_final/site-019/INCAR: d59c08c5ec4aa1c5a65f7f72679c02187e22a11675bd746ed4b7beac333ed8ea
+  xps_final/site-021/INCAR: d59c08c5ec4aa1c5a65f7f72679c02187e22a11675bd746ed4b7beac333ed8ea
+  xps_final/site-051/INCAR: d59c08c5ec4aa1c5a65f7f72679c02187e22a11675bd746ed4b7beac333ed8ea
+  xps_final/site-053/INCAR: d59c08c5ec4aa1c5a65f7f72679c02187e22a11675bd746ed4b7beac333ed8ea
+  xps_final/site-057/INCAR: d59c08c5ec4aa1c5a65f7f72679c02187e22a11675bd746ed4b7beac333ed8ea
+  xps_final/site-059/INCAR: d59c08c5ec4aa1c5a65f7f72679c02187e22a11675bd746ed4b7beac333ed8ea
+  xps_final/site-060/INCAR: d59c08c5ec4aa1c5a65f7f72679c02187e22a11675bd746ed4b7beac333ed8ea
+  xps_final/site-061/INCAR: 8d302daf7cf12334766b1c2576e3c7e90f10a39c35f14d3b2e4124814952735a
+sha256_xps_manifest: 1ea5d9df01eefb23120123875220f2c4d42eb0042359ad6be39285737f45ea07
