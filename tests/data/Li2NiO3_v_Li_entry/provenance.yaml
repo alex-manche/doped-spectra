@@ -1,0 +1,16 @@
+extracted: '2026-11-17T15:14:34+00:00'
+extracted_by: scripts/li2nio3_fixtures/extract_entry_fixture.py at commit c9bfb131ca5ae579365f13a22cdb2bbd66836daf
+group_store: /rds/projects/s/scanlodo-smtg-group-storage/data/Li2NiO3/defects/Li2NiO3_defect_dict_vasp_std.json.gz
+source_sha256: 53aa7d607baf176fee6bba2c6ddc5a9c8ab5e81a231b2a7ac5aae429ef1aad47
+entry: v_Li_C2_O1.99_0
+owner_agreed: '2026-11-17'
+cut:
+- the other 40 entries
+- calculation_metadata.eigenvalue_data
+- calculation_metadata.run_metadata.bulk_vasprun_dict
+- calculation_metadata.run_metadata.defect_vasprun_dict
+check: 8 setups write 733 byte-identical files from the cut entry and the whole one
+potcars:
+- PAW_PBE Li_sv 10Sep2004 (ZVAL 3)
+- PAW_PBE Ni 06Sep2000 (ZVAL 10)
+- PAW_PBE O 08Apr2002 (ZVAL 6)
