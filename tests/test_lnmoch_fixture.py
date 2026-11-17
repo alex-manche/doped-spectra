@@ -95,11 +95,15 @@ def test_a_tetragonal_elastic_tensor_lands_in_voigt_order():
 
 def test_a_vasp_5_4_4_loptics_outcar_is_read_with_every_nedos_point(tmp_path):
     """VASP 5.4.4 prints the whole NEDOS = 2000 grid to OUTCAR; 6.6.0 prints
-    every 10th point. CSHIFT = 0 and ICORELEVEL = 1 in this run."""
+    every 10th point, which the reader warns of. Not here. CSHIFT = 0 and
+    ICORELEVEL = 1 in this run."""
     run = _unpacked("loptics", tmp_path / "run")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         diel = optical.parse_optical_calculation(run)
+
+    assert not [w for w in caught if "of the run's NEDOS" in str(w.message)]
+    assert "outcar_energy_grid" not in diel.metadata
 
     reference = _REFERENCE["loptics"]
     eps = np.asarray(diel.eps)
@@ -109,6 +113,20 @@ def test_a_vasp_5_4_4_loptics_outcar_is_read_with_every_nedos_point(tmp_path):
     np.testing.assert_allclose(imag_max, reference["eps_imag_diag_max"], rtol=1e-9)
     np.testing.assert_allclose([eps[0, k, k].real for k in range(3)], reference["eps_real_diag_first"], rtol=1e-9)
     np.testing.assert_allclose(eps[:, 0, 0], eps[:, 1, 1], rtol=1e-9)  # xx = yy in a D4h cell
+
+
+def test_a_vasp_5_4_4_icorelevel_1_outcar_is_refused_as_a_core_level_run(tmp_path):
+    """The LOPTICS run also set ICORELEVEL = 1, and VASP 5.4.4 leaves the core
+    potentials out of it as 6.6.0 does: the refusal names the kind of run and
+    words it for every version, not for 6.6.0 alone."""
+    from doped_spectra.xas import core_level_shift_from_outcar
+
+    run = _unpacked("loptics", tmp_path / "run")
+    with pytest.raises(ValueError) as refusal:
+        core_level_shift_from_outcar(run / "OUTCAR", 0)
+    message = str(refusal.value)
+    assert "This is an ICORELEVEL = 1 run" in message
+    assert "every version seen, 5.3.5 to 6.6.0" in message
 
 
 def test_a_phonopy_setup_without_its_outputs_is_refused_with_what_it_holds():
