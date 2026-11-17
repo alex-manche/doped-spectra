@@ -13,7 +13,16 @@
 # pydefect 0.10.1 requires pymatgen-core, which installs many of the same
 # files as pymatgen 2025.10.7; the workflow reinstalls pymatgen last so its
 # own copies are the ones tested (.github/pymatgen_files.py checks).
+#
+# pymatgen-core and pymatgen-analysis-defects are pinned too, at the versions
+# of the env the floors were tested in. With newer ones doped does not import
+# at all: pymatgen-analysis-defects 2026.10.24 (needs pymatgen-core
+# >= 2026.7.31) imports pymatgen.core.local_env, whose pymatgen-core graphs.py
+# wants a pymatgen.core.sites newer than pymatgen 2025.10.7's (first CI run,
+# 2026-11-17: "cannot import name '_decode_properties'").
 pymatgen==2025.10.7
+pymatgen-core==2026.5.18
+pymatgen-analysis-defects==2026.3.20
 doped==3.2.1
 pydefect==0.10.1
 phonopy==4.1.0

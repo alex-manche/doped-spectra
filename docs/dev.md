@@ -56,7 +56,9 @@ DOPED_SPEC_REQUIRE_ALL_EXTRAS=1 pytest
 every pull request and every push to `main`, in two jobs on Python 3.12: one
 installs `requirements-lock.txt` as above, the other installs `".[all]"`
 under `constraints-floors.txt` (the declared floors of pymatgen, doped and
-pydefect, with phonopy 4.1.0 and galore 0.9.2; that file says why). The
+pydefect, with phonopy 4.1.0, galore 0.9.2, and the pymatgen-core and
+pymatgen-analysis-defects that pymatgen 2025.10.7 still works with; that file
+says why). The
 floors job reinstalls pymatgen 2025.10.7 last, because pydefect 0.10.1
 brings in pymatgen-core, which installs many of the same files at its own
 2026 versions; `.github/pymatgen_files.py` then checks that pymatgen's own
