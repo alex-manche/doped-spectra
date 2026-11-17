@@ -110,3 +110,17 @@ def test_a_vasp_5_4_4_loptics_outcar_is_read_with_every_nedos_point(tmp_path):
     np.testing.assert_allclose([eps[0, k, k].real for k in range(3)], reference["eps_real_diag_first"], rtol=1e-9)
     np.testing.assert_allclose(eps[:, 0, 0], eps[:, 1, 1], rtol=1e-9)  # xx = yy in a D4h cell
 
+
+def test_a_phonopy_setup_without_its_outputs_is_refused_with_what_it_holds():
+    """The same dataset's phonons/331: phonopy -d's SPOSCAR and the run inputs,
+    with the displacement outputs archived away. The refusal used to say only
+    "run generate_ir_calculation first"."""
+    pytest.importorskip("phonopy")
+    from doped_spectra import ir
+
+    with pytest.raises(FileNotFoundError) as refusal:
+        ir.gamma_point_ir_spectrum(_DATA / "phonopy_setup")
+    message = str(refusal.value)
+    assert "It holds: INCAR, KPOINTS, POSCAR, SPOSCAR." in message
+    assert "IBRION = 5-8" in message
+    assert "phonopy -d" in message

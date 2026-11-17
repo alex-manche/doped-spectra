@@ -970,6 +970,27 @@ def read_ir_manifest(output_dir: str | Path) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _no_phonopy_yaml_message(output_dir: Path, yaml_path: Path) -> str:
+    """The refusal for a folder without phonopy_disp.yaml: what it holds, and
+    the two layouts the IR parse reads."""
+    names = sorted(p.name for p in output_dir.iterdir()) if output_dir.is_dir() else []
+    held = ", ".join(names[:12]) + (f" and {len(names) - 12} more" if len(names) > 12 else "")
+    text = (
+        f"{yaml_path} not found, so {output_dir} is not a `spec ir setup` folder; "
+        "nor is it a finished VASP IBRION = 5-8 run (no vasprun.xml with a dynmat "
+        "block, no OUTCAR with SECOND DERIVATIVES), the other layout the IR parse "
+        f"reads. It holds: {held or 'nothing'}."
+    )
+    if "SPOSCAR" in names:
+        text += (
+            " SPOSCAR is what `phonopy -d` writes, so this looks like a phonopy "
+            "setup made outside this package: its phonopy_disp.yaml and every "
+            "displacement's vasprun.xml (under phonon_displacements/disp-NNN/) "
+            "are needed, and are not here."
+        )
+    return text
+
+
 def parse_force_sets(
     output_dir: str | Path,
     vasprun_name: str = "vasprun.xml",
@@ -1004,9 +1025,7 @@ def parse_force_sets(
     output_dir = Path(output_dir)
     yaml_path = Path(phonopy_yaml) if phonopy_yaml else output_dir / "phonopy_disp.yaml"
     if not yaml_path.exists():
-        raise FileNotFoundError(
-            f"{yaml_path} not found — run generate_ir_calculation first"
-        )
+        raise FileNotFoundError(_no_phonopy_yaml_message(output_dir, yaml_path))
     # is_nac=False: Born charges are applied directly to the raw
     # eigendisplacements in gamma_point_ir_spectrum, not via Phonopy's own
     # non-analytic-term correction (which needs a q-direction we don't have
