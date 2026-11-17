@@ -348,6 +348,22 @@ given; the only real fix is an explicit ``xmin``/``xmax`` window that
 isolates the true valence band for that specific material's POTCAR
 choice, which this module cannot pick automatically.
 
+Spin: summed, and recorded
+--------------------------
+Galore's reader adds the two channels of a spin-polarised PDOS, and so
+does ``_site_projected_pdos``. That is what a measurement without spin
+resolution sees, so it stays the default, but it used to happen without
+a trace: a ferrimagnetic host (Na4Fe3(PO4)2(P2O7)) and a non-magnetic one
+gave the same kind of ``Spectrum``. Every spectrum now carries
+``metadata["spin_channels"]`` (1 or 2) and ``metadata["spin_treatment"]``
+("not spin-polarised", "summed"). ``spin_resolved=True``
+(``--spin-resolved``) also puts each channel's own broadened, weighted
+spectrum in ``metadata["intensities_by_spin"]`` (``"up"``/``"down"``, on
+``positions``); the total is unchanged and is their sum. Up and down are
+VASP's labels for the cell as a whole: in an antiferromagnet each channel
+mixes majority states of one sublattice with minority states of the
+other, so use ``atom_subset_photoemission_spectrum`` for one sublattice.
+
 Every ``Spectrum`` returned here has strictly **ascending** ``positions``,
 regardless of ``flipx``/``align_to_efermi``. Galore's own energy grid is
 built ascending; negating it for the binding-energy convention
@@ -788,6 +804,7 @@ def _finalise_spectrum(
     align_to_efermi: bool,
     flipx: bool,
     extra_metadata: dict,
+    by_spin: dict | None = None,
 ) -> Spectrum:
     """Shared energy-axis handling (Fermi alignment, binding-energy sign
     flip, ascending re-sort) + ``Spectrum`` assembly for both
@@ -796,7 +813,9 @@ def _finalise_spectrum(
     ..., ...}}`` dict, just built differently upstream (whole-cell via
     ``galore.process_pdos``, atom-subset via ``_broaden_and_weight``);
     everything from here on is identical, so it isn't duplicated between
-    the two.
+    the two. ``by_spin`` (``_spin_channels``) is each spin channel's own
+    dict of that shape, on the same grid; their totals go into
+    ``metadata["intensities_by_spin"]``.
     """
     energies = next(iter(pdos_data.values()))["energy"].copy()
     if align_to_efermi:
@@ -823,6 +842,11 @@ def _finalise_spectrum(
                 continue
             per_element_orbital[element][orbital] = np.asarray(values)
             total += values
+    intensities_by_spin = {
+        label: sum(np.asarray(values) for orbitals in channel.values()
+                   for orbital, values in orbitals.items() if orbital != "energy")
+        for label, channel in (by_spin or {}).items()
+    }
 
     if flipx:
         # Undo the descending order flipx just introduced: a Spectrum
@@ -841,6 +865,7 @@ def _finalise_spectrum(
         for element in per_element_orbital:
             for orbital, values in per_element_orbital[element].items():
                 per_element_orbital[element][orbital] = values[order]
+        intensities_by_spin = {label: values[order] for label, values in intensities_by_spin.items()}
 
     md = {
         "technique": "photoemission",
@@ -848,6 +873,7 @@ def _finalise_spectrum(
         "aligned_to_efermi": align_to_efermi,
         "flipx": flipx,
         "pdos_by_element_orbital": per_element_orbital,
+        **({"intensities_by_spin": intensities_by_spin} if by_spin else {}),
         **extra_metadata,
     }
     return Spectrum(
@@ -869,6 +895,7 @@ def photoemission_spectrum(
     flipx: bool = True,
     occupied_only: bool = True,
     metadata: dict | None = None,
+    spin_resolved: bool = False,
 ) -> Spectrum:
     """Whole-cell valence-band photoemission spectrum from a finished
     PDOS calculation's ``vasprun.xml``, via ``galore.process_pdos`` --
@@ -942,11 +969,19 @@ def photoemission_spectrum(
         be a photoemission spectrum.
     metadata
         Merged into the returned ``Spectrum.metadata``.
+    spin_resolved
+        Also return each spin channel's own spectrum, in
+        ``metadata["intensities_by_spin"]`` (``"up"``/``"down"``, on
+        ``positions``). The total stays the sum of the two, which is what
+        the default gives without saying which channel a feature is in
+        (module docstring, "Spin"). Raises for a calculation with one
+        spin channel.
 
     Returns
     -------
     ``Spectrum`` (``kind="photoemission"``, ``units="eV"``) with the
-    total (summed over element/orbital) weighted intensity as
+    total (summed over element/orbital, and over spin:
+    ``metadata["spin_treatment"]``) weighted intensity as
     ``intensities``, and the per-element/orbital breakdown in
     ``metadata["pdos_by_element_orbital"]`` (e.g. for a finer plot via
     ``galore.plot.plot_pdos`` directly, or ``plotting.plot_photoemission_
@@ -971,6 +1006,10 @@ def photoemission_spectrum(
         xmax=xmax,
         flipx=False,  # see the module docstring's empirical-finding box
     )
+    spin_record, by_spin = _spin_channels(
+        complete_dos, spin_resolved, lambda spin: _element_pdos(complete_dos, spin),
+        gaussian, lorentzian, weighting, sampling, xmin, xmax,
+    )
 
     return _finalise_spectrum(
         pdos_data,
@@ -983,8 +1022,10 @@ def photoemission_spectrum(
             "lorentzian_fwhm_eV": lorentzian,
             "vasprun_path": str(vasprun_path),
             "occupied_only": occupied_only,
+            **spin_record,
             **(metadata or {}),
         },
+        by_spin,
     )
 
 
@@ -995,15 +1036,61 @@ def photoemission_spectrum(
 # ---------------------------------------------------------------------------
 
 
-def _site_projected_pdos(complete_dos, site_indices, structure=None) -> dict:
+def _spin_density(dos, spin=None) -> np.ndarray:
+    """One orbital's density: the two channels added, as Galore's reader
+    does (``spin=None``), or one of them."""
+    from pymatgen.electronic_structure.core import Spin
+
+    if spin is not None:
+        return np.asarray(dos.densities[spin], dtype=float)
+    densities = dos.densities[Spin.up]
+    if len(dos.densities) > 1:
+        densities = densities + dos.densities[Spin.down]
+    return densities
+
+
+def _element_pdos(complete_dos, spin) -> dict:
+    """``galore.formats.read_vasprun_pdos`` for one spin channel: the
+    whole cell's ``{element: {"energy": ..., orbital: ...}}``."""
+    pdos_data: dict = {}
+    for element in complete_dos.structure.symbol_set:
+        pdos_data[element] = {"energy": complete_dos.energies}
+        spd = complete_dos.get_element_spd_dos(element)
+        for orbital_type in sorted(spd, key=lambda orbital: orbital.value):
+            pdos_data[element][orbital_type.name] = _spin_density(spd[orbital_type], spin)
+    return pdos_data
+
+
+def _spin_channels(complete_dos, spin_resolved: bool, pdos_of, gaussian, lorentzian, weighting, sampling,
+                   xmin, xmax) -> tuple[dict, dict | None]:
+    """``(record, by_spin)``: what was done about spin, for the metadata;
+    and, for ``spin_resolved``, each channel's broadened and weighted PDOS
+    (``pdos_of(spin)`` builds its input), on the grid of the total."""
+    from pymatgen.electronic_structure.core import Spin
+
+    if len(complete_dos.densities) < 2:
+        if spin_resolved:
+            raise ValueError(
+                "spin_resolved=True, but this DOS has one spin channel (an ISPIN = 1 calculation): "
+                "there is nothing to resolve."
+            )
+        return {"spin_channels": 1, "spin_treatment": "not spin-polarised"}, None
+    if not spin_resolved:
+        return {"spin_channels": 2, "spin_treatment": "summed"}, None
+    by_spin = {
+        label: _broaden_and_weight(pdos_of(spin), gaussian, lorentzian, weighting, sampling, xmin, xmax)
+        for label, spin in (("up", Spin.up), ("down", Spin.down))
+    }
+    return {"spin_channels": 2, "spin_treatment": "summed, with each channel in intensities_by_spin"}, by_spin
+
+
+def _site_projected_pdos(complete_dos, site_indices, structure=None, spin=None) -> dict:
     """{element_symbol: {"energy": ..., orbital: ...}} summed only over
     ``site_indices`` -- grouped by each site's own element (not merged
     into one blob) so downstream cross-section weighting still applies
     per-element correctly even for a mixed-species subset. See the module
-    docstring part 4.
+    docstring part 4. ``spin``: one channel instead of their sum.
     """
-    from pymatgen.electronic_structure.core import Spin
-
     structure = structure if structure is not None else complete_dos.structure
     if not site_indices:
         raise ValueError("site_indices is empty")
@@ -1023,10 +1110,7 @@ def _site_projected_pdos(complete_dos, site_indices, structure=None) -> dict:
     for symbol, spd in by_element.items():
         pdos_data[symbol] = {"energy": complete_dos.energies}
         for orbital_type, dos in spd.items():
-            densities = dos.densities[Spin.up]
-            if len(dos.densities) > 1:
-                densities = densities + dos.densities[Spin.down]
-            pdos_data[symbol][orbital_type.name] = densities
+            pdos_data[symbol][orbital_type.name] = _spin_density(dos, spin)
     return pdos_data
 
 
@@ -1091,6 +1175,7 @@ def atom_subset_photoemission_spectrum(
     flipx: bool = True,
     occupied_only: bool = True,
     metadata: dict | None = None,
+    spin_resolved: bool = False,
 ) -> Spectrum:
     """Valence-band photoemission spectrum projected onto a chosen
     **subset** of atoms (e.g. the two Te-Te dimer sites next to a
@@ -1114,7 +1199,7 @@ def atom_subset_photoemission_spectrum(
         calculation ran with) to sum the PDOS over -- e.g. the two Te
         dimer sites, ``site_indices=[37, 55]``.
     weighting, gaussian, lorentzian, sampling, xmin, xmax, align_to_efermi,
-    flipx, occupied_only, metadata
+    flipx, occupied_only, metadata, spin_resolved
         Same meaning as ``photoemission_spectrum``. ``occupied_only``
         (default ``True``) truncates ``complete_dos`` to the occupied
         side *before* ``_site_projected_pdos``/``_broaden_and_weight``
@@ -1142,6 +1227,10 @@ def atom_subset_photoemission_spectrum(
 
     pdos_data = _site_projected_pdos(complete_dos, site_indices, structure)
     weighted = _broaden_and_weight(pdos_data, gaussian, lorentzian, weighting, sampling, xmin, xmax)
+    spin_record, by_spin = _spin_channels(
+        complete_dos, spin_resolved, lambda spin: _site_projected_pdos(complete_dos, site_indices, structure, spin),
+        gaussian, lorentzian, weighting, sampling, xmin, xmax,
+    )
 
     return _finalise_spectrum(
         weighted,
@@ -1156,8 +1245,10 @@ def atom_subset_photoemission_spectrum(
             "lorentzian_fwhm_eV": lorentzian,
             "vasprun_path": str(vasprun_path),
             "occupied_only": occupied_only,
+            **spin_record,
             **(metadata or {}),
         },
+        by_spin,
     )
 
 

@@ -38,6 +38,22 @@ charge is dropped from the FEFF input, with a warning, because a cluster
 of neutral-atom potentials has no counterpart for it; the manifest
 records it as `net_charge_dropped`.
 
+FEFF is run **without spin**, whatever the source calculation did. Its
+spin-dependent mode takes a `SPIN` card and a spin amplitude for each
+potential (the `spinph` column of `POTENTIALS`); this backend writes no
+`SPIN` card, and pymatgen's `POTENTIALS` has `spinph = 0` on every row.
+Every FEFF manifest therefore records `spin_treatment: none`, beside what
+is known of the source: `source_magnetism` is `magnetic`, `non_magnetic`
+or `unknown`, read from a doped entry's source INCAR (ISPIN and MAGMOM)
+or from `magmom` site properties on the structure, never guessed from the
+composition. A magnetic source gets a warning at setup, since whatever in
+the spectrum depends on the exchange splitting of the valence states is
+then that of a spin-averaged calculation. A bare `--structure` file
+carries neither, so it is recorded as `unknown` and not warned about.
+`--feff-tag SPIN=...` is passed through and recorded, but the spin
+amplitudes stay zero. The parsed spectra carry `spin_treatment` in their
+metadata.
+
 `spec xanes` is the near-edge region's own subcommand: it defaults to
 `--backend feff` (the route this page recommends) and fixes the region, so
 the `--backend feff --feff-spectrum XANES` pair above is implied rather
@@ -253,6 +269,34 @@ Seen in the NFPP campaign (1,114 sites): one site,
 `Ti_Fe_C1_O2.04_+1/P/site-071`, ran out of iterations (30 of 30, charge
 distance <= 0.0008 over the last six) and was parsed and summed before
 this check existed; 22 gave up on bad counts.
+
+#### When a site gives up on bad counts
+
+FEFF ends a site with "Bad counts found repeatedly", and no spectrum,
+when its SCF keeps counting more electrons in one angular-momentum channel
+than the channel can hold.
+
+- **The cause in NFPP.** The first Broyden step overshoots: the charge
+  distance jumps from 0.17–0.84 to 1.55–1.94. In the next iteration the
+  4p level of a Mo or Nb in the cluster drops out of the valence window,
+  and FEFF's retry moves the window's floor to where Fe 3p and Na 2s are
+  counted inconsistently. The same event hit 280 of the 1,114 sites; 258
+  recovered on their own.
+- **The fix: linear mixing before Broyden**, `SCF 4.5 0 100 0.1 20`. It
+  converged all 22 sites (11 XANES and the same 11 as EXAFS, jobs 61388083
+  and 61551513), each to a physical configuration. On three sites that
+  had converged without it, it moved the XANES by at most 0.0002 in μ,
+  with no edge shift. It adds about 9 minutes a site (25 against 16).
+- **What did not work**: fixing the window's floor at −87 eV failed all
+  11 sites and one that had converged before.
+- **Checked for XANES only.** On one Na K EXAFS site that had converged
+  without it, the card moved χ(k) by 3.4% of its maximum, all below
+  k = 2 Å⁻¹, against a 1% criterion; on a Nb K site, by 0.03%. Rerun a
+  whole EXAFS edge with one card if its sites are to be summed.
+- **Setting it.** `--feff-tag SCF='4.5 0 100 0.1 20'` sets the card for a
+  whole folder at setup. The campaign changed only the failed sites'
+  `feff.inp` and recorded each change in a `scf_override.yaml` beside it;
+  the manifest holds one card a folder.
 
 None of these are FEFF-internal implementation details -- they are
 exactly the kind of physical choice `xas_sch_incar`'s own docstring

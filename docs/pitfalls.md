@@ -192,8 +192,9 @@ calculation's INCAR had `ISPIN = 2` and
 Both halves are now closed on the `doped` route
 ([`doped_integration.md`](doped_integration.md)):
 
-- **Propagation.** `ISPIN`, `MAGMOM`, `NUPDOWN`, `ENCUT`, the `LDAU*`
-  block and `LMAXMIX` are carried over from the source calculation,
+- **Propagation.** The functional (`GGA`, `METAGGA`), `ISPIN`, `MAGMOM`,
+  `NUPDOWN`, `ENCUT`, the `LDAU*` block and `LMAXMIX` are carried over
+  from the source calculation,
   below any `--incar` override. Relaxation control, per-technique
   numerics, smearing, output flags and parallelisation are deliberately
   not, each recorded with its reason in a `doped_provenance.yaml`
@@ -461,8 +462,11 @@ d(eps)/du ([`techniques.md`](techniques.md#raman-for-every-mode-from-the-ir-disp
   by 0.01 Å changes a cell-averaged eps by little. If that change is not
   well above the SCF noise, the tensors are noise and the spectrum still
   looks like one. The parse bounds the noise from the runs' own ± pairs
-  and warns below a signal-to-noise of 3; the default displacement is to
-  be fixed by the prepared measurement, not by habit.
+  and warns below a signal-to-noise of 3. The defaults, 0.01 Å and
+  EDIFF = 1e-6 on these statics, come from a measurement on 64-atom CdTe
+  (`docs/techniques.md`): LEPSILON's dε/du stands 68 times above the
+  noise there, and 2,420 times at `--incar EDIFF=1e-8`, at 1.7 times the
+  compute. LCALCEPS below 0.02 Å warns at setup.
 - **Bulk tensors from other settings or another k-sampling.** The bulk
   tensors and the defect runs meet at the edge of R, like the bulk and
   DFT force constants. A primitive cell on a dense mesh against a Γ-only
@@ -903,6 +907,10 @@ In roughly the order they tend to bite:
   photoemission setup` all default `NBANDS` generously for exactly this
   reason (`vasp_electrons.resolve_nbands`) — check the value with
   `--verbose` rather than assuming VASP's own default is fine here.
+  For that XAS case more bands were not enough: rerun at `NBANDS` 864 on
+  a 2×2×2 mesh, the spectrum was still empty. `CH_NEDOS`, left at 1,000
+  points over 3,185 eV, and `CH_AMPLIFICATION` are the open suspects
+  ([`xas-diagnosis.md`](xas-diagnosis.md)).
 - **Semi-core POTCARs can silently dominate a photoemission spectrum.**
   A `_pv`/`_sv` POTCAR's semi-core states (e.g. Fe 3p) can have an
   enormous photoionisation cross-section and swamp the whole spectrum
