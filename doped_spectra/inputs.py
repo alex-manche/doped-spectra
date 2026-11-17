@@ -27,6 +27,7 @@ from pymatgen.io.vasp.inputs import Incar
 
 __all__ = [
     "force_ispin2",
+    "plain_incar_value",
     "phonon_incar",
     "born_charges_incar",
     "raman_dielectric_incar",
@@ -196,10 +197,30 @@ def _warn_total_energies_at_ispin1(incars, what: str, *, stacklevel: int) -> Non
     )
 
 
+def plain_incar_value(value):
+    """A setting as pymatgen's INCAR writer needs it: a list for anything
+    list-like, Python scalars inside.
+
+    The writer formats a ``list`` the way VASP reads it (``MAGMOM = 2*5.0
+    2*0.6``) and passes everything else through ``str``. A tuple came out
+    as ``MAGMOM = (5.0, 5.0, 0.6, 0.6)``, an integer array as ``LDAUL =
+    [ 2 -1]``, and a float-array MAGMOM raised from inside pymatgen. VASP
+    does not read the bracketed forms as the numbers meant.
+    """
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    elif isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, (list, tuple)):
+        return [plain_incar_value(item) for item in value]
+    return value
+
+
 def _merge(base: dict, extra: dict, user: dict | None) -> Incar:
     d = {**base, **extra}
     if user:
         d.update(user)
+    d = {tag: plain_incar_value(value) for tag, value in d.items()}
     forced = _FORCED_ISPIN2.get()
     if forced is not None:
         _apply_forced_ispin2(d, user or {}, forced)

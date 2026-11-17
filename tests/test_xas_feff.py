@@ -429,6 +429,118 @@ def test_feff_manifest_of_a_neutral_structure_records_no_dropped_charge(vcd, tmp
     assert "net_charge_dropped" not in manifest["provenance"]
 
 
+# --- spin: FEFF runs without it, and the manifest says so (G3) ---------
+
+
+@pytest.fixture
+def nfpp_like():
+    """Na, Fe, P and O in one cell, with a dopant on an Fe site: the
+    composition of the NFPP campaign, whose Fe is high-spin in the DFT and
+    whose FEFF clusters were all run without spin."""
+    structure = Structure(
+        Lattice.orthorhombic(6.2, 6.9, 5.0), ["Na", "Na", "Fe", "Fe", "P", "P", "O", "O", "O", "O"],
+        [[0, 0, 0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.0], [0.75, 0.75, 0.5], [0.1, 0.6, 0.25],
+         [0.6, 0.1, 0.75], [0.2, 0.45, 0.2], [0.7, 0.95, 0.7], [0.45, 0.2, 0.7], [0.95, 0.7, 0.2]],
+    )
+    structure.make_supercell([2, 2, 2])
+    structure.replace(2, "Ti")
+    return structure
+
+
+def _spin_warnings(records) -> list[str]:
+    return [str(w.message) for w in records if "without spin" in str(w.message)]
+
+
+def test_every_feff_manifest_records_that_spin_is_not_treated(nfpp_like, tmp_path, recwarn):
+    """FEFF is run here without a SPIN card and with zero spin amplitudes
+    on POTENTIALS, whatever the source calculation did. The manifest says
+    so, and says what is known about the source -- nothing, for a bare
+    structure, which is not grounds for a warning."""
+    out = tmp_path / "xas"
+    generate_xas_calculation(nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0)
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"] == "none"
+    assert provenance["source_magnetism"] == "unknown"
+    assert "SPIN" not in (out / "site-002" / "PARAMETERS").read_text()
+    assert not _spin_warnings(recwarn)
+
+
+def test_a_magnetic_source_warns_that_feff_runs_without_spin(nfpp_like, tmp_path):
+    out = tmp_path / "xas"
+    reason = "the source calculation set ISPIN=2 with non-zero MAGMOM"
+    with pytest.warns(UserWarning, match="without spin") as caught:
+        generate_xas_calculation(
+            nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0,
+            source_magnetism=("magnetic", reason),
+        )
+    (message,) = _spin_warnings(caught)
+    assert reason in message and "spin_treatment" in message
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"] == "none"
+    assert provenance["source_magnetism"] == "magnetic"
+    assert provenance["source_magnetism_why"] == reason
+
+
+def test_moments_on_the_structure_count_as_a_magnetic_source(nfpp_like, tmp_path):
+    """A structure read with its moments (an OUTCAR's, a Materials Project
+    entry's) says the source was magnetic without an INCAR to ask."""
+    moments = [4.3 if site.specie.symbol == "Fe" else 0.0 for site in nfpp_like]
+    nfpp_like.add_site_property("magmom", moments)
+    out = tmp_path / "xas"
+    with pytest.warns(UserWarning, match="without spin"):
+        generate_xas_calculation(nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0)
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["source_magnetism"] == "magnetic"
+    assert "magmom" in provenance["source_magnetism_why"]
+
+
+def test_a_non_magnetic_source_does_not_warn_about_spin(nfpp_like, tmp_path, recwarn):
+    out = tmp_path / "xas"
+    generate_xas_calculation(
+        nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0,
+        source_magnetism=("non_magnetic", "the source calculation set ISPIN=1"),
+    )
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert (provenance["spin_treatment"], provenance["source_magnetism"]) == ("none", "non_magnetic")
+    assert not _spin_warnings(recwarn)
+
+
+def test_a_spin_card_of_the_users_is_recorded_with_what_it_lacks(nfpp_like, tmp_path):
+    """SPIN can be set with feff_tags, but the POTENTIALS card written
+    here has a spin amplitude of zero on every potential, so the record
+    names both, and the magnetic source still warns."""
+    out = tmp_path / "xas"
+    with pytest.warns(UserWarning, match="without spin"):
+        generate_xas_calculation(
+            nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0,
+            feff_tags={"SPIN": "2"}, source_magnetism=("magnetic", "ISPIN=2 with non-zero MAGMOM"),
+        )
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"].startswith("SPIN 2")
+    assert "spinph" in provenance["spin_treatment"]
+
+
+def test_parsed_feff_spectra_carry_the_spin_record(vcd, tmp_path):
+    out = tmp_path / "xas"
+    result = generate_xas_calculation(vcd, None, "Te", out, backend="feff", cluster_radius=5.0)
+    for entry in result["entries"]:
+        if entry["is_representative"]:
+            _write_fake_xmu(out / entry["dir"])
+    parsed = parse_xas_calculation(out)
+    assert parsed["total"].metadata["spin_treatment"] == "none"
+    assert all(s.metadata["spin_treatment"] == "none" for s in parsed["sites"].values())
+
+
+def test_the_other_backends_refuse_source_magnetism(vcd, tmp_path, fake_potcar):
+    """It is the FEFF route's record: VASP inherits ISPIN and MAGMOM
+    through its INCAR instead."""
+    with pytest.raises(ValueError, match="does not use source_magnetism"):
+        generate_xas_calculation(
+            vcd, fake_potcar, "Te", tmp_path / "xas", backend="vasp",
+            source_magnetism=("magnetic", "ISPIN=2"),
+        )
+
+
 def test_defect_coords_without_a_radius_says_what_to_add(vcd, tmp_path):
     with pytest.raises(ValueError, match=r"Add max_radius \(CLI: --max-radius\)"):
         generate_xas_calculation(
@@ -511,7 +623,8 @@ def test_feff_backend_rejects_vasp_only_arguments(vcd, tmp_path, vasp_only_kwarg
 
 @pytest.mark.parametrize(
     "feff_only_kwargs",
-    [{"cluster_radius": 5.0}, {"corehole": "RPA"}, {"scf_radius": 4.0}, {"feff_spectrum": "EXAFS"}],
+    [{"cluster_radius": 5.0}, {"corehole": "RPA"}, {"scf_radius": 4.0}, {"feff_spectrum": "EXAFS"},
+     {"feff_site_scf": {32: "linear"}}],
 )
 def test_vasp_backend_rejects_feff_only_arguments(vcd, tmp_path, fake_potcar, feff_only_kwargs):
     with pytest.raises(ValueError, match="does not use"):
@@ -1150,3 +1263,217 @@ def test_a_feff_sample_sum_refuses_an_unconverged_site_unless_allowed(tmp_path):
         sample.xas_excess(defect_dir, bulk_dir, radius=6.0)
     (record,) = gate.provenance()["scf_convergence"]["unconverged"]
     assert record["run"] == str(unconverged) and record["outcome"] == "ran_out_of_iterations"
+
+
+# ---------------------------------------------------------------------------
+# One site's own SCF card (NFPP: 22 of 1,114 sites needed linear mixing
+# before Broyden, and got it by a hand-edited feff.inp with a sidecar)
+# ---------------------------------------------------------------------------
+
+_LINEAR = "4.5 0 100 0.1 20"
+_DEFAULT = "4.5 0 30 .2 1"
+
+
+def _scf_card(site_dir: Path) -> str:
+    return next(card for card in _cards(site_dir / "feff.inp") if card.startswith("SCF "))[4:].strip()
+
+
+def _entries(out: Path) -> dict[int, dict]:
+    return {e["site_index"]: e for e in yaml.safe_load((out / "xas_manifest.yaml").read_text())["entries"]}
+
+
+def test_one_site_gets_its_own_scf_card_and_the_manifest_says_so(vcd, tmp_path):
+    plain, own = tmp_path / "plain", tmp_path / "own"
+    info = generate_xas_calculation(vcd, None, "Te", plain, backend="feff", cluster_radius=5.0)
+    # Unasked, nothing changes but the record: every entry names the card
+    # its feff.inp carries, the folder's.
+    assert {e["scf"] for e in info["entries"]} == {_DEFAULT}
+    assert not [e for e in info["entries"] if "scf_why" in e]
+
+    first, second = sorted(_entries(plain))[:2]
+    generate_xas_calculation(vcd, None, "Te", own, backend="feff", cluster_radius=5.0,
+                             feff_site_scf={first: _LINEAR})
+    entries = _entries(own)
+    assert _scf_card(own / entries[first]["dir"]) == _LINEAR
+    assert entries[first]["scf"] == _LINEAR and "feff_site_scf" in entries[first]["scf_why"]
+    # Every other site is as it was, byte for byte, and the folder's card too.
+    for index, entry in entries.items():
+        if index == first:
+            continue
+        assert entry["scf"] == _DEFAULT and "scf_why" not in entry
+        assert (own / entry["dir"] / "feff.inp").read_bytes() == (plain / entry["dir"] / "feff.inp").read_bytes()
+    provenance = yaml.safe_load((own / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["scf"] == _DEFAULT and provenance["scf_why"] == "the input set's default"
+    # The site's card wins over a folder-wide --feff-tag SCF for that site only.
+    both = tmp_path / "both"
+    generate_xas_calculation(vcd, None, "Te", both, backend="feff", cluster_radius=5.0,
+                             feff_tags={"SCF": "5.0 0 60 0.1 2"}, feff_site_scf={first: _LINEAR})
+    entries = _entries(both)
+    assert _scf_card(both / entries[first]["dir"]) == _LINEAR
+    assert _scf_card(both / entries[second]["dir"]) == "5.0 0 60 0.1 2" == entries[second]["scf"]
+
+
+def test_linear_names_the_card_measured_in_nfpp_and_keeps_the_radius(vcd, ti_in_feo, tmp_path):
+    """``"linear"``: 20 linear-mixing steps at 0.1 before Broyden, 100
+    iterations, the card that converged the 22 NFPP sites that gave up on
+    bad counts (jobs 61388083, 61551513). The radius stays the site's."""
+    index = sorted(e["site_index"] for e in generate_xas_calculation(
+        vcd, None, "Te", tmp_path / "plain", backend="feff", cluster_radius=5.0)["entries"])[0]
+    for name, kwargs, card in (("default", {}, _LINEAR), ("radius", {"scf_radius": 4.0}, "4 0 100 0.1 20")):
+        out = tmp_path / name
+        generate_xas_calculation(vcd, None, "Te", out, backend="feff", cluster_radius=5.0,
+                                 feff_site_scf={index: "linear"}, **kwargs)
+        entry = _entries(out)[index]
+        assert _scf_card(out / entry["dir"]) == card == entry["scf"]
+        assert "linear mixing" in entry["scf_why"]
+    # A transition-metal absorber's gentler Broyden card is replaced too.
+    out = tmp_path / "ti"
+    generate_xas_calculation(ti_in_feo, None, "Ti", out, backend="feff", cluster_radius=5.0,
+                             feff_site_scf={0: " Linear "})
+    assert _scf_card(out / "site-000") == _LINEAR
+    assert yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]["scf"] == "4.5 0 100 0.05 3"
+
+
+def test_a_far_site_takes_the_card_of_the_folder_it_reads(vcd, tmp_path):
+    kwargs = dict(backend="feff", cluster_radius=5.0, defect_frac_coords=[0.0, 0.0, 0.0], max_radius=6.5)
+    info = generate_xas_calculation(vcd, None, "Te", tmp_path / "plain", **kwargs)
+    far = [e for e in info["entries"] if not e["is_representative"]]
+    assert far, "fixture no longer truncates anything"
+    representative = far[0]["shares_dir_with"]
+    assert {e["scf"] for e in info["entries"]} == {_DEFAULT}
+
+    out = tmp_path / "own"
+    generate_xas_calculation(vcd, None, "Te", out, feff_site_scf={representative: "linear"}, **kwargs)
+    entries = _entries(out)
+    for entry in far:
+        assert entries[entry["site_index"]]["scf"] == _LINEAR
+    near = [e for e in entries.values() if e["is_representative"] and e["site_index"] != representative]
+    assert near and {e["scf"] for e in near} == {_DEFAULT}
+
+    # A far site has no input of its own to change: the error names the ones that do.
+    with pytest.raises(ValueError, match=rf"site {far[0]['site_index']}\b.*no FEFF calculation of its own") as refused:
+        generate_xas_calculation(vcd, None, "Te", tmp_path / "far", feff_site_scf={far[0]["site_index"]: "linear"},
+                                 **kwargs)
+    assert str(representative) in str(refused.value)
+    assert not (tmp_path / "far").exists()
+
+
+@pytest.mark.parametrize("card, problem", [
+    ("4.5,0,100,0.1,20", "numbers"), ("4.5 0 100 0.1 20 7", "at most 5"), ("", "empty"), ("broyden", "numbers"),
+])
+def test_a_site_scf_card_feff_could_not_read_is_refused(vcd, tmp_path, card, problem):
+    index = sorted(e["site_index"] for e in generate_xas_calculation(
+        vcd, None, "Te", tmp_path / "plain", backend="feff", cluster_radius=5.0)["entries"])[0]
+    with pytest.raises(ValueError, match=problem):
+        generate_xas_calculation(vcd, None, "Te", tmp_path / "xas", backend="feff", cluster_radius=5.0,
+                                 feff_site_scf={index: card})
+    assert not (tmp_path / "xas").exists()
+
+
+def test_a_site_that_is_not_an_absorber_cannot_be_given_a_card(vcd, tmp_path):
+    cadmium = next(i for i, site in enumerate(vcd) if site.specie.symbol == "Cd")
+    with pytest.raises(ValueError, match=f"site {cadmium}\\b.*no FEFF calculation of its own"):
+        generate_xas_calculation(vcd, None, "Te", tmp_path / "xas", backend="feff", cluster_radius=5.0,
+                                 feff_site_scf={cadmium: "linear"})
+
+
+def test_each_spectrum_records_the_card_its_input_carries(vcd, tmp_path, recwarn):
+    out, sites = _feff_setup(vcd, tmp_path)
+    result = parse_xas_calculation(out)
+    assert {s.metadata["scf_card"] for s in result["sites"].values()} == {_DEFAULT}
+    assert result["total"].metadata["scf_card"] == _DEFAULT
+
+    index = sorted(_entries(out))[0]
+    out, sites = _feff_setup(vcd, tmp_path / "own", feff_site_scf={index: "linear"})
+    result = parse_xas_calculation(out)
+    name = _entries(out)[index]["dir"]
+    assert result["sites"][index].metadata["scf_card"] == _LINEAR
+    by_card = result["total"].metadata["scf_card"]
+    assert by_card[_LINEAR] == [name]
+    assert sorted(by_card[_DEFAULT]) == sorted(p.name for p in sites if p.name != name)
+    assert not [w for w in recwarn if "SCF" in str(w.message)]
+
+
+def test_a_feff_inp_edited_after_setup_warns_and_its_card_is_the_one_recorded(vcd, tmp_path):
+    """What the NFPP rerun did: the failed sites' feff.inp were rewritten
+    by hand, so the manifest named a card that did not run."""
+    out, sites = _feff_setup(vcd, tmp_path)
+    edited = sites[0] / "feff.inp"
+    text = edited.read_text()
+    line = next(line for line in text.splitlines() if line.startswith("SCF "))
+    edited.write_text(text.replace(line, f"SCF {_LINEAR}"))
+
+    with pytest.warns(UserWarning, match=f"{sites[0].name}/feff.inp carries SCF {_LINEAR}") as caught:
+        result = parse_xas_calculation(out)
+    message = next(str(w.message) for w in caught if "feff.inp carries SCF" in str(w.message))
+    assert f"records {_DEFAULT}" in message and "--feff-site-scf" in message and "feff_site_scf" in message
+    index = next(i for i, e in _entries(out).items() if e["dir"] == sites[0].name)
+    assert result["sites"][index].metadata["scf_card"] == _LINEAR
+    assert result["total"].metadata["scf_card"][_LINEAR] == [sites[0].name]
+
+
+def test_an_older_manifest_and_a_card_written_another_way_do_not_warn(vcd, tmp_path, recwarn):
+    out, sites = _feff_setup(vcd, tmp_path)
+    manifest = yaml.safe_load((out / "xas_manifest.yaml").read_text())
+    for entry in manifest["entries"]:  # as written before the per-site field
+        entry.pop("scf")
+    (out / "xas_manifest.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
+    # ".2" and "0.20" are one number to FEFF, so one card in the record.
+    edited = sites[0] / "feff.inp"
+    edited.write_text(edited.read_text().replace(f"SCF {_DEFAULT}", "SCF 4.50 0 30 0.20 1"))
+    result = parse_xas_calculation(out)
+    assert not [w for w in recwarn if "feff.inp carries SCF" in str(w.message)]
+    assert {s.metadata["scf_card"] for s in result["sites"].values()} == {_DEFAULT}
+    assert result["total"].metadata["scf_card"] == _DEFAULT
+
+
+def test_a_card_set_on_a_folder_that_has_run_changes_that_sites_input_alone(vcd, tmp_path):
+    """How a campaign uses it: parse names the sites that gave up, setup is
+    run again on the same folder with their cards, and the job script runs
+    the sites left without xmu.dat. The others keep their input byte for
+    byte, and their spectrum."""
+    out, sites = _feff_setup(vcd, tmp_path)
+    inputs = {s.name: (s / "feff.inp").read_bytes() for s in sites}
+    spectra = {s.name: (s / "xmu.dat").read_bytes() for s in sites}
+    own = _entries(out)[32]["dir"]
+    assert own == "site-032"
+    generate_xas_calculation(
+        vcd, None, "Te", out, edge="K", backend="feff", cluster_radius=5.0, feff_site_scf={32: "linear"}
+    )
+    for site in sites:
+        assert (site / "xmu.dat").read_bytes() == spectra[site.name]
+        assert ((site / "feff.inp").read_bytes() == inputs[site.name]) == (site.name != own)
+    assert _scf_card(out / own) == _LINEAR
+
+
+def test_a_site_folder_with_no_feff_inp_is_recorded_with_the_manifests_card(vcd, tmp_path, recwarn):
+    """Only reachable through chi.dat: the XANES reader needs feff.inp
+    beside xmu.dat. A chi.dat copied back without its input has nothing to
+    compare, so the manifest's card is all there is, and that is no warning."""
+    out = tmp_path / "exafs"
+    generate_xas_calculation(
+        vcd, None, "Te", out, backend="feff", cluster_radius=5.0, feff_spectrum="EXAFS", feff_site_scf={32: "linear"}
+    )
+    k = np.arange(0.0, 18.0, 0.05)
+    chi = np.sin(5.6 * k) * np.exp(-0.01 * k**2)
+    own = _entries(out)[32]["dir"]
+    for site in sorted(p for p in out.iterdir() if p.is_dir()):
+        np.savetxt(site / "chi.dat", np.column_stack([k, chi, np.abs(chi), np.zeros_like(k)]), fmt="%.6f")
+        _write_fake_feff_log(site, "converged")
+        (site / "feff.inp").unlink()
+    result = parse_xas_calculation(out)
+    assert not [w for w in recwarn if "feff.inp carries SCF" in str(w.message)]
+    cards = result["total"].metadata["scf_card"]
+    assert cards[_LINEAR] == [own]
+    assert own not in cards[_DEFAULT] and len(cards[_DEFAULT]) == len(_entries(out)) - 1
+
+
+def test_the_refusals_name_the_per_site_card(vcd, tmp_path):
+    out, sites = _feff_setup(vcd, tmp_path)
+    _write_fake_feff_log(sites[0], "ran_out")
+    with pytest.raises(ValueError, match="--feff-site-scf"):
+        parse_xas_calculation(out)
+    _write_fake_feff_log(sites[0], "bad_counts")
+    (sites[0] / "xmu.dat").unlink()
+    with pytest.raises(FileNotFoundError, match="--feff-site-scf"):
+        parse_xas_calculation(out)

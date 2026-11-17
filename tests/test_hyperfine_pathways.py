@@ -303,7 +303,7 @@ def test_setup_writes_one_directory_per_configuration_with_signed_magmom(
         assert (info["output_dir"] / entry["dir"] / "POSCAR").exists()
 
 
-def test_round_trip_recovers_the_constants_through_real_outcars(
+def test_round_trip_recovers_the_constants_through_written_outcars(
     cell, angle_pathways, tmp_path
 ):
     configurations = spin_configurations(2, "single_flip")

@@ -388,16 +388,28 @@ def test_fill_flags_are_checked_before_any_parse(tmp_path, capsys):
 
 def test_ir_setup_with_epsilon_writes_dielectric_statics(cdte_supercell_contcar, tmp_path, capsys):
     out = tmp_path / "ir"
-    assert cli.main([
-        "ir", "setup", "--structure", str(cdte_supercell_contcar), "--displace-within", "3",
-        "--defect-frac-coords", "0", "0", "0", "--with-epsilon", "--epsilon-method", "lcalceps",
-        "--output-dir", str(out),
-    ]) == 0
-    assert "also computes eps (lcalceps)" in capsys.readouterr().out
+    setup = ["ir", "setup", "--structure", str(cdte_supercell_contcar), "--displace-within", "3",
+             "--defect-frac-coords", "0", "0", "0", "--with-epsilon"]
+    # LCALCEPS at the default 0.01 A: written, with a warning that it was
+    # 1.1 times the noise there (studies/2026-10-15_eps_displacement_noise)
+    with pytest.warns(UserWarning, match="LCALCEPS at a displacement of 0.01 A"):
+        assert cli.main([*setup, "--epsilon-method", "lcalceps", "--output-dir", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "also computes eps (lcalceps)" in printed and "EDIFF = 1e-06" in printed
     incar = (out / "phonon_displacements" / "disp-001" / "INCAR").read_text()
-    assert "LCALCEPS = True" in incar and "NCORE = 1" in incar
+    assert "LCALCEPS = True" in incar and "NCORE = 1" in incar and "EDIFF = 1e-06" in incar
+    assert "EDIFF = 1e-08" in (out / "born_charges" / "INCAR").read_text()
     provenance = yaml.safe_load((out / "partial_hessian.yaml").read_text())["provenance"]
     assert provenance["with_epsilon"] is True and provenance["epsilon_method"] == "lcalceps"
+    assert provenance["ediff"] == pytest.approx(1e-6) and provenance["ediff_from"] == "the --with-epsilon default"
+
+    # an EDIFF typed with --incar is the one written, on both steps
+    tight = tmp_path / "tight"
+    assert cli.main([*setup, "--incar", "EDIFF=1e-8", "--output-dir", str(tight)]) == 0
+    assert "EDIFF = 1e-08" in capsys.readouterr().out
+    assert "EDIFF = 1e-08" in (tight / "phonon_displacements" / "disp-001" / "INCAR").read_text()
+    provenance = yaml.safe_load((tight / "partial_hessian.yaml").read_text())["provenance"]
+    assert provenance["ediff"] == pytest.approx(1e-8) and provenance["ediff_from"] == "phonon_incar_settings"
 
     assert cli.main([
         "ir", "setup", "--structure", str(cdte_supercell_contcar), "--epsilon-method", "lcalceps",
@@ -571,6 +583,11 @@ def test_photoemission_parse_forwards_xmin_xmax_and_broadening(tmp_path, monkeyp
     assert captured["xmax"] == 2.0
     assert captured["gaussian"] is None
     assert captured["lorentzian"] == 0.15
+    assert captured["spin_resolved"] is False
+
+    assert cli.main(["photoemission", "parse", "--dir", str(tmp_path), "--spin-resolved",
+                     "--output", str(tmp_path / "out.json")]) == 0
+    assert captured["spin_resolved"] is True
 
 
 @pytest.mark.parametrize("technique", ["optical", "photoemission"])
@@ -2166,6 +2183,51 @@ def test_xanes_setup_leaves_ldos_out_unless_a_feff_tag_puts_it_back(cdte_contcar
     assert "LDOS" in cards("--feff-tag", "LDOS=-30. 15. .1")
 
 
+def test_xanes_setup_gives_one_site_its_own_scf_card(cdte_contcar, tmp_path, capsys):
+    import yaml
+
+    def setup(name, *extra):
+        output_dir = tmp_path / name
+        code = cli.main(["xanes", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+                         "--cluster-radius", "5.0", "--output-dir", str(output_dir), *extra])
+        return code, output_dir
+
+    code, plain = setup("plain")
+    assert code == 0
+    capsys.readouterr()
+    entry = yaml.safe_load((plain / "xas_manifest.yaml").read_text())["entries"][0]
+    name, index = entry["dir"], entry["site_index"]
+
+    def card(output_dir):
+        return next(line.split()[1:] for line in (output_dir / name / "feff.inp").read_text().splitlines()
+                    if line.startswith("SCF "))
+
+    assert card(plain) == ["4.5", "0", "30", ".2", "1"]
+    # By folder name, as the parse's refusal prints it, or by site index.
+    for label, site in (("by_name", name), ("by_index", str(index))):
+        code, own = setup(label, "--feff-site-scf", f"{site}=linear")
+        assert code == 0
+        out = capsys.readouterr().out
+        assert card(own) == ["4.5", "0", "100", "0.1", "20"]
+        assert f"{name}: SCF 4.5 0 100 0.1 20" in out and "linear mixing" in out
+        entry = yaml.safe_load((own / "xas_manifest.yaml").read_text())["entries"][0]
+        assert entry["scf"] == "4.5 0 100 0.1 20"
+    code, own = setup("card", "--feff-site-scf", f"{name}=4.5 0 60 0.1 5")
+    assert code == 0 and card(own) == ["4.5", "0", "60", "0.1", "5"]
+    capsys.readouterr()
+
+    # A site with no calculation of its own, and a flag that names no site.
+    assert setup("nowhere", "--feff-site-scf", "999=linear")[0] == 1
+    assert "no FEFF calculation of its own" in capsys.readouterr().err
+    assert setup("malformed", "--feff-site-scf", "linear")[0] == 2
+    assert "SITE=CARD" in capsys.readouterr().err
+    # FEFF's card means nothing to the VASP backend.
+    assert cli.main(["xas", "setup", "--structure", str(cdte_contcar), "--absorber-species", "Te",
+                     "--potcar", str(tmp_path / "POTCAR"), "--output-dir", str(tmp_path / "vasp"),
+                     "--feff-site-scf", f"{name}=linear"]) == 2
+    assert "--feff-site-scf" in capsys.readouterr().err
+
+
 def test_exafs_setup_dry_run_uses_the_path_expansion(cdte_contcar, tmp_path, capsys):
     """The mirror image, and the reason the two regions are separate
     commands at all: different cards, i.e. different FEFF modules."""
@@ -2418,6 +2480,30 @@ def doped_json(tmp_path):
     path = tmp_path / "defects.json"
     dumpfn(entries, str(path))
     return path
+
+
+def test_xanes_setup_from_a_magnetic_doped_entry_records_feff_ran_without_spin(doped_json, tmp_path):
+    """The FEFF route takes no INCAR, so a magnetic source's spin is not
+    inherited: the setup warns, and the manifest carries the record."""
+    import yaml
+    from monty.serialization import dumpfn, loadfn
+
+    entries = loadfn(str(doped_json))
+    entries["v_Cd_0"].calculation_metadata = {
+        "run_metadata": {"defect_incar": {"ISPIN": 2, "MAGMOM": [0.0] * 31 + [1.0] * 32}}
+    }
+    dumpfn(entries, str(doped_json))
+
+    out = tmp_path / "xanes"
+    with pytest.warns(UserWarning, match="without spin"):
+        assert cli.main([
+            "xanes", "setup", "--from-json", str(doped_json), "--defect-entry", "v_Cd_0",
+            "--absorber-species", "Te", "--cluster-radius", "4.0", "--max-radius", "3.0",
+            "--output-dir", str(out),
+        ]) == 0
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"] == "none"
+    assert provenance["source_magnetism"] == "magnetic"
 
 
 def test_list_shows_the_names_to_pass_to_defect_entry(doped_json, capsys):

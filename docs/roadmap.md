@@ -268,9 +268,11 @@ Moved here from the README so the README itself stays a one-page overview.
       already treat negative peaks as features.
 14. **Cheaper IR and Raman for large defect cells.** For one NFPP defect
     state (208 atoms, P1), full finite-displacement IR is 1,248 statics
-    plus a Born-charge run, ≈ 29,000–44,000 core-h, and Raman on 10
-    hand-picked modes is 20 LEPSILON runs, ≈ 900–5,600 core-h (the cost
-    plan's numbers, at 23–35 core-h per 208-atom static).
+    plus a Born-charge run, ≈ 13,000–42,000 core-h at the 10.7–33.4
+    core-h a displacement measured on the dopant cells, and Raman on 10
+    hand-picked modes is 20 dielectric runs, whose cost is not measured:
+    none has finished on a 208-atom cell (`docs/techniques.md`, "Measured
+    on NFPP"; the cost plan had 29,000–44,000 and 900–5,600 core-h).
     - **A hybrid Hessian.** *Done*: `hessian.py`, `fill=` on
       `ir.gamma_modes` and `gamma_point_ir_spectrum`, and `--fill bulk
       --bulk-fc DIR [--cutoff R]` on `spec ir parse` and `spec raman

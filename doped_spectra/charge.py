@@ -463,20 +463,18 @@ def _core_potentials(outcar_path: Path) -> np.ndarray:
     ``doped`` negates it (``get_core_potentials_from_outcar``, parsing.py:221); this module
     puts everything back in VASP's convention at the boundary instead of
     carrying two.
+
+    A core-level run's OUTCAR has no such block on VASP 6.6.0; the refusal
+    names the runs of the same cell that do (``_outcar.py``).
     """
     from ._convergence import require_scf_converged
-    from ._outcar import load_outcar_for_reading
+    from ._outcar import load_outcar_for_reading, no_core_potentials_message
 
     require_scf_converged([outcar_path], "core-potential runs")
     outcar = load_outcar_for_reading(outcar_path)
     potentials = outcar.read_avg_core_poten()
     if not potentials:
-        raise ValueError(
-            f"No core-potential data found in {outcar_path} -- the "
-            '"average (electrostatic) potential at core" block is what '
-            "this alignment is computed from, and it is standard VASP "
-            "output present in any completed calculation."
-        )
+        raise ValueError(no_core_potentials_message(outcar_path))
     return np.asarray(potentials[-1], dtype=float)
 
 

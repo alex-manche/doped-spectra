@@ -143,6 +143,205 @@ def test_the_quenched_fermi_level_and_frozen_concentration_are_dopeds(thermo, qu
     assert quenched.hole_density_cm3 > 1e3 * quenched.electron_density_cm3  # Te-rich and annealed: p-type
 
 
+# ---------------------------------------------------------------------------
+# Totals fixed through the anneal and the quench (a dopant at its measured
+# concentration)
+# ---------------------------------------------------------------------------
+
+
+def _annealing_totals(thermo, fermi_level, temperature=873):
+    frame = thermo.get_equilibrium_concentrations(temperature=temperature, limit="CdTe-Te", fermi_level=fermi_level,
+                                                  per_charge=False, skip_formatting=True)
+    return {str(name): float(total) for name, total in frame["Concentration (cm^-3)"].items()}
+
+
+def test_fixing_a_defect_at_dopeds_own_total_gives_dopeds_quench(thermo):
+    """The fixed point: a total fixed at what doped's own anneal gives it
+    changes nothing, so the result must be doped's public anneal-then-quench,
+    at both temperatures."""
+    fermi_level, electrons, holes, frame, hot_fermi_level, *_ = thermo.get_fermi_level_and_concentrations(
+        annealing_temperature=873, quenched_temperature=300, limit="CdTe-Te", per_charge=True, skip_formatting=True,
+        return_annealing_values=True)
+    own = _annealing_totals(thermo, hot_fermi_level)["v_Cd"]
+    record = from_doped.anneal_with_fixed_totals(thermo, {"v_Cd": own}, annealing_temperature=873, limit="CdTe-Te")
+    assert record["annealing_fermi_level_eV"] == pytest.approx(hot_fermi_level, abs=1e-7)
+    assert record["fermi_level_eV"] == pytest.approx(fermi_level, abs=1e-7)
+    assert (record["electron_density_cm-3"], record["hole_density_cm-3"]) == pytest.approx((electrons, holes),
+                                                                                           rel=1e-5)
+    for (defect, charge), row in frame.iterrows():
+        label = f"{int(charge):+d}" if charge else "0"
+        assert record["concentrations_cm-3"][defect][label] == pytest.approx(row["Concentration (cm^-3)"], rel=1e-5)
+    assert record["annealing_temperature_K"] == 873 and record["temperature_K"] == 300
+    json.dumps(record)
+
+
+def test_a_fixed_total_is_held_and_the_free_defects_see_it_during_the_anneal(thermo):
+    """v_Cd, an acceptor, held at 1e17 cm^-3 (35 times what Te-rich CdTe
+    gives it at 873 K). It is there during the anneal, so the Fermi level
+    falls and every free defect freezes in at the level the anneal then
+    has: not at the one it would have without it, which is what fixing a
+    concentration after the anneal (doped 3.2.1's fixed_defects) gives."""
+    free = from_doped.dark_defect_state(thermo, "v_Cd", limit="CdTe-Te", annealing_temperature=873)
+    record = from_doped.anneal_with_fixed_totals(thermo, {"v_Cd": 1e17}, annealing_temperature=873, limit="CdTe-Te")
+    assert record["fixed_cm-3"] == {"v_Cd": 1e17}
+    assert record["totals_cm-3"]["v_Cd"] == pytest.approx(1e17, rel=1e-12)
+    assert sum(record["concentrations_cm-3"]["v_Cd"].values()) == pytest.approx(1e17, rel=1e-9)
+    assert free.defect_concentration_cm3 < 1e17 / 30
+
+    hot = record["annealing_fermi_level_eV"]
+    unpinned_hot = thermo.get_equilibrium_fermi_level(limit="CdTe-Te", temperature=873)
+    assert hot == pytest.approx(unpinned_hot - 0.246, abs=2e-3)  # more acceptors: lower (0.719 to 0.473 eV)
+    with_it, without_it = _annealing_totals(thermo, hot), _annealing_totals(thermo, unpinned_hot)
+    for defect, total in record["totals_cm-3"].items():
+        if defect != "v_Cd":
+            assert total == pytest.approx(with_it[defect], rel=1e-6)
+    # The compensating donors are what the difference is for. One with the 2+ state alone freezes in at the
+    # Boltzmann factor of twice that shift (696 times the dopant-free anneal's); Te_Cd, 1+ and neutral there, at 1.3.
+    donor = "Te_i_Td_Te2.83_b"
+    assert set(record["concentrations_cm-3"][donor]) == {"+2"}
+    boltzmann = np.exp(2 * (unpinned_hot - hot) / (8.617333262e-5 * 873))
+    assert record["totals_cm-3"][donor] / without_it[donor] == pytest.approx(boltzmann, rel=1e-3)
+    assert boltzmann == pytest.approx(696, rel=0.02)
+    assert record["totals_cm-3"]["Te_Cd"] / without_it["Te_Cd"] == pytest.approx(1.31, abs=0.01)
+
+    # Charge neutral at both temperatures, to the solver's tolerance.
+    charged = sum(abs(int(q)) * c for charges in record["concentrations_cm-3"].values() for q, c in charges.items())
+    scale = charged + record["electron_density_cm-3"] + record["hole_density_cm-3"]
+    assert abs(record["net_charge_cm-3"]) < 1e-6 * scale
+    assert abs(record["annealing_net_charge_cm-3"]) < 1e-6 * scale
+    assert record["fermi_level_eV"] < free.fermi_level_eV  # and still lower after the quench
+
+
+def test_the_dark_state_takes_fixed_totals(thermo, tmp_path):
+    """dark_defect_state, and a defects file's doped block, solve the Fermi
+    level at the fixed totals: the state is charge neutral at the measured
+    concentration, where a bare 'concentration' is an imposed one."""
+    from doped_spectra.defects_file import read_defects_file
+
+    record = from_doped.anneal_with_fixed_totals(thermo, {"v_Cd": 1e17}, annealing_temperature=873, limit="CdTe-Te")
+    state = from_doped.dark_defect_state(thermo, "v_Cd", limit="CdTe-Te", annealing_temperature=873,
+                                         fixed_concentrations={"v_Cd": 1e17})
+    assert state.fermi_level_eV == pytest.approx(record["fermi_level_eV"], abs=1e-12)
+    assert state.defect_concentration_cm3 == pytest.approx(1e17)
+    assert state.metadata["fermi_level_from"] == "quenched"
+    assert state.metadata["fixed_concentrations_cm-3"] == {"v_Cd": 1e17}
+    assert state.metadata["annealing_fermi_level_eV"] == pytest.approx(record["annealing_fermi_level_eV"])
+    other = from_doped.dark_defect_state(thermo, "Te_Cd", limit="CdTe-Te", annealing_temperature=873,
+                                         fixed_concentrations={"v_Cd": 1e17})
+    assert other.defect_concentration_cm3 == pytest.approx(record["totals_cm-3"]["Te_Cd"])
+
+    with pytest.raises(ValueError, match="annealing_temperature"):
+        from_doped.dark_defect_state(thermo, "v_Cd", limit="CdTe-Te", fixed_concentrations={"v_Cd": 1e17})
+    with pytest.raises(ValueError, match="fermi_level"):
+        from_doped.dark_defect_state(thermo, "v_Cd", fermi_level=0.4, fixed_concentrations={"v_Cd": 1e17})
+    with pytest.raises(ValueError, match="no defect to fix"):  # an empty one is not "nothing asked"
+        from_doped.dark_defect_state(thermo, "v_Cd", limit="CdTe-Te", annealing_temperature=873,
+                                     fixed_concentrations={})
+
+    def defects_file(doped, **defect):
+        path = tmp_path / "d.yaml"
+        path.write_text(json.dumps({
+            "doped": {"thermodynamics": str(THERMO), "chempot_limit": "CdTe-Te", "annealing_temperature": 873,
+                      **doped},
+            "defects": {"v_Cd": {"dirs": {0: "a", -1: "b", -2: "c"}, **defect}}}))
+        return read_defects_file(path, defect_keys={"dirs"})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)  # nothing imposed: the total is the one neutrality was solved at
+        dark = defects_file({"fixed_concentrations": {"v_Cd": 1e17}}).dark_state("v_Cd", temperature=300.0,
+                                                                                keep={0, -1, -2})
+    assert dark.concentration_cm3 == pytest.approx(1e17)
+    assert dark.population["neutrality"] == "solved at the fixed totals"
+    assert dark.population["fixed_concentrations_cm-3"] == {"v_Cd": 1e17}
+    assert "fixed" in dark.population["totals"]
+    assert dark.fractions() == pytest.approx({q: f for q, f in state.populations.items() if q in (0, -1, -2)},
+                                             rel=1e-3)
+    # The same number as a bare concentration is still an imposed one, and a different one is imposed on top.
+    with pytest.warns(UserWarning, match="NOT re-solved"):
+        imposed = defects_file({}, concentration=1e17).dark_state("v_Cd", temperature=300.0, keep={0, -1, -2})
+    assert imposed.population["neutrality"].startswith("externally_imposed")
+    assert imposed.fractions()[-2] != pytest.approx(dark.fractions()[-2], rel=0.05)
+    with pytest.warns(UserWarning, match="NOT re-solved"):
+        defects_file({"fixed_concentrations": {"v_Cd": 1e17}}, concentration=3e17).dark_state(
+            "v_Cd", temperature=300.0, keep={0, -1, -2})
+    from doped_spectra.defects_file import DefectsFileError
+
+    with pytest.raises(DefectsFileError, match="fixed_concentrations"):
+        defects_file({"fixed_concentrations": {"v_Cd": "a lot"}})
+    with pytest.raises(DefectsFileError, match="names v_Cd_0, not in the DefectThermodynamics; it has v_Cd"):
+        defects_file({"fixed_concentrations": {"v_Cd_0": 1e17}})
+    # Never dropped quietly: without an anneal, or with the Fermi level given (a scan's), it is refused.
+    with pytest.raises(ValueError, match="annealing_temperature"):
+        defects_file({"fixed_concentrations": {"v_Cd": 1e17}, "annealing_temperature": None}).dark_state(
+            "v_Cd", temperature=300.0)
+    with pytest.raises(ValueError, match="give one or the other"):
+        defects_file({"fixed_concentrations": {"v_Cd": 1e17}}).dark_state(
+            "v_Cd", temperature=300.0, overrides={"dark_fermi_level": 0.4})
+    hotter = defects_file({"fixed_concentrations": {"v_Cd": 1e17}}).dark_state(
+        "v_Cd", temperature=300.0, overrides={"annealing_temperature": 973})  # a scan's anneal keeps the total
+    assert hotter.concentration_cm3 == pytest.approx(1e17)
+    assert hotter.record["fermi_level_eV"] != pytest.approx(dark.record["fermi_level_eV"], abs=1e-3)
+
+
+def test_fixed_totals_that_cannot_be_held_are_refused(thermo):
+    from doped.thermodynamics import DefectThermodynamics
+
+    fix = from_doped.anneal_with_fixed_totals
+    with pytest.raises(ValueError, match="'v_Cd_0' is not a defect in this DefectThermodynamics; it has v_Cd"):
+        fix(thermo, {"v_Cd_0": 1e17}, annealing_temperature=873, limit="CdTe-Te")
+    for bad in (0.0, -1e17, float("nan")):
+        with pytest.raises(ValueError, match="positive concentration"):
+            fix(thermo, {"v_Cd": bad}, annealing_temperature=873, limit="CdTe-Te")
+    with pytest.raises(ValueError, match="no defect to fix"):
+        fix(thermo, {}, annealing_temperature=873, limit="CdTe-Te")
+    with pytest.raises(ValueError, match="temperature"):
+        fix(thermo, {"v_Cd": 1e17}, annealing_temperature=0, limit="CdTe-Te")
+    entries = list(thermo.defect_entries.values())
+    with pytest.raises(ValueError, match="needs the bulk DOS"):
+        fix(DefectThermodynamics(entries, chempots=thermo.chempots), {"v_Cd": 1e17}, annealing_temperature=873)
+    with pytest.raises(ValueError, match="needs chemical potentials"):
+        fix(DefectThermodynamics(entries, bulk_dos=thermo.bulk_dos), {"v_Cd": 1e17}, annealing_temperature=873)
+
+
+def test_fixed_totals_agree_with_dopeds_py_sc_fermi_route(thermo):
+    """The route the NFPP concentrations came from
+    (studies/2026-10-19_nfpp_concentrations/concentrations.py
+    --fixed-anneal): doped's py-sc-fermi backend through two private
+    FermiSolver methods. Skipped where py-sc-fermi is not installed; with
+    py-sc-fermi 2.2.2 and doped 3.2.1 the two agree to 1e-7 eV and to 7e-7
+    of every total, at 1e16, 1e17 and 1e18 cm^-3."""
+    pytest.importorskip("py_sc_fermi")
+    from doped.thermodynamics import FermiSolver
+
+    pinned = {"v_Cd": 1e17}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        solver = FermiSolver(defect_thermodynamics=thermo, backend="py-sc-fermi")
+        limits = thermo.chempots["limits_wrt_el_refs"]["CdTe-Te"]
+        el_refs = thermo.chempots["elemental_refs"]
+        hot = solver._generate_defect_system(single_chempot_dict=limits, el_refs=el_refs, temperature=873,
+                                             fixed_defects=pinned)
+        frozen = {name: conc for name, conc in hot.concentration_dict().items()
+                  if name not in ("Fermi Energy", "n0", "p0", "Dopant") and name not in pinned}
+        cold = solver._generate_defect_system(single_chempot_dict=limits, el_refs=el_refs, temperature=873)
+        for species in cold.defect_species:
+            if species.name in frozen:
+                species.fix_concentration(frozen[species.name] / 1e24 * cold.volume)
+        solver._fix_defect_concentrations(cold, pinned)
+        cold.temperature = 300
+        theirs = cold.concentration_dict(decomposed=True)
+        their_totals, their_anneal = cold.concentration_dict(), hot.concentration_dict()
+    record = from_doped.anneal_with_fixed_totals(thermo, pinned, annealing_temperature=873, limit="CdTe-Te")
+    assert record["annealing_fermi_level_eV"] == pytest.approx(float(their_anneal["Fermi Energy"]), abs=1e-5)
+    assert record["fermi_level_eV"] == pytest.approx(float(their_totals["Fermi Energy"]), abs=1e-5)
+    for defect, ours in record["concentrations_cm-3"].items():
+        assert record["totals_cm-3"][defect] == pytest.approx(their_totals[defect], rel=1e-4), defect
+        for charge, concentration in theirs[defect].items():
+            label = f"{int(charge):+d}" if int(charge) else "0"
+            if ours[label] > 1e-3 * record["totals_cm-3"][defect]:
+                assert ours[label] == pytest.approx(concentration, rel=1e-4), (defect, charge)
+
+
 def test_what_doped_cannot_give_is_refused(thermo, tmp_path):
     from doped.thermodynamics import DefectThermodynamics
 
