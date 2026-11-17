@@ -371,6 +371,7 @@ def test_alignment_metadata_is_json_safe_and_carries_its_units(cdte_bulk, cdte_v
     # The optimistic bar is the smaller one, always.
     assert alignment.spread_sem_eV < alignment.spread_sd_eV
     assert md["alignment_axis_range_eV"] is None  # FNV-only key
+    assert md["alignment_plateau_shift_eV"] is None  # eFNV-only key
     json.dumps(md)
 
 
@@ -630,10 +631,17 @@ def test_alignment_from_the_real_efnv_parsed_entry():
         "kumagai_charge_correction_error",
     }
 
-    alignment = charge.potential_alignment_from_entry(entry)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        alignment = charge.potential_alignment_from_entry(entry)
+    # A healthy charged cell: in particular, no plateau warning.
+    assert not [w for w in caught if "Potential alignment" in str(w.message)]
     assert alignment.method == "kumagai_efnv"
     assert alignment.charge == -2
     assert alignment.delta_v_eV == pytest.approx(-0.014754826648457880, abs=1e-12)
+    # 14 more sites with the region at 5.04 Angstrom move the correction
+    # by +0.011 eV, 1.9 standard errors.
+    assert alignment.plateau_shift_eV == pytest.approx(-0.0057079, abs=1e-6)
     assert alignment.spread_sem_eV == pytest.approx(0.00297945330555051, abs=1e-12)
     # doped records the standard error here; the scatter it was computed
     # over is 17.1 meV, larger than C itself.
