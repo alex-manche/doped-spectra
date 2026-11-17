@@ -115,6 +115,15 @@ take as a defect with the pump off:
 * **The concentration**, all charge states together: the frozen-in one
   when quenched, otherwise the equilibrium one at the Fermi level. It
   needs chemical potentials.
+* **A dopant at its measured concentration** (``fixed_concentrations``,
+  ``anneal_with_fixed_totals``): the totals named are held at the anneal
+  and after the quench, and the Fermi level is solved with them there at
+  both. doped 3.2.1 fixes a concentration through its py-sc-fermi backend,
+  after the anneal only, so the free defects freeze in as if the dopant
+  had been absent; holding it during the anneal took two private
+  ``FermiSolver`` methods (the NFPP concentrations were made that way).
+  This is the same calculation on doped's public concentrations and
+  carrier densities, with no second backend.
 
 Only the Fermi level crosses over to the TAS host. The emission rates
 come from detailed balance with the dark fractions (srh.py, part 3), so
@@ -156,6 +165,7 @@ __all__ = [
     "check_spin_constraint",
     "DarkDefectState",
     "dark_defect_state",
+    "anneal_with_fixed_totals",
     "HOST_GAP_TOLERANCE_EV",
     "CHARGED_CELL_UNSUPPORTED",
     "PROPAGATED_INCAR_TAGS",
@@ -182,6 +192,16 @@ __all__ = [
 # answer, not a refusal.
 
 PROPAGATED_INCAR_TAGS: dict[str, str] = {
+    "GGA": (
+        "the exchange-correlation functional. Absent, VASP takes the "
+        "POTCAR's own (PBE, for the PBE library), so a PBEsol source would "
+        "be probed with a functional its structure was not relaxed at"
+    ),
+    "METAGGA": (
+        "the meta-GGA, for the same reason: absent, an r2SCAN source gets "
+        "a PBE calculation with nothing to say so. Carried, but untested: "
+        "no route in this package has been run at a meta-GGA"
+    ),
     "ISPIN": (
         "whether the calculation is spin-polarised at all. Absent, VASP "
         "silently uses ISPIN=1, which for a magnetic system is a "
@@ -1181,6 +1201,21 @@ def inherited_incar_settings(entry, structure=None) -> tuple[dict, dict]:
     if "NUPDOWN" in settings:
         _warn_if_nupdown_contradicts_magmom(incar, getattr(entry, "name", None) or "defect")
 
+    if _is_set(settings.get("METAGGA")):
+        warnings.warn(
+            f"The source calculation used a meta-GGA (METAGGA = {settings['METAGGA']}), "
+            "and the tag is carried over, so the INCARs written from this entry "
+            "are at its functional. No route in this package has been run at a "
+            "meta-GGA. VASP's LCALCEPS page says density-functional perturbation "
+            "theory is not implemented for functionals that depend explicitly on "
+            "the orbitals, so a run that sets LEPSILON (the Born charges for IR, "
+            "the dielectric tensors for Raman) may stop: the finite-field route "
+            "(--epsilon-method lcalceps) is the one to try. The POTCARs must also "
+            "carry the core's kinetic-energy density (VASP's METAGGA page). Check "
+            "the first run of each kind before trusting the rest.",
+            stacklevel=3,
+        )
+
     present_hybrid = [tag for tag in _HYBRID_TAGS if incar.get(tag)]
     if present_hybrid:
         provenance["skipped"]["hybrid"] = (
@@ -1204,6 +1239,12 @@ def inherited_incar_settings(entry, structure=None) -> tuple[dict, dict]:
         if present:
             provenance["skipped"][", ".join(present)] = reason
     return settings, provenance
+
+
+def _is_set(value) -> bool:
+    """Whether an INCAR string tag names something: not absent, and not
+    VASP's own way of writing "none" (``METAGGA = None``, ``--``)."""
+    return value is not None and str(value).strip().upper() not in ("", "NONE", "--")
 
 
 def _is_true(value) -> bool:
@@ -1520,6 +1561,11 @@ def for_calculation(
     if "defect_frac_coords" in parameters and context.defect_frac_coords is not None:
         supplied["defect_frac_coords"] = context.defect_frac_coords
 
+    # FEFF takes no INCAR, so what the source did about spin reaches it as
+    # a fact to record, and to warn on, rather than as ISPIN and MAGMOM.
+    if "source_magnetism" in parameters and kwargs.get("backend", "vasp") == "feff":
+        supplied["source_magnetism"] = context.magnetism
+
     for key, value in supplied.items():
         kwargs.setdefault(key, value)
 
@@ -1787,6 +1833,135 @@ def _charge_states(thermo, defect: str, fermi_level: float, temperature: float):
     return {q: float(w) for q, w in zip(charges, weights)}, levels, degeneracies
 
 
+def anneal_with_fixed_totals(
+    thermodynamics,
+    fixed: dict,
+    *,
+    annealing_temperature: float,
+    temperature: float = 300.0,
+    limit: str | None = None,
+    chempots: dict | None = None,
+    el_refs: dict | None = None,
+    bulk_dos=None,
+) -> dict:
+    """doped's anneal-then-quench with the totals of some defects fixed at
+    both temperatures: a dopant at its measured concentration, say.
+
+    ``fixed`` maps a defect's name (one of ``defect_names``, no charge) to
+    its concentration in cm^-3, all charge states together. At
+    ``annealing_temperature`` the Fermi level is solved by charge
+    neutrality with those totals held and every other defect in
+    equilibrium with the chemical potentials; every total is then frozen,
+    and at ``temperature`` the charge states and the carriers
+    re-equilibrate. That is
+    ``DefectThermodynamics.get_fermi_level_and_concentrations`` with one
+    change, the fixed totals, and with none fixed away from doped's own
+    values it returns doped's result (``tests/test_doped_dark_state.py``).
+
+    Everything comes from doped's public interface: the concentrations from
+    ``get_equilibrium_concentrations``, a fixed defect's rescaled to its
+    total as doped rescales a frozen one, and the carriers from
+    ``doped.thermodynamics.get_doping``. doped's site competition is the
+    one of the unscaled concentrations, so a fixed defect does not crowd
+    the free ones off its site: an error of the order of its site fraction.
+
+    Returns a JSON-ready record: the Fermi level (eV above the VBM), the
+    carrier densities and the net charge left at each temperature, every
+    defect's total and its concentration per charge state after the quench,
+    and what was fixed.
+    """
+    _require_doped("anneal_with_fixed_totals")
+    import doped
+    import numpy as np
+    from doped.thermodynamics import get_doping, get_e_h_concs, get_fermi_dos
+    from scipy.optimize import brentq
+
+    thermo = _load_thermodynamics(thermodynamics)
+    names = list(thermo.defect_names)
+    if not fixed:
+        raise ValueError("no defect to fix: give {name: concentration in cm^-3}, or use dark_defect_state without")
+    for name, concentration in fixed.items():
+        if name not in names:
+            raise ValueError(f"{name!r} is not a defect in this DefectThermodynamics; it has {', '.join(names)}")
+        if not (np.isfinite(concentration) and concentration > 0):
+            raise ValueError(f"{name} needs a positive concentration (cm^-3) to be fixed at, got {concentration!r}")
+    fixed = {str(name): float(concentration) for name, concentration in fixed.items()}
+    if annealing_temperature <= 0 or temperature <= 0:
+        raise ValueError(f"the annealing temperature and the temperature must be positive (K), got "
+                         f"{annealing_temperature} and {temperature}")
+    if bulk_dos is None and thermo.bulk_dos is None:
+        raise ValueError(
+            "doped needs the bulk DOS to solve for the Fermi level, and this "
+            "DefectThermodynamics carries none: give bulk_dos (a vasprun.xml)"
+        )
+    if chempots is None and thermo.chempots is None:
+        raise ValueError(
+            "doped needs chemical potentials for the concentrations of the defects left free, and this "
+            "DefectThermodynamics carries none: give chempots (and limit)"
+        )
+    fermi_dos = thermo.bulk_dos if bulk_dos is None else bulk_dos
+    if not hasattr(fermi_dos, "get_doping"):  # a vasprun.xml, or its path
+        fermi_dos = get_fermi_dos(fermi_dos)
+    vbm = float(thermo.vbm)
+
+    def concentrations(fermi_level, at, totals):
+        """(defects, charges, cm^-3) at ``fermi_level``, with the totals named rescaled to their values."""
+        frame = thermo.get_equilibrium_concentrations(
+            temperature=at, fermi_level=fermi_level, per_charge=True, skip_formatting=True,
+            chempots=chempots, limit=limit, el_refs=el_refs).reset_index()
+        defects = frame["Defect"].to_numpy().astype(str)
+        charges = frame["Charge"].to_numpy(dtype=float)
+        values = frame["Concentration (cm^-3)"].to_numpy(dtype=float).copy()
+        for name, total in totals.items():
+            rows = defects == name
+            values[rows] *= total / values[rows].sum()
+        return defects, charges, values
+
+    def net_charge(fermi_level, at, totals):
+        # nansum, as doped's own sum (pandas) skips them: far outside the gap, where the brackets start, every
+        # charge state of a defect can underflow, and its rescaled concentrations are then 0/0.
+        _, charges, values = concentrations(fermi_level, at, totals)
+        return float(np.nansum(charges * values) + get_doping(fermi_dos=fermi_dos, fermi_level=fermi_level + vbm,
+                                                              temperature=at))
+
+    concentrations(0.5 * float(thermo.band_gap), annealing_temperature, fixed)  # doped's warnings, once
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        # The brackets are doped's own for the two solves.
+        hot = float(brentq(net_charge, -4.0, float(thermo.band_gap) + 4.0, args=(annealing_temperature, fixed)))
+        defects, _, values = concentrations(hot, annealing_temperature, fixed)
+        totals = {name: float(values[defects == name].sum()) for name in names}
+        totals.update(fixed)
+        cold = float(brentq(net_charge, -10.0, float(thermo.band_gap) + 10.0, args=(temperature, totals)))
+        defects, charges, values = concentrations(cold, temperature, totals)
+        residuals = (net_charge(hot, annealing_temperature, fixed), net_charge(cold, temperature, totals))
+    if not (np.isfinite(values).all() and all(np.isfinite(total) for total in totals.values())):
+        raise ValueError(
+            f"the concentrations at the solved Fermi levels ({hot:.3f} eV at {annealing_temperature} K, "
+            f"{cold:.3f} eV at {temperature} K) are not all finite, so neutrality was not solved with every defect"
+        )
+    electrons, holes = get_e_h_concs(fermi_dos, cold + vbm, temperature)
+    per_charge: dict[str, dict[str, float]] = {name: {} for name in names}
+    for name, charge, value in zip(defects, charges, values):
+        label = _charge_label(int(round(charge)))
+        per_charge[name][label] = per_charge[name].get(label, 0.0) + float(value)
+    return {
+        "fermi_level_eV": cold,
+        "temperature_K": float(temperature),
+        "annealing_fermi_level_eV": hot,
+        "annealing_temperature_K": float(annealing_temperature),
+        "electron_density_cm-3": float(electrons),
+        "hole_density_cm-3": float(holes),
+        "fixed_cm-3": fixed,
+        "totals_cm-3": totals,
+        "concentrations_cm-3": per_charge,
+        "net_charge_cm-3": residuals[1],
+        "annealing_net_charge_cm-3": residuals[0],
+        "limit": limit,
+        "doped_version": getattr(doped, "__version__", None),
+    }
+
+
 def dark_defect_state(
     thermodynamics,
     defect: str,
@@ -1798,6 +1973,7 @@ def dark_defect_state(
     chempots: dict | None = None,
     el_refs: dict | None = None,
     bulk_dos=None,
+    fixed_concentrations: dict | None = None,
 ) -> DarkDefectState:
     """``defect``'s dark state from a ``doped`` ``DefectThermodynamics`` (or
     the path of its JSON): its Fermi level, its charge states' fractions and
@@ -1829,6 +2005,10 @@ def dark_defect_state(
     bulk_dos
         doped's ``bulk_dos`` (a vasprun.xml), if the thermodynamics does not
         carry one and the Fermi level is to be solved.
+    fixed_concentrations
+        ``{defect name: cm^-3}``: totals held at ``annealing_temperature``
+        and after the quench, the Fermi level solved with them there
+        (``anneal_with_fixed_totals``). Not with ``fermi_level``.
     """
     _require_doped("dark_defect_state")
     import doped
@@ -1847,7 +2027,28 @@ def dark_defect_state(
     have_chempots = chempots is not None or thermo.chempots is not None
     doped_kwargs = {"chempots": chempots, "limit": limit, "el_refs": el_refs}
     electrons = holes = concentration = None
-    if fermi_level is None:
+    fixed_record = {}
+    if fixed_concentrations is not None:
+        if fermi_level is not None:
+            raise ValueError(
+                "fixed_concentrations asks for the Fermi level those totals give, and fermi_level fixes it: "
+                "give one or the other"
+            )
+        if annealing_temperature is None:
+            raise ValueError(
+                "fixed_concentrations are held through an anneal and a quench: give annealing_temperature "
+                "(the measurement temperature itself, for totals in equilibrium with nothing frozen before)"
+            )
+        solved = anneal_with_fixed_totals(
+            thermo, fixed_concentrations, annealing_temperature=annealing_temperature, temperature=temperature,
+            bulk_dos=bulk_dos, **doped_kwargs)
+        fermi_level, electrons, holes = (solved["fermi_level_eV"], solved["electron_density_cm-3"],
+                                         solved["hole_density_cm-3"])
+        concentration = solved["totals_cm-3"][defect]
+        fermi_level_from = "quenched"
+        fixed_record = {"fixed_concentrations_cm-3": solved["fixed_cm-3"],
+                        "annealing_fermi_level_eV": solved["annealing_fermi_level_eV"]}
+    elif fermi_level is None:
         if bulk_dos is None and thermo.bulk_dos is None:
             raise ValueError(
                 "doped needs the bulk DOS to solve for the Fermi level, and this "
@@ -1893,5 +2094,6 @@ def dark_defect_state(
             "annealing_temperature_K": annealing_temperature,
             "limit": limit,
             "degeneracy_factors": {_charge_label(q): g for q, g in sorted(degeneracies.items(), reverse=True)},
+            **fixed_record,
         },
     )

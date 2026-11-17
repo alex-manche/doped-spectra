@@ -36,6 +36,7 @@ import importlib.util
 import os
 
 import pytest
+from pymatgen.io.vasp.inputs import Incar
 
 
 def _require_all_extras_requested() -> bool:
@@ -132,6 +133,34 @@ def pytest_configure(config: pytest.Config) -> None:
             "tests skip instead of failing the whole session).",
             returncode=1,
         )
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_incar_is_written_with_brackets_or_commas():
+    """Every INCAR a test writes through pymatgen is one VASP reads as meant.
+
+    pymatgen writes a list-valued tag the way VASP reads it and anything
+    else through ``str``, so a tuple or an array reaches the file as
+    ``MAGMOM = (5.0, 5.0, 0.6)`` or ``LDAUL = [ 2 -1]``. ``inputs._merge``
+    turns both into lists, and every builder goes through it; this is the
+    check that no writer, present or future, goes round it.
+    """
+    write_file = Incar.write_file
+
+    def checked(self, filename):
+        for line in str(self).splitlines():
+            tag, _, value = line.partition("=")
+            if tag.strip() != "SYSTEM" and set("[](),") & set(value):
+                raise AssertionError(
+                    f"{filename} would hold {line.strip()!r}: a bracket or a comma in an INCAR value, which "
+                    "VASP does not read as the numbers meant. Give pymatgen's Incar a list (inputs._merge does)."
+                )
+        write_file(self, filename)
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(Incar, "write_file", checked)
+    yield
+    patch.undo()
 
 
 @pytest.fixture

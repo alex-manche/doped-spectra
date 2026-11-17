@@ -133,6 +133,19 @@ _IDENTITY = np.eye(3, dtype=int)
 
 _MANIFEST_SCHEMA_VERSION = 1
 
+# The SCF convergence of the ``with_epsilon`` statics where EDIFF is not
+# given, and the displacement below which LCALCEPS warns. Both measured, on
+# 64-atom CdTe with one Cd moved along x
+# (studies/2026-10-15_eps_displacement_noise). At 0.01 A, EDIFF 1e-6
+# gives the d(eps)/du of 1e-8 to five figures and forces within 2e-6 eV/A
+# of it, for 0.58 of the compute. What it costs is noise: each component of
+# d(eps)/du scatters by 6e-4 per A instead of 2e-5, 68 times below CdTe's
+# signal instead of 2,400 times, so a weakly Raman-active defect mode wants
+# EDIFF 1e-8 back. LCALCEPS at EDIFF 1e-8 gave a d(eps)/du 1.1 times its
+# noise at 0.01 A and 3.4 times at 0.02 A, 7% below LEPSILON's at both.
+WITH_EPSILON_EDIFF = 1e-6
+LCALCEPS_MIN_DISTANCE_ANG = 0.02
+
 # How far Sum_a Z*_a may sit from zero before ``_warn_if_born_sum_nonzero``
 # says so, in units of e. The quantity it guards is an integer away from
 # zero when it is wrong (see ``born_charge_sum``), so this only has to
@@ -348,7 +361,12 @@ def generate_ir_calculation(
     forces are there as before, so the one set of runs gives the force
     constants for IR and d(eps)/du for every displaced atom, from which
     ``atomic_raman.py`` builds the Raman tensor of any mode. Recorded in
-    ``ir_manifest.yaml`` (and ``partial_hessian.yaml``).
+    ``ir_manifest.yaml`` (and ``partial_hessian.yaml``). These statics
+    converge to ``WITH_EPSILON_EDIFF`` (1e-6) unless ``phonon_incar_settings``
+    gives an EDIFF, where the force-only statics, the rattled ones and
+    ``born_charges/`` keep 1e-8; the manifest records which
+    (``ediff``, ``ediff_from``). LCALCEPS at a ``distance`` below
+    ``LCALCEPS_MIN_DISTANCE_ANG`` (0.02 A) warns: see the constants.
 
     ``displace_within`` (Angstrom, with ``defect_frac_coords``): displace
     only the atoms within that distance of the defect, +/- along x, y and
@@ -411,7 +429,8 @@ def generate_ir_calculation(
     dict with keys ``phonon`` (the ``Phonopy`` object, dataset populated but
     *not* force constants — that needs ``parse_force_sets``),
     ``phonopy_yaml``, ``manifest_path`` (``ir_manifest.yaml``),
-    ``displacement_dirs``, ``born_charges_dir``.
+    ``displacement_dirs``, ``born_charges_dir``, ``epsilon`` (what the
+    manifest records of ``with_epsilon``).
     """
     _require_phonopy()
     from phonopy.interface.vasp import write_vasp
@@ -426,18 +445,35 @@ def generate_ir_calculation(
             "the displacement statics compute forces and no dielectric tensor"
         )
     method = str(epsilon_method).strip().lower() if with_epsilon else None
-    incar = (
-        raman_dielectric_incar(phonon_incar_settings, method=method)
-        if with_epsilon else phonon_incar(phonon_incar_settings)
-    )
-    born_incar = born_charges_incar(born_incar_settings)
     epsilon_record = {"with_epsilon": bool(with_epsilon), "epsilon_method": method}
+    if with_epsilon:
+        settings = dict(phonon_incar_settings or {})
+        given = any(str(tag).strip().upper() == "EDIFF" for tag in settings)
+        if not given:
+            settings["EDIFF"] = WITH_EPSILON_EDIFF
+        incar = raman_dielectric_incar(settings, method=method)
+        epsilon_record["ediff"] = float(incar["EDIFF"])
+        epsilon_record["ediff_from"] = "phonon_incar_settings" if given else "the --with-epsilon default"
+        if method == "lcalceps" and distance < LCALCEPS_MIN_DISTANCE_ANG - 1e-9:
+            warnings.warn(
+                f"LCALCEPS at a displacement of {distance:g} A, below {LCALCEPS_MIN_DISTANCE_ANG:g} A: "
+                "on 64-atom CdTe its d(eps)/du was 1.1 times the noise at 0.01 A and 3.4 times at "
+                "0.02 A, and 7% below LEPSILON's at both "
+                "(studies/2026-10-15_eps_displacement_noise). Use a displacement of "
+                f"{LCALCEPS_MIN_DISTANCE_ANG:g} A or more (--distance), or LEPSILON where the "
+                "functional allows it; the parse measures the signal-to-noise of the runs either way.",
+                stacklevel=2,
+            )
+    else:
+        incar = phonon_incar(phonon_incar_settings)
+    born_incar = born_charges_incar(born_incar_settings)
 
     if displace_within is not None:
         info = _generate_partial_ir_calculation(
             structure, output_dir, distance, displace_within, defect_frac_coords,
             incar, born_incar, kpts, potcar_path, epsilon_record,
         )
+        info["epsilon"] = dict(epsilon_record)
         return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
                             phonon_incar_settings, kpts, potcar_path)
 
@@ -498,6 +534,7 @@ def generate_ir_calculation(
         "manifest_path": manifest_path,
         "displacement_dirs": disp_dirs,
         "born_charges_dir": born_dir,
+        "epsilon": dict(epsilon_record),
     }
     return _add_rattled(info, structure, output_dir, rattled, rattle_amplitude, rattle_seed,
                         phonon_incar_settings, kpts, potcar_path)
@@ -787,21 +824,24 @@ def _runs_charge_info(vaspruns, what: str) -> dict:
     return require_consistent(runs_charge_info(vaspruns, what))
 
 
-def calculation_charge_info(directory: str | Path) -> dict:
-    """The charge record of the force runs of an IR calculation of any
-    layout: a ``displace_within`` calculation's displacements, a Phonopy
-    root's ``phonon_displacements/disp-*``, or a VASP IBRION=5-8 run's own
+def _force_runs(directory: Path) -> list[Path]:
+    """The force runs of an IR calculation of any layout: a
+    ``displace_within`` calculation's displacements, a Phonopy root's
+    ``phonon_displacements/disp-*``, or a VASP IBRION=5-8 run's own
     output."""
-    directory = Path(directory)
     if is_partial_hessian_directory(directory):
         data = read_manifest(directory / _PARTIAL_HESSIAN_YAML, _PARTIAL_SCHEMA_VERSION)
-        runs = [_force_output(directory / entry["dir"], "vasprun.xml") for entry in data["displacements"]]
-    elif is_dfpt_directory(directory):
-        runs = [directory]
-    else:
-        runs = [_force_output(d, "vasprun.xml")
-                for d in sorted((directory / "phonon_displacements").glob("disp-*"))]
-    return _runs_charge_info(runs, f"the force runs of {directory}")
+        return [_force_output(directory / entry["dir"], "vasprun.xml") for entry in data["displacements"]]
+    if is_dfpt_directory(directory):
+        return [directory]
+    return [_force_output(d, "vasprun.xml") for d in sorted((directory / "phonon_displacements").glob("disp-*"))]
+
+
+def calculation_charge_info(directory: str | Path) -> dict:
+    """The charge record of the force runs of an IR calculation of any
+    layout (``_force_runs``)."""
+    directory = Path(directory)
+    return _runs_charge_info(_force_runs(directory), f"the force runs of {directory}")
 
 
 def partial_hessian_modes(
@@ -1415,6 +1455,7 @@ def nep_phonon(
     distance: float = 0.01,
     validation: dict | None = None,
     check: bool = True,
+    allow_level_mismatch: bool = False,
 ) -> tuple["Phonopy", dict]:
     """The Phonopy object whose force constants come from a model rather
     than from VASP, and the record a spectrum built on it carries.
@@ -1449,6 +1490,15 @@ def nep_phonon(
     ``backends.mlip.validate_model`` record, decides ``validated`` only for
     the same weights within its scope. With ``structure`` and no
     ``ir_dir``, the cell's charge is unknown and recorded as such.
+
+    The level of theory is checked as the hybrid route checks it
+    (``backends.mlip.compare_levels``, part 1b): the functional and the
+    Hubbard U of ``ir_dir``'s force runs against the model's training
+    level. There is no seam here, but the cell was relaxed, and the Born
+    charges computed, at the runs' level, so a model fitted to another one
+    is refused before it is called. ``allow_level_mismatch=True`` accepts
+    the difference and records it under ``training_level``; a level that
+    cannot be read on either side is recorded as not checked.
     """
     if fill is not None and getattr(fill, "name", fill) != "clamped":
         raise ValueError(
@@ -1470,10 +1520,12 @@ def nep_phonon(
         structure = mode_cell(ir_dir)
 
     from ._model_checks import check_charge_compatibility, model_charge_capability
+    from .backends.mlip import WHOLE_CELL_LEVELS, compare_levels, level_refusal
     from .backends.nep import whole_cell_force_constants
     from .hessian import _validation_record
 
     model = getattr(provider, "record", None)
+    species = sorted({site.specie.symbol for site in structure})
     # Checked before the 6N force calls: a known physical mismatch is
     # refused before any model time is spent.
     calculation = (calculation_charge_info(ir_dir) if ir_dir is not None else
@@ -1483,6 +1535,15 @@ def nep_phonon(
         model_charge_capability(model, provider), calculation,
         route=f"whole cell, --backend {backend}", stacklevel=4,
     )
+    runs = _force_runs(Path(ir_dir)) if ir_dir is not None else []
+    levels = compare_levels(model, _run_level_or_none(runs[0]) if runs else None, species)
+    if ir_dir is None and (model or {}).get("training_level") is not None:
+        levels["status"] = "not checked: structure= given without a calculation directory"
+    refusal = level_refusal(levels, WHOLE_CELL_LEVELS)
+    if refusal and not allow_level_mismatch:
+        raise ValueError(refusal)
+    if refusal:
+        levels = {**levels, "accepted": "allow_level_mismatch=True"}
     force_constants, record = whole_cell_force_constants(provider, structure, distance=distance, check=check)
     phonon = _phonon_with_force_constants(structure, force_constants)
     _warn_if_imaginary(phonon, Path(ir_dir) if ir_dir else Path("."), f"{backend} force constants")
@@ -1496,8 +1557,8 @@ def nep_phonon(
             "provider": repr(provider),
             "cell_from": "structure=" if ir_dir is None else str(ir_dir),
             "charge_check": charge_check,
-            **_validation_record(validation, model or {}, charge=calculation,
-                                 species=sorted({site.specie.symbol for site in structure}),
+            "training_level": levels,
+            **_validation_record(validation, model or {}, charge=calculation, species=species,
                                  route=f"whole cell, --backend {backend}"),
             "note": (
                 "force constants of the whole cell from the model; Born charges still from "

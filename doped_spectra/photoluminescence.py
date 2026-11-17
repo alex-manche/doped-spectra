@@ -277,6 +277,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import re
 import warnings
 from pathlib import Path
 
@@ -342,6 +343,11 @@ def _require_doped() -> None:
     doped* is the fix, if this module's own floor was never enforced (an
     existing environment that predates it, or a resolver that picked an
     older doped for an unrelated reason).
+
+    With doped 3.2.1 or newer installed, a failed import is not a version
+    problem, and the message says so instead of asking for an upgrade: in CI
+    at the dependency floors (2026-11-17), pymatgen 2025.10.7 with
+    pymatgen-analysis-defects 2026.10.24 stopped doped importing at all.
     """
     try:
         from doped.utils.configurations import (  # noqa: F401
@@ -356,6 +362,14 @@ def _require_doped() -> None:
             installed = version("doped")
         except PackageNotFoundError:
             installed = "not installed"
+        numbers = [int(part) for part in re.findall(r"\d+", installed)[:3]]
+        if numbers and tuple(numbers) >= (3, 2, 1):
+            raise ImportError(
+                "doped_spectra.photoluminescence could not import "
+                f"doped.utils.configurations from doped {installed}, which has "
+                f"it: {exc}. The fault is in something doped imports (the "
+                "traceback above shows the chain), not in doped's version."
+            ) from exc
         raise ImportError(
             "doped_spectra.photoluminescence needs doped>=3.2.1 for "
             "doped.utils.configurations.get_dQ/orient_s2_like_s1/"

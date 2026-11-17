@@ -22,11 +22,14 @@ Three layers, in the order a failure is easiest to read:
 
 from __future__ import annotations
 
+import copy
+import gzip
 import subprocess
 import sys
 import warnings
 from itertools import zip_longest
 from pathlib import Path
+from xml.etree import ElementTree
 
 import numpy as np
 import pytest
@@ -449,6 +452,108 @@ def test_importing_pytaser_changes_warnings_everywhere_and_tas_does_not():
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                             cwd=Path(__file__).parents[1], check=True)
     assert result.stdout.split() == ["0", "1"]
+
+
+# ---------------------------------------------------------------------------
+# Spin-polarised calculations: refused until one is pinned against VASP
+# ---------------------------------------------------------------------------
+
+
+def _fortran_records(path: Path) -> list[bytes]:
+    raw, records, position = path.read_bytes(), [], 0
+    while position < len(raw):
+        length = int(np.frombuffer(raw, np.int32, 1, position)[0])
+        records.append(raw[position + 4:position + 4 + length])
+        position += length + 8
+    return records
+
+
+def _as_ispin_2(source: Path, target: Path, *, second_channel: bool) -> Path:
+    """``source``, an ISPIN = 1 fixture, relabelled ISPIN = 2 in ``target``.
+
+    ``second_channel`` also writes the spin-down eigenvalues and WAVEDER
+    block, as copies of the spin-up ones. That is a stand-in built on the
+    layout pymatgen's reader assumes; it is not VASP's output."""
+    target.mkdir()
+    with gzip.open(source / "vasprun.xml.gz", "rt") as handle:
+        root = ElementTree.fromstring(handle.read())
+    ispin = next(node for node in root.iter("i") if node.get("name") == "ISPIN")
+    assert ispin.text.strip() == "1"
+    ispin.text = "     2"
+    if second_channel:
+        # Both blocks: pymatgen keeps the last <eigenvalues> it meets, which
+        # is the copy under <projected>.
+        for eigenvalues in root.iter("eigenvalues"):
+            spins = eigenvalues.find("array/set")
+            down = copy.deepcopy(spins.find("set"))
+            down.set("comment", "spin 2")
+            spins.append(down)
+    with gzip.open(target / "vasprun.xml.gz", "wb") as handle:
+        handle.write(ElementTree.tostring(root))
+
+    header, nodes, plasmon, cder = _fortran_records(source / "WAVEDER")
+    if second_channel:
+        nbands, stored, nkpoints, _ = np.frombuffer(header, np.int32)
+        header = np.array([nbands, stored, nkpoints, 2], np.int32).tobytes()
+        block = np.frombuffer(cder, np.complex64).reshape(3, 1, nkpoints, stored, nbands)
+        cder = np.repeat(block, 2, axis=1).tobytes()
+    with open(target / "WAVEDER", "wb") as handle:
+        for record in (header, nodes, plasmon, cder):
+            length = np.int32(len(record)).tobytes()
+            handle.write(length + record + length)
+    return target
+
+
+def test_a_spin_polarised_calculation_is_refused_with_the_reason(tmp_path):
+    """FINALISE 1.4, G4: the reader took ISPIN = 2 without ever having been
+    checked on one. The refusal comes from the INCAR tag, before the
+    eigenvalues or the WAVEDER are looked at."""
+    run = _as_ispin_2(NO_LVEL_SYMMETRY, tmp_path / "ispin2", second_channel=False)
+    with pytest.raises(ValueError, match="ISPIN = 2") as refusal:
+        tas.parse_tas_calculation(run)
+    message = str(refusal.value)
+    assert "no spin-polarised WAVEDER" in message
+    assert "allow_spin_polarised=True" in message
+
+
+def test_a_spin_polarised_calculation_can_be_accepted_and_says_it_is_unvalidated(tmp_path):
+    """The waiver. Two identical spin channels must give the ISPIN = 1
+    spectrum, which pins the package's own spin factor and sums. It says
+    nothing about how VASP lays a spin-polarised WAVEDER out, which is
+    what stays unvalidated, and the metadata says so."""
+    run = _as_ispin_2(NO_LVEL_SYMMETRY, tmp_path / "ispin2", second_channel=True)
+    with pytest.warns(UserWarning, match="spin-polarised"):
+        polarised = tas.parse_tas_calculation(run, allow_spin_polarised=True)
+    assert polarised.metadata["ispin"] == 2
+    assert "not validated" in polarised.metadata["spin_polarised"]
+    assert "allow_spin_polarised=True" in polarised.metadata["spin_polarised"]
+    assert polarised.metadata["dielectric_self_check"]["max_relative_deviation_eps2"] < 1e-3
+
+    reference = tas.parse_tas_calculation(NO_LVEL_SYMMETRY)
+    assert "spin_polarised" not in reference.metadata
+    paired = tas.transient_absorption(reference, 300, 1e19).intensities
+    ours = tas.transient_absorption(polarised, 300, 1e19).intensities
+    np.testing.assert_allclose(ours, paired, rtol=1e-9, atol=1e-9 * np.max(np.abs(paired)))
+
+
+def test_cli_refuses_a_spin_polarised_calculation_until_told_to_accept_it(tmp_path, capsys):
+    run = _as_ispin_2(NO_LVEL_SYMMETRY, tmp_path / "ispin2", second_channel=True)
+    command = ["tas", "parse", "--dir", str(run), "--carrier-density", "1e19",
+               "--output", str(tmp_path / "tas_spectrum.json")]
+    assert cli.main(command) == 1
+    assert "--allow-spin-polarised" in capsys.readouterr().err
+    with pytest.warns(UserWarning, match="spin-polarised"):
+        assert cli.main([*command, "--allow-spin-polarised"]) == 0
+    spectrum = cli._read_spectrum_json(tmp_path / "tas_spectrum.json")
+    assert "not validated" in spectrum.metadata["spin_polarised"]
+
+
+@pytest.mark.parametrize("stage", ["defect", "kinetics"])
+def test_the_defect_and_kinetics_commands_take_the_same_waiver(stage):
+    extra = ["--delays", "1e-12", "1e-6"] if stage == "kinetics" else []
+    args = cli.build_parser().parse_args(["tas", stage, "--host", "host", "--carrier-density", "1e19",
+                                          "--allow-spin-polarised", *extra])
+    assert args.allow_spin_polarised is True
 
 
 # ---------------------------------------------------------------------------

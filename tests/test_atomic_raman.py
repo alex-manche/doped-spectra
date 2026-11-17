@@ -21,13 +21,16 @@ exact answer to reproduce:
 
 from __future__ import annotations
 
+import inspect
 import json
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
 import yaml
 from pymatgen.core import Lattice, Structure
+from pymatgen.io.vasp.inputs import Incar
 
 pytest.importorskip("phonopy")
 
@@ -37,6 +40,7 @@ from doped_spectra import ir, raman  # noqa: E402
 from doped_spectra._vendored.spectroscopy.raman import scalar_average_raman_activity_tensor  # noqa: E402
 from doped_spectra.atomic_raman import (  # noqa: E402
     RAMAN_SUM_RULE_WARN,
+    SIGNAL_TO_NOISE_WARN,
     atomic_raman_spectrum,
     atomic_raman_tensors,
     mode_raman_tensors,
@@ -335,12 +339,118 @@ def test_lcalceps_runs_are_read_as_lepsilon_ones(tmp_path):
     for method, name in (("lepsilon", "epsilon"), ("lcalceps", "epsilon_scf")):
         out = tmp_path / method
         info = ir.generate_ir_calculation(structure, out, with_epsilon=True, epsilon_method=method,
-                                          displace_within=3.5, defect_frac_coords=[0, 0, 0])
+                                          distance=0.02, displace_within=3.5, defect_frac_coords=[0, 0, 0])
         finish_runs(info["displacement_dirs"], structure, None, _model(structure, dimer), epsilon_name=name)
         assert ("LCALCEPS" in (info["displacement_dirs"][0] / "INCAR").read_text()) == (method == "lcalceps")
         results[method] = atomic_raman_tensors(out)
     assert results["lcalceps"].record["epsilon_method"] == "lcalceps"
     assert np.allclose(results["lcalceps"].tensors, results["lepsilon"].tensors)
+
+
+def _ediff(directory) -> float:
+    return float(Incar.from_file(directory / "INCAR")["EDIFF"])
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate keys")  # pymatgen's, for the lower-case "ediff" below
+def test_the_eps_statics_converge_to_the_measured_ediff(tmp_path):
+    """EDIFF = 1e-6 on the --with-epsilon statics, as measured on 64-atom
+    CdTe (studies/2026-10-15_eps_displacement_noise): against 1e-8 the
+    same d(eps)/du to five figures at 0.01 A, forces within 2e-6 eV/A, and
+    0.58 of the compute. A given EDIFF wins, the manifest says which it
+    was, and the force-only statics and the Born step keep 1e-8."""
+    structure, _ = _vacancy_dimer()
+    where = {"displace_within": 3.5, "defect_frac_coords": [0, 0, 0]}
+    assert ir.WITH_EPSILON_EDIFF == 1e-6
+
+    info = ir.generate_ir_calculation(structure, tmp_path / "eps", with_epsilon=True, **where)
+    assert all(_ediff(d) == pytest.approx(1e-6) for d in info["displacement_dirs"])
+    assert _ediff(info["born_charges_dir"]) == pytest.approx(1e-8)
+    provenance = yaml.safe_load((tmp_path / "eps" / "partial_hessian.yaml").read_text())["provenance"]
+    assert provenance["ediff"] == pytest.approx(1e-6) and provenance["ediff_from"] == "the --with-epsilon default"
+    assert provenance["distance_ang"] == pytest.approx(0.01)
+
+    for given in ({"EDIFF": 1e-8}, {"ediff": 1e-8}):
+        out = tmp_path / f"tight_{next(iter(given))}"
+        info = ir.generate_ir_calculation(structure, out, with_epsilon=True, phonon_incar_settings=given, **where)
+        assert _ediff(info["displacement_dirs"][0]) == pytest.approx(1e-8)
+        provenance = yaml.safe_load((out / "partial_hessian.yaml").read_text())["provenance"]
+        assert provenance["ediff"] == pytest.approx(1e-8) and provenance["ediff_from"] == "phonon_incar_settings"
+
+    info = ir.generate_ir_calculation(structure, tmp_path / "forces", **where)
+    assert _ediff(info["displacement_dirs"][0]) == pytest.approx(1e-8)
+    provenance = yaml.safe_load((tmp_path / "forces" / "partial_hessian.yaml").read_text())["provenance"]
+    assert "ediff" not in provenance
+
+    # Phonopy's symmetry-reduced set, and the rattled force statics beside it
+    info = ir.generate_ir_calculation(_primitive(), tmp_path / "prim", with_epsilon=True, rattled=2)
+    assert _ediff(info["displacement_dirs"][0]) == pytest.approx(1e-6)
+    assert _ediff(info["born_charges_dir"]) == pytest.approx(1e-8)
+    assert all(_ediff(d) == pytest.approx(1e-8) for d in info["rattled_dirs"])
+    provenance = yaml.safe_load((tmp_path / "prim" / "ir_manifest.yaml").read_text())["provenance"]
+    assert provenance["ediff"] == pytest.approx(1e-6) and provenance["ediff_from"] == "the --with-epsilon default"
+
+
+def test_the_defaults_are_the_ones_the_noise_study_measured():
+    """The twenty eps tensors of studies/2026-10-15_eps_displacement_noise
+    (real VASP 6.6.0 output: 64-atom CdTe, one Cd moved +/-u along x), read
+    as its analyse.py reads them: d(eps_yz)/du_x is the signal, and the rms
+    of the seven components symmetry forbids is the noise.
+
+    The setup's defaults pass the study's own criterion, written before the
+    run: a signal-to-noise of 30 at least, and EDIFF 1e-6 only if it gives
+    the value of 1e-8 within 1%. LCALCEPS does not, below the displacement
+    the setup warns at."""
+    runs = json.loads((Path(__file__).parent / "data" / "CdTe_eps_displacement_noise.json").read_text())["runs"]
+    forbidden = np.ones((3, 3), dtype=bool)
+    forbidden[1, 2] = forbidden[2, 1] = False
+
+    def measured(method, ediff, u):
+        plus, minus = (
+            next(np.array(run["epsilon"]) for run in runs.values()
+                 if (run["method"], run["ediff"], run["u_ang"], run["sign"]) == (method, ediff, u, sign))
+            for sign in (1, -1)
+        )
+        derivative = (plus - minus) / (2 * u)
+        signal = 0.5 * (derivative[1, 2] + derivative[2, 1])
+        return signal, signal / float(np.sqrt(np.mean(derivative[forbidden] ** 2)))
+
+    distance = inspect.signature(ir.generate_ir_calculation).parameters["distance"].default
+    assert distance == 0.01 and ir.WITH_EPSILON_EDIFF == 1e-6
+    signal, ratio = measured("lepsilon", ir.WITH_EPSILON_EDIFF, distance)
+    tight_signal, tight_ratio = measured("lepsilon", 1e-8, distance)
+    assert signal == pytest.approx(0.041231, abs=1e-6) and signal == pytest.approx(tight_signal, rel=1e-4)
+    assert ratio == pytest.approx(67.9, rel=0.01) and ratio >= 30  # what EDIFF 1e-6 costs: 68, not 2,420
+    assert tight_ratio == pytest.approx(2420, rel=0.01)
+    assert {u: round(measured("lepsilon", 1e-6, u)[1]) for u in (0.005, 0.02, 0.04)} == {0.005: 84, 0.02: 49, 0.04: 157}
+
+    small, enough = measured("lcalceps", 1e-8, 0.01), measured("lcalceps", 1e-8, ir.LCALCEPS_MIN_DISTANCE_ANG)
+    assert small[1] == pytest.approx(1.13, abs=0.01) and small[1] < SIGNAL_TO_NOISE_WARN
+    assert enough[1] == pytest.approx(3.35, abs=0.01) and enough[1] > SIGNAL_TO_NOISE_WARN
+    assert small[0] / tight_signal == pytest.approx(0.931, abs=1e-3)  # 7% below LEPSILON, at both
+    assert enough[0] / measured("lepsilon", 1e-8, 0.02)[0] == pytest.approx(0.929, abs=1e-3)
+
+
+def test_lcalceps_below_its_measured_displacement_warns(tmp_path):
+    """LCALCEPS in the same study: d(eps)/du 1.1 times the noise at 0.01 A
+    and 3.4 times at 0.02 A, so a smaller displacement than 0.02 A warns.
+    LEPSILON does not, at any displacement, and neither does LCALCEPS at
+    0.02 A."""
+    structure, _ = _vacancy_dimer()
+    where = {"displace_within": 3.5, "defect_frac_coords": [0, 0, 0]}
+    assert ir.LCALCEPS_MIN_DISTANCE_ANG == 0.02
+    with pytest.warns(UserWarning, match=r"LCALCEPS at a displacement of 0\.01 A.*below 0\.02 A"):
+        ir.generate_ir_calculation(structure, tmp_path / "small", with_epsilon=True, epsilon_method="lcalceps",
+                                   **where)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ir.generate_ir_calculation(structure, tmp_path / "enough", with_epsilon=True, epsilon_method="lcalceps",
+                                   distance=0.02, **where)
+        ir.generate_ir_calculation(structure, tmp_path / "dfpt", with_epsilon=True, distance=0.005, **where)
+        ir.generate_ir_calculation(_primitive(), tmp_path / "prim", with_epsilon=True)
+    assert not [w for w in caught if "LCALCEPS" in str(w.message)]
+    with pytest.warns(UserWarning, match="LCALCEPS at a displacement"):
+        ir.generate_ir_calculation(_primitive(), tmp_path / "prim_small", with_epsilon=True,
+                                   epsilon_method="lcalceps", distance=0.015)
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
