@@ -1,0 +1,14 @@
+extracted: '2026-11-17T14:54:43+00:00'
+extracted_by: scripts/li2nio3_fixtures/extract_pdos_fixture.py at commit 391b4b7c19a9854c3eba5e2284dedab3a37acc93
+group_store: /rds/projects/s/scanlodo-smtg-group-storage/data/Li2NiO3/defects/bulk/hse/prim
+read_from: /rds/projects/s/scanlodo-nexgenna/feature_tests_2026-11-03/Li2NiO3/inputs/bulk/hse/prim
+copy_checked: SHA-256 of every file read equal to the group store's, 2026-11-17
+owner_agreed: '2026-11-17'
+files:
+  INCAR: 105f26779a03713b6d6b4c2fe720a29d6c8b10043e9f59ecd5b6f32fd3150e8c
+  KPOINTS: 7ebda3ea81e5a57f6fa933019737a51abad16f95a9c65f39cc8913cccd989295
+  POSCAR: 278eb120291ea0a7cfbdb3f7f86bba60b615178bdb2d4fa144cb71f4b3300ef4
+  vasprun.xml: e11c164c8c87b49de3f3afc6522164642f788eb123aeb1ff4217b5bceaffffc9
+cut:
+  vasprun.xml: <projected>
+check: photoemission_spectrum identical on the cut copy and the original, weightings alka, he2, none
