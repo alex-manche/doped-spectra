@@ -391,8 +391,8 @@ def test_outcar_route_refuses_a_charged_cell(cdte_bulk, cdte_vcd):
 
 
 def test_an_icorelevel_outcar_has_no_core_potentials_and_the_refusal_names_the_run_that_has(cdte_bulk):
-    """VASP 6.6.0 leaves the "average (electrostatic) potential at core"
-    block out of an ICORELEVEL run. Both real core-level fixtures are
+    """VASP leaves the "average (electrostatic) potential at core" block out
+    of an ICORELEVEL run, in 6.6.0 as in every older version seen. Both real core-level fixtures are
     complete runs without it, and they are the OUTCARs an XPS or XAS
     comparison has to hand: NFPP's tier 1 (2026-10-27) took the far field
     from each cell's EFG run instead. The refusal used to call the block
@@ -403,7 +403,7 @@ def test_an_icorelevel_outcar_has_no_core_potentials_and_the_refusal_names_the_r
         )
     message = str(refusal.value)
     assert _XPS_OUTCAR.name in message
-    assert "ICORELEVEL = 1 run" in message and "VASP 6.6.0 leaves that block out" in message
+    assert "ICORELEVEL = 1 run" in message and "VASP leaves that block out of those" in message
     assert "EFG (LEFG)" in message and "same cell at the same geometry" in message
     assert "any completed calculation" not in message
 

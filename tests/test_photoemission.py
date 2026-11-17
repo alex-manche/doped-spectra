@@ -45,8 +45,10 @@ skipped TODO tests in test_nmr.py/test_xps.py/test_xas.py/test_optical.py.
 from __future__ import annotations
 
 import builtins
+import json
 import sys
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -889,16 +891,30 @@ def test_spin_resolved_output_is_the_two_channels_of_the_same_total(monkeypatch,
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(
-    reason="TODO: no tests/data/ fixture has a LORBIT=11 PDOS vasprun.xml "
-    "yet (checked: no <partial> DOS block currently tracked). Add one "
-    "(e.g. a small CdTe bulk PDOS run) and pin photoemission_spectrum's "
-    "output against it directly, mirroring test_nmr.py's "
-    "test_pin_against_real_lefg_outcar / test_xps.py's "
-    "test_pin_against_real_outcar_final_state."
-)
-def test_pin_against_real_pdos_vasprun():
-    raise NotImplementedError
+_LI2NIO3_PDOS = Path(__file__).parent / "data" / "Li2NiO3_hse_prim_PDOS"
+
+
+@requires_galore
+@pytest.mark.parametrize("weighting", ["alka", "he2", None])
+def test_pin_against_real_pdos_vasprun(weighting):
+    """The group's Li2NiO3 HSE run (24 atoms, ISPIN = 2, LORBIT = 11, NEDOS =
+    2000; VASP 6.4.2), its vasprun.xml without the band projections:
+    scripts/li2nio3_fixtures/extract_pdos_fixture.py checked that the cut
+    changes no spectrum, and wrote the original's to reference.json. The
+    unweighted spectrum's peak, 45.65 eV down, is the Li_sv POTCAR's Li 1s."""
+    pinned = json.loads((_LI2NIO3_PDOS / "reference.json").read_text())[str(weighting)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        spectrum = pe.photoemission_spectrum(_LI2NIO3_PDOS / "vasprun.xml.gz", weighting=weighting)
+
+    x, y = np.asarray(spectrum.positions, dtype=float), np.asarray(spectrum.intensities, dtype=float)
+    assert x.size == pinned["grid_eV"]["count"]
+    assert x[0] == pytest.approx(pinned["grid_eV"]["first"], abs=1e-9)
+    assert x[1] - x[0] == pytest.approx(pinned["grid_eV"]["step"], abs=1e-12)
+    np.testing.assert_allclose(y[::10], pinned["every_10th_intensity"], rtol=1e-8, atol=1e-12)
+    integral = float(((y[1:] + y[:-1]) / 2 * np.diff(x)).sum())
+    assert integral == pytest.approx(pinned["integral"], rel=1e-9)
+    assert x[np.argmax(y)] == pytest.approx(pinned["peak_eV"], abs=1e-9)
 
 
 # ---------------------------------------------------------------------------
