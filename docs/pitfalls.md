@@ -631,9 +631,10 @@ This package will not re-implement the Ewald sum that computing
 `V_model` would need. On a charged cell with no `corrections_metadata`,
 it refuses and asks for the number.
 
-The two OUTCARs are not the XPS or XAS runs' own. VASP 6.6.0 leaves the
+The two OUTCARs are not the XPS or XAS runs' own. VASP leaves the
 "average (electrostatic) potential at core" block out of an `ICORELEVEL`
-run, complete or not, so the route reads another run of each cell at the
+run, complete or not, in every version seen (5.3.5 to 6.6.0; 261 core-level
+OUTCARs in the group's store and none has it), so the route reads another run of each cell at the
 same geometry: its EFG (`LEFG`) or NMR run, or a plain static. Handed a
 core-level OUTCAR it refuses and says so. NFPP's tier 1 took every
 neutral alignment from the cells' EFG runs for this reason.
