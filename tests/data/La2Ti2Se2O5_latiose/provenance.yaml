@@ -1,0 +1,47 @@
+extracted: '2026-11-17T14:35:17+00:00'
+extracted_by: scripts/lnmoch_fixtures/extract_fixture.py at commit d1ab6678a410691c8aeca39f9ed37f21bf28882d
+group_store: /rds/projects/s/scanlodo-smtg-group-storage/data/Ln-M-O-Ch/data-for-spoon/latiose
+read_from: /rds/projects/s/scanlodo-nexgenna/feature_tests_2026-11-03/LnMOCh/inputs/latiose
+copy_checked: SHA-256 of every file read equal to the group store's, 2026-11-17
+owner_agreed: '2026-11-17'
+runs:
+  dfpt_IBRION8:
+    files:
+      INCAR: 32362d01c1388b844ad5f11d029084bafc5eab9194c52dc6fef2cdfb27e0368d
+      KPOINTS: b03d3b26dcb6a343bb814472efe599a72a6d1919081c8e2ec1b71961184fe537
+      POSCAR: 0761a065cc375da99eeaea792542d3360758a34263e6ce69560e75421f396a52
+      OSZICAR: 51712534e84295e12ed9dde5c50edc6c585dd0a5f8c7b2f9adad466e5edebb7b
+      OUTCAR: 733b644dc9a3eea6d6adc7f395315017645c3e1fa0839e929f0b56a02a8e13dd
+      vasprun.xml: b60469bbf8c63a6e188eb5b871800f40e1f753ba00da377195128d888347508b
+    cut:
+      OUTCAR: 2892 band-energy tables
+      vasprun.xml: <projected>
+    source: /rds/projects/s/scanlodo-smtg-group-storage/data/Ln-M-O-Ch/data-for-spoon/latiose/ibrion8
+  elastic_IBRION6:
+    files:
+      INCAR: 9d9ed48899105de4635361cc05ab6585cf5d5d9ef9716af3e2c87528b9eddb9e
+      KPOINTS: b03d3b26dcb6a343bb814472efe599a72a6d1919081c8e2ec1b71961184fe537
+      POSCAR: 0761a065cc375da99eeaea792542d3360758a34263e6ce69560e75421f396a52
+      OSZICAR: 28c0a5a2cddbec9316ec6aaa0d00c0f111420172a48ceb7406fa8f6a91369900
+      OUTCAR: eefa2bbd20bfab4407ce80343e1123cfecf5f50064ac70d34cdfa763d6185ca3
+    cut:
+      OUTCAR: 8970 band-energy tables
+    source: /rds/projects/s/scanlodo-smtg-group-storage/data/Ln-M-O-Ch/data-for-spoon/latiose/ibrion6
+  loptics:
+    files:
+      INCAR: f9e25963cc873f6d837f46071b1d10885bce84cd0acbff54e05c7a1ffc8e2640
+      KPOINTS: 763e5224f91e4dc327cef0b5df141c4f970c026ebfabeeb38f500da82ab3270f
+      POSCAR: f1bdf16198ad0f0b37fad5115cb34df4851b1925ef7c302347d920a68caa508c
+      OSZICAR: acb9b9ee22eae9ceb9d77b1e5020ede6b10230a3194fbe3c35cfe83e149a70d1
+      OUTCAR: ae11cf6aae83dd7371b9d1da4a69b268f46986c1afc8cfc70715307aa2b3aa64
+    cut: {}
+    source: /rds/projects/s/scanlodo-smtg-group-storage/data/Ln-M-O-Ch/data-for-spoon/latiose/optics
+  phonopy_setup:
+    source: /rds/projects/s/scanlodo-smtg-group-storage/data/Ln-M-O-Ch/data-for-spoon/latiose/phonons/331
+    files:
+      INCAR: ddbb220ec3694c22f2c0d771c162f057c52442d8046351a91f47f9ed8cb85e44
+      KPOINTS: 26e7f207785fe5954bf456e95e4421740e3f5b3321d168a47ee2547e5b3c36c6
+      POSCAR: 6c1c8fc086c7d2fa9398f47e35b68be38728ce4d630569085f3ca9eb41aebf98
+      SPOSCAR: 5fdf1fe4a1c277a7197c2ab7044c67b751f0b8abd353de5c2178c4590d4cec0e
+vasp: vasp.5.4.4.18Apr17-6-g9f103f2a35 (build Oct 25 2017 14:42:18) complex
+check: every reader gives identical results on the trimmed copies and on the originals
