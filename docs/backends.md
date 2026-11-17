@@ -293,10 +293,12 @@ than the channel can hold.
   without it, the card moved χ(k) by 3.4% of its maximum, all below
   k = 2 Å⁻¹, against a 1% criterion; on a Nb K site, by 0.03%. Rerun a
   whole EXAFS edge with one card if its sites are to be summed.
-- **Setting it.** `--feff-tag SCF='4.5 0 100 0.1 20'` sets the card for a
-  whole folder at setup. The campaign changed only the failed sites'
-  `feff.inp` and recorded each change in a `scf_override.yaml` beside it;
-  the manifest holds one card a folder.
+- **Setting it.** `--feff-site-scf SITE=linear` sets it for the named sites
+  only, and their manifest entries record it (above, "One site can be given
+  a card of its own"); `--feff-tag SCF='4.5 0 100 0.1 20'` sets it for a
+  whole folder. The NFPP campaign predates the per-site option: it changed
+  only the failed sites' `feff.inp` by hand and recorded each change in a
+  `scf_override.yaml` beside it.
 
 None of these are FEFF-internal implementation details -- they are
 exactly the kind of physical choice `xas_sch_incar`'s own docstring
