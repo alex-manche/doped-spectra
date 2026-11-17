@@ -41,6 +41,11 @@
 #SBATCH --job-name=feff-xas
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=1
+# 4 GB a core, which here is 4 GB a FEFF run. A Na K EXAFS site of a
+# 208-atom cell was killed by the kernel (oom_kill) as its SCF started
+# with 1 GB to itself, and ran with 4 GB, where sacct's MaxRSS was 1.4 GB
+# (BlueBEAR jobs 61551518 and 61808923).
+#SBATCH --mem-per-cpu=4G
 #SBATCH --time=02:00:00
 # #SBATCH --account=<your-account>
 # #SBATCH --qos=<your-qos>

@@ -337,6 +337,7 @@ def generate_xas_calculation(
     gpaw_fwhm: float = 0.5,
     gpaw_dks_energies: dict[int, float] | None = None,
     source_magnetism: tuple[str, str] | None = None,
+    feff_site_scf: dict[int, str] | None = None,
 ) -> dict:
     """Write one calculation per inequivalent ``absorber_species`` site (or
     per truncation bucket, see the module docstring), plus
@@ -405,6 +406,17 @@ def generate_xas_calculation(
         than a tutorial). ``cluster_radius`` defaults to 10.0 Angstrom
         (``MPXANESSet``'s own default) and is this backend's main
         convergence parameter.
+    feff_site_scf
+        ``backend="feff"`` only. ``{site_index: card}``: an SCF card of
+        its own for each site named, the rest keeping the folder's. A
+        card is FEFF's ``rfms1 [lfms1 nscmt ca nmix]`` as one string
+        (``"4.5 0 100 0.1 20"``), or ``"linear"`` for the folder's card
+        with 20 iterations of linear mixing before Broyden, which
+        converged the sites that stopped on "bad counts"
+        (``backends.feff.LINEAR_MIXING_SCF``). For the sites the parse
+        refuses or cannot read, not for a whole folder: each entry of
+        the manifest records the card its ``feff.inp`` carries as
+        ``scf``. A site must be one that gets a calculation here.
     nbands
         ``backend="vasp"`` only. Number of bands. If omitted, computed via ``resolve_nbands`` as
         ``ceil(NBANDS_MULTIPLIER * NELECT / 2)`` -- **not** VASP's own
@@ -469,7 +481,8 @@ def generate_xas_calculation(
         potcar_path=potcar_path, cl_z=cl_z, method=method, nbands=nbands,
         incar_settings=incar_settings, kpoints=kpoints, cluster_radius=cluster_radius,
         corehole=corehole, exchange=exchange, scf_radius=scf_radius,
-        feff_spectrum=feff_spectrum, feff_tags=feff_tags, gpaw_settings=gpaw_settings,
+        feff_spectrum=feff_spectrum, feff_tags=feff_tags, feff_site_scf=feff_site_scf,
+        gpaw_settings=gpaw_settings,
         gpaw_core_hole=gpaw_core_hole, gpaw_fwhm=gpaw_fwhm,
         gpaw_dks_energies=gpaw_dks_energies,
         source_magnetism=tuple(source_magnetism) if source_magnetism is not None else None,

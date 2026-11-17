@@ -194,7 +194,43 @@ One departure from these defaults: a **transition-metal absorber** gets
 Ti and Mo K edges in an Fe-rich phosphate (NFPP) failed to converge,
 with "bad counts" and "corval: reduce ca1"; the gentler mixing converged.
 `--scf-radius` still sets the first field, `--feff-tag SCF=...` replaces
-the whole card, and the manifest records the card used as `scf`.
+the whole card for every site of the folder, and each entry of the
+manifest records the card its `feff.inp` carries as `scf`.
+
+**One site can be given a card of its own** with
+`--feff-site-scf SITE=CARD` (Python: `feff_site_scf={site_index: card}`),
+repeatable. Every other site keeps the folder's card, and nothing changes
+unless you ask.
+
+```bash
+spec xanes setup --backend feff --structure CONTCAR --absorber-species Na --edge K --output-dir xanes --feff-site-scf site-071=linear
+```
+
+- `SITE` is the site's folder or its index (`site-071` or `71`), as the
+  parse's refusal prints it. `CARD` is the fields after `SCF`, or `linear`.
+- `linear` keeps the folder's first two fields and sets the rest to
+  `100 0.1 20`: twenty iterations of linear mixing before Broyden
+  (`SCF 4.5 0 100 0.1 20` by default). That card converged all 22 NFPP
+  sites whose SCF had given up on bad counts (BlueBEAR jobs 61388083 and
+  61551513).
+- It is neither the default nor a folder-wide switch, because it is not
+  free. It took about 9 minutes a site more in a 208-atom cell. On one
+  Na K EXAFS site that had converged without it, it moved χ(k) by 3.4% of
+  its maximum, all below k = 2 Å⁻¹ (three XANES sites moved by at most
+  0.0002 in μ).
+- The site's manifest entry records the card as `scf` and where it came
+  from as `scf_why`. A site farther than `--max-radius` from the defect
+  reads another site's folder, so setup refuses a card for it and names
+  the sites that have a calculation of their own.
+- On a folder that has already run, run setup again with the same flags
+  plus the card: only the named site's `feff.inp` changes, and the spectra
+  already there are kept. `examples/feff_bluebear_submit.sh` then runs the
+  sites that have no `xmu.dat`. A site that ran out of iterations has one:
+  delete it first.
+- `parse` records the card each site's `feff.inp` carries as `scf_card` in
+  the spectrum's metadata, and the total lists the folders by card when
+  they differ. A `feff.inp` whose card is not the manifest's (edited by
+  hand after setup) warns once, and the input's card is the one recorded.
 
 A second departure: a **XANES setup leaves out `LDOS`**.
 - The card makes FEFF compute the l-projected density of states, one FMS pass per potential type, and nothing in this package reads it.
@@ -257,10 +293,12 @@ than the channel can hold.
   without it, the card moved χ(k) by 3.4% of its maximum, all below
   k = 2 Å⁻¹, against a 1% criterion; on a Nb K site, by 0.03%. Rerun a
   whole EXAFS edge with one card if its sites are to be summed.
-- **Setting it.** `--feff-tag SCF='4.5 0 100 0.1 20'` sets the card for a
-  whole folder at setup. The campaign changed only the failed sites'
-  `feff.inp` and recorded each change in a `scf_override.yaml` beside it;
-  the manifest holds one card a folder.
+- **Setting it.** `--feff-site-scf SITE=linear` sets it for the named sites
+  only, and their manifest entries record it (above, "One site can be given
+  a card of its own"); `--feff-tag SCF='4.5 0 100 0.1 20'` sets it for a
+  whole folder. The NFPP campaign predates the per-site option: it changed
+  only the failed sites' `feff.inp` by hand and recorded each change in a
+  `scf_override.yaml` beside it.
 
 None of these are FEFF-internal implementation details -- they are
 exactly the kind of physical choice `xas_sch_incar`'s own docstring

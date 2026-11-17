@@ -173,6 +173,8 @@ spec xanes setup --backend gpaw --structure relaxed.cif --absorber-species O --o
 # run VASP / FEFF / GPAW
 spec xas parse --dir xas --output xas.json
 spec exafs plot --input exafs/exafs.json --output exafs.png --k-weight 2
+# a FEFF site whose SCF gave up on bad counts: the same setup again, with a card for that site
+spec xanes setup --backend feff --structure CONTCAR --absorber-species Te --edge K --output-dir xanes --cluster-radius 8.0 --feff-site-scf site-071=linear
 ```
 
 FEFF is a neutral real-space cluster: it does not carry an imported charged
