@@ -903,6 +903,10 @@ In roughly the order they tend to bite:
   photoemission setup` all default `NBANDS` generously for exactly this
   reason (`vasp_electrons.resolve_nbands`) — check the value with
   `--verbose` rather than assuming VASP's own default is fine here.
+  For that XAS case more bands were not enough: rerun at `NBANDS` 864 on
+  a 2×2×2 mesh, the spectrum was still empty. `CH_NEDOS`, left at 1,000
+  points over 3,185 eV, and `CH_AMPLIFICATION` are the open suspects
+  ([`xas-diagnosis.md`](xas-diagnosis.md)).
 - **Semi-core POTCARs can silently dominate a photoemission spectrum.**
   A `_pv`/`_sv` POTCAR's semi-core states (e.g. Fe 3p) can have an
   enormous photoionisation cross-section and swamp the whole spectrum

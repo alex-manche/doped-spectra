@@ -124,11 +124,19 @@ titles, model weights SHA-256), and the `spec info` output.
 
 ## P7. Meaningful XAS spectral data (VASP)
 
-- **Gap.** The VASP XAS fixture is NBANDS-starved: it confirms parsing, not
-  a spectrum ([`xas-diagnosis.md`](xas-diagnosis.md)).
-- **Inputs.** The same Te K-edge cell rerun with `resolve_nbands`' default
-  and a converged k-mesh.
+- **Gap.** The VASP XAS fixture's spectrum is empty (998 of its 1,000
+  points exactly zero): it confirms parsing, not a spectrum. `NBANDS` alone
+  does not explain it: the spectrum stayed empty at `NBANDS` 864 on a 2×2×2
+  mesh. The suspects are the grid, since `CH_NEDOS` (left at VASP's 1,000)
+  puts its points 3.19 eV apart over 3,185 eV, and `CH_AMPLIFICATION`,
+  which is never set ([`xas-diagnosis.md`](xas-diagnosis.md)).
+- **Inputs.** First the nine 2-atom variants of `scripts/xas_diagnostics/`
+  (seconds each; not run yet), which change `CH_NEDOS`, `NBANDS`,
+  `CH_SIGMA` and the k-mesh one at a time. Then the same Te K-edge cell
+  rerun with what they single out, `resolve_nbands`' default and a
+  converged k-mesh.
 - **Checks.** Fewer than 10 % of points exactly zero; the edge onset aligned
   between bulk and defect via the core-level shift; the spectrum stable to
-  5 % in its first 20 eV against a 1.5x NBANDS increase.
+  5 % in its first 20 eV against a 1.5x NBANDS increase and against a
+  doubled `CH_NEDOS`.
 - **Cost.** Tens of core-hours.

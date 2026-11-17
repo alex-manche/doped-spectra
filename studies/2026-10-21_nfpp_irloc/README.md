@@ -1,4 +1,30 @@
-# NFPP IR local modes for Ti, Nb and Mo (prepared, not submitted)
+# NFPP IR local modes for Ti, Nb and Mo (run 2026-10-22 to 24: nothing usable; redone)
+
+## Result
+
+Submitted as job 58424556. It cost 13,703 core-h and gave nothing usable:
+
+- **123 of the 126 displacement statics stopped at NELM = 200,
+  unconverged.** Only Nb's disp-029, -038 and -042 converged. Slurm said
+  COMPLETED, because VASP exits normally at NELM. They ran VASP's default
+  algorithm at SIGMA 0.01, which does not converge these cells from
+  scratch, and LWAVE was off, so none can be continued.
+- **The three Born-charge donors stopped in 25 s**: `vasp_gam` refuses
+  LEPSILON. They had also kept the +1 cell's NUPDOWN after adding an
+  electron.
+- **Redone** in `studies/2026-10-24_nfpp_irloc_rerun`, on the
+  `feat/nfpp-spectra` branch, not on `main`: a reference run with
+  ALGO = All, and each displacement from its wavefunctions. That gave the
+  three dopants' local-mode frequencies. No donor has a gap at PBE+U, so
+  there are no Born charges and no intensities.
+- **Measured cost there**: 9.2 core-h for a displacement that starts from
+  the reference (median of 104), 76 for one from scratch with ALGO = All
+  (22), 4,213 for the 126 with failed attempts, against the 2,900–4,400
+  estimated below. The donors' ground states alone cost 98–315 core-h
+  each, against ~500 for a finished LEPSILON.
+
+The rest of this file is as written before the run, with one correction
+to the moments and electron counts under "What".
 
 ## What
 
@@ -17,8 +43,10 @@ array over them.
 | Mo | `Mo_Fe_C1_O2.04_+1` | `Mo/Mo/SnB/Defect_calcs_final` | `Mo_sv 02Feb2006` |
 
 All PBE+U, ENCUT 400, U(Fe) = 4.0, U(dopant) = 2.0, ISPIN = 2,
-NUPDOWN = 90, NELECT = 1300 (+1), Gamma-only — the production relaxations'
-settings, as `spec ir setup` propagated them. The INCARs are copied
+Gamma-only, with each +1 cell's own moment and electron count: NUPDOWN 91,
+90, 89 and NELECT 1299, 1300, 1301 for Ti, Nb, Mo (this line used to say
+NUPDOWN 90 and NELECT 1300 for all three). These are the production
+relaxations' settings, as `spec ir setup` propagated them. The INCARs are copied
 unchanged: they already carry LDAUPRINT = 0 and the propagated NELECT, so
 there is nothing to rewrite and VASP's input stays byte-identical to what
 the package wrote.

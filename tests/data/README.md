@@ -407,16 +407,28 @@ file's `test_pin_against_real_outcar_final_state` (skipped) for why
 
 ### `CdTe_bulk_XAS_TeK_OUTCAR` + `CdTe_bulk_XAS_manifest.yaml` (XAS)
 
-**This is the fixture that surfaced the NBANDS bug this task fixed.** It
-was run at VASP's ground-state-default `NBANDS=346` for `NELECT=577` (only
-~57 unoccupied bands) — an X-ray absorption spectrum is the matrix element
-into *empty* conduction-band states, so this starves it: the parsed
+**This is the fixture that surfaced the NBANDS default this task fixed.**
+It was run at VASP's ground-state-default `NBANDS=346` for `NELECT=577`
+(only ~57 unoccupied bands) — an X-ray absorption spectrum is the matrix
+element into *empty* conduction-band states, so this starves it: the parsed
 spectrum is 998/1000 exactly zero, the other 2 points ~1e-9 (numerical
 noise). `vasp_electrons.py`'s `resolve_nbands` (used by `xas.py`'s
 `generate_xas_calculation`, shared with `optical.py`/`photoemission.py`)
 now defaults `NBANDS` to a generous `ceil(3 * NELECT / 2)` specifically so
 future real runs don't repeat this — see `vasp_electrons.py`'s
-`NBANDS_MULTIPLIER` comment. Because this specific fixture's
+`NBANDS_MULTIPLIER` comment.
+
+**`NBANDS` is not the whole cause.** The spectrum stayed 998/1000 zero
+after a rerun at `NBANDS=864` on a 2x2x2 k-mesh
+([`docs/xas-diagnosis.md`](../../docs/xas-diagnosis.md)). In this fixture
+the 1,000 points of VASP's default `CH_NEDOS` span 28459-31645 eV, 3.19 eV
+apart, so the ~50 eV near-edge window gets about 16 of them, and more
+bands widen the span further. `CH_AMPLIFICATION` is never set either.
+VASP's own XAS tutorial uses `CH_NEDOS=5000` and scales
+`CH_AMPLIFICATION` with the number of cells. The 2-atom variants in
+`scripts/xas_diagnostics/` test each suspect; they have not been run.
+
+Because this specific fixture's
 spectrum is not physically meaningful, `tests/test_xas.py::
 test_parse_real_outcar_smoke` deliberately only checks that the parser
 reads it without error and produces a well-formed `Spectrum` (right shape,
