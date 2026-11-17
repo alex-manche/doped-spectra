@@ -42,6 +42,11 @@ N_X is eps_ij = sum_X N_X S_ijkl P_kl^X; for a cubic host,
 delta a / a = N DeltaV / 3 with DeltaV = Tr P / (3B). Elastic constants
 are given, or read from a VASP IBRION = 6, ISIF = 3 OUTCAR ("TOTAL
 ELASTIC MODULI"). The bulk modulus alone is used only for a cubic host.
+The constants are those of the cell they were measured on, which
+``elastic_cell_mismatch`` compares with the defects' host supercell: the
+strain and the pressure between the two are recorded, and a strain above
+``ELASTIC_CELL_STRAIN_WARN`` is warned about. What it does to the constants
+is not estimated.
 
 The sign of VASP's printed stress is **measured, not assumed**
 (``measure_stress_sign``: pressure must rise on compression). On VASP
@@ -92,11 +97,14 @@ __all__ = [
     "fundamental_reflections",
     "structure_factor_excess",
     "read_outcar_stress",
+    "read_outcar_lattice",
     "outcar_settings",
     "measure_stress_sign",
     "elastic_dipole",
     "read_elastic_moduli",
     "elastic_tensor_from_strains",
+    "read_elastic_cell",
+    "elastic_cell_mismatch",
     "strained_lattice",
     "voigt_strain_tensor",
     "cubic_elastic_constants",
@@ -386,14 +394,35 @@ def structure_factor_excess(
 # ---------------------------------------------------------------------------
 
 
-def read_outcar_stress(path) -> np.ndarray:
+def read_outcar_stress(path, first: bool = False) -> np.ndarray:
     """The last "in kB" stress of a VASP OUTCAR, as printed (XX YY ZZ XY YZ
-    ZX), as a symmetric 3x3 in kB, VASP's own sign."""
+    ZX), as a symmetric 3x3 in kB, VASP's own sign. With ``first``, the
+    first one: the unstrained cell's in an IBRION = 6 run, whose later
+    ones are its strained cells'."""
     lines = [line for line in _read_text(path).splitlines() if line.strip().startswith("in kB")]
     if not lines:
         raise ValueError(f"{path}: no 'in kB' stress (was ISIF >= 1?)")
-    xx, yy, zz, xy, yz, zx = (float(v) for v in lines[-1].split()[2:8])
+    xx, yy, zz, xy, yz, zx = (float(v) for v in lines[0 if first else -1].split()[2:8])
     return np.array([[xx, xy, zx], [xy, yy, yz], [zx, yz, zz]])
+
+
+def read_outcar_lattice(path, first: bool = False) -> np.ndarray | None:
+    """The direct lattice vectors (rows, A) of a VASP OUTCAR: its last
+    "direct lattice vectors" block, or with ``first`` its first (as
+    ``read_outcar_stress``). None if it prints none, which no VASP run
+    does."""
+    import re
+
+    lines = _read_text(path).splitlines()
+    starts = [k for k, line in enumerate(lines) if "direct lattice vectors" in line]
+    if not starts:
+        return None
+    start = starts[0 if first else -1]
+    # Six F13.9 numbers a row, which run together when one is large and negative.
+    rows = [re.findall(r"-?\d+\.\d+", line)[:3] for line in lines[start + 1:start + 4]]
+    if len(rows) != 3 or any(len(row) != 3 for row in rows):
+        raise ValueError(f"{path}: the lattice vectors after line {start + 1} are incomplete")
+    return np.array(rows, dtype=float)
 
 
 _SETTING_TAGS = ("ENCUT", "PREC", "ISPIN", "ISIF", "GGA", "LDAU", "LHFCALC", "NELECT")
@@ -576,7 +605,9 @@ def elastic_tensor_from_strains(
     made. The sign of VASP's stress is the measured one
     (``VASP_STRESS_SIGN``) unless given. The runs must share their settings,
     and the record has the clamped tensor, the ionic part and the
-    asymmetry of the result before it is symmetrised. A strained static
+    asymmetry of the result before it is symmetrised, and the cell the
+    runs straddle (``cell``: its lattice and printed stress), which
+    ``sample_from_defects_file`` compares with the defects' host. A strained static
     whose SCF stopped at NELM short of EDIFF gives a stress, and so a column
     of the tensor, that is not converged: refused, with the ionic run,
     unless ``allow_unconverged`` (``_convergence.py``), which is recorded."""
@@ -621,8 +652,124 @@ def elastic_tensor_from_strains(
         "eigenvalues_gpa": eigenvalues.tolist(),
         "positive_definite": bool(eigenvalues.min() > 0),
         "settings": {k: v for k, v in reference.items() if k != "volume_A3"},
+        "cell": _straddled_cell(outcars),
         **gate.provenance(),
     }
+
+
+#: The linear strain between the cell elastic constants were measured on and
+#: the defects' host supercell above which ``sample_from_defects_file``
+#: warns. A choice, not a measurement: two relaxations of one cell at one
+#: level of theory agree far closer than 0.5%, and the case that prompted
+#: the check (NFPP, studies/2026-10-19_nfpp_xrd) is 1.5 to 2.1%.
+ELASTIC_CELL_STRAIN_WARN = 0.005
+
+#: How far from integers M = host lattice @ inverse(tensor's lattice) may be
+#: for the host to count as a supercell of the tensor's cell: a strain e
+#: between them moves an element of M by about e times the cell multiple.
+_ELASTIC_CELL_MATRIX_TOL = 0.2
+
+
+def _straddled_cell(outcars: dict) -> dict:
+    """The cell strained statics straddle: the +/- lattices average to the
+    unstrained one exactly, and their printed stresses to its own up to
+    second order in the strain."""
+    lattices = [read_outcar_lattice(path) for path in outcars.values()]
+    return {
+        "lattice_A": None if any(found is None for found in lattices) else np.mean(lattices, axis=0).tolist(),
+        "printed_stress_kB": np.mean([read_outcar_stress(path) for path in outcars.values()], axis=0).tolist(),
+    }
+
+
+def read_elastic_cell(source) -> dict:
+    """The cell elastic constants were measured on, as
+    ``sample_from_defects_file`` takes it (``elastic_cell``), from the run
+    itself: an OUTCAR gives its first lattice and its first printed stress
+    (the unstrained cell of an IBRION = 6 run; the only one of a static),
+    any other file is read as a structure and gives the lattice alone."""
+    if "OUTCAR" in Path(source).name:
+        lattice = read_outcar_lattice(source, first=True)
+        if lattice is None:
+            raise ValueError(f"{source}: no 'direct lattice vectors', so no cell to compare")
+        return {"lattice_A": lattice.tolist(), "printed_stress_kB": read_outcar_stress(source, first=True).tolist(),
+                "from": str(source)}
+    from pymatgen.core import Structure
+
+    return {"lattice_A": Structure.from_file(source).lattice.matrix.tolist(), "printed_stress_kB": None,
+            "from": str(source)}
+
+
+def elastic_cell_mismatch(tensor_cell: dict | None, host_cell: dict, stress_sign: int | None = None) -> dict:
+    """How far the cell elastic constants were measured on is from the
+    defects' host supercell. Each cell is ``{"lattice_A": rows, or None,
+    "printed_stress_kB": VASP's 3x3, or None}`` (``read_elastic_cell``, or
+    the ``cell`` that ``elastic_tensor_from_strains`` records).
+
+    The relaxation volume is S P with the compliance S of the crystal the
+    dipole P was measured in, so constants from a cell at another volume
+    are another crystal's. The record has both cells, the integer M with
+    host = M @ tensor's cell, the strain that takes the tensor's cell
+    (tiled by M) onto the host, its largest principal value, the volume
+    change, and the two pressures (-``stress_sign`` x the printed mean,
+    ``VASP_STRESS_SIGN`` by default) with their difference. ``mismatch``
+    is whether the largest strain exceeds ``ELASTIC_CELL_STRAIN_WARN``;
+    None when the cells cannot be related (no lattice, or the host is not
+    an integer supercell of the tensor's cell in the same orientation),
+    which ``note`` says. How far the constants are off is not estimated."""
+    from pymatgen.core import Lattice
+
+    sign = VASP_STRESS_SIGN if stress_sign is None else int(stress_sign)
+
+    def describe(cell: dict) -> dict:
+        out = {"lengths_A": None, "angles_deg": None, "volume_A3": None, "pressure_GPa": None}
+        if cell.get("lattice_A") is not None:
+            lattice = Lattice(np.asarray(cell["lattice_A"], dtype=float))
+            out.update(lengths_A=list(lattice.abc), angles_deg=list(lattice.angles), volume_A3=float(lattice.volume))
+        if cell.get("printed_stress_kB") is not None:
+            out["pressure_GPa"] = float(-sign * np.trace(np.asarray(cell["printed_stress_kB"], dtype=float)) / 30.0)
+        if cell.get("from"):
+            out["from"] = cell["from"]
+        return out
+
+    record = {"compared": False, "mismatch": None, "host_cell": describe(host_cell), "supercell_matrix": None,
+              "strain_tensor_cell_to_host": None, "largest_strain": None, "volume_change": None,
+              "pressure_difference_GPa": None, "warn_above_strain": ELASTIC_CELL_STRAIN_WARN}
+    if not tensor_cell or (tensor_cell.get("lattice_A") is None and tensor_cell.get("printed_stress_kB") is None):
+        record["note"] = ("no cell came with the elastic constants, so they were not compared with the host "
+                          "supercell's (give the run they came from: elastic_cell=, CLI --elastic-cell)")
+        return record
+    record["tensor_cell"] = describe(tensor_cell)
+    pressures = (record["tensor_cell"]["pressure_GPa"], record["host_cell"]["pressure_GPa"])
+    apart = ""
+    if None not in pressures:
+        record["pressure_difference_GPa"] = pressures[1] - pressures[0]
+        apart = f", pressure {record['pressure_difference_GPa']:+.1f} GPa"
+    if tensor_cell.get("lattice_A") is None or host_cell.get("lattice_A") is None:
+        missing = "elastic constants' cell" if tensor_cell.get("lattice_A") is None else "host supercell's OUTCAR"
+        record["note"] = f"the {missing} gives no lattice, so the cells were not compared" + (
+            f" (host against the constants' cell: {apart[2:]})" if apart else "")
+        return record
+    tensor = np.asarray(tensor_cell["lattice_A"], dtype=float)
+    host = np.asarray(host_cell["lattice_A"], dtype=float)
+    matrix = host @ np.linalg.inv(tensor)
+    rounded = np.rint(matrix)
+    if np.abs(matrix - rounded).max() > _ELASTIC_CELL_MATRIX_TOL or np.linalg.det(rounded) < 0.5:
+        record["note"] = (
+            "the host supercell is not an integer supercell of the elastic constants' cell in the same orientation "
+            f"(host = M @ cell gives M = {np.round(matrix, 3).tolist()}), so no strain between them was computed: "
+            "their lengths, angles and pressures are recorded as they are")
+        return record
+    tiled = rounded @ tensor
+    deformation = np.linalg.solve(tiled, host).T  # host vectors = deformation @ tiled vectors
+    strain = 0.5 * (deformation + deformation.T) - np.eye(3)
+    largest = float(np.abs(np.linalg.eigvalsh(strain)).max())
+    volume_change = float(abs(np.linalg.det(host)) / abs(np.linalg.det(tiled)) - 1.0)
+    record.update(compared=True, mismatch=bool(largest > ELASTIC_CELL_STRAIN_WARN),
+                  supercell_matrix=rounded.astype(int).tolist(), strain_tensor_cell_to_host=strain.tolist(),
+                  largest_strain=largest, volume_change=volume_change)
+    record["note"] = (f"strained by up to {100 * largest:.1f}% from the defects' host supercell (host volume "
+                      f"{100 * volume_change:+.1f}%{apart})")
+    return record
 
 
 def cubic_elastic_constants(c11: float, c12: float, c44: float) -> np.ndarray:
@@ -828,6 +975,7 @@ def sample_from_defects_file(
     temperature: float = 300.0,
     max_dropped: float | None = None,
     allow_unconverged: bool = False,
+    elastic_cell: dict | None = None,
     **pattern,
 ) -> tuple[Spectrum, Spectrum, dict]:
     """``sample_pattern`` for the defects in a ``--defects`` file (the loader
@@ -838,7 +986,15 @@ def sample_from_defects_file(
     and fractions as ``sample.dark_states``. Without ``elastic_gpa`` the
     lattice is left unstrained, and the record says so.
     ``allow_unconverged`` reads relaxations whose last SCF stopped at
-    NELM anyway (``elastic_dipole``); each dipole's record notes it."""
+    NELM anyway (``elastic_dipole``); each dipole's record notes it.
+
+    ``elastic_cell``: the cell ``elastic_gpa`` was measured on
+    (``read_elastic_cell``, or the ``cell`` of ``elastic_tensor_from_strains``'s
+    record). It is compared with the host supercell's own, from
+    ``bulk_supercell_dir``'s OUTCAR, and the record's
+    ``elastic_tensor_cell`` has the result (``elastic_cell_mismatch``);
+    more than ``ELASTIC_CELL_STRAIN_WARN`` of strain between them warns.
+    Without it the record says that nothing was compared."""
     from .sample import dark_states, technique_dirs
 
     if elastic_gpa is not None and _crystal_system(bulk) != "cubic" and _looks_cubic(elastic_gpa):
@@ -879,5 +1035,22 @@ def sample_from_defects_file(
     record["per_charge_state"] = details
     record["lattice_strain_from"] = "elastic dipoles" if elastic_gpa is not None else \
         "nothing: no elastic constants given, so the lattice is left unstrained"
+    if elastic_gpa is not None:
+        host_outcar = bulk_supercell_dir / "OUTCAR"
+        host_lattice = read_outcar_lattice(host_outcar)
+        compared = elastic_cell_mismatch(
+            elastic_cell,
+            {"lattice_A": None if host_lattice is None else host_lattice.tolist(),
+             "printed_stress_kB": read_outcar_stress(host_outcar).tolist(), "from": str(host_outcar)},
+            stress_sign=stress_sign,
+        )
+        if compared["mismatch"]:
+            warnings.warn(
+                f"The elastic constants were measured on a cell {compared['note']}. They are that cell's, not the "
+                "host's: the relaxation volumes and the lattice shifts carry the difference, which is not "
+                "estimated here. Measuring the tensor on the host cell (xrd.elastic_tensor_from_strains) removes it.",
+                stacklevel=2,
+            )
+        record["elastic_tensor_cell"] = compared
     sample.metadata["sample"] = record
     return sample, reference, record

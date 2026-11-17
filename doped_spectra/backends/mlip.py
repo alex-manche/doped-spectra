@@ -525,16 +525,26 @@ def compare_levels(model: dict | None, dft: dict | None, elements: list[str]) ->
     return {"status": "differ" if differ else "same", "model": resolved, "dft": dft, "differ": differ}
 
 
-def level_refusal(comparison: dict) -> str | None:
-    """The message a level difference is refused with, or None."""
+#: What a level difference does on each route that checks it.
+_SEAM = "The hybrid Hessian joins the two at R, so its seam would be between two energy surfaces."
+WHOLE_CELL_LEVELS = (
+    "The cell and the Born charges are these runs' and every force constant the potential's, so the modes "
+    "would be of another energy surface than the one the cell was relaxed on."
+)
+
+
+def level_refusal(comparison: dict, consequence: str = _SEAM) -> str | None:
+    """The message a level difference is refused with, or None.
+    ``consequence`` says what the difference does on the route asking: the
+    hybrid Hessian's seam by default, ``WHOLE_CELL_LEVELS`` for a model
+    that gives every force constant."""
     if comparison.get("status") != "differ":
         return None
     shown = "; ".join(f"{k}: {v['model']} in the model, {v['dft']} in the DFT" for k, v in comparison["differ"].items())
     return (
-        f"The potential was fitted to another level of theory than these DFT runs ({shown}). The hybrid "
-        "Hessian joins the two at R, so its seam would be between two energy surfaces. Measure it with "
-        "'spec ir mlip-validate' and accept it with allow_level_mismatch=True (CLI --allow-level-mismatch), "
-        "which records the difference (backends/mlip.py, part 1b)."
+        f"The potential was fitted to another level of theory than these DFT runs ({shown}). {consequence} "
+        "Measure it with 'spec ir mlip-validate' and accept it with allow_level_mismatch=True (CLI "
+        "--allow-level-mismatch), which records the difference (backends/mlip.py, part 1b)."
     )
 
 
@@ -734,7 +744,10 @@ def describe_level(level: dict | None) -> str:
 def _physics_tags() -> tuple[str, ...]:
     from ..from_doped import _HYBRID_TAGS, PROPAGATED_INCAR_TAGS
 
-    return ("GGA", "METAGGA", "ENMAX", *PROPAGATED_INCAR_TAGS, *_HYBRID_TAGS, "NELECT")
+    # The functional is among the propagated tags too: each tag once.
+    return tuple(dict.fromkeys(
+        ("GGA", "METAGGA", "ENMAX", *PROPAGATED_INCAR_TAGS, *_HYBRID_TAGS, "NELECT")
+    ))
 
 
 def _vasprun(path: Path):

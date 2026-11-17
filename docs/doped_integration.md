@@ -162,6 +162,7 @@ structure. On the `doped` route these are now inherited, **below** any
 
 | Tag | Why it travels |
 |---|---|
+| `GGA`, `METAGGA` | The functional. Absent, VASP takes the POTCAR's own (PBE), so a PBEsol or r²SCAN source would be probed at another functional than its structure was relaxed at. A meta-GGA is carried with a warning: no route here has been run at one, and VASP's DFPT (`LEPSILON`) may not accept it |
 | `ISPIN` | Absent, VASP silently uses 1 — a different electronic structure, not a coarser one |
 | `MAGMOM` | Selects which magnetic state the SCF converges to |
 | `NUPDOWN` | A fixed total moment is a constraint on the state |

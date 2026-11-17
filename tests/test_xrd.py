@@ -161,7 +161,15 @@ def test_vegard_linearity_and_the_cubic_bulk_modulus():
         assert np.trace(strain) / 3 == pytest.approx(concentration * 1e-24 * np.trace(volume) / 3, rel=1e-12)
 
 
-def _outcar(path, stress, *, ispin=2, encut=450.0, volume=2241.12, version="6.6.0", nelect=574.0):
+def _outcar(path, stress, *, ispin=2, encut=450.0, volume=2241.12, version="6.6.0", nelect=574.0, lattice=None):
+    """A minimal OUTCAR; with ``lattice`` (rows, A) it prints the cell as VASP
+    does, the reciprocal vectors beside the direct ones."""
+    cell = []
+    if lattice is not None:
+        reciprocal = np.linalg.inv(np.asarray(lattice, dtype=float)).T
+        cell = ["      direct lattice vectors                 reciprocal lattice vectors"] + [
+            "   " + "".join(f"{v:13.9f}" for v in row) + "   " + "".join(f"{v:13.9f}" for v in other)
+            for row, other in zip(np.asarray(lattice, dtype=float), reciprocal)]
     path.write_text("\n".join([
         f" vasp.{version} 13Aug25 (build) complex",
         f"   ENCUT  =  {encut} eV  33.07 Ry",
@@ -170,6 +178,7 @@ def _outcar(path, stress, *, ispin=2, encut=450.0, volume=2241.12, version="6.6.
         "   ISIF   =      2",
         f"   NELECT =     {nelect}",
         f"  volume of cell :     {volume}",
+        *cell,
         "  in kB " + " ".join(f"{v:.5f}" for v in stress),
     ]) + "\n")
     return path
@@ -342,11 +351,11 @@ def test_vasp_total_elastic_moduli_are_the_clamped_ion_ones_plus_the_ionic_contr
     assert ionic[3, 3] == pytest.approx(-17.67197, abs=1e-5)  # GPa: the ions soften C44 from 36.8 to 19.2
 
 
-def _strained_runs(tmp_path, elastic, delta, sigma0, **settings):
+def _strained_runs(tmp_path, elastic, delta, sigma0, lattice=None, **settings):
     """OUTCARs of statics strained +/- delta along each Voigt component, for
     a crystal of elastic tensor ``elastic`` (GPa) under ``sigma0`` (GPa,
     Voigt, tensile positive), printed as VASP prints: pressure, in kB, XX YY
-    ZZ XY YZ ZX."""
+    ZZ XY YZ ZX. With ``lattice``, each prints its strained cell."""
     runs = {}
     for j in range(6):
         for sign in (1, -1):
@@ -354,7 +363,8 @@ def _strained_runs(tmp_path, elastic, delta, sigma0, **settings):
             strain[j] = sign * delta
             s = sigma0 + elastic @ strain
             printed = -10.0 * np.array([s[0], s[1], s[2], s[5], s[3], s[4]])
-            runs[(j, sign)] = _outcar(tmp_path / f"run_{j}_{sign}", printed, **settings)
+            cell = None if lattice is None else xrd.strained_lattice(lattice, j, sign * delta)
+            runs[(j, sign)] = _outcar(tmp_path / f"run_{j}_{sign}", printed, lattice=cell, **settings)
     return runs
 
 
@@ -433,6 +443,177 @@ def test_spec_xrd_reads_a_full_elastic_tensor(tmp_path):
     (tmp_path / "bad.json").write_text(json.dumps(unstable.tolist()))
     with pytest.raises(CLIError, match="positive definite"):
         _read_elastic_tensor(tmp_path / "bad.json")
+
+
+# ---------------------------------------------------------------------------
+# The cell the elastic constants were measured on, against the defects' host
+# ---------------------------------------------------------------------------
+
+#: NFPP (studies/2026-10-19_nfpp_xrd): the tensor was measured on the DFPT
+#: cell, which printed -46 kB; the defects sit in the host supercell, +13 kB.
+_NFPP_TENSOR_CELL = np.diag([18.39, 10.77, 6.60])
+_NFPP_HOST_CELL = np.diag([18.00, 10.61, 6.49])
+
+
+def test_the_nfpp_tensors_cell_is_two_percent_and_six_gpa_from_its_host():
+    record = xrd.elastic_cell_mismatch(
+        {"lattice_A": _NFPP_TENSOR_CELL.tolist(), "printed_stress_kB": (-46.0 * np.eye(3)).tolist()},
+        {"lattice_A": _NFPP_HOST_CELL.tolist(), "printed_stress_kB": (13.0 * np.eye(3)).tolist()},
+    )
+    assert record["compared"] and record["mismatch"]
+    assert record["supercell_matrix"] == np.eye(3, dtype=int).tolist()
+    assert np.diag(record["strain_tensor_cell_to_host"]) == pytest.approx(
+        [18.00 / 18.39 - 1, 10.61 / 10.77 - 1, 6.49 / 6.60 - 1], rel=1e-12)
+    assert record["largest_strain"] == pytest.approx(1 - 18.00 / 18.39, rel=1e-12)  # 2.1%
+    assert record["volume_change"] == pytest.approx(18.00 * 10.61 * 6.49 / (18.39 * 10.77 * 6.60) - 1, rel=1e-12)
+    # VASP prints pressure (VASP_STRESS_SIGN = -1): +13 kB against -46 kB is 5.9 GPa.
+    assert record["tensor_cell"]["pressure_GPa"] == pytest.approx(-4.6)
+    assert record["host_cell"]["pressure_GPa"] == pytest.approx(1.3)
+    assert record["pressure_difference_GPa"] == pytest.approx(5.9)
+    assert "2.1%" in record["note"] and "5.9 GPa" in record["note"]
+
+
+def test_a_tensor_from_the_primitive_cell_is_compared_through_the_supercell_matrix():
+    """The usual case: elastic constants from the primitive cell, defects in
+    a supercell of it. The same crystal is no mismatch; one 1% larger is."""
+    primitive, cell, matrix = _vacancy_cell()
+    same = xrd.elastic_cell_mismatch({"lattice_A": primitive.lattice.matrix.tolist()},
+                                     {"lattice_A": cell.lattice.matrix.tolist()})
+    assert same["compared"] and same["mismatch"] is False
+    assert same["supercell_matrix"] == matrix.tolist() and same["largest_strain"] == pytest.approx(0.0, abs=1e-12)
+    assert same["pressure_difference_GPa"] is None  # neither run's stress was given
+    larger = xrd.elastic_cell_mismatch({"lattice_A": (1.01 * primitive.lattice.matrix).tolist()},
+                                       {"lattice_A": cell.lattice.matrix.tolist()})
+    assert larger["mismatch"] and larger["largest_strain"] == pytest.approx(1 - 1 / 1.01, rel=1e-9)
+    assert larger["supercell_matrix"] == matrix.tolist()
+
+    # A cell that is no integer supercell in the same orientation: said, not guessed at.
+    rotated = xrd.elastic_cell_mismatch({"lattice_A": np.diag([4.0, 5.0, 6.0]).tolist()},
+                                        {"lattice_A": np.diag([5.0, 6.0, 4.0]).tolist()})
+    assert rotated["compared"] is False and rotated["mismatch"] is None
+    assert "integer supercell" in rotated["note"] and rotated["host_cell"]["lengths_A"] == pytest.approx([5, 6, 4])
+    nothing = xrd.elastic_cell_mismatch(None, {"lattice_A": cell.lattice.matrix.tolist()})
+    assert nothing["compared"] is False and "no cell" in nothing["note"]
+
+
+def test_the_strained_runs_record_the_cell_they_straddle(tmp_path):
+    """The +/- lattices average to the unstrained one exactly, and their
+    printed stresses to its own (a linear crystal here), so the tensor
+    carries its cell to wherever it is used."""
+    elastic = np.diag([120.0, 105.0, 90.0, 41.0, 33.0, 52.0])
+    sigma0 = np.array([4.6, 4.6, 4.6, 0.0, 0.0, 0.0])  # GPa, tensile: VASP prints -46 kB
+    runs = _strained_runs(tmp_path, elastic, 0.01, sigma0, lattice=_NFPP_TENSOR_CELL)
+    _, record = xrd.elastic_tensor_from_strains(runs, 0.01)
+    assert np.array(record["cell"]["lattice_A"]) == pytest.approx(_NFPP_TENSOR_CELL, abs=1e-8)
+    assert np.array(record["cell"]["printed_stress_kB"]) == pytest.approx(-46.0 * np.eye(3), abs=1e-4)
+    # Runs that print no lattice (none of VASP's): the stress is still recorded.
+    bare = _strained_runs(tmp_path, elastic, 0.01, sigma0)
+    assert xrd.elastic_tensor_from_strains(bare, 0.01)[1]["cell"]["lattice_A"] is None
+
+
+def test_an_outcars_first_cell_and_stress_are_the_unstrained_ones():
+    """An IBRION = 6 run prints its strained cells after the first: the
+    cell its moduli belong to is the first, with the first stress."""
+    path = _DATA / "CdTe_elastic_IBRION6_ISPIN2_OUTCAR.gz"
+    cell = xrd.read_elastic_cell(path)
+    assert np.array(cell["lattice_A"]) == pytest.approx(3.2717 * (np.ones((3, 3)) - np.eye(3)), abs=1e-9)
+    assert np.diag(cell["printed_stress_kB"]) == pytest.approx([13.26537] * 3)
+    assert np.diag(xrd.read_outcar_stress(path)) != pytest.approx([13.26537] * 3)  # the last is a strained cell's
+
+
+def _nfpp_like_sample(tmp_path, host_lattice=_NFPP_HOST_CELL):
+    """One neutral defect in an orthorhombic host of NFPP's cell, and the
+    --defects file for it."""
+    from doped_spectra import sample
+    from doped_spectra.defects_file import read_defects_file
+
+    sites = [[x, y, z] for x in (0.0, 0.5) for y in (0.0, 0.5) for z in (0.1, 0.4, 0.7)]
+    species = ["Na", "Fe", "O"] * 4
+    bulk = Structure(Lattice(host_lattice), species, sites)
+    defect = Structure(Lattice(host_lattice), ["Na", "Ti", "O"] + species[3:], sites)
+    for name, stress, structure in (("bulk", [13.0, 13.0, 13.0, 0, 0, 0], bulk), ("Ti_Fe", [9.0, 8.0, 7.0, 0, 0, 0], defect)):
+        (tmp_path / name).mkdir()
+        _outcar(tmp_path / name / "OUTCAR", stress, volume=round(bulk.volume, 4), lattice=host_lattice)
+        structure.to(filename=str(tmp_path / name / "CONTCAR"), fmt="poscar")
+    path = tmp_path / "defects.yaml"
+    path.write_text(json.dumps({"defects": {"Ti_Fe": {"concentration": 1e20, "dark_charge": 0,
+                                                      "dirs": {"xrd": {0: "Ti_Fe"}}}}}))
+    return bulk, read_defects_file(path, defect_keys=sample.SAMPLE_DEFECT_KEYS)
+
+
+def test_a_sample_records_the_elastic_tensors_cell_and_warns_when_it_is_not_the_hosts(tmp_path):
+    """NFPP's case: the tensor of a cell 2% and 6 GPa from the defects' host
+    was used without a word. Now the sample's record has the mismatch, and
+    a warning says the shifts carry it."""
+    import warnings
+
+    bulk, file = _nfpp_like_sample(tmp_path)
+    elastic = np.diag([120.0, 105.0, 90.0, 41.0, 33.0, 52.0]) + 30.0 * np.pad(np.ones((3, 3)) - np.eye(3), (0, 3))
+    tensor_cell = {"lattice_A": _NFPP_TENSOR_CELL.tolist(), "printed_stress_kB": (-46.0 * np.eye(3)).tolist()}
+    with pytest.warns(UserWarning, match=r"up to 2\.1% from the defects' host"):
+        patterned, _, record = xrd.sample_from_defects_file(bulk, tmp_path / "bulk", file, elastic_gpa=elastic,
+                                                            elastic_cell=tensor_cell)
+    found = record["elastic_tensor_cell"]
+    assert found["mismatch"] and found["pressure_difference_GPa"] == pytest.approx(5.9)
+    assert found["host_cell"]["from"] == str(tmp_path / "bulk" / "OUTCAR")
+    assert patterned.metadata["sample"]["elastic_tensor_cell"] == found
+
+    # The host's own cell: recorded, and nothing to warn about.
+    own = {"lattice_A": _NFPP_HOST_CELL.tolist(), "printed_stress_kB": (13.0 * np.eye(3)).tolist()}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        _, _, record = xrd.sample_from_defects_file(bulk, tmp_path / "bulk", file, elastic_gpa=elastic,
+                                                    elastic_cell=own)
+        assert record["elastic_tensor_cell"]["mismatch"] is False
+        assert record["elastic_tensor_cell"]["pressure_difference_GPa"] == pytest.approx(0.0, abs=1e-12)
+        # Constants that came with no cell: said, since nothing was checked.
+        _, _, record = xrd.sample_from_defects_file(bulk, tmp_path / "bulk", file, elastic_gpa=elastic)
+        assert record["elastic_tensor_cell"]["compared"] is False
+        assert "no cell" in record["elastic_tensor_cell"]["note"]
+        # And with no elastic constants there is no tensor to have a cell.
+        _, _, record = xrd.sample_from_defects_file(bulk, tmp_path / "bulk", file, elastic_gpa=None)
+        assert "elastic_tensor_cell" not in record
+
+
+def test_spec_xrd_sample_takes_the_tensors_cell_from_its_file_or_from_elastic_cell(tmp_path, capsys):
+    from doped_spectra import cli
+
+    bulk, _ = _nfpp_like_sample(tmp_path)
+    bulk.to(filename=str(tmp_path / "bulk.vasp"), fmt="poscar")
+    elastic = np.diag([120.0, 105.0, 90.0, 41.0, 33.0, 52.0]) + 30.0 * np.pad(np.ones((3, 3)) - np.eye(3), (0, 3))
+    cell = {"lattice_A": _NFPP_TENSOR_CELL.tolist(), "printed_stress_kB": (-46.0 * np.eye(3)).tolist()}
+    (tmp_path / "with_cell.json").write_text(json.dumps({"elastic_gpa": elastic.tolist(), "cell": cell}))
+    (tmp_path / "bare.json").write_text(json.dumps({"elastic_gpa": elastic.tolist()}))  # NFPP's file as it was written
+    run = ["xrd", "sample", "--bulk-structure", str(tmp_path / "bulk.vasp"), "--bulk-supercell", str(tmp_path / "bulk"),
+           "--defects", str(tmp_path / "defects.yaml")]
+
+    def sample_record(*arguments, output):
+        assert cli.main([*run, *arguments, "--output-dir", str(tmp_path / output)]) == 0
+        return json.loads((tmp_path / output / "sample_xrd.json").read_text())["metadata"]["sample"]["elastic_tensor_cell"]
+
+    with pytest.warns(UserWarning, match="defects' host"):
+        record = sample_record("--elastic-tensor", str(tmp_path / "with_cell.json"), output="a")
+    assert record["mismatch"] and record["largest_strain"] == pytest.approx(1 - 18.00 / 18.39)
+    assert "elastic constants' cell: strained by up to 2.1%" in capsys.readouterr().out
+
+    record = sample_record("--elastic-tensor", str(tmp_path / "bare.json"), output="b")
+    assert record["compared"] is False
+    assert "elastic constants' cell: no cell" in capsys.readouterr().out
+
+    # The run the tensor came from supplies the cell that its file lacks.
+    _outcar(tmp_path / "e0_OUTCAR", [-46.0, -46.0, -46.0, 0, 0, 0], lattice=_NFPP_TENSOR_CELL)
+    with pytest.warns(UserWarning, match="defects' host"):
+        record = sample_record("--elastic-tensor", str(tmp_path / "bare.json"), "--elastic-cell",
+                               str(tmp_path / "e0_OUTCAR"), output="c")
+    assert record["mismatch"] and record["pressure_difference_GPa"] == pytest.approx(5.9)
+    bulk.to(filename=str(tmp_path / "own.vasp"), fmt="poscar")
+    with pytest.warns(UserWarning, match="isotropic approximation"):  # cubic constants, orthorhombic host
+        record = sample_record("--elastic", "120", "40", "35", "--elastic-cell", str(tmp_path / "own.vasp"),
+                               output="d")
+    assert record["mismatch"] is False and record["pressure_difference_GPa"] is None
+
+    assert cli.main([*run, "--no-strain", "--elastic-cell", str(tmp_path / "own.vasp")]) == 2
+    assert "--elastic-cell" in capsys.readouterr().err
 
 
 def test_a_sample_holds_each_defect_in_every_orientation(tmp_path):

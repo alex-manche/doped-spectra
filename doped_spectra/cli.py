@@ -1731,7 +1731,8 @@ def _cmd_ir_setup(args: argparse.Namespace) -> int:
             print(f"Rattled statics: {args.rattled}, every atom moved within {args.rattle_amplitude:g} A, "
                   "for training a potential ('spec ir mlip-data').")
         if args.with_epsilon:
-            print(f"Every displacement static also computes eps ({args.epsilon_method}): the same runs "
+            print(f"Every displacement static also computes eps ({args.epsilon_method}), at "
+                  f"EDIFF = {info['epsilon']['ediff']:g} ({info['epsilon']['ediff_from']}): the same runs "
                   "give the force constants and d(eps)/du of every displaced atom, for Raman "
                   "('spec raman parse --ir-dir').")
         if args.displace_within is not None:
@@ -1804,9 +1805,9 @@ def _check_model_options(args: argparse.Namespace, *, fill: str, backend: str) -
         raise CLIError("--device is where --model runs: give --model (with --fill mlip or --backend nep)")
     if getattr(args, "model_head", None) is not None and not args.model:
         raise CLIError("--model-head picks a head of --model: give --model (with --fill mlip or --backend nep)")
-    # Only the hybrid Hessian joins the potential to the DFT at a seam (R).
-    if fill != "mlip" and getattr(args, "allow_level_mismatch", False):
-        raise CLIError("--allow-level-mismatch belongs to --fill mlip")
+    # Both model routes check the model's level of theory against the DFT's.
+    if not model_route and getattr(args, "allow_level_mismatch", False):
+        raise CLIError("--allow-level-mismatch belongs to --fill mlip or --backend nep")
 
 
 def _filler_from_args(args: argparse.Namespace, *, directory_check: bool = True):
@@ -1882,7 +1883,8 @@ def _mode_source_from_args(args: argparse.Namespace, directory) -> dict:
         raise CLIError(f"--backend {backend} needs --model")
     validation = _validation_from_args(args)
     return {"backend": backend, "provider": _provider_from_args(args),
-            "backend_options": {"validation": validation, "check": not args.no_conservative_check}}
+            "backend_options": {"validation": validation, "check": not args.no_conservative_check,
+                                "allow_level_mismatch": getattr(args, "allow_level_mismatch", False)}}
 
 
 def _print_hybrid_summary(provenance: dict) -> None:
@@ -1969,9 +1971,10 @@ def _add_fill_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--allow-level-mismatch", action="store_true",
-        help="--fill mlip: accept a potential fitted to another level of theory than the DFT runs "
-             "(another functional, or other Hubbard U values), and record the difference; otherwise "
-             "it is refused, since the hybrid Hessian's seam at R would join two energy surfaces",
+        help="--fill mlip or --backend nep: accept a model fitted to another level of theory than the "
+             "DFT runs (another functional, or other Hubbard U values), and record the difference; "
+             "otherwise it is refused, since the hybrid Hessian's seam at R would join two energy "
+             "surfaces, and the whole cell's modes would be of another surface than the cell's own",
     )
     parser.add_argument(
         "--backend", choices=("vasp", "nep"), default="vasp",
@@ -2040,12 +2043,14 @@ def _add_ir_parser(techniques: argparse._SubParsersAction) -> None:
         "--with-epsilon", action="store_true",
         help="Compute the dielectric tensor in every displacement static too, so the same runs "
              "give d(eps)/du of each displaced atom: Raman for every mode ('spec raman parse "
-             "--ir-dir'). Each static then costs a LEPSILON (or LCALCEPS) run",
+             "--ir-dir'). Each static then costs a LEPSILON (or LCALCEPS) run, converged to "
+             "EDIFF = 1e-6 unless --incar EDIFF=... says otherwise (born_charges/ keeps 1e-8)",
     )
     setup.add_argument(
         "--epsilon-method", choices=("lepsilon", "lcalceps"), default="lepsilon",
         help="With --with-epsilon: how eps is computed, as for 'spec raman setup' "
-             "(see inputs.raman_dielectric_incar)",
+             "(see inputs.raman_dielectric_incar). lcalceps warns at a --distance below 0.02 A, "
+             "where its eps differences were measured to be noise",
     )
     setup.add_argument(
         "--rattled", type=int, default=0, metavar="N",
@@ -2213,6 +2218,19 @@ def _read_elastic_tensor(path) -> np.ndarray:
     return tensor
 
 
+def _elastic_tensor_file_cell(path) -> dict | None:
+    """The cell an --elastic-tensor file says its tensor was measured on
+    ('cell', as xrd.elastic_tensor_from_strains records it), or None."""
+    data = json.loads(Path(path).read_text())
+    cell = data.get("cell") if isinstance(data, dict) else None
+    if cell is None:
+        return None
+    lattice = cell.get("lattice_A") if isinstance(cell, dict) else None
+    if not isinstance(cell, dict) or (lattice is not None and np.shape(lattice) != (3, 3)):
+        raise CLIError(f"{path}: 'cell' must be an object with 'lattice_A' (3x3, A) and 'printed_stress_kB'")
+    return {**cell, "from": str(path)}
+
+
 def _cmd_xrd_pattern(args: argparse.Namespace) -> int:
     from . import xrd
     from .hessian import supercell_matrix
@@ -2262,14 +2280,22 @@ def _cmd_xrd_sample(args: argparse.Namespace) -> int:
             sample.technique_dirs(file, name, "xrd")
     except defects_file.DefectsFileError as exc:
         raise CLIError(str(exc)) from None
+    elastic_cell = None
     if args.elastic:
         elastic = xrd.cubic_elastic_constants(*args.elastic)
     elif args.elastic_outcar:
         elastic = xrd.read_elastic_moduli(args.elastic_outcar)
+        elastic_cell = xrd.read_elastic_cell(args.elastic_outcar)
     elif args.elastic_tensor:
         elastic = _read_elastic_tensor(args.elastic_tensor)
+        elastic_cell = _elastic_tensor_file_cell(args.elastic_tensor)
     else:
         elastic = None
+    if args.elastic_cell:
+        if elastic is None:
+            raise CLIError("--elastic-cell with --no-strain: no elastic constants are used, so there is no cell "
+                           "of theirs to compare")
+        elastic_cell = xrd.read_elastic_cell(args.elastic_cell)
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     patterned, reference, record = xrd.sample_from_defects_file(
@@ -2277,6 +2303,7 @@ def _cmd_xrd_sample(args: argparse.Namespace) -> int:
         stress_sign=args.vasp_stress_sign, allow_charged=args.allow_charged, temperature=args.temperature,
         max_dropped=args.max_dropped, wavelength=args.wavelength, two_theta_range=tuple(args.two_theta),
         probe=args.probe, debye_waller=_debye_waller(args.debye_waller), resolution_deg=args.resolution,
+        elastic_cell=elastic_cell,
     )
     _write_spectrum_json(patterned, output / "sample_xrd.json")
     _write_spectrum_json(reference, output / "bulk_xrd.json")
@@ -2285,6 +2312,8 @@ def _cmd_xrd_sample(args: argparse.Namespace) -> int:
         print(f"  {label}: {part['superlattice_reflections_dropped']} superlattice reflections of its cell dropped"
               + (f"; relaxation volume {part['relaxation_volume_A3']:+.3g} A^3" if "relaxation_volume_A3" in part
                  else ""))
+    if "elastic_tensor_cell" in record:
+        print(f"  elastic constants' cell: {record['elastic_tensor_cell']['note']}")
     if record["delta_a_over_a"] is not None:
         print(f"  delta a / a = {record['delta_a_over_a']:+.3e}  ({record['lattice_strain_from']})")
     else:
@@ -2364,9 +2393,16 @@ def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
     elastic.add_argument("--elastic-tensor", default=None, metavar="FILE",
                          help="A JSON file with the host's 6x6 elastic tensor in GPa, Voigt order xx yy zz yz xz xy: "
                               "a bare 6x6 list, or an object with it under 'elastic_gpa' (as "
-                              "xrd.elastic_tensor_from_strains is written out)")
+                              "xrd.elastic_tensor_from_strains is written out; its 'cell' is then compared with "
+                              "the host supercell's)")
     elastic.add_argument("--no-strain", action="store_true",
                          help="Leave the lattice unstrained: only the amplitudes change (recorded)")
+    sample_stage.add_argument(
+        "--elastic-cell", default=None, metavar="FILE",
+        help="The cell the elastic constants were measured on, when they do not say: the OUTCAR of the run they "
+             "came from (its cell and stress), or a structure file. Compared with the host supercell's and "
+             "recorded; --elastic-outcar, and an --elastic-tensor file with 'cell', carry their own",
+    )
     sample_stage.add_argument("--vasp-stress-sign", type=int, choices=(-1, 1), default=None,
                               help="Override the sign of VASP's printed stress (default -1, measured: VASP prints pressure; xrd.VASP_STRESS_SIGN); recorded")
     sample_stage.add_argument("--allow-charged", action="store_true",
@@ -3783,6 +3819,9 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
             )
 
         _default_max_radius(args, structure, args.absorber_species, "feff")
+        # FEFF takes no INCAR: what a doped entry's source calculation did
+        # about spin goes in as a fact for the manifest, and a warning.
+        context = getattr(args, "_defect_context", None)
 
         def _setup_feff(output_dir: Path) -> dict:
             return xas.generate_xas_calculation(
@@ -3792,6 +3831,7 @@ def _cmd_xas_setup(args: argparse.Namespace) -> int:
                 exchange=args.exchange, scf_radius=args.scf_radius,
                 feff_spectrum=args.feff_spectrum,
                 feff_tags=_parse_incar_overrides(args.feff_tag) or None,
+                source_magnetism=context.magnetism if context is not None else None,
             )
 
         return _run_setup(args, _setup_feff, structure)
@@ -4729,6 +4769,7 @@ def _cmd_photoemission_parse(args: argparse.Namespace) -> int:
     spectrum = photoemission.photoemission_spectrum(
         vasprun_path, weighting=args.weighting, align_to_efermi=not args.no_align, occupied_only=not args.include_unoccupied,
         gaussian=args.gaussian, lorentzian=args.lorentzian, xmin=args.xmin, xmax=args.xmax,
+        spin_resolved=args.spin_resolved,
     )
     output = args.output or str(Path(args.dir) / "photoemission_spectrum.json")
     _write_spectrum_json(spectrum, output)
@@ -4761,6 +4802,11 @@ def _add_photoemission_parser(techniques: argparse._SubParsersAction) -> None:
     parse.add_argument("--xmax", type=float, default=None, help="Upper energy bound (eV), same convention as --xmin")
     parse.add_argument("--gaussian", type=_float_or_none, default=0.3, help="Gaussian broadening FWHM (eV); 'none' disables it (default: 0.3)")
     parse.add_argument("--lorentzian", type=_float_or_none, default=None, help="Lorentzian broadening FWHM (eV) (default: none)")
+    parse.add_argument(
+        "--spin-resolved", action="store_true",
+        help="Also write each spin channel's spectrum (metadata 'intensities_by_spin'). The total is "
+             "their sum either way, and 'spin_treatment' in the metadata says so; needs an ISPIN = 2 run",
+    )
     parse.add_argument("--output", default=None)
     parse.add_argument(
         "--u-sweep", action="store_true",
@@ -4809,7 +4855,7 @@ def _cmd_tas_parse(args: argparse.Namespace) -> int:
 
     transitions = tas.parse_tas_calculation(
         args.dir, vasprun_name=args.vasprun, waveder_name=args.waveder,
-        check_against_vasp=not args.no_vasp_check,
+        check_against_vasp=not args.no_vasp_check, allow_spin_polarised=args.allow_spin_polarised,
     )
     spectrum = tas.transient_absorption(
         transitions, args.temperature, args.carrier_density, hole_density=args.hole_density,
@@ -4992,7 +5038,7 @@ def _tas_defect_inputs(args: argparse.Namespace, *, defect: bool = True) -> Simp
 
     host = tas.parse_tas_calculation(
         args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
-        check_against_vasp=not args.no_vasp_check,
+        check_against_vasp=not args.no_vasp_check, allow_spin_polarised=args.allow_spin_polarised,
     )
     cross_sections = {q: _read_spectrum_json(path)
                       for q, path in _charge_map(args.cross_section, "--cross-section", str).items()}
@@ -5111,7 +5157,8 @@ def _tas_defects_from_file(args: argparse.Namespace) -> int:
     from . import srh, tas
 
     host = tas.parse_tas_calculation(args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
-                                     check_against_vasp=not args.no_vasp_check)
+                                     check_against_vasp=not args.no_vasp_check,
+                                     allow_spin_polarised=args.allow_spin_polarised)
     inputs = _defects_file(args, host, kinetics=False)
     light = inputs.light
     if inputs.capture:
@@ -5144,7 +5191,8 @@ def _cmd_tas_kinetics(args: argparse.Namespace) -> int:
         raise CLIError(f"--delays MIN MAX needs 0 < MIN < MAX (s), got {start:g} {stop:g}")
     if args.defects:
         host = tas.parse_tas_calculation(args.host, vasprun_name=args.vasprun, waveder_name=args.waveder,
-                                         check_against_vasp=not args.no_vasp_check)
+                                         check_against_vasp=not args.no_vasp_check,
+                                         allow_spin_polarised=args.allow_spin_polarised)
         inputs = _defects_file(args, host, kinetics=True)
         trajectory = kinetics.pump_probe_kinetics(
             args.carrier_density, np.geomspace(start, stop, args.n_delays), species=inputs.species,
@@ -5319,6 +5367,7 @@ def _add_tas_defect_args(parser: argparse.ArgumentParser, *, kinetics: bool) -> 
     parser.add_argument("--quasi-fermi-levels", choices=("eigenvalues", "dos"), default="eigenvalues")
     parser.add_argument("--band-window", type=float, default=None, help="As 'parse'")
     parser.add_argument("--no-vasp-check", action="store_true", help="As 'parse'")
+    parser.add_argument("--allow-spin-polarised", action="store_true", help="As 'parse'")
 
 
 def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
@@ -5367,6 +5416,11 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
     )
     parse.add_argument("--band-window", type=float, default=None, help="Keep only bands within this of E_F (eV), as PyTASER's +/-6 eV does; default: every band")
     parse.add_argument("--no-vasp-check", action="store_true", help="Skip rebuilding VASP's own eps2 from the WAVEDER (tas.parse_tas_calculation's self-check)")
+    parse.add_argument(
+        "--allow-spin-polarised", action="store_true",
+        help="Read an ISPIN = 2 run, which is refused by default: no spin-polarised WAVEDER has been "
+             "checked against VASP here. Warns, and records it in the spectrum's metadata",
+    )
     parse.add_argument("--output", default=None, help="Default: <dir>/tas_spectrum.json")
     parse.add_argument("--verbose", action="store_true", help="Show the self-check result and the quasi-Fermi levels")
     parse.add_argument(

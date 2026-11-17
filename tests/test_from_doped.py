@@ -837,6 +837,46 @@ def test_magmom_of_the_wrong_length_is_dropped_not_reshaped(entry):
     assert "MAGMOM" in provenance["skipped"]
 
 
+def test_the_source_functional_travels_so_an_r2scan_entry_never_gets_pbe(entry, tmp_path):
+    """Neither GGA nor METAGGA used to travel. An r2SCAN (or PBEsol) source
+    then got an INCAR with no functional tag, which VASP reads as the
+    POTCAR's own PBE: the run finishes, and describes another functional
+    than the structure was relaxed at."""
+    import warnings
+
+    from pymatgen.io.vasp import Incar
+
+    from doped_spectra.nmr import generate_nmr_calculation
+
+    _with_source_incar(entry, ISPIN=1, METAGGA="R2scan")
+    # Carried, and said: no route here has been run at a meta-GGA.
+    with pytest.warns(UserWarning, match="meta-GGA"):
+        settings, provenance = from_doped.inherited_incar_settings(
+            entry, entry.defect_supercell
+        )
+    assert settings["METAGGA"] == "R2scan"
+    assert "untested" in provenance["inherited"]["METAGGA"]
+
+    # ...all the way into the file VASP reads.
+    with pytest.warns(UserWarning, match="meta-GGA"):
+        from_doped.for_calculation(
+            entry, generate_nmr_calculation, technique="nmr",
+            calc_type="efg", output_dir=tmp_path,
+        )
+    (written,) = tmp_path.rglob("INCAR")
+    assert str(Incar.from_file(written)["METAGGA"]).upper() == "R2SCAN"
+
+    # A GGA other than the POTCAR's travels too, and needs no warning.
+    _with_source_incar(entry, ISPIN=1, GGA="PS")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        settings, provenance = from_doped.inherited_incar_settings(
+            entry, entry.defect_supercell
+        )
+    assert settings["GGA"] == "PS"
+    assert "GGA" in provenance["inherited"]
+
+
 def test_hybrid_tags_warn_rather_than_being_inherited_or_ignored(entry):
     """Propagating them would be physically right and practically wrong:
     LCHIMAG's GIPAW response is semilocal and LEPSILON refuses hybrids
@@ -919,6 +959,27 @@ def test_for_calculation_feff_takes_no_incar_and_drops_the_net_charge(entry, tmp
             max_radius=3.0, cluster_radius=4.0, output_dir=tmp_path / "feff",
         )
     assert info["entries"]
+
+
+def test_for_calculation_tells_feff_what_the_source_did_about_spin(entry, tmp_path):
+    """FEFF takes no INCAR, so the source's ISPIN and MAGMOM cannot be
+    inherited; they arrive as the fact that FEFF is being run without the
+    spin the source had, which is warned about and recorded."""
+    import yaml
+
+    from doped_spectra.xas import generate_xas_calculation
+
+    _with_source_incar(entry, **MAGNETIC_INCAR)
+    with pytest.warns(UserWarning, match="without spin"):
+        from_doped.for_calculation(
+            entry, generate_xas_calculation, technique="xas",
+            potcar_path=None, absorber_species="Te", backend="feff",
+            max_radius=3.0, cluster_radius=4.0, output_dir=tmp_path / "feff",
+        )
+    provenance = yaml.safe_load((tmp_path / "feff" / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"] == "none"
+    assert provenance["source_magnetism"] == "magnetic"
+    assert provenance["source_magnetism_why"] == from_doped.magnetic_state(MAGNETIC_INCAR)[1]
 
 
 def test_a_generated_entry_inherits_nothing_and_says_so(entry):
