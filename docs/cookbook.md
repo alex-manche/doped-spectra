@@ -173,13 +173,15 @@ spec xanes setup --backend gpaw --structure relaxed.cif --absorber-species O --o
 # run VASP / FEFF / GPAW
 spec xas parse --dir xas --output xas.json
 spec exafs plot --input exafs/exafs.json --output exafs.png --k-weight 2
+# a FEFF site whose SCF gave up on bad counts: the same setup again, with a card for that site
+spec xanes setup --backend feff --structure CONTCAR --absorber-species Te --edge K --output-dir xanes --cluster-radius 8.0 --feff-site-scf site-071=linear
 ```
 
 FEFF is a neutral real-space cluster: it does not carry an imported charged
 electronic state. GPAW here is closed shell, neutral, K edge only; a GPAW
 XAS without DKS energies (`--gpaw-dks-energies`) is not aligned and is not a
-usable physical line shape. The VASP XAS fixture is NBANDS-starved
-([`xas-diagnosis.md`](xas-diagnosis.md)).
+usable physical line shape. The VASP XAS fixture's spectrum is empty, and
+not from `NBANDS` alone ([`xas-diagnosis.md`](xas-diagnosis.md)).
 
 ## UV-Vis / EELS, and the per-defect cross-section
 
@@ -199,6 +201,13 @@ spec photoemission setup --structure CONTCAR --output-dir pes --kpoints "4 4 4" 
 # run VASP with LORBIT=11
 spec photoemission parse --dir pes --weighting alka --gaussian 0.3 --output pes.json
 ```
+
+A spin-polarised PDOS is summed over its two channels, which is what a
+measurement without spin resolution sees; the spectrum's metadata says so
+(`spin_channels`, `spin_treatment`). Add `--spin-resolved` to keep each
+channel as well, in `intensities_by_spin` (`up`, `down`), next to the
+unchanged total. In an antiferromagnet the two labels are the cell's, not
+a sublattice's.
 
 ## PL (1D configuration coordinate)
 
@@ -231,8 +240,14 @@ model; TAS is not a `spec sample` mixture.
 
 ```bash
 spec xrd pattern --structure bulk/CONTCAR --output xrd.json
-spec xrd sample --bulk-structure bulk/CONTCAR --bulk-supercell bulk_sc/CONTCAR --defects defects.yaml --elastic-outcar bulk/elastic/OUTCAR --resolution 0.01 --output-dir xrd
+spec xrd sample --bulk-structure bulk/CONTCAR --bulk-supercell bulk_sc --defects defects.yaml --elastic-outcar bulk/elastic/OUTCAR --resolution 0.01 --output-dir xrd
 ```
+
+`--bulk-supercell` is the pristine supercell's run directory (its OUTCAR
+is read). `--elastic-tensor tensor.json` takes a 6×6 instead of the
+IBRION = 6 OUTCAR; if the file does not say which cell it was measured on,
+add `--elastic-cell` with that run's OUTCAR, so that the cell is compared
+with the host supercell's and the mismatch recorded.
 
 ## Spectra at real concentrations: `spec sample`
 
@@ -248,6 +263,22 @@ doped:
   thermodynamics: CdTe_thermo.json
   chempot_limit: CdTe-Te
   annealing_temperature: 873
+defects:
+  v_Cd:
+    dirs: {0: vcd0/ir, -1: vcd-1/ir, -2: vcd-2/ir}
+```
+
+A measured total with neutrality solved at it (a dopant, say): name it
+under the doped block. It is held during the anneal and after the quench,
+the Fermi level is solved with it there, and the defect takes that
+concentration (`neutrality: solved at the fixed totals`):
+
+```yaml
+doped:
+  thermodynamics: CdTe_thermo.json
+  chempot_limit: CdTe-Te
+  annealing_temperature: 873
+  fixed_concentrations: {v_Cd: 1.0e17}   # doped's defect names, cm^-3, all charge states together
 defects:
   v_Cd:
     dirs: {0: vcd0/ir, -1: vcd-1/ir, -2: vcd-2/ir}
@@ -321,6 +352,10 @@ nothing was renamed.
 - `--localization-radius`/`--min-weight` need `--defect-frac-coords`;
   `--device` needs `--model`; `--mlip-validation` and
   `--no-conservative-check` now also apply to `--backend nep`.
+- `--backend nep` now refuses a model fitted to another functional or
+  Hubbard U than the directory's DFT runs, as `--fill mlip` does (it
+  used to compute the modes without comparing). `--allow-level-mismatch`
+  accepts the difference on either route and records it.
 - `spec sample` refuses `--backend nep`, model flags without `--fill mlip`,
   `--perturbed-radius` for NMR/XPS/XAS, and a `--fill` that no defect
   directory can use. `pl`/`tas` remain accepted only to be refused with
