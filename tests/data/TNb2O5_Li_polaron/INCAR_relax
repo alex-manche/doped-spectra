@@ -1,0 +1,49 @@
+SYSTEM = Li1Nb64O160_relax_PBEU
+ENCUT  = 600
+PREC   = Accurate
+LREAL  = Auto
+LASPH  = .TRUE.
+ADDGRID= .TRUE.
+
+ISTART = 0
+ICHARG = 2
+ISYM   = 0
+ISPIN  = 2
+
+# Encourage single unpaired electron (often helps polaron trapping)
+NUPDOWN = 1
+
+IBRION = 2
+NSW    = 200
+ISIF   = 2
+EDIFF  = 1E-5
+EDIFFG = -0.03
+NELM   = 200
+
+ISMEAR = 0
+SIGMA  = 0.05
+
+IMIX   = 1
+AMIX   = 0.02
+BMIX   = 1E-4
+AMIX_MAG = 0.10
+BMIX_MAG = 1E-4
+MAXMIX = 80
+LMAXMIX = 4
+POTIM = 0.2
+
+LORBIT = 11
+LWAVE  = .FALSE.
+LCHARG = .FALSE.
+
+MAGMOM = 61*0.0 1*1.0 2*0.0 160*0.0 1*0.0
+
+# DFT+U (Dudarev) on Nb-d
+LDAU     = .TRUE.
+LDAUTYPE = 2
+LDAUL    = 2 -1 -1     # Nb O Li
+LDAUU    = 4.0 0.0 0.0
+LDAUJ    = 0.0 0.0 0.0
+LMAXMIX  = 4
+
+
