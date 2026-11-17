@@ -1,0 +1,514 @@
+{
+ "provenance": {
+  "what": "the electronic dielectric tensor of 64-atom CdTe with one Cd moved +/-u along x, from 20 statics: what `spec ir setup --with-epsilon` differences, and how far it stands above the noise",
+  "study": "studies/2026-10-15_eps_displacement_noise (README.md, generate.py, analyse.py)",
+  "source": "/rds/projects/s/scanlodo-nexgenna/doped-spectra/claude_runs/2026-10-15_eps_displacement_noise/runs/<run>/vasprun.xml on BlueBEAR",
+  "read": "the three <v> rows of the varray each run names under 'array' (epsilon for LEPSILON, epsilon_scf for LCALCEPS), as printed",
+  "settings": "the cell of tests/data/CdTe_bulk_IR, Gamma only, ENCUT 450, ISPIN 2 with zero moments, PREC Accurate, NCORE 1; LEPSILON on vasp_std, LCALCEPS on vasp_gam",
+  "vasp": "6.6.0",
+  "run": "2026-10-18, BlueBEAR job 57850494 and its resubmission",
+  "extracted": "2026-11-15"
+ },
+ "runs": {
+  "lcalceps_ediff1e-08_u0.01_minus": {
+   "method": "lcalceps",
+   "ediff": 1e-08,
+   "u_ang": 0.01,
+   "sign": -1,
+   "array": "epsilon_scf",
+   "vasprun_sha256": "eb1a8ecd6c20a74a4e21dc7e543b1c0cba9247bdeeda23d8b1e48c458eb34b40",
+   "epsilon": [
+    [
+     8.71363252,
+     0.0,
+     0.0
+    ],
+    [
+     -0.0,
+     8.71465509,
+     -0.00038483
+    ],
+    [
+     0.0,
+     -0.00038483,
+     8.71465509
+    ]
+   ]
+  },
+  "lcalceps_ediff1e-08_u0.01_plus": {
+   "method": "lcalceps",
+   "ediff": 1e-08,
+   "u_ang": 0.01,
+   "sign": 1,
+   "array": "epsilon_scf",
+   "vasprun_sha256": "7133fecef1de5bbcb5ebc51c160ac9430e7e8479dcf059a5ac2d7ff6e49169d5",
+   "epsilon": [
+    [
+     8.71468564,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.71362904,
+     0.00038269
+    ],
+    [
+     0.0,
+     0.00038269,
+     8.71362904
+    ]
+   ]
+  },
+  "lcalceps_ediff1e-08_u0.02_minus": {
+   "method": "lcalceps",
+   "ediff": 1e-08,
+   "u_ang": 0.02,
+   "sign": -1,
+   "array": "epsilon_scf",
+   "vasprun_sha256": "e5a32aac7692c4f9246c5cf5f4b15675ae363a245a3d3c64311c726edc200e81",
+   "epsilon": [
+    [
+     8.71468141,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.71361628,
+     -0.0007651
+    ],
+    [
+     0.0,
+     -0.0007651,
+     8.71361628
+    ]
+   ]
+  },
+  "lcalceps_ediff1e-08_u0.02_plus": {
+   "method": "lcalceps",
+   "ediff": 1e-08,
+   "u_ang": 0.02,
+   "sign": 1,
+   "array": "epsilon_scf",
+   "vasprun_sha256": "072908895df87f9fc5be79b2ec3c9e38f153f016b97ab33ddee0092818e5aaa5",
+   "epsilon": [
+    [
+     8.71371081,
+     0.0,
+     0.0
+    ],
+    [
+     -0.0,
+     8.7141293,
+     0.00076722
+    ],
+    [
+     0.0,
+     0.00076722,
+     8.7141293
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-06_u0.005_minus": {
+   "method": "lepsilon",
+   "ediff": 1e-06,
+   "u_ang": 0.005,
+   "sign": -1,
+   "array": "epsilon",
+   "vasprun_sha256": "893fc930b6d888cdab2d13d27cc708f07d0d551da96eb6c9155614e621a8f1de",
+   "epsilon": [
+    [
+     8.72178428,
+     -0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72177744,
+     -0.00020614
+    ],
+    [
+     -0.0,
+     -0.00020614,
+     8.72177744
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-06_u0.005_plus": {
+   "method": "lepsilon",
+   "ediff": 1e-06,
+   "u_ang": 0.005,
+   "sign": 1,
+   "array": "epsilon",
+   "vasprun_sha256": "cceb4c255c234c5e606fbe1dffd9c39777b54b631c2ff447cd138d0efbfb18c5",
+   "epsilon": [
+    [
+     8.72177684,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72176994,
+     0.00020617
+    ],
+    [
+     -0.0,
+     0.00020617,
+     8.72176994
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-06_u0.01_minus": {
+   "method": "lepsilon",
+   "ediff": 1e-06,
+   "u_ang": 0.01,
+   "sign": -1,
+   "array": "epsilon",
+   "vasprun_sha256": "ee6502a31fe5b8fd2cf826bf7cea1d53519cd8bd2dca4111ebce0a03e503f3d6",
+   "epsilon": [
+    [
+     8.72185258,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.7218337,
+     -0.00041224
+    ],
+    [
+     0.0,
+     -0.00041224,
+     8.7218337
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-06_u0.01_plus": {
+   "method": "lepsilon",
+   "ediff": 1e-06,
+   "u_ang": 0.01,
+   "sign": 1,
+   "array": "epsilon",
+   "vasprun_sha256": "2fa332ad26434c28a3549fee7d97fad854b46b22ea7a03b63f60a50766f6e470",
+   "epsilon": [
+    [
+     8.72183434,
+     -0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.721815,
+     0.00041238
+    ],
+    [
+     0.0,
+     0.00041238,
+     8.721815
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-06_u0.02_minus": {
+   "method": "lepsilon",
+   "ediff": 1e-06,
+   "u_ang": 0.02,
+   "sign": -1,
+   "array": "epsilon",
+   "vasprun_sha256": "947c0d0e163e858e61c4fcc300a7b56a3100cfd3db6ad4bbe3a6ceb33e52d634",
+   "epsilon": [
+    [
+     8.72182102,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72175066,
+     -0.00082425
+    ],
+    [
+     0.0,
+     -0.00082425,
+     8.72175066
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-06_u0.02_plus": {
+   "method": "lepsilon",
+   "ediff": 1e-06,
+   "u_ang": 0.02,
+   "sign": 1,
+   "array": "epsilon",
+   "vasprun_sha256": "a10d9454d1e942fe72aef89fcd4c91cafa079703818b8a8c80de8a734cba851d",
+   "epsilon": [
+    [
+     8.72187173,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72180243,
+     0.0008245
+    ],
+    [
+     -0.0,
+     0.0008245,
+     8.72180243
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-06_u0.04_minus": {
+   "method": "lepsilon",
+   "ediff": 1e-06,
+   "u_ang": 0.04,
+   "sign": -1,
+   "array": "epsilon",
+   "vasprun_sha256": "3530d75cb21f3a2494ecb908b167651c7d4202151e7f928d278ebf2ba88fbdcb",
+   "epsilon": [
+    [
+     8.72198954,
+     -0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72171825,
+     -0.00164663
+    ],
+    [
+     -0.0,
+     -0.00164663,
+     8.72171825
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-06_u0.04_plus": {
+   "method": "lepsilon",
+   "ediff": 1e-06,
+   "u_ang": 0.04,
+   "sign": 1,
+   "array": "epsilon",
+   "vasprun_sha256": "18b7f5b1761649fedb021d9d6c93f141b3db16ebfc42b436a0f8f8318688ac5e",
+   "epsilon": [
+    [
+     8.72195635,
+     -0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72168685,
+     0.0016465
+    ],
+    [
+     0.0,
+     0.0016465,
+     8.72168685
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-08_u0.005_minus": {
+   "method": "lepsilon",
+   "ediff": 1e-08,
+   "u_ang": 0.005,
+   "sign": -1,
+   "array": "epsilon",
+   "vasprun_sha256": "77c115bdae0783f14031f747e16d1c1a36c450d8f5c860721aa841b49c3e90f0",
+   "epsilon": [
+    [
+     8.72175007,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72174569,
+     -0.00020613
+    ],
+    [
+     -0.0,
+     -0.00020613,
+     8.72174569
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-08_u0.005_plus": {
+   "method": "lepsilon",
+   "ediff": 1e-08,
+   "u_ang": 0.005,
+   "sign": 1,
+   "array": "epsilon",
+   "vasprun_sha256": "636268b6476c7242f9e6672e193f0568242ccf086c0d84b4c1f839e1e7784036",
+   "epsilon": [
+    [
+     8.72174877,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72174463,
+     0.00020614
+    ],
+    [
+     0.0,
+     0.00020614,
+     8.72174463
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-08_u0.01_minus": {
+   "method": "lepsilon",
+   "ediff": 1e-08,
+   "u_ang": 0.01,
+   "sign": -1,
+   "array": "epsilon",
+   "vasprun_sha256": "7771fb40c495de2cb264af0a304652563061e0977d095c90c0c2c28dc4210ae6",
+   "epsilon": [
+    [
+     8.72175849,
+     0.0,
+     -0.0
+    ],
+    [
+     0.0,
+     8.72174142,
+     -0.00041229
+    ],
+    [
+     0.0,
+     -0.00041229,
+     8.72174142
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-08_u0.01_plus": {
+   "method": "lepsilon",
+   "ediff": 1e-08,
+   "u_ang": 0.01,
+   "sign": 1,
+   "array": "epsilon",
+   "vasprun_sha256": "5c0d6370ec8d11f8bdf75222af9805d7c94db632c94a0be3d73b32b4f7849956",
+   "epsilon": [
+    [
+     8.72175764,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72174121,
+     0.0004123
+    ],
+    [
+     0.0,
+     0.0004123,
+     8.72174121
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-08_u0.02_minus": {
+   "method": "lepsilon",
+   "ediff": 1e-08,
+   "u_ang": 0.02,
+   "sign": -1,
+   "array": "epsilon",
+   "vasprun_sha256": "a826011d5011fb0053c2bca482982db8b743864a7cd2d3fcdb333abbeeb10952",
+   "epsilon": [
+    [
+     8.72179867,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72173103,
+     -0.00082432
+    ],
+    [
+     -0.0,
+     -0.00082432,
+     8.72173103
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-08_u0.02_plus": {
+   "method": "lepsilon",
+   "ediff": 1e-08,
+   "u_ang": 0.02,
+   "sign": 1,
+   "array": "epsilon",
+   "vasprun_sha256": "c05837a75c56fadd41b519a8570e34e10ba3590bc7e40d8efded58c3e4b275f1",
+   "epsilon": [
+    [
+     8.72179573,
+     -0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72172926,
+     0.00082433
+    ],
+    [
+     0.0,
+     0.00082433,
+     8.72172926
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-08_u0.04_minus": {
+   "method": "lepsilon",
+   "ediff": 1e-08,
+   "u_ang": 0.04,
+   "sign": -1,
+   "array": "epsilon",
+   "vasprun_sha256": "82a1120e4288c8208a23dcc7affb342aed68c58c7a5f390c1ae562ac5d9bf5ca",
+   "epsilon": [
+    [
+     8.72195374,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.72168495,
+     -0.00164641
+    ],
+    [
+     0.0,
+     -0.00164641,
+     8.72168495
+    ]
+   ]
+  },
+  "lepsilon_ediff1e-08_u0.04_plus": {
+   "method": "lepsilon",
+   "ediff": 1e-08,
+   "u_ang": 0.04,
+   "sign": 1,
+   "array": "epsilon",
+   "vasprun_sha256": "6ff4ab7c7f5e1952255378f4030e1bd01d499ece2532b3eba0a788a84eacc906",
+   "epsilon": [
+    [
+     8.72195364,
+     0.0,
+     0.0
+    ],
+    [
+     -0.0,
+     8.72168637,
+     0.00164645
+    ],
+    [
+     0.0,
+     0.00164645,
+     8.72168637
+    ]
+   ]
+  }
+ }
+}

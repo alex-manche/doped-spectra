@@ -3,8 +3,10 @@ parts 1 and 1b).
 
 The hybrid Hessian joins a potential's force constants to DFT rows at R,
 so a model fitted to another level of theory than the DFT is refused
-unless the difference is accepted, and then recorded. No MACE is needed:
-the refusals come before anything is imported, and the filler runs on an
+unless the difference is accepted, and then recorded. The whole-cell
+route (--backend nep) has no seam, but takes its cell and its Born
+charges from the DFT, so it refuses the same way. No MACE is needed: the
+refusals come before anything is imported, and both routes run on an
 exact harmonic calculator.
 """
 
@@ -23,7 +25,8 @@ from _harmonic import HarmonicCalculator  # noqa: E402
 from pymatgen.core import Lattice, Structure  # noqa: E402
 from test_hessian import _cubic, _rows, _springs  # noqa: E402
 
-from doped_spectra import cli  # noqa: E402
+from doped_spectra import cli, ir  # noqa: E402
+from doped_spectra.backends._providers import AseForceProvider  # noqa: E402
 from doped_spectra.backends.mlip import (  # noqa: E402
     KNOWN_MODELS,
     compare_levels,
@@ -144,11 +147,12 @@ def test_the_head_and_the_level_flags_belong_to_fill_mlip():
         cli._filler_from_args(args)
 
 
-def test_the_whole_cell_backend_passes_the_head_on_and_refuses_the_level_flag(monkeypatch):
+def test_the_whole_cell_backend_passes_the_head_and_the_level_flag_on(monkeypatch):
     """Every model option is passed on or refused. --backend nep loads its
     model through load_model too, so a multi-head model's head goes with
-    it; only the hybrid Hessian joins the potential to the DFT at R, so
-    --allow-level-mismatch is refused there."""
+    it, and it checks the level as the hybrid Hessian does, so
+    --allow-level-mismatch reaches it. With neither route the flag is
+    refused."""
     seen = {}
 
     def fake_load(spec, device="cpu", dtype="float64", head=None):
@@ -161,9 +165,55 @@ def test_the_whole_cell_backend_passes_the_head_on_and_refuses_the_level_flag(mo
                               model_head="omat_pbe", allow_level_mismatch=False)
     cli._check_model_options(args, fill="clamped", backend="nep")
     assert cli._provider_from_args(args).record["head"] == "omat_pbe" and seen["head"] == "omat_pbe"
+    assert cli._mode_source_from_args(args, None)["backend_options"]["allow_level_mismatch"] is False
     args.allow_level_mismatch = True
-    with pytest.raises(cli.CLIError, match="--allow-level-mismatch belongs to --fill mlip"):
-        cli._check_model_options(args, fill="clamped", backend="nep")
+    assert cli._mode_source_from_args(args, None)["backend_options"]["allow_level_mismatch"] is True
+    args.backend, args.model, args.model_head = "vasp", None, None
+    with pytest.raises(cli.CLIError, match="--allow-level-mismatch belongs to --fill mlip or --backend nep"):
+        cli._check_model_options(args, fill="clamped", backend="vasp")
+
+
+def test_the_whole_cell_backend_refuses_another_level_unless_the_difference_is_accepted(tmp_path):
+    """A PBE+U calculation with a model fitted to plain PBE (MatPES): the
+    cell and the Born charges are the DFT's and every force constant the
+    model's, so the modes would be of another energy surface than the one
+    the cell was relaxed on. Refused before the model is called."""
+    from _harmonic import write_harmonic_displacements
+
+    structure = _cubic(3)
+    fc = _springs(structure)
+    out = tmp_path / "ir"
+    write_harmonic_displacements(structure, fc, out, 3.1, structure[0].frac_coords)
+    for incar in out.glob("phonon_displacements/disp-*/INCAR"):
+        incar.write_text(incar.read_text() + "LDAU = .TRUE.\nLDAUTYPE = 2\nLDAUL = 1\nLDAUU = 4.0\n")
+
+    class Uncalled(HarmonicCalculator):
+        def calculate(self, *args, **kwargs):
+            raise AssertionError("the level is checked before any force is asked for")
+
+    def modes(model, calculator=HarmonicCalculator, **options):
+        provider = AseForceProvider(calculator(structure, fc))
+        provider.record = model
+        return ir.gamma_modes(out, backend="nep", provider=provider, backend_options=options)[2]["nep"]
+
+    matpes = {"name": "mace-matpes-pbe-0", "training": {"charge_state": 0},
+              "training_level": KNOWN_MODELS["mace-matpes-pbe-0"]["level"]}
+    with pytest.warns(UserWarning, match="NOT checked"), \
+            pytest.raises(ValueError, match=r"U\(Si\): 0.0 in the model, 4.0 in the DFT") as refused:
+        modes(matpes, calculator=Uncalled)
+    assert "--allow-level-mismatch" in str(refused.value) and "seam" not in str(refused.value)
+
+    with pytest.warns(UserWarning, match="NOT checked"):
+        accepted = modes(matpes, allow_level_mismatch=True)
+    assert accepted["training_level"]["status"] == "differ"
+    assert accepted["training_level"]["accepted"] == "allow_level_mismatch=True"
+
+    with pytest.warns(UserWarning, match="NOT checked"):
+        same = modes({**matpes, "training_level": {"functional": "PBE", "hubbard_u": {"Si": 4.0}}})
+    assert same["training_level"]["status"] == "same"
+    with pytest.warns(UserWarning, match="NOT checked"):
+        unknown = modes({"name": "m", "training": {"charge_state": 0}})
+    assert unknown["training_level"]["status"].startswith("not checked")
 
 
 def test_spec_info_lists_the_models_with_their_levels(capsys):

@@ -119,6 +119,24 @@ tutorials:
   iterations, 0.05 mixing): the defaults failed for Ti and Mo K edges in
   an Fe-rich phosphate with "bad counts" and "corval: reduce ca1".
 
+Spin: not treated, and recorded as such
+---------------------------------------
+FEFF's spin-dependent mode is switched on by a ``SPIN`` card and takes a
+spin amplitude for each potential from the ``spinph`` column of
+``POTENTIALS``. Neither is written here: there is no ``SPIN`` card in
+either input set, and pymatgen's ``POTENTIALS`` card has ``spinph = 0`` on
+every row. So a cluster cut from a high-spin Fe phosphate is run as a
+spin-averaged one, with nothing in ``xmu.dat`` to say so.
+
+The manifest says so instead: ``spin_treatment: none`` on every FEFF
+setup, with ``source_magnetism`` (``magnetic``, ``non_magnetic`` or
+``unknown``) and why. The source's state is what the caller passes as
+``source_magnetism`` (``from_doped.magnetic_state``, read off the source
+INCAR), else non-zero ``magmom`` site properties on the structure, else
+unknown; it is never guessed from the composition. A magnetic source is
+warned about at setup. A ``SPIN`` card given through ``feff_tags`` is
+written and recorded, with the fact that the amplitudes are still zero.
+
 Absolute energies (and why alignment differs from the VASP backend)
 -------------------------------------------------------------------
 ``xmu.dat``'s first column is an **absolute** photon energy in eV, on
@@ -243,6 +261,7 @@ def prepare_xas(structure, edge: str, options: XASOptions,
         )
     options.reject_unused("feff", {
         "cluster_radius", "corehole", "exchange", "scf_radius", "feff_spectrum", "feff_tags",
+        "source_magnetism",
     })
     radius = 10.0 if options.cluster_radius is None else float(options.cluster_radius)
     corehole = normalise_corehole(options.corehole)
@@ -273,7 +292,66 @@ def prepare_xas(structure, edge: str, options: XASOptions,
     }
     if dropped_charge:
         provenance["net_charge_dropped"] = dropped_charge
+    provenance.update(_spin_record(structure, options))
     return XASSetup(write_site=write_site, provenance=provenance)
+
+
+#: Below this (Bohr magnetons) a ``magmom`` site property is taken as zero:
+#: an ISPIN = 2 run of a non-magnetic cell leaves moments of a few 0.001.
+_MOMENT_FLOOR = 0.05
+
+
+def spin_treatment(feff_tags: dict | None) -> str:
+    """What the inputs written here do about spin: ``"none"``, or the
+    user's own SPIN card and what it still lacks.
+
+    FEFF's spin-dependent mode needs two things: a ``SPIN`` card, and a
+    spin amplitude for each potential (the ``spinph`` column of
+    ``POTENTIALS``). This package writes no ``SPIN`` card, and pymatgen's
+    ``POTENTIALS`` card has ``spinph = 0`` on every row, so a ``SPIN``
+    card passed through ``feff_tags`` turns the mode on over a density
+    with no spin in it.
+    """
+    spin = next((value for key, value in (feff_tags or {}).items() if str(key).upper() == "SPIN"), None)
+    if spin is None:
+        return "none"
+    return f"SPIN {spin} (feff_tags), with spinph = 0 on every potential of POTENTIALS"
+
+
+def _source_magnetism(structure, options: XASOptions) -> tuple[str, str]:
+    """``(state, reason)`` for the calculation the structure came from:
+    what the caller said (``from_doped.magnetic_state``, off the source
+    INCAR), else moments carried on the structure, else ``"unknown"``.
+    Never guessed from the composition."""
+    if options.source_magnetism is not None:
+        state, reason = options.source_magnetism
+        return str(state), str(reason)
+    moments = structure.site_properties.get("magmom")
+    if moments is None:
+        return "unknown", "no source calculation was given, and the structure carries no magmom site property"
+    sizes = [float(np.linalg.norm(np.atleast_1d(np.array(m, dtype=float)))) for m in moments if m is not None]
+    largest = max(sizes, default=0.0)
+    if largest > _MOMENT_FLOOR:
+        return "magnetic", f"the structure's magmom site property reaches {largest:.2f} Bohr magnetons"
+    return "non_magnetic", "the structure's magmom site property is zero on every site"
+
+
+def _spin_record(structure, options: XASOptions) -> dict:
+    """The manifest's record of spin, and a warning when it matters: a
+    source known to be magnetic, run here without spin."""
+    treatment = spin_treatment(options.feff_tags)
+    state, reason = _source_magnetism(structure, options)
+    if state == "magnetic":
+        card = "no SPIN card" if treatment == "none" else "a SPIN card of your own"
+        warnings.warn(
+            f"The source calculation is magnetic ({reason}), and these FEFF inputs are written without spin: "
+            f"{card}, and a spin amplitude of zero on every potential (the spinph column of POTENTIALS). FEFF "
+            "then treats the two spin channels alike, so whatever in the spectrum depends on the exchange "
+            "splitting of the valence states is that of a spin-averaged calculation. The manifest records this "
+            f"as spin_treatment: {treatment}.",
+            stacklevel=4,
+        )
+    return {"spin_treatment": treatment, "source_magnetism": state, "source_magnetism_why": reason}
 
 
 def _without_net_charge(structure) -> tuple:
@@ -310,6 +388,8 @@ def _without_net_charge(structure) -> tuple:
 
 def xas_parser(root: Path, manifest: dict, outcar_name: str) -> XASParser:
     is_exafs = str(manifest["provenance"].get("feff_spectrum", "XANES")).upper() == "EXAFS"
+    # A manifest from before the record existed was written the same way.
+    spin = manifest["provenance"].get("spin_treatment") or spin_treatment(manifest["provenance"].get("feff_tags"))
     if is_exafs:
         metadata = {
             "aligned": True, "alignment_method": "not_applicable_k_space",
@@ -359,7 +439,7 @@ def xas_parser(root: Path, manifest: dict, outcar_name: str) -> XASParser:
         return {"chi_source": sources[0] if len(sources) == 1 else sources, **record}
 
     return XASParser(
-        read_site=read_site, total_metadata=total_metadata, metadata=metadata,
+        read_site=read_site, total_metadata=total_metadata, metadata={**metadata, "spin_treatment": spin},
         kind="exafs" if is_exafs else "xas", units="A^-1" if is_exafs else "eV",
     )
 

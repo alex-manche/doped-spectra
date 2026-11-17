@@ -719,8 +719,10 @@ models, `mace-mh-0` and `mace-mh-1`, need `--model-head`: `omat_pbe`,
 assumed.
 
 The hybrid Hessian joins the model's force constants to the DFT rows at R,
-so the two should be one energy surface. The levels, from the datasets'
-methods sections:
+so the two should be one energy surface. The whole-cell route has no seam,
+but its cell was relaxed, and its Born charges computed, at the DFT's
+level, so the same holds for it. The levels, from the datasets' methods
+sections:
 
 | model, or head | fitted to |
 |---|---|
@@ -732,8 +734,10 @@ methods sections:
 
 The parse reads the DFT runs' functional and per-element U from their
 INCAR (or vasprun.xml), and refuses a model fitted to another one unless
-`--allow-level-mismatch` is given, which records the difference. A model
-of unknown level is recorded as not checked. `spec ir mlip-validate`
+`--allow-level-mismatch` is given, which records the difference
+(`training_level` in the spectrum's record). `--fill mlip` and
+`--backend nep` both do this. A model of unknown level is recorded as not
+checked. `spec ir mlip-validate`
 records the comparison and measures what it does.
 
 On NFPP (PBE+U, U(Fe) = 4.0 eV) every named model differs: the
@@ -855,13 +859,31 @@ from ± pairs:
 | LEPSILON | 1e-8 | 0.04 | 0.04116 | 9.5e-6 | 4,330 |
 | LEPSILON | 1e-6 | 0.005 | 0.04123 | 4.9e-4 | 84 |
 | LEPSILON | 1e-6 | 0.01 | 0.04123 | 6.1e-4 | 68 |
+| LEPSILON | 1e-6 | 0.02 | 0.04122 | 8.4e-4 | 49 |
+| LEPSILON | 1e-6 | 0.04 | 0.04116 | 2.6e-4 | 157 |
 | LCALCEPS | 1e-8 | 0.01 | 0.03838 | 0.034 | 1.1 |
 | LCALCEPS | 1e-8 | 0.02 | 0.03831 | 0.012 | 3.4 |
 
-- LEPSILON is well above the noise at the default, 0.01 Å and EDIFF = 1e-8.
-  EDIFF = 1e-6 agrees to 1% at 0.005 Å, with fewer SCF steps.
+- **The defaults are 0.01 Å and EDIFF = 1e-6** on the `--with-epsilon`
+  statics (`ir.WITH_EPSILON_EDIFF`; the force-only statics and
+  `born_charges/` keep 1e-8). At 0.01 Å, EDIFF = 1e-6 gives the dε/du of
+  1e-8 to five figures and the same forces to 2e-6 eV/Å (the moved Cd's
+  force constants to 1.5e-4 eV/Å², 3e-5 of its self term), and the eight
+  runs took 104 core-h against 180. What it costs is noise: 6e-4 Å⁻¹ on
+  each component instead of 2e-5, a signal-to-noise of 68 instead of
+  2,420. That clears the bar the study set before the run (30) on CdTe's
+  0.041 Å⁻¹; a defect mode whose atomic tensors are much weaker wants
+  `--incar EDIFF=1e-8`, which the setup records (`ediff`, `ediff_from` in
+  the manifest). One non-magnetic cell was measured; the parse's own
+  signal-to-noise is the check on any other.
 - **LCALCEPS at these displacements is mostly noise**, and 7% below
-  LEPSILON. Those four runs used `vasp_gam`; the others `vasp_std`.
+  LEPSILON, so the setup warns at a `--distance` below 0.02 Å
+  (`ir.LCALCEPS_MIN_DISTANCE_ANG`). At 0.02 Å it is 3.4 times the noise,
+  just above the parse's warning level, and nothing larger was measured.
+  Those four runs used `vasp_gam`; the others `vasp_std`.
+- The twenty tensors are a fixture
+  (`tests/data/CdTe_eps_displacement_noise.json`), and the table is
+  recomputed from them in `tests/test_atomic_raman.py`.
 
 **What it costs.** Six dielectric runs per displaced atom, against two per
 mode for per-mode Raman, so per-mode Raman stays cheaper for up to
@@ -1162,6 +1184,19 @@ eps is divided by the one denominator sqrt(eps_on) + sqrt(eps_off). A
 first-order expansion's residual would grow with density, to 18% at
 1e20 cm^-3 on the fixture.
 
+**A spin-polarised host is refused.** Every check above was made on
+`ISPIN = 1` output. The model carries the spin index throughout, but no
+spin-polarised `WAVEDER` has been compared with VASP's own eps2, so the
+order of its two spin blocks is pymatgen's assumption rather than
+something measured. `spec tas parse`, `defect` and `kinetics` therefore
+stop on `ISPIN = 2` and say why. `--allow-spin-polarised`
+(`allow_spin_polarised=True`) reads the run anyway: it warns, writes
+`spin_polarised: not validated ...` into the spectrum's metadata, and
+leaves the eps2 self-check as the only evidence that the file was read
+correctly, so keep `--no-vasp-check` off with it. A non-magnetic cell
+that was merely run with `ISPIN = 2` is better rerun with `ISPIN = 1`.
+`LNONCOLLINEAR`/`LSORBIT` runs are refused with no waiver.
+
 **Defects: added to the host, never run through it.** A defect
 supercell's in-gap states need occupations of their own, set by capture
 rather than by a quasi-Fermi level. Its defect concentration, ~4-5e20
@@ -1233,9 +1268,9 @@ defects:
 ```
 
 With a `doped:` block (`thermodynamics`, `chempot_limit`,
-`annealing_temperature`, `bulk_dos`, `gap_tolerance`) in place of
-`dark_fermi_level`, every defect's dark state and concentration come from
-doped, at one Fermi level. Every defect has capture coefficients (their
+`annealing_temperature`, `bulk_dos`, `gap_tolerance`,
+`fixed_concentrations`) in place of `dark_fermi_level`, every defect's dark
+state and concentration come from doped, at one Fermi level. Every defect has capture coefficients (their
 shared SRH steady state) or none does (`light_populations`, for `tas
 defect` only). The file is read by `defects_file.py`, which `spec sample`
 shares (next section). It refuses a key it would not use: `transition_levels`
@@ -1270,12 +1305,28 @@ spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 4 \
 (cm⁻³, every charge state), the Fermi level's source, the measurement and
 annealing temperatures, equilibrium against frozen-in totals, the population
 dropped with charge states that have no data, and whether neutrality was
-*solved by doped*, *externally imposed*, or *not checked*. A file
-`concentration` given while doped solves the Fermi level replaces doped's
-total without re-solving it (doped's public solver takes chemical
-potentials, not a fixed total): this is warned about and recorded as
-`externally_imposed`, not as a charge-neutral state. Before this version it
-was silent; the numbers are unchanged.
+*solved by doped*, *solved at the fixed totals*, *externally imposed*, or
+*not checked*. A file `concentration` given while doped solves the Fermi
+level replaces doped's total without re-solving it: this is warned about
+and recorded as `externally_imposed`, not as a charge-neutral state. Before
+this version it was silent; the numbers are unchanged.
+
+**A dopant at its measured concentration** goes under the doped block
+instead, `fixed_concentrations: {v_Cd: 1.0e17}` (doped's defect names,
+cm⁻³, every charge state together; `annealing_temperature` is needed).
+Those totals are held during the anneal and after the quench, and the Fermi
+level is solved with them there at both: the other defects freeze in at the
+Fermi level the dopant gives the anneal, and the charge-state fractions are
+the neutral ones. In Te-rich CdTe at 873 K, V_Cd held at 10¹⁷ cm⁻³ (35 times
+its own total) lowers the anneal's Fermi level by 0.246 eV and freezes in
+696 times more of each 2+ donor. doped 3.2.1 itself fixes a concentration
+only after the anneal and only through py-sc-fermi; this is
+`from_doped.anneal_with_fixed_totals`, on doped's public concentrations and
+carrier densities. It returns doped's own anneal and quench when the total
+fixed is doped's own (to 10⁻⁷ eV), and agrees with the py-sc-fermi route to
+10⁻⁷ eV and 7 × 10⁻⁷ of every total. The limit: a fixed defect does not
+crowd the free ones off its site (doped's site competition is the one of
+its unscaled concentrations), an error of the order of its site fraction.
 
 **Charged IR states and their Born charges** (new): `born_from: {q: DIR}`
 per defect names the neutral-count donor of each charged state, relative to
@@ -1294,11 +1345,12 @@ doped:
   thermodynamics: CdTe_thermo.json.gz
   chempot_limit: CdTe-Te
   annealing_temperature: 873        # quenched; leave out for equilibrium
+  # fixed_concentrations: {v_Cd: 1.0e17}   # held at 873 K and after, neutrality solved with it
 defects:
   v_Cd:
     dirs: {0: vCd0/ir, -1: vCd-1/ir, -2: vCd-2/ir}
   Te_Cd:
-    concentration: 1.0e16           # overrides doped's, recorded
+    concentration: 1.0e16           # overrides doped's without re-solving, recorded
     dirs: {2: TeCd+2/ir, 1: TeCd+1/ir, 0: TeCd0/ir}
 ```
 
@@ -1552,12 +1604,31 @@ N_X the mean strain is ε̄_ij = Σ_X N_X S_ijkl P_kl^X; in a cubic host,
   a0 the print, +13.27 kB, agrees with −dE/dV from the three energies,
   +14.58 kB. So `xrd.VASP_STRESS_SIGN` is −1; `--vasp-stress-sign`
   overrides it, recorded.
-- Elastic constants are given (`--elastic C11 C12 C44`, cubic) or read
+- Elastic constants are given (`--elastic C11 C12 C44`, cubic), read
   from a VASP IBRION = 6, ISIF = 3 OUTCAR ("TOTAL ELASTIC MODULI", whose
-  rows VASP orders XX YY ZZ XY YZ ZX; they are put in Voigt order). Cubic
-  constants for a non-cubic host are warned about: that is an isotropic
-  approximation. `--no-strain` leaves the lattice alone and keeps the
-  amplitudes.
+  rows VASP orders XX YY ZZ XY YZ ZX; they are put in Voigt order), or
+  read from a JSON file (`--elastic-tensor`: the 6×6 in GPa, Voigt order,
+  as `xrd.elastic_tensor_from_strains` builds it from ± strained statics
+  when IBRION = 6 is too expensive). Cubic constants for a non-cubic host
+  are warned about: that is an isotropic approximation. `--no-strain`
+  leaves the lattice alone and keeps the amplitudes.
+- **The cell the constants were measured on is compared with the defects'
+  host supercell.** The constants are that cell's, and the stresses are
+  the host's. `--elastic-outcar` carries its cell and stress, and so does
+  an `--elastic-tensor` file written from `elastic_tensor_from_strains`
+  (its `cell`); for constants that come without one, `--elastic-cell`
+  names the OUTCAR of the run they came from, or a structure file. The
+  record's `elastic_tensor_cell` has both cells, the integer supercell
+  matrix between them, the strain from one to the other, the volume
+  change and the pressure difference, and above 0.5% linear strain it
+  warns. That threshold is a choice, not a measurement. NFPP is the case
+  this was written for: its tensor was measured on the DFPT cell (18.39 ×
+  10.77 × 6.60 Å), its defects sit in a host of 18.00 × 10.61 × 6.49 Å,
+  and the two are 2.1% and 5.9 GPa apart. How far that moves the constants
+  is not estimated. Constants given without a cell are not compared, and
+  the record says so; a host that is not an integer supercell of the
+  constants' cell in the same orientation gets lengths, angles and
+  pressures recorded, and no strain.
 
 **Charged defects.** The pressure of a charged periodic cell is not
 uniquely defined (Bruneval, Varvenne, Crocombette & Clouet, PRB 91,

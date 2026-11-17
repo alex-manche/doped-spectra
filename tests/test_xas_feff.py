@@ -429,6 +429,118 @@ def test_feff_manifest_of_a_neutral_structure_records_no_dropped_charge(vcd, tmp
     assert "net_charge_dropped" not in manifest["provenance"]
 
 
+# --- spin: FEFF runs without it, and the manifest says so (G3) ---------
+
+
+@pytest.fixture
+def nfpp_like():
+    """Na, Fe, P and O in one cell, with a dopant on an Fe site: the
+    composition of the NFPP campaign, whose Fe is high-spin in the DFT and
+    whose FEFF clusters were all run without spin."""
+    structure = Structure(
+        Lattice.orthorhombic(6.2, 6.9, 5.0), ["Na", "Na", "Fe", "Fe", "P", "P", "O", "O", "O", "O"],
+        [[0, 0, 0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.0], [0.75, 0.75, 0.5], [0.1, 0.6, 0.25],
+         [0.6, 0.1, 0.75], [0.2, 0.45, 0.2], [0.7, 0.95, 0.7], [0.45, 0.2, 0.7], [0.95, 0.7, 0.2]],
+    )
+    structure.make_supercell([2, 2, 2])
+    structure.replace(2, "Ti")
+    return structure
+
+
+def _spin_warnings(records) -> list[str]:
+    return [str(w.message) for w in records if "without spin" in str(w.message)]
+
+
+def test_every_feff_manifest_records_that_spin_is_not_treated(nfpp_like, tmp_path, recwarn):
+    """FEFF is run here without a SPIN card and with zero spin amplitudes
+    on POTENTIALS, whatever the source calculation did. The manifest says
+    so, and says what is known about the source -- nothing, for a bare
+    structure, which is not grounds for a warning."""
+    out = tmp_path / "xas"
+    generate_xas_calculation(nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0)
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"] == "none"
+    assert provenance["source_magnetism"] == "unknown"
+    assert "SPIN" not in (out / "site-002" / "PARAMETERS").read_text()
+    assert not _spin_warnings(recwarn)
+
+
+def test_a_magnetic_source_warns_that_feff_runs_without_spin(nfpp_like, tmp_path):
+    out = tmp_path / "xas"
+    reason = "the source calculation set ISPIN=2 with non-zero MAGMOM"
+    with pytest.warns(UserWarning, match="without spin") as caught:
+        generate_xas_calculation(
+            nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0,
+            source_magnetism=("magnetic", reason),
+        )
+    (message,) = _spin_warnings(caught)
+    assert reason in message and "spin_treatment" in message
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"] == "none"
+    assert provenance["source_magnetism"] == "magnetic"
+    assert provenance["source_magnetism_why"] == reason
+
+
+def test_moments_on_the_structure_count_as_a_magnetic_source(nfpp_like, tmp_path):
+    """A structure read with its moments (an OUTCAR's, a Materials Project
+    entry's) says the source was magnetic without an INCAR to ask."""
+    moments = [4.3 if site.specie.symbol == "Fe" else 0.0 for site in nfpp_like]
+    nfpp_like.add_site_property("magmom", moments)
+    out = tmp_path / "xas"
+    with pytest.warns(UserWarning, match="without spin"):
+        generate_xas_calculation(nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0)
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["source_magnetism"] == "magnetic"
+    assert "magmom" in provenance["source_magnetism_why"]
+
+
+def test_a_non_magnetic_source_does_not_warn_about_spin(nfpp_like, tmp_path, recwarn):
+    out = tmp_path / "xas"
+    generate_xas_calculation(
+        nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0,
+        source_magnetism=("non_magnetic", "the source calculation set ISPIN=1"),
+    )
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert (provenance["spin_treatment"], provenance["source_magnetism"]) == ("none", "non_magnetic")
+    assert not _spin_warnings(recwarn)
+
+
+def test_a_spin_card_of_the_users_is_recorded_with_what_it_lacks(nfpp_like, tmp_path):
+    """SPIN can be set with feff_tags, but the POTENTIALS card written
+    here has a spin amplitude of zero on every potential, so the record
+    names both, and the magnetic source still warns."""
+    out = tmp_path / "xas"
+    with pytest.warns(UserWarning, match="without spin"):
+        generate_xas_calculation(
+            nfpp_like, None, "Ti", out, backend="feff", cluster_radius=4.0,
+            feff_tags={"SPIN": "2"}, source_magnetism=("magnetic", "ISPIN=2 with non-zero MAGMOM"),
+        )
+    provenance = yaml.safe_load((out / "xas_manifest.yaml").read_text())["provenance"]
+    assert provenance["spin_treatment"].startswith("SPIN 2")
+    assert "spinph" in provenance["spin_treatment"]
+
+
+def test_parsed_feff_spectra_carry_the_spin_record(vcd, tmp_path):
+    out = tmp_path / "xas"
+    result = generate_xas_calculation(vcd, None, "Te", out, backend="feff", cluster_radius=5.0)
+    for entry in result["entries"]:
+        if entry["is_representative"]:
+            _write_fake_xmu(out / entry["dir"])
+    parsed = parse_xas_calculation(out)
+    assert parsed["total"].metadata["spin_treatment"] == "none"
+    assert all(s.metadata["spin_treatment"] == "none" for s in parsed["sites"].values())
+
+
+def test_the_other_backends_refuse_source_magnetism(vcd, tmp_path, fake_potcar):
+    """It is the FEFF route's record: VASP inherits ISPIN and MAGMOM
+    through its INCAR instead."""
+    with pytest.raises(ValueError, match="does not use source_magnetism"):
+        generate_xas_calculation(
+            vcd, fake_potcar, "Te", tmp_path / "xas", backend="vasp",
+            source_magnetism=("magnetic", "ISPIN=2"),
+        )
+
+
 def test_defect_coords_without_a_radius_says_what_to_add(vcd, tmp_path):
     with pytest.raises(ValueError, match=r"Add max_radius \(CLI: --max-radius\)"):
         generate_xas_calculation(

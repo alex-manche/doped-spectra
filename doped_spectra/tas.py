@@ -53,10 +53,17 @@ primitive cell, Γ-centred 4x4x4 mesh), which ship here under
   bands. Parsing checks this for each calculation, and asks for LVEL
   when a pump-induced change reaches beyond the block.
   ``inputs.tas_incar`` still sets LVEL, which removes the limit.
-- Not checked: VASP 6.6.x's WAVEDER (TODO(first real 6.6.0 output));
-  a spin-polarised calculation. LNONCOLLINEAR/LSORBIT are refused: a
-  spinor band holds one electron, not two, and the model assumes the
-  collinear spin factor.
+- Not checked: VASP 6.6.x's WAVEDER (TODO(first real 6.6.0 output)).
+- A spin-polarised calculation (ISPIN = 2) is refused: no spin-polarised
+  WAVEDER has been compared with VASP's own eps2 here, so the order of
+  its spin blocks is pymatgen's assumption, not something measured.
+  ``allow_spin_polarised=True`` reads one anyway, with a warning and a
+  record in the metadata; the self-check of part 0 still runs on it, and
+  is then the only evidence there is. The model itself carries the spin
+  index throughout (spin factor 1, one quasi-Fermi level pair shared by
+  both channels).
+- LNONCOLLINEAR/LSORBIT are refused outright: a spinor band holds one
+  electron, not two, and the model assumes the collinear spin factor.
 
 1. The model
 ------------
@@ -523,6 +530,7 @@ def parse_tas_calculation(
     check_against_vasp: bool = True,
     metadata: dict | None = None,
     allow_unconverged: bool = False,
+    allow_spin_polarised: bool = False,
 ) -> OpticalTransitions:
     """Read a completed LOPTICS calculation (``vasprun.xml`` +
     ``WAVEDER``) into ``OpticalTransitions``.
@@ -554,6 +562,11 @@ def parse_tas_calculation(
         occupations are those of an unfinished density. A two-stage run's
         ALGO = Exact, NELM = 1 stage passes, and its ``*.stage1`` ground
         state is checked.
+    allow_spin_polarised
+        Read an ISPIN = 2 run anyway, with a warning, recorded in
+        ``metadata["spin_polarised"]``. By default it is refused: no
+        spin-polarised WAVEDER has been checked against VASP here (module
+        docstring, part 0). Keep ``check_against_vasp`` on with it.
 
     Raises
     ------
@@ -561,7 +574,8 @@ def parse_tas_calculation(
         No ``vasprun.xml``/``WAVEDER`` in ``root``.
     ValueError
         No LOPTICS dielectric function; a non-collinear calculation; a
-        WAVEDER whose shape does not match the calculation; or a failed
+        spin-polarised one without ``allow_spin_polarised``; a WAVEDER
+        whose shape does not match the calculation; or a failed
         self-check.
     """
     from pymatgen.electronic_structure.core import Spin
@@ -590,13 +604,36 @@ def parse_tas_calculation(
                 "supported: a spinor band holds one electron, not two, and the "
                 "occupation model here assumes the collinear spin factor."
             )
+    ispin = int(parameters.get("ISPIN", 1))
+    spin_record = {}
+    if ispin == 2:
+        unvalidated = (
+            "no spin-polarised WAVEDER has been compared with VASP's own eps2 by this "
+            "package, so the order in which its two spin blocks are read is an assumption"
+        )
+        if not allow_spin_polarised:
+            raise ValueError(
+                f"{vasprun_path}: ISPIN = 2. A spin-polarised calculation is not read by default: "
+                f"{unvalidated}. If the two channels are the same (a non-magnetic cell run with "
+                "ISPIN = 2), rerun the LOPTICS step with ISPIN = 1. To read this one anyway, pass "
+                "allow_spin_polarised=True (--allow-spin-polarised) and keep the self-check on: "
+                "it is then the only evidence that the file was read correctly."
+            )
+        warnings.warn(
+            f"{vasprun_path}: reading a spin-polarised (ISPIN = 2) LOPTICS run, which is not "
+            f"validated: {unvalidated}."
+            + ("" if check_against_vasp else " The self-check against VASP's eps2 is off as well, "
+                                             "so nothing here checks the read."),
+            stacklevel=2,
+        )
+        spin_record = {"spin_polarised": f"not validated: {unvalidated}; accepted with "
+                                         "allow_spin_polarised=True"}
     if not vasprun.dielectric_data:
         raise ValueError(
             f"{vasprun_path} has no frequency-dependent dielectric function; "
             "this does not look like a LOPTICS=.TRUE. calculation."
         )
 
-    ispin = int(parameters.get("ISPIN", 1))
     spins = [Spin.up, Spin.down][:ispin]
     bands = np.stack([vasprun.eigenvalues[spin] for spin in spins], axis=-1)  # (nk, nb, 2, ns)
     eigenvalues = np.ascontiguousarray(np.moveaxis(bands[:, :, 0, :], 0, 1))  # (nb, nk, ns)
@@ -661,6 +698,7 @@ def parse_tas_calculation(
             "waveder_stored_bands": stored_bands,
             "calculation_ismear": parameters.get("ISMEAR"),
             "calculation_sigma_eV": parameters.get("SIGMA"),
+            **spin_record,
             **gate.provenance(),
             **(metadata or {}),
         },

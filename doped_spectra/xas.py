@@ -336,6 +336,7 @@ def generate_xas_calculation(
     gpaw_core_hole: float = 0.5,
     gpaw_fwhm: float = 0.5,
     gpaw_dks_energies: dict[int, float] | None = None,
+    source_magnetism: tuple[str, str] | None = None,
 ) -> dict:
     """Write one calculation per inequivalent ``absorber_species`` site (or
     per truncation bucket, see the module docstring), plus
@@ -445,6 +446,15 @@ def generate_xas_calculation(
         non-magnetic closed-shell hosts and the K edge are supported.
         Each site gets ``gpaw_input.json``, ``generate_setup.py`` and
         ``run_gpaw.py``. See ``docs/gpaw.md`` for execution and convergence.
+    source_magnetism
+        ``backend="feff"`` only. ``(state, reason)`` for the calculation the
+        structure came from, as ``from_doped.magnetic_state`` returns it
+        (``from_doped.for_calculation`` and the CLI's doped route pass it).
+        FEFF is run without spin here, so the manifest records
+        ``spin_treatment: none`` beside this, and a ``"magnetic"`` source is
+        warned about. Left out, ``magmom`` site properties on the structure
+        decide, else the source is recorded as unknown
+        (``backends/feff.py``, "Spin").
 
     Returns
     -------
@@ -462,6 +472,7 @@ def generate_xas_calculation(
         feff_spectrum=feff_spectrum, feff_tags=feff_tags, gpaw_settings=gpaw_settings,
         gpaw_core_hole=gpaw_core_hole, gpaw_fwhm=gpaw_fwhm,
         gpaw_dks_energies=gpaw_dks_energies,
+        source_magnetism=tuple(source_magnetism) if source_magnetism is not None else None,
     )
     sites = inequivalent_absorber_sites(structure, absorber_species, symprec=symprec)
     far_indices: set[int] = set()
