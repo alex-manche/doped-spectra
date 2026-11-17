@@ -1051,6 +1051,35 @@ def test_final_state_reorders_per_atom_tags_onto_the_right_atoms(
         )
 
 
+def test_final_state_remaps_tags_given_as_arrays_and_tuples(
+    three_species, three_species_potcar, tmp_path
+):
+    """An array is a list of values as much as a list is. Taken for a
+    scalar, "which the split does not touch", an array LDAUL went to the
+    INCAR one value short and in brackets, and an array MAGMOM unpermuted."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    marked = 7
+    moments = [1.0 if i == marked else 0.0 for i in range(len(three_species))]
+    as_text, as_arrays = tmp_path / "text", tmp_path / "arrays"
+    _final_state(
+        three_species, three_species_potcar, as_text,
+        LDAUL="2 -1 -1", LDAUU="4.0 0.0 0.0", MAGMOM=" ".join(map(str, moments)),
+    )
+    _final_state(
+        three_species, three_species_potcar, as_arrays,
+        LDAUL=np.array([2, -1, -1]), LDAUU=(4.0, 0.0, 0.0), MAGMOM=np.array(moments),
+    )
+    site_dirs = sorted(path.name for path in as_text.glob("site-*"))
+    assert site_dirs and site_dirs == sorted(path.name for path in as_arrays.glob("site-*"))
+    for name in site_dirs:
+        expected = Incar.from_file(as_text / name / "INCAR")
+        written = Incar.from_file(as_arrays / name / "INCAR")
+        assert written["LDAUL"] == expected["LDAUL"] == [2, 2, -1, -1]
+        assert written["LDAUU"] == expected["LDAUU"]
+        assert written["MAGMOM"] == expected["MAGMOM"]
+
+
 def test_final_state_raises_rather_than_writing_a_tag_it_cannot_remap(
     three_species, three_species_potcar, tmp_path
 ):

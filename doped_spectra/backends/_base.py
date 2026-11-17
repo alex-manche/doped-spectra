@@ -32,10 +32,15 @@ class XASOptions:
     scf_radius: float | None = None
     feff_spectrum: str = "XANES"
     feff_tags: dict | None = None
+    feff_site_scf: dict | None = None
     gpaw_settings: dict | None = None
     gpaw_core_hole: float = 0.5
     gpaw_fwhm: float = 0.5
     gpaw_dks_energies: dict[int, float] | None = None
+    #: ``(state, reason)`` as ``from_doped.magnetic_state`` returns it: what
+    #: the calculation the structure came from did about spin. FEFF records
+    #: it; VASP inherits ISPIN and MAGMOM through its INCAR instead.
+    source_magnetism: tuple[str, str] | None = None
 
     def reject_unused(self, backend: str, accepted: set[str]) -> None:
         """Reject non-default settings that the selected engine cannot use."""

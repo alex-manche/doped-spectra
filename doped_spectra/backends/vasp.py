@@ -1,5 +1,6 @@
 """VASP XAS inputs and output parsing; shared analysis lives in xas.py."""
 
+import re
 import warnings
 from pathlib import Path
 from typing import Sequence
@@ -10,7 +11,7 @@ from pymatgen.io.vasp.inputs import Kpoints, Poscar
 
 from ..dielectric import isotropic_average, read_frequency_dependent_dielectric_function
 from .._files import copy_potcar_if_needed
-from ..inputs import optical_incar, xas_sch_incar
+from ..inputs import optical_incar, plain_incar_value, xas_sch_incar
 from ..vasp_binary import is_single_gamma_kpoint, vasp_binary_for
 from ..vasp_electrons import neutral_nelect, resolve_nbands, split_potcar_blocks
 from ._base import OpticalData, OpticalOptions, OpticalSetup, XASCurve, XASOptions, XASParser, XASSetup
@@ -317,7 +318,7 @@ def remap_incar_for_absorber_split(
     tags are permuted. Anything list-valued that is neither, or whose
     kind cannot be told from its length, **raises naming the tag**: this
     package would rather stop than write an INCAR whose numbers refer to
-    a cell that no longer exists.
+    a cell that no longer exists. A tuple or an array is list-valued too.
     """
     from pymatgen.io.vasp.inputs import Incar, Poscar
 
@@ -366,11 +367,10 @@ def remap_incar_for_absorber_split(
 
     remapped: dict = {}
     for tag, value in settings.items():
-        expanded = Incar.proc_val(tag, value) if isinstance(value, str) else value
-        if not isinstance(expanded, (list, tuple)):
+        expanded = Incar.proc_val(tag, value) if isinstance(value, str) else plain_incar_value(value)
+        if not isinstance(expanded, list):
             remapped[tag] = value  # scalar: the split does not touch it
             continue
-        expanded = list(expanded)
 
         if tag in _PER_SPECIES_INCAR_TAGS:
             remapped[tag] = _per_species(tag, expanded)
@@ -478,8 +478,10 @@ def core_level_shift_from_outcar(
     a defect/absorber calculation and a bulk one (Van de Walle &
     Neugebauer's defect-formation-energy alignment trick, reused here
     verbatim; this OUTCAR block ("average (electrostatic) potential at
-    core") is a standard VASP output, not XAS-specific -- present in any
-    calculation, and read via ``pymatgen.io.vasp.outputs.Outcar.
+    core") is a standard VASP output, not XAS-specific -- but VASP 6.6.0
+    leaves it out of an ICORELEVEL run, the core-hole run included, so
+    there it is read from another run of the same cell (the refusal says
+    which). Read via ``pymatgen.io.vasp.outputs.Outcar.
     read_avg_core_poten`` rather than a hand-rolled parser -- via
     ``_outcar.load_outcar_for_reading``, not a bare ``Outcar(outcar_path)``,
     see that module's docstring for why).
@@ -493,14 +495,14 @@ def core_level_shift_from_outcar(
     ``allow_unconverged=True`` (``_convergence.py``).
     """
     from .._convergence import require_scf_converged, scf_gate
-    from .._outcar import load_outcar_for_reading
+    from .._outcar import load_outcar_for_reading, no_core_potentials_message
 
     with scf_gate(allow_unconverged):
         require_scf_converged([outcar_path], "core-potential runs")
     outcar = load_outcar_for_reading(outcar_path)
     core_potentials = outcar.read_avg_core_poten()
     if not core_potentials:
-        raise ValueError(f"No core-potential data found in {outcar_path}")
+        raise ValueError(no_core_potentials_message(outcar_path))
     last_step = core_potentials[-1]
     if not 0 <= reference_site_index < len(last_step):
         raise IndexError(
@@ -565,5 +567,41 @@ def read_optical(root: Path, manifest: dict | None, outcar_name: str,
     if not path.exists():
         raise FileNotFoundError(path)
     data = read_frequency_dependent_dielectric_function(path)
-    return OpticalData(data.energies_eV, data.eps, structure,
-                       {"local_field_effects": False, "response_approximation": "independent_particle"})
+    metadata = {"local_field_effects": False, "response_approximation": "independent_particle"}
+    # VASP 6.6.0 prints a LOPTICS table to OUTCAR at every 10th of its NEDOS
+    # energies (300 rows for NEDOS = 3000); vasprun.xml holds them all and
+    # is not read here. Checked here and not in the shared reader: a
+    # core-hole run's table is on CH_NEDOS points, more than its NEDOS.
+    nedos, points = _outcar_nedos(path), len(data.energies_eV)
+    if nedos is not None and 1 < points < nedos:
+        step = float(np.median(np.diff(data.energies_eV)))
+        cshift = ((manifest or {}).get("provenance") or {}).get("cshift")
+        against = "" if cshift is None else f", against the run's broadening of CSHIFT = {float(cshift):g} eV"
+        warnings.warn(
+            f"{path} holds the dielectric function at {points} of the run's NEDOS = {nedos} energies, "
+            f"{step:.3g} eV apart{against}. VASP prints a thinned table to OUTCAR and every point only to "
+            "vasprun.xml, which this package does not read for optics, so the spectrum is on the coarse "
+            "grid: a feature narrower than that step is sampled at a point or two, and a peak position "
+            "is known no better than the step.",
+            UserWarning, stacklevel=2,
+        )
+        metadata["outcar_energy_grid"] = {"points_read": points, "nedos": nedos, "step_eV": step}
+    return OpticalData(data.energies_eV, data.eps, structure, metadata)
+
+
+_OUTCAR_NEDOS_RE = re.compile(r"number of dos\s+NEDOS\s*=\s*(\d+)")
+
+
+def _outcar_nedos(path: Path) -> int | None:
+    """NEDOS as the OUTCAR's parameter listing prints it; None for a file
+    without that line."""
+    from monty.io import zopen
+
+    with zopen(path, "rt", errors="replace") as handle:
+        for line in handle:
+            match = _OUTCAR_NEDOS_RE.search(line)
+            if match:
+                return int(match.group(1))
+            if "DIELECTRIC FUNCTION" in line:  # the listing comes before any table
+                break
+    return None

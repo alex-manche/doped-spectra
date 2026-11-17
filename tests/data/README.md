@@ -37,6 +37,7 @@ Generated: **2026-08-12** (per each OUTCAR's own `executed on` timestamp).
 | `La2Ti2Se2O5_latiose/` (`dfpt_IBRION8/`, `elastic_IBRION6/`, `loptics/`, `phonopy_setup/`, `reference.json`, `provenance.yaml`) | **La2Ti2Se2O5** ("latiose", Ln-M-O-Ch), 11 atoms, body-centred tetragonal with c along z, point symmetry D4h; PBEsol, ENCUT 620; IBRION 8 and IBRION 6 (ISIF 3) on a Γ-centred 11×11×11 mesh, LOPTICS (`NEDOS=2000 CSHIFT=0 ICORELEVEL=1`) on 7×7×7 | IR from DFPT (both the vasprun.xml and the OUTCAR route), elastic moduli, optics, the IR parse's refusal of a phonopy setup without outputs (`tests/test_lnmoch_fixture.py`) | CdTe is cubic: its three shear constants are equal, so a wrong Voigt reordering of VASP's XY YZ ZX columns cannot show, and its DFPT runs are 6.6.0 only. These are **VASP 5.4.4** (2023), whose OUTCAR prints every NEDOS point. Their Born tensors are symmetric by site symmetry, so they cannot test the tensors' orientation. The group's runs, owner agreed 2026-11-17; extracted by `scripts/lnmoch_fixtures/extract_fixture.py`, which cuts the OUTCARs' band-energy tables and vasprun.xml's `<projected>` and refuses to write unless every reader gives the same result on the cut copies as on the originals. Sources and SHA-256 in `provenance.yaml`. |
 | `CdTe_vCd-2_charged_pair/` (`bulk/` and `defect/`, each `OUTCAR`+`POSCAR`+`INCAR`+`KPOINTS`, plus `parsed_entry.json`) | CdTe 64 atoms + v_Cd(−2), Cd31Te32, `NELECT=566`, static PBE SCF, ENCUT 450, Γ-centred 2×2×2, **`LVHAR=.TRUE.`** | Potential alignment, eFNV branch + two-route cross-check | The archived charged run has no core-potential block, so `doped` could only take the FNV route. This pair was **recomputed so both schemes run on the same potentials**. VASP **6.6.0**, executed **2026-09-18**. See below. |
 | `CdTe_vCd0_IR_near/` | the relaxed neutral Cd vacancy, Cd31Te32 (63 atoms): the 168 statics of the 28 atoms within 6 Å (±0.01 Å along x, y, z), trimmed and gzipped; the Born charges; the full 378-static result (`reference_full_fd.json`); `provenance.yaml` with the SHA-256 of every source file | Hybrid Hessian on a real defect (`tests/test_vcd0_hybrid_scripts.py`, `scripts/vCd0_hybrid_hessian/`, `studies/2026-10-15_vCd0_mlip/check.py`) | The Te–Te dimer and two Cd moved 0.5 Å are what the fillers must get right; bulk has neither. `ISPIN=2`, ENCUT 450, Γ only. VASP **6.6.0**, run **2026-08-12**; extracted **2026-10-18** by `scripts/vCd0_hybrid_hessian/extract_fixture.py` at 2f32dff from `cdte_ir/pbe/v_Cd_0/_IR` on BlueBEAR. |
+| `CdTe_eps_displacement_noise.json` | bulk CdTe 64 atoms with one Cd moved ±0.005, 0.01, 0.02 and 0.04 Å along x: the electronic dielectric tensor of 20 statics (LEPSILON at EDIFF 1e-8 and 1e-6, LCALCEPS at 1e-8), `ISPIN=2` with zero moments, ENCUT 450, Γ only | The `--with-epsilon` defaults (`ir.WITH_EPSILON_EDIFF`, `ir.LCALCEPS_MIN_DISTANCE_ANG`; `tests/test_atomic_raman.py`) | Undisplaced bulk has no dε/du to stand above the noise. The nine numbers of each tensor as `vasprun.xml` prints them, with the SHA-256 of each source file. VASP **6.6.0**, run **2026-10-18** (BlueBEAR job 57850494 and its resubmission; inputs from `studies/2026-10-15_eps_displacement_noise/generate.py`), extracted **2026-11-15**. |
 | `CdTe_sign_a0.99_ISPIN2_OUTCAR`, `CdTe_sign_a1.01_ISPIN2_OUTCAR`, `CdTe_elastic_IBRION6_ISPIN2_OUTCAR.gz` | primitive CdTe (2 atoms) at 0.99 and 1.01 of a0 = 6.5434 Å, statics; and at a0, `IBRION=6`, `ISIF=3`; `ISPIN=2`, ENCUT 450, Γ-centred 8×8×8 | XRD: the sign of VASP's printed stress (`xrd.VASP_STRESS_SIGN`), the elastic-moduli reader | Bulk, but strained: no other fixture has two volumes, and ISPIN = 1 stresses of this build are wrong. VASP **6.6.0**, executed **2026-10-17** (BlueBEAR job 57845878; inputs from `studies/2026-10-15_xrd_stress_sign/generate.py`). |
 | `CdTe_doped_thermo/CdTe_LZ_thermo_wout_meta.json.gz` | CdTe intrinsic defects (v_Cd, v_Te, Cd_Te, Te_Cd, Cd_i, Te_i), band gap 1.499 eV, chemical potential limits `Cd-CdTe` and `CdTe-Te`, bulk DOS included | Dark defect state for TAS (`from_doped.dark_defect_state`) | Not VASP output at all: a doped `DefectThermodynamics`, parsed by doped from its authors' CdTe runs. **doped's own example**, so doped's numbers are the reference. See below. |
 | `CdTe_prim_LOPTICS/lvel_isym0/`, `CdTe_prim_LOPTICS/no_lvel_symmetry_on/` (each `vasprun.xml.gz` + `WAVEDER`) | CdTe **primitive cell** (2 atoms), PBE, Γ-centred 4×4×4, `LOPTICS=T NBANDS=24 NEDOS=2000 ISMEAR=0 SIGMA=0.05`. `lvel_isym0` adds `LVEL=T ISYM=0` (36 k-points); `no_lvel_symmetry_on` has neither (8 irreducible k-points) | Transient absorption (`tas.py`) | TAS needs a WAVEDER on a dense mesh, which the Γ-only 64-atom cells cannot give. These are **PyTASER's own fixtures**, so they are also the reference for its numbers. VASP **6.3.0**, not 6.6.0. See below. |
@@ -408,16 +409,28 @@ file's `test_pin_against_real_outcar_final_state` (skipped) for why
 
 ### `CdTe_bulk_XAS_TeK_OUTCAR` + `CdTe_bulk_XAS_manifest.yaml` (XAS)
 
-**This is the fixture that surfaced the NBANDS bug this task fixed.** It
-was run at VASP's ground-state-default `NBANDS=346` for `NELECT=577` (only
-~57 unoccupied bands) — an X-ray absorption spectrum is the matrix element
-into *empty* conduction-band states, so this starves it: the parsed
+**This is the fixture that surfaced the NBANDS default this task fixed.**
+It was run at VASP's ground-state-default `NBANDS=346` for `NELECT=577`
+(only ~57 unoccupied bands) — an X-ray absorption spectrum is the matrix
+element into *empty* conduction-band states, so this starves it: the parsed
 spectrum is 998/1000 exactly zero, the other 2 points ~1e-9 (numerical
 noise). `vasp_electrons.py`'s `resolve_nbands` (used by `xas.py`'s
 `generate_xas_calculation`, shared with `optical.py`/`photoemission.py`)
 now defaults `NBANDS` to a generous `ceil(3 * NELECT / 2)` specifically so
 future real runs don't repeat this — see `vasp_electrons.py`'s
-`NBANDS_MULTIPLIER` comment. Because this specific fixture's
+`NBANDS_MULTIPLIER` comment.
+
+**`NBANDS` is not the whole cause.** The spectrum stayed 998/1000 zero
+after a rerun at `NBANDS=864` on a 2x2x2 k-mesh
+([`docs/xas-diagnosis.md`](../../docs/xas-diagnosis.md)). In this fixture
+the 1,000 points of VASP's default `CH_NEDOS` span 28459-31645 eV, 3.19 eV
+apart, so the ~50 eV near-edge window gets about 16 of them, and more
+bands widen the span further. `CH_AMPLIFICATION` is never set either.
+VASP's own XAS tutorial uses `CH_NEDOS=5000` and scales
+`CH_AMPLIFICATION` with the number of cells. The 2-atom variants in
+`scripts/xas_diagnostics/` test each suspect; they have not been run.
+
+Because this specific fixture's
 spectrum is not physically meaningful, `tests/test_xas.py::
 test_parse_real_outcar_smoke` deliberately only checks that the parser
 reads it without error and produces a well-formed `Spectrum` (right shape,

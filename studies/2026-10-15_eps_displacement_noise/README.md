@@ -90,5 +90,48 @@ at 0.01 Å and 3.4 at 0.02 Å. The first LEPSILON submission failed:
 `vasp_gam` refuses LEPSILON (`docs/pitfalls.md`). The LCALCEPS runs used
 `vasp_gam`, the LEPSILON reruns `vasp_std`.
 
-The package default stays 0.01 Å at EDIFF = 1e-8. The eps tensors are not
-yet kept as a fixture.
+At that reading the package default stayed 0.01 Å at EDIFF = 1e-8 and the
+eps tensors were not kept as a fixture. Both changed on 2026-11-15: see the
+next section.
+
+## Reading the runs again (2026-11-15): the default becomes EDIFF = 1e-6
+
+The twenty `vasprun.xml` were read again, with the OUTCARs' forces and
+timings, to decide the `--with-epsilon` default. Signal dε_yz/du_x (Å⁻¹),
+noise (rms of the seven forbidden components, Å⁻¹), and their ratio:
+
+| method | EDIFF | u (Å) | signal | noise | signal-to-noise |
+|---|---|---|---|---|---|
+| LEPSILON | 1e-8 | 0.005 | 0.041227 | 7.5e-5 | 550 |
+| LEPSILON | 1e-8 | 0.01 | 0.041230 | 1.7e-5 | 2,420 |
+| LEPSILON | 1e-8 | 0.02 | 0.041216 | 3.7e-5 | 1,130 |
+| LEPSILON | 1e-8 | 0.04 | 0.041161 | 9.5e-6 | 4,330 |
+| LEPSILON | 1e-6 | 0.005 | 0.041231 | 4.9e-4 | 84 |
+| LEPSILON | 1e-6 | 0.01 | 0.041231 | 6.1e-4 | 68 |
+| LEPSILON | 1e-6 | 0.02 | 0.041219 | 8.4e-4 | 49 |
+| LEPSILON | 1e-6 | 0.04 | 0.041164 | 2.6e-4 | 157 |
+| LCALCEPS | 1e-8 | 0.01 | 0.038376 | 0.034 | 1.1 |
+| LCALCEPS | 1e-8 | 0.02 | 0.038308 | 0.012 | 3.4 |
+
+Against the criterion above, at 0.01 Å: EDIFF = 1e-6 gives the signal of
+1e-8 to five figures (within 1%: pass) at a signal-to-noise of 68 (at
+least 30: pass). It is 68 and not 2,420: the looser SCF leaves the value
+alone and raises the noise on each component from 2e-5 to 6e-4 Å⁻¹.
+
+- Forces, which the same statics give for the force constants: the
+  largest difference between EDIFF 1e-6 and 1e-8 is 2e-6 eV/Å at 0.005 to
+  0.02 Å (the OUTCAR prints 1e-6) and 6e-6 at 0.04 Å. The moved Cd's
+  force-constant column differs by at most 1.5e-4 eV/Å² at 0.01 Å, 3e-5
+  of its 4.608 eV/Å² self term (3.0e-4 at 0.005 Å).
+- Cost, eight runs each on 24 ranks: 104.0 core-h at EDIFF 1e-6 against
+  180.5 at 1e-8 (0.58), from 81 to 90 SCF steps against 103 to 110.
+
+So `spec ir setup --with-epsilon` now writes EDIFF = 1e-6 on the
+displacement statics (`ir.WITH_EPSILON_EDIFF`; `--incar EDIFF=1e-8` puts
+the tighter value back, and the manifest records which), at the same
+0.01 Å, and warns for LCALCEPS below 0.02 Å
+(`ir.LCALCEPS_MIN_DISTANCE_ANG`). The tensors are kept as
+`tests/data/CdTe_eps_displacement_noise.json`, with the SHA-256 of each
+`vasprun.xml`, and `tests/test_atomic_raman.py` recomputes the table.
+Not measured: a magnetic or +U cell, LCALCEPS above 0.02 Å, and LCALCEPS
+on `vasp_std`.
