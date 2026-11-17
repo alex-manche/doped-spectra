@@ -1,0 +1,29 @@
+# The dependency floors CI tests against (.github/workflows/tests.yml, job
+# "floors"), used as pip constraints on top of the package's own bounds:
+#   pip install -e ".[all]" -c constraints-floors.txt
+# Everything not named here resolves to the newest version pip allows.
+#
+# pymatgen, doped and pydefect are the floors pyproject.toml declares.
+# phonopy is not: pyproject.toml says >=2.20, which has never been tested;
+# 4.1.0 is the oldest phonopy the suite has been run on (the "db" env,
+# 2026-10-28 and 2026-11-17). galore 0.9.2 is its floor, and the version
+# requirements-lock.txt keeps.
+# numpy, scipy and matplotlib floors are not tested here.
+#
+# pydefect 0.10.1 requires pymatgen-core, which installs many of the same
+# files as pymatgen 2025.10.7; the workflow reinstalls pymatgen last so its
+# own copies are the ones tested (.github/pymatgen_files.py checks).
+#
+# pymatgen-core and pymatgen-analysis-defects are pinned too, at the versions
+# of the env the floors were tested in. With newer ones doped does not import
+# at all: pymatgen-analysis-defects 2026.10.24 (needs pymatgen-core
+# >= 2026.7.31) imports pymatgen.core.local_env, whose pymatgen-core graphs.py
+# wants a pymatgen.core.sites newer than pymatgen 2025.10.7's (first CI run,
+# 2026-11-17: "cannot import name '_decode_properties'").
+pymatgen==2025.10.7
+pymatgen-core==2026.5.18
+pymatgen-analysis-defects==2026.3.20
+doped==3.2.1
+pydefect==0.10.1
+phonopy==4.1.0
+galore==0.9.2
