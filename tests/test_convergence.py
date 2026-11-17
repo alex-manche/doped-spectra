@@ -130,6 +130,44 @@ def test_a_loop_at_nelm_that_met_ediff_converged(tmp_path):
         require_scf_converged([short])
 
 
+def _algo_all_oszicar(steps: int, unlabelled: set[int], last_de: float) -> str:
+    """An ALGO = All loop as VASP 6.6.0 wrote NFPP's: ``SDA:``/``CGA:``
+    steps, and some with `` trl`` in the label's place and no colon.
+
+    Synthetic. The layout is the one the campaign's run scripts were
+    corrected to match on the real files (" trl  11 ...", three letters,
+    no colon, then the step's own number: 2026-10-24_nfpp_irloc_rerun);
+    the columns after the number are assumed to be a labelled step's. A
+    trimmed real OSZICAR should replace this when one can be fetched."""
+    text = _OSZICAR_HEADER
+    for step in range(1, steps + 1):
+        label = " trl" if step in unlabelled else ("SDA:" if step == 1 else "CGA:")
+        de = last_de if step == steps else -1.0e-3
+        text += f"{label}{step:4d}    -0.139900570000E+04   {de: .5E}   {de: .5E}  7776   0.202E-02 0.111E-02\n"
+    return text + "   1 F= -.13990057E+04 E0= -.13990057E+04  d E =-.941599E-02  mag=    95.0000\n"
+
+
+def test_an_algo_all_step_written_without_a_label_is_counted(tmp_path):
+    """NFPP's Mo reference ran to NELM = 300, and a count of its labelled
+    steps gave 291: ALGO = All had written the rest as `` trl`` lines
+    (2026-10-25). This reader takes a loop's length from its last step
+    line's own number, so the lines it missed mattered when the last one
+    was among them: stopped at NELM on a `` trl`` step, the loop read as
+    299 steps, short of NELM, and passed as converged."""
+    incar = "ALGO = All\nNELM = 300\nEDIFF = 1E-8\n"
+    at_nelm = _run(tmp_path, "at_nelm", incar, _algo_all_oszicar(300, {11, 57, 300}, last_de=-2.3e-6))
+    (check,) = scf_convergence(at_nelm)
+    assert check.loops[-1].steps == 300 and check.loops[-1].last_de == pytest.approx(-2.3e-6)
+    with pytest.raises(ValueError, match=r"SCF ran 300 steps, NELM = 300.*last dE -2\.3e-06 eV against EDIFF 1e-08"):
+        require_scf_converged([at_nelm], "test runs")
+
+    # One that stopped short of NELM on an unlabelled step is converged, at that step's number.
+    short = _run(tmp_path, "short", incar, _algo_all_oszicar(125, {11, 125}, last_de=-4.0e-9))
+    assert require_scf_converged([short]) == []
+    (check,) = scf_convergence(short)
+    assert len(check.loops) == 1 and check.loops[0].steps == 125
+
+
 def test_every_ionic_step_is_judged_unless_only_the_last_is_read(tmp_path):
     incar = "NELM = 3\nEDIFF = 1E-06\nIBRION = 2\nNSW = 5\n"
     run = _run(tmp_path, "relax", incar,

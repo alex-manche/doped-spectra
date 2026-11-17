@@ -29,6 +29,27 @@ from doped_spectra.core import Spectrum  # noqa: E402
 requires_nonrad = pytest.mark.skipif(not pl.nonrad_available(), reason="nonrad not installed")
 
 
+def test_a_failed_doped_import_blames_the_version_only_when_it_is_too_old(monkeypatch):
+    """doped 3.2.1 is new enough, so an import that fails under it is not a
+    version problem. Seen in CI at the dependency floors: pymatgen 2025.10.7
+    with pymatgen-analysis-defects 2026.10.24 stops doped importing at all."""
+    import importlib.metadata
+    import sys
+
+    monkeypatch.setitem(sys.modules, "doped.utils.configurations", None)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "3.2.1")
+    with pytest.raises(ImportError) as new_enough:
+        pl._require_doped()
+    assert "from doped 3.2.1, which has it" in str(new_enough.value)
+    assert "pip install" not in str(new_enough.value)
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "3.2.0")
+    with pytest.raises(ImportError) as too_old:
+        pl._require_doped()
+    assert "installed doped version: 3.2.0" in str(too_old.value)
+    assert 'pip install "doped>=3.2.1"' in str(too_old.value)
+
+
 @pytest.fixture
 def cdte() -> Structure:
     return Structure.from_spacegroup(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import warnings
 
+import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
 
@@ -99,6 +100,39 @@ def test_without_force_ispin2_nothing_changes(cdte8):
     incar = phonon_incar()
     assert "ISPIN" not in incar
     assert "MAGMOM" not in incar
+
+
+@pytest.mark.parametrize("as_given", [tuple, np.array], ids=["tuple", "array"])
+def test_a_tuple_or_an_array_setting_is_written_the_way_a_list_is(as_given):
+    """pymatgen writes a list as VASP reads it (``MAGMOM = 2*5.0 2*0.6``)
+    and anything else through ``str``. A tuple came out as ``MAGMOM =
+    (5.0, 5.0, 0.6, 0.6)``, an integer array as ``LDAUL = [ 2 -1]``, and a
+    float-array MAGMOM raised from inside pymatgen. VASP reads none of the
+    bracketed forms as the numbers meant (found 2026-10-21 on a run script
+    that re-emitted an INCAR as ``MAGMOM = [..]``)."""
+    as_lists = {"MAGMOM": [5.0, 5.0, 0.6, 0.6], "LDAUL": [2, -1], "LDAUU": [4.0, 0.0], "DIPOL": [0.5, 0.5, 0.5]}
+    written = phonon_incar({tag: as_given(values) for tag, values in as_lists.items()}).get_str()
+
+    assert written == phonon_incar(as_lists).get_str()
+    assert "MAGMOM = 2*5.0 2*0.6" in written and "LDAUL = 2 -1" in written
+    assert not set("[](),") & set(written)
+
+
+def test_numpy_scalars_reach_the_incar_as_python_ones():
+    incar = cc_static_incar({"NELECT": np.float64(127.0), "NBANDS": np.int64(96), "MAGMOM": [np.float64(0.6)] * 2})
+    assert type(incar["NELECT"]) is float and type(incar["NBANDS"]) is int
+    assert [type(moment) for moment in incar["MAGMOM"]] == [float, float]
+
+
+def test_the_suite_refuses_any_incar_written_with_brackets_or_commas(tmp_path):
+    """``conftest.py`` checks every INCAR a test writes through pymatgen,
+    whichever writer built it; this is that check seen to fire, on an
+    ``Incar`` built round ``inputs._merge``."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    with pytest.raises(AssertionError, match=r"MAGMOM = \(1\.0, -1\.0\)"):
+        Incar({"MAGMOM": (1.0, -1.0)}).write_file(tmp_path / "INCAR")
+    Incar({"SYSTEM": "NFPP (x = 0.05), Ti on Fe1", "MAGMOM": [1.0, -1.0]}).write_file(tmp_path / "INCAR")
 
 
 def test_force_ispin2_is_undone_by_an_exception(cdte8):

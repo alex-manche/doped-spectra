@@ -271,7 +271,9 @@ def test_a_sample_pattern_from_the_defects_file(tmp_path):
                          ("vCd-2", [-12.0, -12.0, -12.0, 0, 0, 0])):
         (tmp_path / name).mkdir()
         _outcar(tmp_path / name / "OUTCAR", stress, volume=round(cell.volume, 4))
-        (cell if name != "bulk" else cell).to(filename=str(tmp_path / name / "CONTCAR"))
+        # fmt given: pymatgen 2025.10.7, the floor, infers it only from a
+        # name with "POSCAR" in it.
+        cell.to(filename=str(tmp_path / name / "CONTCAR"), fmt="poscar")
     path = tmp_path / "defects.yaml"
     path.write_text(json.dumps({"defects": {"v_Cd": {"concentration": 1e18, "dark_charge": 0,
                                                      "dirs": {"xrd": {0: "vCd0"}}}}}))

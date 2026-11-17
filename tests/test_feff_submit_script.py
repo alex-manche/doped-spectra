@@ -72,3 +72,11 @@ def test_a_site_left_without_a_spectrum_fails_the_run_after_every_site_is_tried(
     assert any(line.endswith("site-010") for line in named) and any(line.endswith("site-014") for line in named)
     assert "FEFF exited 0 but wrote no xmu.dat" in result.stderr
     assert "Done. Parse the results with" not in result.stdout
+
+
+def test_the_header_asks_for_the_memory_a_208_atom_site_needed():
+    """A Na K EXAFS site of a 208-atom NFPP cell was killed for memory at
+    the start of its SCF with 1 GB to itself (job 61551518) and ran with
+    4 GB (61808923). Slurm's default a core is whatever the cluster says."""
+    directives = [line.split()[1] for line in SCRIPT.read_text().splitlines() if line.startswith("#SBATCH ")]
+    assert "--mem-per-cpu=4G" in directives

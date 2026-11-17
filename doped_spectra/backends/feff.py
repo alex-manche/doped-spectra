@@ -197,6 +197,30 @@ fixtures look like that; each spectrum records ``feff_scf =
 "not_checked"`` (``"converged"`` when the log says so), and the total
 lists the sites by outcome when they differ.
 
+One site's own SCF card
+-----------------------
+The card is convergence machinery, and the sites that need another are
+few: 22 of the 1,114 NFPP sites stopped on "bad counts" with the card
+above and all 22 converged with 20 iterations of linear mixing before
+Broyden (``SCF 4.5 0 100 0.1 20``, ``LINEAR_MIXING_SCF``), which cost
+about 9 minutes a site more. On sites that had converged already it moved
+the XANES by at most 0.0002 in mu, and one EXAFS control (Na K) by 3.4%
+in chi(k) below k = 2 A^-1, so it is not the default and not a
+folder-wide setting: ``feff_site_scf={site_index: card}`` (CLI
+``--feff-site-scf SITE=CARD``) sets it for the sites named, where the
+card is a whole SCF card or ``"linear"`` for the folder's card with those
+mixing fields. A site's card wins over ``feff_tags["SCF"]``, which is the
+folder's.
+
+Each manifest entry records the card its ``feff.inp`` carries as ``scf``
+(``scf_why`` beside it when the site was given its own; a far site
+records its representative's), and the provenance keeps the folder's.
+The parse reads each ``feff.inp`` back: every spectrum records the card
+that ran as ``scf_card``, the total lists the sites by card when they
+differ, and a ``feff.inp`` whose card is not the one its manifest entry
+records (an input edited after setup, as the NFPP rerun's were before
+this field existed) is warned about, once for the folder.
+
 Running FEFF
 ------------
 This module only writes inputs and reads outputs; it never runs FEFF
@@ -260,27 +284,37 @@ def prepare_xas(structure, edge: str, options: XASOptions,
             "reads a POTCAR -- pass None explicitly"
         )
     options.reject_unused("feff", {
-        "cluster_radius", "corehole", "exchange", "scf_radius", "feff_spectrum", "feff_tags",
+        "cluster_radius", "corehole", "exchange", "scf_radius", "feff_spectrum", "feff_tags", "feff_site_scf",
         "source_magnetism",
     })
     radius = 10.0 if options.cluster_radius is None else float(options.cluster_radius)
     corehole = normalise_corehole(options.corehole)
     structure, dropped_charge = _without_net_charge(structure)
 
-    def write_site(idx: int, directory: Path) -> dict:
-        info = write_feff_input(
-            structure, idx, directory, edge=edge, cluster_radius=radius,
-            corehole=corehole, exchange=options.exchange, scf_radius=options.scf_radius,
-            spectrum=options.feff_spectrum, user_tags=options.feff_tags,
-        )
-        return {"n_cluster_atoms": int(info["n_cluster_atoms"])}
-
-    # Every calculated site is the same absorber species, so one card.
+    # Every calculated site is the same absorber species, so one card,
+    # unless a site was given its own (module docstring, "One site's own
+    # SCF card").
     scf_card, scf_why = scf_settings(
         structure, min(calculated_sites), options.scf_radius, options.feff_spectrum,
     )
     if options.feff_tags and "SCF" in options.feff_tags:
         scf_card, scf_why = str(options.feff_tags["SCF"]), "set with feff_tags (--feff-tag SCF=...)"
+    own_cards = site_scf_cards(options.feff_site_scf, calculated_sites, scf_card)
+
+    def write_site(idx: int, directory: Path) -> dict:
+        tags = options.feff_tags
+        if idx in own_cards:
+            tags = {**(tags or {}), "SCF": own_cards[idx][0]}
+        info = write_feff_input(
+            structure, idx, directory, edge=edge, cluster_radius=radius,
+            corehole=corehole, exchange=options.exchange, scf_radius=options.scf_radius,
+            spectrum=options.feff_spectrum, user_tags=tags,
+        )
+        record = {"n_cluster_atoms": int(info["n_cluster_atoms"]), "scf": scf_card}
+        if idx in own_cards:
+            record["scf"], record["scf_why"] = own_cards[idx]
+        return record
+
     provenance = {
         "cluster_radius": radius, "corehole": corehole,
         "scf_radius": float(options.scf_radius) if options.scf_radius is not None else None,
@@ -293,7 +327,10 @@ def prepare_xas(structure, edge: str, options: XASOptions,
     if dropped_charge:
         provenance["net_charge_dropped"] = dropped_charge
     provenance.update(_spin_record(structure, options))
-    return XASSetup(write_site=write_site, provenance=provenance)
+    if own_cards:  # as asked for; each entry's scf is what was written
+        provenance["feff_site_scf"] = {int(key): str(card).strip() for key, card in options.feff_site_scf.items()}
+    # A far site reads its representative's folder, and so that folder's card.
+    return XASSetup(write_site=write_site, provenance=provenance, shared_site_fields=("scf",))
 
 
 #: Below this (Bohr magnetons) a ``magmom`` site property is taken as zero:
@@ -419,10 +456,13 @@ def xas_parser(root: Path, manifest: dict, outcar_name: str) -> XASParser:
         [check for name, check in scf.items() if any((root / name / f).exists() for f in output)],
         len(scf),
     )
+    cards = _scf_cards_run(root, manifest)
 
     def read_site(entry: dict) -> XASCurve:
         directory = root / entry["dir"]
         outcome = {"feff_scf": scf[entry["dir"]].outcome}
+        if cards[entry["dir"]] is not None:
+            outcome["scf_card"] = cards[entry["dir"]]
         if is_exafs:
             return XASCurve(*read_chi_spectrum(directory),
                             metadata={"chi_source": chi_source(directory), **outcome})
@@ -433,6 +473,12 @@ def xas_parser(root: Path, manifest: dict, outcar_name: str) -> XASParser:
         for name in curves:
             by_outcome.setdefault(scf[name].outcome, []).append(name)
         record = {"feff_scf": next(iter(by_outcome)) if len(by_outcome) == 1 else by_outcome}
+        by_card: dict[str, list[str]] = {}
+        for name in curves:
+            if cards[name] is not None:
+                by_card.setdefault(cards[name], []).append(name)
+        if by_card:
+            record["scf_card"] = next(iter(by_card)) if len(by_card) == 1 else by_card
         if not is_exafs:
             return record
         sources = sorted({curve.metadata["chi_source"] for curve in curves.values()})
@@ -468,6 +514,15 @@ def normalise_corehole(corehole: str) -> str:
 # values converged. A gentler mixing only costs iterations when the
 # default would have converged anyway.
 TRANSITION_METAL_SCF_MIXING = ("100", "0.05", "3")
+
+# SCF fields 3-5 for a site whose SCF stops on "Bad counts found
+# repeatedly": 100 iterations, mixing 0.1, 20 iterations of linear mixing
+# before Broyden. In NFPP the dopant's 4p level sat near the Fermi level
+# and Broyden's first steps overshot it; the 22 sites that gave up with
+# the card above all converged with this one (BlueBEAR jobs 61388083 and
+# 61551513), about 9 minutes a site slower. Not a default: module
+# docstring, "One site's own SCF card".
+LINEAR_MIXING_SCF = ("100", "0.1", "20")
 
 #: Cards of pymatgen's input sets this backend leaves out, per region:
 #: nothing here reads their output (module docstring, "XANES vs EXAFS").
@@ -524,6 +579,122 @@ def scf_settings(structure, absorbing_site_index: int, scf_radius: float | None,
     if scf_radius is not None:
         fields[0] = f"{float(scf_radius):g}"
     return " ".join(fields), why
+
+
+def site_scf_cards(requested: dict | None, calculated_sites: set[int],
+                   folder_card: str) -> dict[int, tuple[str, str]]:
+    """``{site_index: (SCF card, why)}`` for ``feff_site_scf``'s sites.
+
+    A request is a whole card, 1 to 5 numbers as FEFF reads them
+    (``rfms1 [lfms1 nscmt ca nmix]``), or ``"linear"``: ``folder_card``'s
+    radius and ``lfms1`` with ``LINEAR_MIXING_SCF``. Raises ``ValueError``
+    for a card that is not numbers, and for a site that is not in
+    ``calculated_sites``: another species, or a far site, whose spectrum
+    is its representative's.
+    """
+    cards: dict[int, tuple[str, str]] = {}
+    for key, request in (requested or {}).items():
+        try:
+            idx = int(key)
+        except (TypeError, ValueError):
+            raise ValueError(f"feff_site_scf is keyed by site index (an integer), got {key!r}") from None
+        if idx not in calculated_sites:
+            raise ValueError(
+                f"feff_site_scf names site {idx}, which has no FEFF calculation of its own in this "
+                f"setup. The sites that do are {sorted(calculated_sites)}; a site farther than "
+                "max_radius from the defect reads its representative's folder, so the card to set "
+                "is that site's (shares_dir_with in the manifest)."
+            )
+        text = str(request).strip()
+        if text.lower() == "linear":
+            fields = folder_card.split()[:2]
+            fields += ["0"] * (2 - len(fields))
+            cards[idx] = (" ".join([*fields, *LINEAR_MIXING_SCF]), (
+                "feff_site_scf='linear' (--feff-site-scf): linear mixing for "
+                f"{LINEAR_MIXING_SCF[2]} iterations before Broyden, which converged the sites whose "
+                "SCF stopped on bad counts"
+            ))
+            continue
+        fields = text.split()
+        problem = ""
+        if not fields:
+            problem = "is empty"
+        elif len(fields) > 5:
+            problem = f"has {len(fields)} fields, and FEFF's SCF card takes at most 5"
+        else:
+            try:
+                finite = all(np.isfinite(float(value)) for value in fields)
+            except ValueError:
+                finite = False
+            if not finite:
+                problem = "is not numbers separated by spaces"
+        if problem:
+            raise ValueError(
+                f"feff_site_scf: the SCF card for site {idx}, {text!r}, {problem}. Give FEFF's "
+                "'rfms1 [lfms1 nscmt ca nmix]' as one string, e.g. '4.5 0 100 0.1 20', or 'linear'."
+            )
+        cards[idx] = (" ".join(fields), "set for this site with feff_site_scf (--feff-site-scf)")
+    return cards
+
+
+def _scf_card_in(feff_inp: Path) -> str | None:
+    """The SCF card of a ``feff.inp``, its fields joined by single spaces,
+    or ``None`` when it has none."""
+    for line in feff_inp.read_text().splitlines():
+        fields = line.split()
+        if fields and fields[0].upper() == "SCF":
+            return " ".join(fields[1:])
+    return None
+
+
+def _same_card(one: str, other: str) -> bool:
+    """Whether two SCF cards are the same numbers (".2" is "0.20")."""
+    try:
+        return [float(v) for v in one.split()] == [float(v) for v in other.split()]
+    except ValueError:
+        return one.split() == other.split()
+
+
+def _scf_cards_run(root: Path, manifest: dict) -> dict[str, str | None]:
+    """``{site folder: SCF card}`` as each ``feff.inp`` carries it, which
+    is what FEFF ran with; the manifest's where a folder has no
+    ``feff.inp``, and ``None`` where neither says.
+
+    Warns, once, about the folders whose ``feff.inp`` does not carry the
+    card the manifest records for them (module docstring, "One site's own
+    SCF card").
+    """
+    recorded: dict[str, str | None] = {}
+    for entry in manifest["entries"]:
+        # Manifests written before the per-entry field hold the folder's card only.
+        recorded.setdefault(entry["dir"], entry.get("scf", manifest["provenance"].get("scf")))
+    cards: dict[str, str | None] = {}
+    differing = []
+    for name, card in recorded.items():
+        card = None if card is None else str(card)
+        feff_inp = root / name / "feff.inp"
+        if not feff_inp.is_file():
+            cards[name] = card
+            continue
+        in_input = _scf_card_in(feff_inp)
+        if card is None or (in_input is not None and _same_card(in_input, card)):
+            cards[name] = in_input if card is None else card
+            continue
+        cards[name] = in_input
+        differing.append(
+            f"{name}/feff.inp carries " + ("no SCF card" if in_input is None else f"SCF {in_input}")
+            + f" where the manifest records {card}"
+        )
+    if differing:
+        warnings.warn(
+            f"{len(differing)} of {len(recorded)} FEFF site(s) did not run with the SCF card their "
+            "manifest records: " + "; ".join(differing) + ". The input was changed after setup. Each "
+            "spectrum records the card in its feff.inp (scf_card), since that is what FEFF read; the "
+            "manifest still names the other. Setting the card at setup keeps the two together: "
+            "feff_site_scf={site_index: card} (CLI: --feff-site-scf SITE=CARD).",
+            stacklevel=4,
+        )
+    return cards
 
 
 def write_feff_input(
@@ -924,8 +1095,9 @@ def require_feff_scf_converged(checks: Sequence[FeffScfCheck], sites: int) -> li
             "potentials of the last iteration, which are not self-consistent."
         ),
         "FEFF exits 0 either way, and only its log says so. Rerun these with more iterations or "
-        "gentler mixing (the SCF card, --feff-tag SCF=...; docs/backends.md), or read them anyway "
-        "with allow_unconverged=True (CLI: --allow-unconverged), which is recorded.",
+        "gentler mixing, for these sites alone (--feff-site-scf SITE=CARD at setup) or for the folder "
+        "(--feff-tag SCF=...); docs/backends.md. Or read them anyway with allow_unconverged=True "
+        "(CLI: --allow-unconverged), which is recorded.",
     )
 
 
@@ -939,5 +1111,6 @@ def _gave_up(site_dir: Path, missing: str) -> str:
     return (
         f'{missing}: FEFF ran here, but its SCF gave up ({check.log}: "{check.line}"), so it '
         "wrote no potentials and no spectrum. Running it again with the same SCF card fails the "
-        "same way; change the card (--feff-tag SCF=...; docs/backends.md)."
+        "same way; give this site another (--feff-site-scf SITE=linear at setup, or a card of your "
+        "own; --feff-tag SCF=... sets the folder's; docs/backends.md)."
     )
