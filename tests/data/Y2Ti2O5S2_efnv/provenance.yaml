@@ -1,0 +1,17 @@
+what: >-
+  pydefect ExtendedFnvCorrection records (eFNV, Kumagai) of three Y2Ti2O5S2 HSE defect entries, rebuilt
+  from every site's distance, potential difference and point-charge potential, with each entry's
+  correction recomputed by doped 3.2.1 at defect-region radii of 5-10 A and the default (by_radius).
+source: >-
+  The group's runs (/rds/projects/s/scanlodo-smtg-group-storage/data/Y2Ti2O5S2/data-for-adair/final-intrinsic),
+  parsed by doped 3.2.1 on 2026-11-04 (BlueBEAR job 60757260, dielectric diag(36.664667, 36.664667, 23.630189),
+  feature_tests_2026-11-03/Y2Ti2O5S2/f4/Y2Ti2O5S2_defect_dict.json.gz); site tables and the radius scan from
+  job 62029364 (studies/2026-11-17_y2ti2o5s2_efnv_sampling), positions from job 62020506.
+owner_agreed: '2026-11-17'
+check: >-
+  Each rebuilt record's alignment term equals the stored one to 1e-9 eV (inter_16_S_6 -3.109956,
+  inter_16_S_2 +0.091423, vac_3_S_2 -0.140058 eV).
+entries:
+  inter_16_S_6: S interstitial at q = +6, the largest gap to the 2023 analysis (doped -2.13 eV, 2023 +0.45 eV)
+  inter_16_S_2: the same site at q = +2, where the two agree
+  vac_3_S_2: S vacancy at q = +2, a control
