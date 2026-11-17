@@ -1124,6 +1124,15 @@ effects; VASP's `ALGO=BSE`/`ALGO=TDHF` would add those but are
 deliberately not implemented, only documented as future work (`optical.py`
 part 6).
 
+The parse reads the dielectric function from OUTCAR, and VASP 6.6.0
+prints it there on fewer energies than the run used: on NFPP's runs, 300
+rows for `NEDOS = 3000`, every 10th point, 0.17 eV apart in the bulk cell
+and 0.31 eV in the defect cells against `CSHIFT = 0.1`. Every point is in
+`vasprun.xml`, which is not read for optics. `spec optical parse` warns
+with both counts and the step, and the result's metadata keeps them as
+`outcar_energy_grid`; a peak position read off such a spectrum is known
+no better than the step.
+
 
 ## DAS: a cross-section per defect, not the supercell's excess
 

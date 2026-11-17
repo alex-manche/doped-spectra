@@ -131,7 +131,8 @@ calculations (defect cell vs a separate bulk) it cancels only as far as
 their G=0 terms agree, and they need not: each is the cell's own
 susceptibility. The CdTe pair in ``tests/data`` differs by 369.2 ppm
 (821.8 in the bulk, 452.7 in the v_Cd(0) cell), which then sits in every
-cross-cell shift (``sample.site_shift_excess`` records it).
+cross-cell shift (``nmr_shifts`` warns with it, and
+``sample.site_shift_excess`` records it).
 So both conventions are captured explicitly, never silently collapsed into
 one:
 
@@ -275,6 +276,7 @@ __all__ = [
     "NMRResult",
     "generate_nmr_calculation",
     "parse_nmr_calculation",
+    "g0_constant",
     "nmr_shifts",
     "shifts_vs_distance",
     "nmr_stick_spectrum",
@@ -2345,6 +2347,25 @@ def parse_nmr_calculation(
 # Referencing and defect analysis
 # ---------------------------------------------------------------------------
 
+# Two cells' G=0 constants further apart than this are warned of when one
+# is referenced to the other. An OUTCAR prints shieldings to 1e-4 ppm, so
+# a cell's own sites agree on its constant to that.
+_G0_OFFSET_WARN_PPM = 1e-3
+
+
+def g0_constant(result: NMRResult) -> float:
+    """``sigma_iso`` including G=0 less excluding it, averaged over the
+    sites: the one constant a cell's G=0 term adds to every shielding
+    (module docstring, "G=0 handling"). NaN where the result carries no
+    G=0 split: an EFG result, one read from a Magres file, one built by
+    hand."""
+    gaps = [
+        site.sigma_iso_ppm - site.sigma_iso_ppm_excl_g0
+        for site in result.sites
+        if site.sigma_iso_ppm is not None and site.sigma_iso_ppm_excl_g0 is not None
+    ]
+    return float(np.mean(gaps)) if gaps else float("nan")
+
 
 def nmr_shifts(
     result: NMRResult,
@@ -2401,6 +2422,16 @@ def nmr_shifts(
     ``span_ppm``/``skew`` copied from each site's ``*_excl_g0`` fields and
     ``g0_convention="excluding"``.
 
+    G=0 offset between two cells
+    -----------------------------
+    The same convention on both sides is not the same constant. Each
+    cell's G=0 term is its own (``g0_constant``), and against a separate
+    calculation the difference of the two is in every shift returned:
+    369.2 ppm for the CdTe pair in ``tests/data``. Where both results
+    carry the G=0 split and their constants differ by more than the
+    OUTCAR's rounding, this **warns** with the two constants and the
+    offset. The shifts returned are unchanged.
+
     **Referenced per species.** A chemical shift only means anything
     between atoms of the *same* nucleus -- Cd and Te isotropic shieldings
     sit at completely different absolute ppm scales for reasons that have
@@ -2446,6 +2477,23 @@ def nmr_shifts(
             ref_candidates = [
                 (s.species, s.sigma_iso_ppm) for s in reference.sites if s.sigma_iso_ppm is not None
             ]
+            g0_reference, g0_result = g0_constant(reference), g0_constant(result)
+            # False where either side has no G=0 split (nan).
+            if abs(g0_reference - g0_result) > _G0_OFFSET_WARN_PPM:
+                warnings.warn(
+                    "These shifts are referenced to another calculation, and "
+                    "each cell's shieldings hold that cell's own G=0 constant: "
+                    f"{g0_reference:.1f} ppm in the reference, {g0_result:.1f} ppm "
+                    f"here. The difference, {g0_reference - g0_result:+.1f} ppm, is "
+                    "in every shift returned, the same on every site. To keep "
+                    "it out, reference the cell to its own sites far from the "
+                    "defect (reference=result, with reference_radius and "
+                    "defect_frac_coords), or take the shifts from both cells' "
+                    "EXCLUDING-G=0 shieldings (each site's sigma_iso_ppm_excl_g0; "
+                    "see nmr_shifts' docstring).",
+                    UserWarning,
+                    stacklevel=2,
+                )
         if not ref_candidates:
             raise ValueError("No reference sites with sigma_iso_ppm available")
 
