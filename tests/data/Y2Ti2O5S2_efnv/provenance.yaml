@@ -15,3 +15,25 @@ entries:
   inter_16_S_6: S interstitial at q = +6, the largest gap to the 2023 analysis (doped -2.13 eV, 2023 +0.45 eV)
   inter_16_S_2: the same site at q = +2, where the two agree
   vac_3_S_2: S vacancy at q = +2, a control
+structures:
+  what: >-
+    The CONTCAR of each entry's run and of the host, copied verbatim, for the plateau check
+    (charge._efnv_plateau_shift), which needs the inner sites' positions; doped took the defect and bulk
+    supercells from the same runs' final structures. Added 2026-11-17, read through f4/mirror.
+  check: >-
+    From these and the dielectric above, pydefect's Ewald sum gives back every stored far-field
+    point-charge potential to 4e-7 V and every site distance to 7e-5 A, and the correction at 10 A
+    to 1e-5 eV of by_radius (doped's own recompute).
+  files:
+    host/CONTCAR:
+      source: final-intrinsic/host/CONTCAR
+      sha256: 25d42752a11e7cfeb98660836662e716237c019ae4e71ecd2cd1a102c64b192d
+    inter_16_S_6/CONTCAR:
+      source: final-intrinsic/inter_16_S_6/CONTCAR
+      sha256: c3201e598b83eb168b695cbe72980b102ded87b4ed1d7626b405d2f260fc6ea3
+    inter_16_S_2/CONTCAR:
+      source: final-intrinsic/inter_16_S_2/CONTCAR
+      sha256: 11b80f4fb076cf1ae932c19ccd859dc07b37e6971a77f9a9026219f9efb87e57
+    vac_3_S_2/CONTCAR:
+      source: final-intrinsic/vac_3_S_2/CONTCAR
+      sha256: c14a092e1e23b52de2571b73221cdf4c0f0eaa1747037637c878eb69df91f2fd

@@ -97,6 +97,15 @@ whatever the magnitude. The magnitude check that remains has an **upper**
 bound only -- a small ``C`` means the correction scheme worked, and the
 one real charged fixture here sits at 27 meV.
 
+Neither sees a far field with no plateau at all. On eFNV the far-field
+sites can agree closely with one another while sitting on a slope that
+runs through the whole cell, so ``C`` is also recomputed with doped's
+defect region 1.5 Angstrom smaller (``alignment_plateau_shift_eV``), and
+a move large against both 0.1 eV of correction and ``C``'s standard error
+warns. The sites that brings in need their point-charge potential, which
+pydefect does not store; it comes from pydefect's own Ewald sum, checked
+against the far-field values it did store (``_efnv_plateau_shift``).
+
 Scope
 -----
 Bookkeeping, like ``geometry.py``: this module knows about charges,
@@ -106,6 +115,7 @@ imports neither ``xas`` nor ``xps``; they import it.
 
 from __future__ import annotations
 
+import logging
 import re
 import warnings
 from dataclasses import dataclass
@@ -174,6 +184,40 @@ _ALIGNMENT_NEAR_ZERO_EV = 1e-4
 # ratio on noise.
 _ALIGNMENT_SPREAD_FRACTION = 0.5
 _ALIGNMENT_SPREAD_FLOOR_EV = 1e-3
+
+# eFNV only: does C depend on where the far field starts? It must not -- C
+# is a constant by construction -- so the check shrinks doped's defect
+# region and averages again. The spread check above cannot see this: on
+# Y2Ti2O5S2's S_i(+6) (tests/data/Y2Ti2O5S2_efnv) the 11 far-field sites
+# agree to a standard error of 11% of C, while the correction moves 2.8 eV
+# between a 5 Angstrom region and doped's 11.42.
+#
+# The rule fires when 1.5 Angstrom less of defect region moves the
+# correction (q * C) by more than 0.1 eV *and* by more than three of C's
+# standard errors. Measured on doped 3.2.1's recomputes of all 61 charged
+# Y2Ti2O5S2 entries (BlueBEAR job 62029364): it fires on 11 of the 18 S
+# interstitials at q = +4..+6 and on none of the 30 other S interstitial
+# states or the 13 vacancies; the CdTe v_Cd(-2) pair moves 0.011 eV. The
+# margin on the case that motivated it is thin -- S_i(+6) moves 1.07 eV,
+# 3.09 standard errors, because doped's standard error grows with the very
+# scatter that signals no plateau.
+_PLATEAU_SHRINK_ANG = 1.5
+_PLATEAU_MOVE_EV = 0.1
+_PLATEAU_MOVE_SEMS = 3.0
+# The inner sites' point-charge potential is pydefect's Ewald sum, called
+# exactly as its make_efnv_correction calls it. Before it is trusted, the
+# stored far-field values are recomputed at this many sites and must come
+# back within this tolerance: a different structure, dielectric or charge
+# from the one doped used would fail here, and the check then does not run.
+# The real records reproduce to 4e-7 V from their CONTCARs.
+_PLATEAU_RECHECK_SITES = 3
+_PLATEAU_RECHECK_TOL_V = 1e-4
+# Site distances are recomputed from the entry's own structure and must
+# match pydefect's, site by site, or the pairing of sites is not trusted.
+_PLATEAU_DISTANCE_TOL_ANG = 1e-3
+# e * 1e10 / epsilon_0: pydefect's conversion of its Ewald sum to volts for
+# a unit charge in Angstrom (make_efnv_correction's unit_conversion).
+_PYDEFECT_UNIT_CONVERSION = 180.95128169876497
 
 # NELECT is a float in the OUTCAR; the neutral count is a sum of integer
 # ZVALs times integer counts. Anything further from an integer than this
@@ -260,6 +304,10 @@ class Alignment:
     # (1.4e-6 eV against 5.6e-3 on the real fixture) but with no eFNV
     # counterpart, so it is recorded and never warned on.
     axis_range_eV: float | None = None
+    # eFNV only: how far C moves when doped's defect region shrinks by
+    # _PLATEAU_SHRINK_ANG, in the same space as delta_v_eV. None when the
+    # entry does not carry what the check needs (see _efnv_plateau_shift).
+    plateau_shift_eV: float | None = None
 
     def as_metadata(self) -> dict:
         """The ``Spectrum.metadata`` keys this alignment contributes.
@@ -279,6 +327,7 @@ class Alignment:
             "alignment_spread_sd_eV": self.spread_sd_eV,
             "alignment_spread_basis": self.spread_basis,
             "alignment_axis_range_eV": self.axis_range_eV,
+            "alignment_plateau_shift_eV": self.plateau_shift_eV,
         }
 
 
@@ -818,6 +867,165 @@ def _efnv_far_field_diff_pot(correction: Any) -> list[float] | None:
         return None
 
 
+def _efnv_plateau_shift(entry: Any, correction: Any) -> tuple[float, int, float] | None:
+    """``(shift, n_added, radius)``: how far ``C`` moves when doped's
+    defect region shrinks to ``radius``, which adds ``n_added`` sites to
+    the far-field average; ``None`` when this entry cannot say.
+
+    pydefect stores the point-charge potential only for the sites it
+    averaged over (``None`` inside the region), so the sites a smaller
+    region adds need it computed. That is pydefect's own Ewald sum, called
+    exactly as ``make_efnv_correction`` calls it -- and as doped's copy of
+    it in ``get_kumagai_correction`` does -- on the structures and
+    dielectric the entry carries. This package still does not implement
+    an Ewald sum.
+
+    What it adds is a check that the sum is the one doped got, because a
+    plateau check on the wrong structure would be worse than none: every
+    site must pair up with pydefect's by distance, and the stored
+    far-field point-charge potentials must come back. Anything short of
+    that returns ``None`` and the check does not run.
+    """
+    charge = getattr(correction, "charge", None)
+    sites = getattr(correction, "sites", None)
+    radius = getattr(correction, "defect_region_radius", None)
+    defect_coords = getattr(correction, "defect_coords", None)
+    if not charge or not sites or radius is None or defect_coords is None:
+        return None
+    defect = _entry_structure(entry, "defect_supercell", "sc_entry")
+    bulk = _entry_structure(entry, "bulk_supercell", "bulk_entry")
+    metadata = getattr(entry, "calculation_metadata", None)
+    dielectric = _dielectric_tensor(metadata.get("dielectric") if isinstance(metadata, dict) else None)
+    if defect is None or bulk is None or dielectric is None:
+        return None
+
+    far = [i for i, site in enumerate(sites) if site.distance > radius]
+    shrunk = max(radius - _PLATEAU_SHRINK_ANG, 0.0)
+    shell = [i for i, site in enumerate(sites) if shrunk < site.distance <= radius]
+    if not far or not shell or any(sites[i].pc_potential is None for i in far):
+        return None
+
+    # Imported as doped imports them (get_kumagai_correction): pydefect's
+    # defaults pull in vise's, which announce their settings through
+    # logging and, on first import, silence every UserWarning in the
+    # process (vise/defaults.py) -- every warning this package gives,
+    # this one included.
+    previous = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        with warnings.catch_warnings():
+            from pydefect.analyzer.defect_structure_comparator import DefectStructureComparator
+            from pydefect.corrections.ewald import Ewald
+            from pydefect.defaults import defaults
+    finally:
+        logging.disable(previous)
+
+    # The structures exactly as doped hands them to pydefect.
+    defect = defect.copy()
+    defect.remove_oxidation_states()
+    bulk = bulk.copy()
+    bulk.remove_oxidation_states()
+    if bulk.lattice != defect.lattice:
+        if not np.allclose(bulk.lattice.matrix, defect.lattice.matrix, atol=1e-2):
+            return None
+        bulk.lattice = defect.lattice
+    try:
+        mapping = list(DefectStructureComparator(defect, bulk).atom_mapping)
+    except (ValueError, IndexError, KeyError, TypeError):
+        return None
+    # A different count means doped excluded sites, or this is not the
+    # structure it used; either way the sites cannot be paired.
+    if len(mapping) != len(sites):
+        return None
+    lattice = defect.lattice
+    rel_coords = []
+    for index, site in zip(mapping, sites):
+        frac_coords = defect[index].frac_coords
+        distance, _ = lattice.get_distance_and_image(defect_coords, frac_coords)
+        if abs(distance - site.distance) > _PLATEAU_DISTANCE_TOL_ANG:
+            return None
+        rel_coords.append([x - y for x, y in zip(frac_coords, defect_coords)])
+
+    try:
+        ewald = Ewald(lattice.matrix, dielectric, accuracy=defaults.ewald_accuracy)
+    except (ValueError, np.linalg.LinAlgError):
+        return None
+
+    def pc_potential(i: int) -> float:
+        return float(ewald.atomic_site_potential(rel_coords[i]) * charge * _PYDEFECT_UNIT_CONVERSION)
+
+    recheck = sorted(far, key=lambda i: sites[i].distance)[:_PLATEAU_RECHECK_SITES]
+    if any(abs(pc_potential(i) - sites[i].pc_potential) > _PLATEAU_RECHECK_TOL_V for i in recheck):
+        return None
+
+    diff_pot = [sites[i].diff_pot for i in far] + [sites[i].potential - pc_potential(i) for i in shell]
+    # -1: C is minus pydefect's average (_alignment_from_correction_metadata).
+    shift = -(float(np.mean(diff_pot)) - float(correction.average_potential_diff))
+    return shift, len(shell), shrunk
+
+
+def _entry_structure(entry: Any, attribute: str, computed_entry: str) -> Structure | None:
+    """A supercell from a doped ``DefectEntry``, where doped's own
+    ``_get_defect_supercell``/``_get_bulk_supercell`` look for it."""
+    structure = getattr(entry, attribute, None)
+    if structure is None:
+        structure = getattr(getattr(entry, computed_entry, None), "structure", None)
+    return structure if isinstance(structure, Structure) else None
+
+
+def _dielectric_tensor(dielectric: Any) -> np.ndarray | None:
+    """A scalar, three diagonal components or a 3x3 tensor, as doped
+    accepts them, as a 3x3 tensor."""
+    if dielectric is None:
+        return None
+    try:
+        tensor = np.asarray(dielectric, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if tensor.shape == ():
+        return np.eye(3) * float(tensor)
+    if tensor.shape == (3,):
+        return np.diag(tensor)
+    return tensor if tensor.shape == (3, 3) else None
+
+
+def _warn_if_no_plateau(
+    plateau: tuple[float, int, float] | None,
+    charge: int | None,
+    sem: float | None,
+    radius: float | None,
+    source: str,
+) -> None:
+    """The eFNV plateau check: ``C`` must not depend on where the far
+    field starts. Silent when the shift could not be computed or ``C`` has
+    no standard error to compare it with, like the spread check."""
+    if plateau is None or not charge or sem is None or radius is None:
+        return
+    shift, n_added, shrunk = plateau
+    move = abs(charge * shift)
+    if move > _PLATEAU_MOVE_EV and abs(shift) > _PLATEAU_MOVE_SEMS * sem:
+        warnings.warn(
+            f"Potential alignment from {source} has no plateau: shrinking "
+            f"the eFNV defect region from {radius:.4g} to {shrunk:.4g} "
+            f"Angstrom adds {n_added} sites to the far-field average and "
+            f"moves C by {shift:+.3g} eV, the charge correction by "
+            f"{charge * shift:+.3g} eV -- {abs(shift) / sem:.1f} times C's "
+            "own standard error. C is a constant by construction, so it "
+            "should not depend on where the far field starts; when it does, "
+            "the defect's potential has not flattened inside this supercell "
+            "and the eFNV assumption fails, so neither radius gives a "
+            "measurement. The usual cause is a defect too delocalised, or "
+            "too highly charged, for the cell. The standard error cannot "
+            "show this: the far-field sites can agree closely with one "
+            "another while sitting on a slope that runs through the whole "
+            "cell. Applied and recorded as alignment_shift_eV anyway, with "
+            "the move in alignment_plateau_shift_eV. A larger supercell "
+            "would settle it; otherwise take the alignment from elsewhere "
+            "(manual_alignment / --alignment).",
+            stacklevel=3,
+        )
+
+
 def _fnv_window_size(payload: Any) -> int | None:
     """Points in FNV's sampling window, from the per-axis ``nobs`` its
     own uncertainty statistics record. The three axes share a window
@@ -981,7 +1189,16 @@ def potential_alignment_from_entry(entry: Any, label: str | None = None) -> Alig
         if _KNOWN_CORRECTION_KEYS[key] == "freysoldt_fnv"
         else None
     )
+    correction = (
+        metadata[key].get("pydefect_ExtendedFnvCorrection")
+        if _KNOWN_CORRECTION_KEYS[key] == "kumagai_efnv" and isinstance(metadata[key], dict)
+        else None
+    )
+    plateau = _efnv_plateau_shift(entry, correction) if correction is not None else None
     _warn_if_implausible(delta_v, charge, source, sem)
+    _warn_if_no_plateau(
+        plateau, charge, sem, getattr(correction, "defect_region_radius", None), source
+    )
     return Alignment(
         delta_v_eV=delta_v,
         method=_KNOWN_CORRECTION_KEYS[key],
@@ -991,4 +1208,5 @@ def potential_alignment_from_entry(entry: Any, label: str | None = None) -> Alig
         spread_sd_eV=sd,
         spread_basis=basis,
         axis_range_eV=axis_range,
+        plateau_shift_eV=plateau[0] if plateau is not None else None,
     )

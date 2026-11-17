@@ -629,7 +629,10 @@ spec xps parse --dir vCd-2/xps --reference bulk/xps --alignment -0.31
 
 This package will not re-implement the Ewald sum that computing
 `V_model` would need. On a charged cell with no `corrections_metadata`,
-it refuses and asks for the number.
+it refuses and asks for the number. (The eFNV plateau check below calls
+pydefect's own Ewald sum at a few dozen sites of an entry that already
+has its correction, and checks it against the values pydefect stored
+before using it.)
 
 The two OUTCARs are not the XPS or XAS runs' own. VASP leaves the
 "average (electrostatic) potential at core" block out of an `ICORELEVEL`
@@ -697,6 +700,47 @@ model potential is subtracted, so it shrinks as the correction scheme
 works better — the real v_Cd(−2) fixture gives 27 meV. Only a value
 indistinguishable from exactly zero is flagged, and that means a field
 that was never computed. The magnitude bounds that remain are upper ones.
+
+### No plateau at all (eFNV)
+
+Both error bars measure how far the far-field sites disagree with one
+another. Neither sees sites that agree with one another on a potential
+that never flattens. Y2Ti2O5S2's S interstitial at q = +6
+(`tests/data/Y2Ti2O5S2_efnv`, 199 atoms, HSE) is one: doped averages the
+11 sites beyond its 11.42 Å defect region, with a standard error of 11%
+of `C`, and the correction is +0.67 eV at a 5 Å region, −2.13 eV at
+11.42 Å, moving steadily in between. Neither is a measurement. The 2023
+analysis of the same runs, which doped reproduces with a 5 Å region,
+differs from doped 3.2.1's default by up to 2.6 eV for that reason.
+
+So the eFNV route also computes `C` with the defect region 1.5 Å smaller
+and records the move as `alignment_plateau_shift_eV`. It warns when the
+correction (`q·C`) moves by more than 0.1 eV and by more than three
+standard errors of `C`:
+
+| | correction move | standard errors | |
+|---|---|---|---|
+| Y2Ti2O5S2 S_i, q = +6 | +1.07 eV | 3.1 | warns |
+| Y2Ti2O5S2 S_i, q = +2 | +0.011 eV | 0.6 | |
+| Y2Ti2O5S2 V_S, q = +2 | −0.013 eV | 2.4 | |
+| CdTe v_Cd, q = −2 | +0.011 eV | 1.9 | |
+
+Across the 61 charged Y2Ti2O5S2 entries (doped's own recomputes at 10 Å,
+BlueBEAR job 62029364) the rule fires on 11 of the 18 S interstitials at
+q = +4…+6 and on none of the 30 other S interstitial states or the 13
+vacancies. The margin in standard errors is thin on the q = +6 case,
+because doped's standard error grows with the scatter a missing plateau
+produces.
+
+The sites a smaller region adds need their point-charge potential, which
+pydefect stores only for the sites it averaged. It comes from pydefect's
+own Ewald sum on the entry's supercells and dielectric, called as doped
+calls it. Before it is used, every site must pair with pydefect's by
+distance and the stored far-field values must come back to 1e-4 V (the
+real records give 4e-7 V). Short of that — an entry without its
+structures, another dielectric, a cell that is not the one doped used —
+the check does not run and the key is `null`. It takes about 3 s on 199
+atoms.
 
 ### How well a 64-atom cell knows its own alignment: about 10 meV
 
