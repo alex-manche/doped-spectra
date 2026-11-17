@@ -118,10 +118,11 @@ def no_core_potentials_message(outcar_path: str | Path) -> str:
     """What to say of an OUTCAR with no "average (electrostatic) potential
     at core" block: what kind of run it is, and which run has the block.
 
-    VASP 6.6.0 leaves the block out of a core-level run (ICORELEVEL = 1 or
-    2, so every XPS and core-hole XAS run): both real fixtures of those
-    are complete and have none. The cell's potential then has to come from
-    another run of the same cell.
+    VASP leaves the block out of a core-level run (ICORELEVEL = 1 or 2, so
+    every XPS and core-hole XAS run), in every version seen: both 6.6.0
+    fixtures here, the 5.4.4 one, and all 261 core-level OUTCARs in the
+    group's store (5.3.5 to 6.3.0, 2026-11-17) are complete and have none.
+    The cell's potential then has to come from another run of the same cell.
     """
     from monty.io import zopen
 
@@ -142,7 +143,8 @@ def no_core_potentials_message(outcar_path: str | Path) -> str:
     whose = ("which this run's own would equal: an initial-state run leaves the self-consistent potential alone"
              if level == 1 else "which is the cell's without the core hole this run put in")
     return (
-        f"{start} This is an ICORELEVEL = {level} run, and VASP 6.6.0 leaves that block out of those. "
+        f"{start} This is an ICORELEVEL = {level} run, and VASP leaves that block out of those "
+        "(every version seen, 5.3.5 to 6.6.0). "
         "Give the OUTCAR of another run of the same cell at the same geometry, one without ICORELEVEL: "
         f"its EFG (LEFG) or NMR run, or a plain static. That run's potential is the ground state's, {whose}."
     )
