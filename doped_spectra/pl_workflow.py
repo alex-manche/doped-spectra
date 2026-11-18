@@ -95,6 +95,7 @@ def generate_charge_transition(
     labels: dict | None = None,
     reorient: bool = True,
     defect_frac_coords=None,
+    level_of_theory: str | None = None,
 ) -> dict:
     """Write the statics of a transition between two charge states, and
     ``pl_manifest.yaml``.
@@ -201,6 +202,7 @@ def generate_charge_transition(
             "convention": "excited = before the emission, ground = after it",
             "labels": labels or {},
             "defect_frac_coords": None if defect_frac_coords is None else [float(c) for c in defect_frac_coords],
+            "level_of_theory": level_of_theory,
             "all_four_statics": bool(all_four),
             "excited_reoriented_onto_ground": bool(reorient),
             "largest_displacement_ang": {"as_given": as_given, "used": matched},

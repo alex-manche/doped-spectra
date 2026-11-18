@@ -768,12 +768,17 @@ def generate_dscf_excited(
 
     moments = d_f_moments(ground_dir, structure, ground_incar)
     if moments["largest"] >= MAGNETIC_MOMENT_MIN and not allow_magnetic:
+        many = moments["n_magnetic"] > 1
         raise ValueError(
-            f"The ground state is magnetic: {moments['n_magnetic']} atoms carry a d or f moment of "
-            f"{MAGNETIC_MOMENT_MIN} mu_B or more (largest {moments['largest']:.2f}, from {moments['source']}). "
-            "Delta-SCF among many open d or f shells, usually with +U, is not a validated case here: the "
-            "state checks cannot tell one near-degenerate d orbital from another. Pass allow_magnetic=True "
-            "(--allow-magnetic) to go ahead; it is recorded."
+            f"The ground state is magnetic: {moments['n_magnetic']} atom{'s carry' if many else ' carries'} a d or "
+            f"f moment of {MAGNETIC_MOMENT_MIN} mu_B or more (largest {moments['largest']:.2f}, from "
+            f"{moments['source']}). "
+            + ("Delta-SCF among many open d or f shells, usually with +U, is not a validated case here: the state "
+               "checks cannot tell one near-degenerate d orbital from another. " if many else
+               "Delta-SCF on a localised d or f electron (a small polaron, say), usually with +U, is not a validated "
+               "case here: the occupied d orbital can rotate among its near-degenerate partners on the same atom, "
+               "which the character check does not see. ")
+            + "Pass allow_magnetic=True (--allow-magnetic) to go ahead; it is recorded."
         )
     hybrid = [tag for tag in ("LHFCALC", "HFSCREEN", "AEXX") if ground_incar.get(tag) not in (None, False, "")]
     if ground_incar.get("LHFCALC") in (None, False):

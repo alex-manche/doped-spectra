@@ -674,7 +674,7 @@ def test_a_magnetic_host_is_refused_unless_allowed(fake):
     outcar.write_text(plain + _magnetization([0.0] * n) + _magnetization([3.7, -3.7] + [0.02] * (n - 2)))
     moments = dscf.d_f_moments(fake.ground_dir, fake.ground_structure, {})
     assert moments["largest"] == pytest.approx(3.7) and moments["n_magnetic"] == 2 and "magnetization (x)" in moments["source"]
-    with pytest.raises(ValueError, match=r"2 atoms carry a d or f moment of 0.5 mu_B or more \(largest 3.70"):
+    with pytest.raises(ValueError, match=r"2 atoms carry a d or f moment of 0.5 mu_B or more \(largest 3.70.*many open"):
         fake.setup_excited()
     out = fake.setup_excited(allow_magnetic=True)
     record = yaml.safe_load(out["manifest_path"].read_text())["provenance"]["magnetic_host"]
@@ -709,3 +709,12 @@ def test_a_hybrid_ground_state_is_kept_warned_about_and_recorded(fake):
     out = fake.setup_excited()
     assert yaml.safe_load(out["manifest_path"].read_text())["provenance"]["hybrid_functional"] is None
     assert "LHFCALC" not in Incar.from_file(fake.root / "excited_relax" / "INCAR")
+
+
+def test_one_localised_moment_is_refused_with_its_own_reason(fake):
+    """T-Nb2O5's small polaron: one Nb with 0.85 mu_B (BlueBEAR, 2026-11-18)."""
+    n = len(fake.ground_structure)
+    outcar = fake.ground_dir / "OUTCAR"
+    outcar.write_text(outcar.read_text() + _magnetization([0.85] + [0.01] * (n - 1)))
+    with pytest.raises(ValueError, match=r"1 atom carries .*a localised d or f electron"):
+        fake.setup_excited()

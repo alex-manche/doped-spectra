@@ -32,6 +32,19 @@ from doped_spectra.from_doped import charge_transition  # noqa: E402
 from doped_spectra.report import analyse_defect  # noqa: E402
 
 THERMO = Path(__file__).parent / "data" / "CdTe_doped_thermo" / "CdTe_LZ_thermo_wout_meta.json.gz"
+
+
+@pytest.fixture(autouse=True)
+def semilocal_source(request, monkeypatch):
+    """doped's CdTe example was computed with HSE, and a hybrid source
+    refuses the default charge route (test_a_hybrid_source_...). The other
+    tests are about everything else, so they see the entries as semilocal
+    unless marked ``hybrid``."""
+    if "hybrid" in request.keywords:
+        return
+    from doped_spectra.from_doped import DefectContext
+
+    monkeypatch.setattr(DefectContext, "hybrid_tags", property(lambda self: ()))
 CENTRE = ["0", "0", "0"]  # the vacancy in the -1 entry's cell (in the neutral entry's it is at 1/2 1/2 1/2)
 
 
@@ -523,3 +536,31 @@ def test_parse_checks_the_runs_it_combines_and_reports_s_against_size(tmp_path, 
     incar.write_file(disp / "INCAR")
     assert cli.main(["pl", "parse", "--dir", str(root), "--model", "multid", "--zpl-width", "0.004"]) != 0
     assert "different ENCUT: 450 and 300 eV" in capsys.readouterr().err
+
+
+@pytest.mark.hybrid
+def test_a_hybrid_source_does_not_mix_two_functionals(tmp_path, capsys):
+    """doped's CdTe entries are HSE. doped drops hybrid tags from an INCAR,
+    so the default route would subtract semilocal statics from HSE
+    relaxation energies: refused, with the two ways out."""
+    potcar = _potcar(tmp_path)
+    base = ["pl", "setup", "--transition", "charge", "--from-json", str(THERMO), "--defect-entry", "v_Cd_-1",
+            "--excited-entry", "v_Cd_0", "--ispin", "2", "--potcar", str(potcar)]
+    assert cli.main([*base, "--output-dir", str(tmp_path / "a")]) != 0
+    err = capsys.readouterr().err
+    assert "hybrid functional" in err and "subtract energies of two functionals" in err and "--all-four" in err
+    hybrid = ["--incar", "LHFCALC=True", "--incar", "HFSCREEN=0.2", "--incar", "AEXX=0.25"]
+    assert cli.main([*base, *hybrid, "--output-dir", str(tmp_path / "b")]) != 0
+    assert "Add --all-four" in capsys.readouterr().err
+
+    assert cli.main([*base, *hybrid, "--all-four", "--output-dir", str(tmp_path / "c")]) == 0
+    manifest = yaml.safe_load((tmp_path / "c" / "pl_manifest.yaml").read_text())
+    assert "hybrid tags given by --incar" in manifest["provenance"]["level_of_theory"]
+    for name in ("Ag", "Ag_star", "Ae_star", "Ae"):
+        incar = Incar.from_file(tmp_path / "c" / name / "INCAR")
+        assert incar["LHFCALC"] is True and incar["AEXX"] == 0.25
+
+    assert cli.main([*base, "--all-four", "--allow-mixed-theory", "--output-dir", str(tmp_path / "d")]) == 0
+    manifest = yaml.safe_load((tmp_path / "d" / "pl_manifest.yaml").read_text())
+    assert "SEMILOCAL" in manifest["provenance"]["level_of_theory"]
+    assert "LHFCALC" not in Incar.from_file(tmp_path / "d" / "Ag" / "INCAR")

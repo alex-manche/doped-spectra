@@ -5582,6 +5582,34 @@ def _pl_setup_charge(args: argparse.Namespace) -> int:
             setattr(args, name, getattr(ground_args, name))
     args.defect_frac_coords = ground_args.defect_frac_coords
 
+    # A hybrid source: doped drops its hybrid tags from the inherited INCAR, so the statics would be
+    # semilocal while the two relaxed energies taken from doped are hybrid. E_FC would then subtract
+    # energies of two functionals. Refused unless every point runs at one level.
+    hybrid = {ctx.label: ctx.hybrid_tags for ctx in (ground_args._defect_context, excited_args._defect_context)
+              if ctx.is_hybrid_source}
+    hybrid_record = None
+    if hybrid:
+        typed = {key for key, value in overrides.items() if key in ("LHFCALC", "HFSCREEN", "AEXX")}
+        listed = "; ".join(f"{label}: {', '.join(tags)}" for label, tags in hybrid.items())
+        if "LHFCALC" in typed and args.all_four:
+            hybrid_record = f"hybrid source ({listed}); all four points run with the hybrid tags given by --incar"
+        elif "LHFCALC" in typed:
+            raise CLIError(
+                f"The entries were computed with a hybrid functional ({listed}) and the hybrid tags were given, but "
+                "the two relaxed points would still be doped's own energies, from runs this setup cannot check "
+                "against the new statics. Add --all-four, so that all four points run with the same INCAR."
+            )
+        elif args.allow_mixed_theory and args.all_four:
+            hybrid_record = (f"hybrid source ({listed}); all four points run SEMILOCAL on the hybrid geometries "
+                             "(--allow-mixed-theory): a consistent energy surface, not the source's")
+        else:
+            raise CLIError(
+                f"The entries were computed with a hybrid functional ({listed}). doped does not carry hybrid tags "
+                "into an INCAR, so the cross statics would be semilocal while the two relaxed energies taken from "
+                "doped are hybrid: the Franck-Condon shifts would subtract energies of two functionals. Either give "
+                "the hybrid tags (--incar LHFCALC=True --incar HFSCREEN=0.2 ..., as the source ran) with --all-four, "
+                "or --all-four --allow-mixed-theory to run all four points semilocally on these geometries."
+            )
     zpl = None
     if hasattr(_load_thermodynamics(args.from_json), "all_entries"):
         try:
@@ -5607,7 +5635,7 @@ def _pl_setup_charge(args: argparse.Namespace) -> int:
                 excited_incar_settings=excited_settings, kpoints=kpoints, potcar_path=args.potcar, zpl=zpl,
                 relaxed_energies=relaxed, all_four=args.all_four,
                 labels={"ground": args.defect_entry, "excited": args.excited_entry},
-                defect_frac_coords=args.defect_frac_coords,
+                defect_frac_coords=args.defect_frac_coords, level_of_theory=hybrid_record,
             )
         except ValueError as exc:
             raise CLIError(str(exc)) from exc
@@ -5982,7 +6010,9 @@ def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--allow-magnetic", action="store_true",
                        help="dscf --stage excited: go ahead on a host with d or f moments of 0.5 mu_B or more "
                             "(refused by default: not a validated case); recorded")
-    setup.add_argument("--allow-mixed-theory", action="store_true", help=argparse.SUPPRESS)
+    setup.add_argument("--allow-mixed-theory", action="store_true",
+                       help="charge, hybrid entries, with --all-four: run all four points semilocally on the "
+                            "hybrid geometries; recorded")
     setup.add_argument("--allow-potcar-mismatch", action="store_true",
                        help="With --from-json and --potcar: go ahead although the POTCAR is not the source's")
     setup.add_argument("--output-dir", default=".")
