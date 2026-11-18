@@ -9,7 +9,7 @@ What this module owns, and what it doesn't
 ------------------------------------------
 This module owns *how* a style gets applied (``styled_plot``) and the
 ``doped`` label/colour helpers reused verbatim below. **What a figure
-looks like** lives in ``_spectra_style.py`` -- the palette, the three
+looks like** lives in ``_spectra_style.py`` -- the palette, the
 presets, and the rcParams behind them.
 
 Style-application pattern -- how this differs from ``doped``'s own
@@ -208,7 +208,8 @@ def set_default_preset(preset: str | None = "paper", *, use_house_style: bool = 
     """Choose which style this package's plotting functions apply by
     default, for the rest of the session.
 
-    ``preset``: ``"paper"`` (default), ``"presentation"`` or ``"dark"``.
+    ``preset``: ``"paper"`` (default), ``"presentation"``, ``"dark"`` or
+    ``"publication"``.
     ``use_house_style=False``: fall back to ``doped``'s own mplstyle files
     instead, i.e. exactly the pre-house-style behaviour.
 
@@ -282,7 +283,11 @@ def styled_plot(family: str = "spectrum") -> Callable:
 
     Saved figures are **transparent by default**
     (``DEFAULT_TRANSPARENT``), so a figure drops into a slide or a poster
-    without a white rectangle around it.
+    without a white rectangle around it. The exception is the
+    ``publication`` preset, whose file goes to a journal and is opaque.
+
+    The file is written while the style is still in force, so the
+    preset's fonts, PDF font type, dpi and background all reach it.
 
     **The trade-off, stated because it is a real one:** a transparent
     background means the *ink* has to suit whatever the figure is placed
@@ -359,19 +364,21 @@ def styled_plot(family: str = "spectrum") -> Callable:
             # as before -- whole and unmodified -- so no existing Python
             # caller changes behaviour; the preset only layers over it
             # when someone actually asked for one.
+            #
+            # The preset in force, if any: None only when a style file (the
+            # caller's, or doped's own with the house style off) stands
+            # alone.
+            preset = overrides.preset if overrides is not None else None
             with ExitStack() as stack:
                 if style_file is not None:
                     stack.enter_context(plt.style.context(str(style_file)))
-                    if overrides is not None and overrides.preset is not None:
+                    if preset is not None:
                         stack.enter_context(
-                            doped_spectra_style(
-                                overrides.preset, **_family_overrides(family)
-                            )
+                            doped_spectra_style(preset, **_family_overrides(family))
                         )
                 elif _USE_HOUSE_STYLE:
-                    preset = _DEFAULT_PRESET
-                    if overrides is not None and overrides.preset is not None:
-                        preset = overrides.preset
+                    if preset is None:
+                        preset = _DEFAULT_PRESET
                     stack.enter_context(
                         doped_spectra_style(preset, **_family_overrides(family))
                     )
@@ -379,11 +386,9 @@ def styled_plot(family: str = "spectrum") -> Callable:
                     resolved = _resolve_style_file(None, family)
                     if resolved is not None:
                         stack.enter_context(plt.style.context(resolved))
-                    if overrides is not None and overrides.preset is not None:
+                    if preset is not None:
                         stack.enter_context(
-                            doped_spectra_style(
-                                overrides.preset, **_family_overrides(family)
-                            )
+                            doped_spectra_style(preset, **_family_overrides(family))
                         )
                 if overrides is not None and overrides.rcparams:
                     import matplotlib
@@ -391,40 +396,51 @@ def styled_plot(family: str = "spectrum") -> Callable:
                     stack.enter_context(matplotlib.rc_context(dict(overrides.rcparams)))
                 result = func(*args, **kwargs)
 
-            if filename is not None:
-                # bbox_inches="tight": without it, savefig() clips exactly
-                # to the figure's nominal size (e.g. doped.mplstyle's fixed
-                # 3.5x3.5in) with no allowance for tick/axis labels that
-                # extend past the axes' allocated area -- verified this
-                # actually clips the x-label at the bottom and y-label at
-                # the left edge otherwise (non-white pixels flush against
-                # the saved image's border). "tight" instead re-measures
-                # the rendered bbox (including labels/ticks/legend) and
-                # pads the saved canvas to fit it -- this only affects the
-                # *saved file*'s pixel dimensions, not the Figure object's
-                # own .get_size_inches() (still exactly the style's
-                # figsize) or anything about the returned Axes/Figure, so
-                # it cannot conflict with doped.mplstyle's fixed 3.5x3.5in
-                # figure.figsize -- it just stops silently cropping into it.
-                #
-                # transparent= is passed EXPLICITLY rather than left to
-                # the `savefig.transparent` rcParam, because this save
-                # deliberately happens *outside* the style contexts above
-                # (so that bbox_inches="tight" re-measures the finished
-                # figure) -- an rcParam set inside them would no longer
-                # be in force here. The rcParam is still set to the same
-                # value by the house style, so inspecting rcParams does
-                # not contradict what is written.
-                transparent = DEFAULT_TRANSPARENT
-                save_kwargs: dict = {}
-                if overrides is not None:
-                    if overrides.transparent is not None:
-                        transparent = overrides.transparent
-                    if overrides.savefig_format is not None:
-                        save_kwargs["format"] = overrides.savefig_format
-                _figure_of(result).savefig(
-                    filename, bbox_inches="tight", transparent=transparent, **save_kwargs
-                )
+                if filename is not None:
+                    # bbox_inches="tight": without it, savefig() clips
+                    # exactly to the figure's nominal size (e.g.
+                    # doped.mplstyle's fixed 3.5x3.5in) with no allowance
+                    # for tick/axis labels that extend past the axes'
+                    # allocated area -- verified this actually clips the
+                    # x-label at the bottom and y-label at the left edge
+                    # otherwise (non-white pixels flush against the saved
+                    # image's border). "tight" instead re-measures the
+                    # rendered bbox (including labels/ticks/legend) and pads
+                    # the saved canvas to fit it -- this only affects the
+                    # *saved file*'s pixel dimensions, not the Figure
+                    # object's own .get_size_inches() (still exactly the
+                    # style's figsize) or anything about the returned
+                    # Axes/Figure, so it cannot conflict with
+                    # doped.mplstyle's fixed 3.5x3.5in figure.figsize -- it
+                    # just stops silently cropping into it.
+                    #
+                    # Saved INSIDE the layers above, after the function has
+                    # finished drawing: matplotlib reads the font stack,
+                    # pdf/ps/svg.fonttype and savefig.* when it draws the
+                    # file, not when the figure was made. Saved after the
+                    # `with`, every file came out in whatever the session
+                    # had globally -- DejaVu Sans, Type 3 PDF fonts, the
+                    # session's own savefig.dpi -- whatever the preset said.
+                    #
+                    # transparent= is still passed explicitly. With a
+                    # preset in force it is that preset's
+                    # savefig.transparent (False for `publication`), or an
+                    # individual setting's; a style file on its own keeps
+                    # DEFAULT_TRANSPARENT, as before.
+                    transparent = (
+                        DEFAULT_TRANSPARENT
+                        if preset is None
+                        else plt.rcParams["savefig.transparent"]
+                    )
+                    save_kwargs: dict = {}
+                    if overrides is not None:
+                        if overrides.transparent is not None:
+                            transparent = overrides.transparent
+                        if overrides.savefig_format is not None:
+                            save_kwargs["format"] = overrides.savefig_format
+                    _figure_of(result).savefig(
+                        filename, bbox_inches="tight", transparent=transparent, **save_kwargs
+                    )
             return result
 
         return wrapper

@@ -12,8 +12,9 @@ of these spectra still sit together in one paper; ``doped``'s own
 label/colour helpers are reused rather than reimplemented (see
 ``_doped_style.py``).
 
-Three presets are available -- ``"paper"`` (default), ``"presentation"``
-and ``"dark"``::
+Four presets are available -- ``"paper"`` (default), ``"presentation"``,
+``"dark"`` and ``"publication"`` (a journal's single column: 7 pt, 600 dpi,
+opaque)::
 
     from doped_spectra.plotting import set_doped_spectra_style, spectra_palette
 

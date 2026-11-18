@@ -99,7 +99,7 @@ Legacy optical manifests and bare OUTCAR directories still select VASP.
 ## Figures
 
 **See [`plotting.md`](plotting.md) for the figure style itself** -- the
-palette, the three presets (`paper`/`presentation`/`dark`), the
+palette, the presets (`paper`/`presentation`/`dark`/`publication`), the
 spectroscopy conventions, and the public entry points
 (`set_doped_spectra_style`, `doped_spectra_style`, `spectra_palette`).
 This section covers how that style interoperates with `doped`'s own.
