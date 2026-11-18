@@ -564,3 +564,24 @@ def test_a_hybrid_source_does_not_mix_two_functionals(tmp_path, capsys):
     manifest = yaml.safe_load((tmp_path / "d" / "pl_manifest.yaml").read_text())
     assert "SEMILOCAL" in manifest["provenance"]["level_of_theory"]
     assert "LHFCALC" not in Incar.from_file(tmp_path / "d" / "Ag" / "INCAR")
+
+
+def test_the_settings_of_an_ir_root_are_its_displacement_runs(tmp_path):
+    """NFPP's irloc roots hold Born-charge donors at another NUPDOWN
+    (born_from/) beside phonon_displacements/: the phonons' settings are the
+    displacement runs', whatever sorts first (BlueBEAR, 2026-11-18)."""
+    from doped_spectra.from_doped import defect_context, load_defect_entries
+
+    structure = defect_context(load_defect_entries(THERMO)["v_Cd_-1"]).structure
+    root = tmp_path / "irloc"
+    _run_dir(root / "born_from", structure, ENCUT=300)
+    _run_dir(root / "phonon_displacements" / "disp-001", structure)
+    (root / "ir_manifest.yaml").write_text("schema_version: 1\n")
+    assert pl_workflow.run_settings(root)["read_from"].endswith("disp-001")
+    assert pl_workflow.run_settings(root)["encut_eV"] == 450
+    empty = tmp_path / "empty"
+    (empty / "phonon_displacements").mkdir(parents=True)
+    (empty / "ir_manifest.yaml").write_text("schema_version: 1\n")
+    _run_dir(empty / "born_from", structure)
+    with pytest.raises(FileNotFoundError, match="none of its displacement runs"):
+        pl_workflow.run_settings(empty)

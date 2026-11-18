@@ -602,6 +602,17 @@ def _representative_run(directory: Path) -> Path:
 
     if usable(directory):
         return directory
+    # An IR root: its displacement runs are the phonons. Any other subfolder (a Born-charge donor at
+    # another NUPDOWN, a test, a reference) is another calculation, and is not read for them.
+    for layout in ("phonon_displacements", "displacements"):
+        runs = sorted(p for p in (directory / layout).glob("*") if p.is_dir() and usable(p))
+        if runs:
+            return runs[0]
+    if (directory / "ir_manifest.yaml").exists() or (directory / "partial_hessian.yaml").exists():
+        raise FileNotFoundError(
+            f"{directory} is an IR setup, but none of its displacement runs has an INCAR or vasprun.xml to read the "
+            "settings from."
+        )
     for candidate in sorted(p for p in directory.rglob("*") if p.is_dir()):
         if usable(candidate):
             return candidate
