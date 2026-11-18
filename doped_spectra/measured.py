@@ -1,4 +1,5 @@
-"""Measured spectra: read with their units, source and checksum.
+"""Measured spectra: read with their units, source and checksum, and
+compared with computed ones by stated rules, so that disagreement shows.
 
 0. The sidecar
 --------------
@@ -44,25 +45,95 @@ unit x (a PL spectrum per nm), which takes the exact Jacobian
 (absorbance, absorption coefficient), which is kept. Without it the
 conversion is refused: a band read per nm and drawn per eV without the
 Jacobian moves and changes shape. y itself is never converted.
+
+2. Alignment and normalisation: stated rules, nothing fitted
+------------------------------------------------------------
+``agreement`` moves the computed spectrum onto the measured axis by one
+rule, and scales each side by one rule. No shift, scale or broadening is
+optimised against the data: a fitted shift would make a wrong spectrum
+agree. Alignment rules:
+
+- ``none``;
+- ``shift``: a constant the user gives;
+- ``edge_half_step``: the computed and measured edges meet where each
+  crosses half its own edge step. The edge is the steepest rise; the
+  step is the mean over a post-edge window minus the mean over a
+  pre-edge window, both given as offsets from the edge (``EdgeWindows``).
+  The crossing is the upward one nearest the steepest rise, interpolated
+  linearly;
+- ``reference_peak``: the highest point in a stated window meets its
+  partner (a host line). A highest point at the window's edge is not a
+  peak, and is refused.
+
+Normalisation rules:
+
+- ``none``;
+- ``max``, ``area``: each side by its own largest magnitude, or area,
+  over the compared range;
+- ``edge_step``: each side less its pre-edge mean, over its edge step;
+- ``host_peak``: each side over the height of its host's peak in a stated
+  window (the measured axis), which keeps the ratio of the defect's
+  feature to the bulk's.
+
+Each side is scaled once, at the stated alignment, and the same scale is
+used at zero shift. A computed stick spectrum is refused: broaden it with
+a stated width first.
+
+3. Agreement: numbers, not grades
+---------------------------------
+On the measured points the computed spectrum covers, ``agreement``
+records the Pearson r, the RMS difference and the largest difference
+(and where it is), both over the measured range (max - min), and peaks
+matched one to one within a tolerance, with their heights:
+``scipy.signal.find_peaks`` on each side at a stated prominence (a
+fraction of that side's own range), each measured peak taken by the
+nearest computed one of the same sign, closest pairs first. Unmatched
+peaks are listed on both sides, and the fraction of the measured points
+the computed spectrum covers is recorded, so a comparison over a sliver
+of the data shows as one. An RMS over a wide range dilutes a
+disagreement in one place (a defect line three times too strong), so the
+largest difference and the heights are kept beside it. Every metric is
+also given at zero shift.
+
+``mode="difference"`` compares the measured doped-minus-undoped
+spectrum with the computed defect signal (sample minus bulk). Alignment
+then comes from the bulk and the undoped spectrum, and normalisation from
+the host: ``host_peak`` or ``edge_step`` of the bulk and undoped spectra,
+or ``none``. ``max`` and ``area`` are refused there: scaling a
+difference by itself erases its size, which is what it says about the
+defects.
+
+``compare_parameters`` sets computed parameters beside a published fit
+table (a Mössbauer quadrupole splitting per site), paired by name only.
+
+Nothing here passes or fails. A checker reads the numbers.
 """
 
 from __future__ import annotations
 
 import csv
+import dataclasses
 import hashlib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import get_args
 
 import numpy as np
 from scipy import constants
+from scipy.integrate import trapezoid
+from scipy.signal import find_peaks
 
 from .core import Spectrum, SpectrumKind
 
-__all__ = ["MeasuredDataError", "X_UNITS", "Y_UNITS", "convert_x", "read_measured"]
+__all__ = [
+    "ALIGNMENTS", "Agreement", "EdgeWindows", "MeasuredDataError", "Metrics", "NORMALISATIONS", "X_UNITS",
+    "Y_UNITS", "agreement", "compare_parameters", "convert_x", "edge", "read_measured", "reference_peak",
+]
 
 
 class MeasuredDataError(ValueError):
-    """A measured spectrum, or its sidecar, that cannot be read as stated."""
+    """A measured spectrum, its sidecar, or a comparison, that cannot be read or made as stated."""
 
 
 #: h c / e in eV m, exact: h, c and e are defined constants in SI since 2019.
@@ -149,7 +220,7 @@ def _from_energy_ev(dimension: str, energy: np.ndarray) -> np.ndarray:
     return HC_EV_M * 1e9 / energy
 
 
-def _conversion(source: str, target: str, kind: str) -> str:
+def _conversion(source: str, target: str, kind: str | None) -> str:
     """How ``source`` x units become ``target``: none, linear or reciprocal; refused without an exact factor."""
     if source == target:
         return "none"
@@ -162,13 +233,13 @@ def _conversion(source: str, target: str, kind: str) -> str:
     if {dim_s, dim_t} <= spectral | {"length"} and kind in _PHOTON_KINDS:
         return "reciprocal"
     raise MeasuredDataError(
-        f"no exact conversion from {source} to {target} for {kind!r}: only within a dimension, between "
-        "energy and wavenumber, and between wavelength and photon energy on a photon axis "
+        f"no exact conversion from {source} to {target}{f' for {kind!r}' if kind else ''}: only within a "
+        "dimension, between energy and wavenumber, and between wavelength and photon energy on a photon axis "
         f"({', '.join(sorted(_PHOTON_KINDS))})"
     )
 
 
-def convert_x(x, source: str, target: str, *, kind: str) -> tuple[np.ndarray, np.ndarray, str]:
+def convert_x(x, source: str, target: str, *, kind: str | None) -> tuple[np.ndarray, np.ndarray, str]:
     """``x`` in ``source`` units as ``target`` units, with |dx_source/dx_target| at each point (the
     Jacobian a density per unit x takes) and the conversion's type (``"none"``, ``"linear"`` or
     ``"reciprocal"``). Exact factors only (module docstring, part 1)."""
@@ -370,3 +441,477 @@ def read_measured(sidecar: str | Path, *, x_units: str | None = None, reference:
         metadata["reference_file"] = str(paths["reference"])
         metadata["reference_file_sha256"] = _sha256(paths["reference"])
     return Spectrum(positions=x, intensities=y, kind=technique, units=target, is_stick=False, metadata=metadata)
+
+
+# ---------------------------------------------------------------------------
+# Alignment and normalisation by stated rules (part 2)
+# ---------------------------------------------------------------------------
+
+ALIGNMENTS = ("none", "shift", "edge_half_step", "reference_peak")
+NORMALISATIONS = ("none", "max", "area", "edge_step", "host_peak")
+
+
+@dataclass(frozen=True)
+class EdgeWindows:
+    """Pre- and post-edge windows, each (start, end) as offsets in x units
+    from the edge (the steepest rise): ``pre`` below it, ``post`` above."""
+
+    pre: tuple[float, float]
+    post: tuple[float, float]
+
+    def __post_init__(self) -> None:
+        pre, post = tuple(float(v) for v in self.pre), tuple(float(v) for v in self.post)
+        if len(pre) != 2 or not pre[0] < pre[1] <= 0.0:
+            raise MeasuredDataError(f"pre-edge window {self.pre}: needs start < end <= 0, below the edge")
+        if len(post) != 2 or not 0.0 <= post[0] < post[1]:
+            raise MeasuredDataError(f"post-edge window {self.post}: needs 0 <= start < end, above the edge")
+        object.__setattr__(self, "pre", pre)
+        object.__setattr__(self, "post", post)
+
+
+def _xy(spectrum: Spectrum, what: str) -> tuple[np.ndarray, np.ndarray]:
+    """Sorted, finite (x, y) of a continuous spectrum."""
+    if spectrum.is_stick:
+        raise MeasuredDataError(f"the {what} spectrum is a stick spectrum: broaden it with a stated width first "
+                                "(nothing here chooses a broadening)")
+    x, y = np.asarray(spectrum.positions, dtype=float), np.asarray(spectrum.intensities, dtype=float)
+    if x.size < 2:
+        raise MeasuredDataError(f"the {what} spectrum has {x.size} point(s); a curve needs at least two")
+    if not (np.isfinite(x).all() and np.isfinite(y).all()):
+        raise MeasuredDataError(f"the {what} spectrum has non-finite values")
+    order = np.argsort(x, kind="stable")
+    x, y = x[order], y[order]
+    if np.any(np.diff(x) == 0):
+        raise MeasuredDataError(f"the {what} spectrum repeats an x")
+    return x, y
+
+
+def _window(window, what: str) -> tuple[float, float]:
+    try:
+        lo, hi = (float(v) for v in window)
+    except (TypeError, ValueError):
+        raise MeasuredDataError(f"{what}: expected (start, end), got {window!r}") from None
+    if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
+        raise MeasuredDataError(f"{what}: needs finite start < end, got {window!r}")
+    return lo, hi
+
+
+def edge(spectrum: Spectrum, windows: EdgeWindows) -> dict:
+    """The edge of ``spectrum`` (part 2): its steepest rise, the pre- and
+    post-edge means over ``windows``, the step between them, and the
+    upward half-step crossing nearest the steepest rise."""
+    x, y = _xy(spectrum, spectrum.kind)
+    at = float(x[int(np.argmax(np.gradient(y, x)))])
+    means = {}
+    for name, (start, end) in (("pre", windows.pre), ("post", windows.post)):
+        inside = (x >= at + start) & (x <= at + end)
+        if not inside.any():
+            raise MeasuredDataError(
+                f"no points in the {name}-edge window [{at + start:g}, {at + end:g}]: the steepest rise is at "
+                f"{at:g} and the spectrum spans {x[0]:g} to {x[-1]:g}"
+            )
+        means[name] = float(np.mean(y[inside]))
+    step = means["post"] - means["pre"]
+    if step <= 0:
+        raise MeasuredDataError(f"edge step {step:g}: the post-edge mean is not above the pre-edge mean")
+    level = means["pre"] + step / 2
+    up = np.flatnonzero((y[:-1] < level) & (y[1:] >= level))
+    j = int(up[np.argmin(np.abs(x[up] - at))])  # the rise itself crosses, so `up` is never empty
+    half = float(x[j] + (level - y[j]) * (x[j + 1] - x[j]) / (y[j + 1] - y[j]))
+    return {"steepest_rise": at, "pre_mean": means["pre"], "post_mean": means["post"], "step": step,
+            "half_step": half}
+
+
+def reference_peak(spectrum: Spectrum, window) -> float:
+    """x of the highest point of ``spectrum`` in ``window`` (part 2). A
+    highest point at the window's edge is not a peak inside it, and is
+    refused."""
+    lo, hi = _window(window, "peak window")
+    x, y = _xy(spectrum, spectrum.kind)
+    inside = np.flatnonzero((x >= lo) & (x <= hi))
+    if inside.size < 3:
+        raise MeasuredDataError(f"{inside.size} point(s) in the peak window [{lo:g}, {hi:g}]; a peak needs three")
+    k = int(inside[np.argmax(y[inside])])
+    if k in (inside[0], inside[-1]):
+        raise MeasuredDataError(f"the highest point in [{lo:g}, {hi:g}] is at its edge (x = {x[k]:g}): no peak "
+                                "inside the window")
+    return float(x[k])
+
+
+# ---------------------------------------------------------------------------
+# Agreement (part 3)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Metrics:
+    """One comparison at one shift of the computed spectrum (part 3).
+
+    ``points`` measured points are compared, of ``measured_points`` in the
+    requested range (``coverage`` is their ratio). ``nrms`` and
+    ``max_deviation`` are the RMS and the largest |computed - measured| on
+    those points, over the measured spectrum's range there (max - min);
+    ``max_deviation_at`` is where the largest is. Peaks are ``{"x",
+    "sign", "height"}``; a match is ``{"computed", "measured", "delta"}``
+    (computed - measured), ``"sign"``, and each side's normalised height.
+    A metric that cannot be computed is ``None``, and ``note`` says
+    why."""
+
+    shift: float
+    compared_range: tuple[float, float] | None
+    points: int
+    measured_points: int
+    coverage: float
+    pearson_r: float | None
+    nrms: float | None
+    max_deviation: float | None
+    max_deviation_at: float | None
+    matched: list[dict]
+    unmatched_computed: list[dict]
+    unmatched_measured: list[dict]
+    note: str | None = None
+
+
+@dataclass
+class Agreement:
+    """What ``agreement`` compared and how, with the metrics at the stated
+    alignment and at zero shift. ``curves`` holds the aligned, normalised
+    curves (for an overlay); ``as_dict`` leaves them out."""
+
+    mode: str
+    units: str
+    alignment: dict
+    normalisation: dict
+    peaks: dict
+    x_range: tuple[float, float] | None
+    aligned: Metrics
+    zero_shift: Metrics
+    measured_source: dict
+    curves: dict = field(default_factory=dict, repr=False)
+
+    def as_dict(self) -> dict:
+        out = dataclasses.asdict(self)
+        out.pop("curves")
+        return out
+
+
+def _compared_range(xc: np.ndarray, xm: np.ndarray, x_range) -> tuple[float, float] | None:
+    lo, hi = max(xc[0], xm[0]), min(xc[-1], xm[-1])
+    if x_range is not None:
+        lo, hi = max(lo, x_range[0]), min(hi, x_range[1])
+    return (float(lo), float(hi)) if lo < hi else None
+
+
+def _peaks(x: np.ndarray, y: np.ndarray, prominence: float, troughs: bool) -> list[tuple[float, int, float]]:
+    """(x, sign, height) of each peak, and of each trough if ``troughs``."""
+    spread = float(y.max() - y.min()) if y.size else 0.0
+    if y.size < 3 or spread == 0:
+        return []
+    found = [(float(x[i]), 1, float(y[i])) for i in find_peaks(y, prominence=prominence * spread)[0]]
+    if troughs:
+        found += [(float(x[i]), -1, float(y[i])) for i in find_peaks(-y, prominence=prominence * spread)[0]]
+    return sorted(found)
+
+
+def _match(computed: list, measured: list, tolerance: float) -> tuple[list[dict], list[dict], list[dict]]:
+    """One-to-one: pairs of the same sign within ``tolerance``, closest first."""
+    pairs = sorted((abs(c[0] - m[0]), i, j) for i, c in enumerate(computed) for j, m in enumerate(measured)
+                   if c[1] == m[1] and abs(c[0] - m[0]) <= tolerance)
+    used_c, used_m, matched = set(), set(), []
+    for _, i, j in pairs:
+        if i in used_c or j in used_m:
+            continue
+        used_c.add(i)
+        used_m.add(j)
+        matched.append({"computed": computed[i][0], "measured": measured[j][0],
+                        "delta": computed[i][0] - measured[j][0], "sign": computed[i][1],
+                        "computed_height": computed[i][2], "measured_height": measured[j][2]})
+    matched.sort(key=lambda pair: pair["measured"])
+    return (matched,
+            [{"x": x, "sign": sign, "height": h} for i, (x, sign, h) in enumerate(computed) if i not in used_c],
+            [{"x": x, "sign": sign, "height": h} for j, (x, sign, h) in enumerate(measured) if j not in used_m])
+
+
+def _metrics(xc, yc, xm, ym, shift, x_range, tolerance, prominence, troughs) -> Metrics:
+    total = int(xm.size if x_range is None else np.count_nonzero((xm >= x_range[0]) & (xm <= x_range[1])))
+    window = _compared_range(xc + shift, xm, x_range)
+    mask = np.zeros(xm.shape, dtype=bool) if window is None else (xm >= window[0]) & (xm <= window[1])
+    n = int(np.count_nonzero(mask))
+    empty = Metrics(shift=float(shift), compared_range=window, points=n, measured_points=total,
+                    coverage=n / total if total else 0.0, pearson_r=None, nrms=None, max_deviation=None,
+                    max_deviation_at=None, matched=[], unmatched_computed=[], unmatched_measured=[])
+    if n < 3:
+        empty.note = f"{n} measured point(s) overlap the computed spectrum at this shift; metrics need three"
+        return empty
+    m = ym[mask]
+    c = np.interp(xm[mask], xc + shift, yc)
+    notes = []
+    if np.std(c) == 0 or np.std(m) == 0:
+        r = None
+        notes.append("one side is constant over the compared range, so r is undefined")
+    else:
+        r = float(np.corrcoef(c, m)[0, 1])
+    spread = float(m.max() - m.min())
+    deviation = np.abs(c - m)
+    k = int(np.argmax(deviation))
+    largest_at = float(xm[mask][k])
+    if spread > 0:
+        nrms = float(np.sqrt(np.mean(deviation**2)) / spread)
+        largest = float(deviation[k] / spread)
+    else:
+        nrms = largest = None
+        notes.append("the measured spectrum is constant over the compared range, so nRMS is undefined")
+    inside = (xc + shift >= window[0]) & (xc + shift <= window[1])
+    matched, unmatched_c, unmatched_m = _match(_peaks(xc[inside] + shift, yc[inside], prominence, troughs),
+                                               _peaks(xm[mask], m, prominence, troughs), tolerance)
+    return dataclasses.replace(empty, pearson_r=r, nrms=nrms, max_deviation=largest, max_deviation_at=largest_at,
+                               matched=matched, unmatched_computed=unmatched_c, unmatched_measured=unmatched_m,
+                               note="; ".join(notes) or None)
+
+
+def _scale(rule: str, *, x, y, shift, window, edges, host, host_window) -> dict:
+    """Offset and scale for one side (part 2), at the stated alignment."""
+    if rule == "none":
+        return {"offset": 0.0, "scale": 1.0}
+    if rule in ("max", "area"):
+        inside = (x + shift >= window[0]) & (x + shift <= window[1])
+        value = float(np.max(np.abs(y[inside]))) if rule == "max" else float(trapezoid(y[inside], x[inside]))
+        if not value > 0:
+            raise MeasuredDataError(f"{rule} normalisation: the {rule} over the compared range is {value:g}")
+        return {"offset": 0.0, "scale": value}
+    if rule == "edge_step":
+        return {"offset": edges["pre_mean"] if host is None else 0.0, "scale": edges["step"]}
+    lo, hi = host_window
+    peak = reference_peak(host, (lo - shift, hi - shift))
+    hx, hy = _xy(host, host.kind)
+    height = float(hy[np.searchsorted(hx, peak)])
+    if not height > 0:
+        raise MeasuredDataError(f"host_peak normalisation: the host peak at {peak + shift:g} has height {height:g}")
+    return {"offset": 0.0, "scale": height, "host_peak_at": peak + shift}
+
+
+def agreement(
+    computed,
+    measured: Spectrum,
+    *,
+    tolerance: float,
+    alignment: str = "none",
+    shift: float | None = None,
+    edge_windows: EdgeWindows | Mapping | None = None,
+    peak_window: tuple[float, float] | None = None,
+    computed_peak_window: tuple[float, float] | None = None,
+    normalisation: str = "max",
+    host_window: tuple[float, float] | None = None,
+    prominence: float = 0.05,
+    troughs: bool | None = None,
+    x_range: tuple[float, float] | None = None,
+    mode: str = "direct",
+    computed_bulk: Spectrum | None = None,
+    measured_reference: Spectrum | None = None,
+) -> Agreement:
+    """How a computed spectrum agrees with a measured one, by stated rules
+    (module docstring, parts 2 and 3). Nothing is fitted, and nothing is
+    graded.
+
+    ``computed``: a continuous ``Spectrum``, or a ``sample.SampleSpectrum``
+    (its sample, and in ``mode="difference"`` its bulk). ``tolerance``: the
+    largest |x_computed - x_measured| of a matched peak pair, in x units.
+    ``alignment``, with ``shift`` (``"shift"``), ``edge_windows``
+    (``"edge_half_step"``) or ``peak_window`` and, if the computed peak is
+    elsewhere on its own axis, ``computed_peak_window``
+    (``"reference_peak"``). ``normalisation``, with ``edge_windows``
+    (``"edge_step"``) or ``host_window`` on the measured axis
+    (``"host_peak"``). A parameter the rules do not use is refused, not
+    ignored. ``prominence``: find_peaks' prominence as a fraction of each
+    side's range. ``troughs``: also match minima (default: in difference
+    mode only). ``x_range``: compare only there (measured axis).
+    ``mode="difference"`` needs ``computed_bulk`` (or a SampleSpectrum) and
+    ``measured_reference``, the undoped spectrum
+    (``read_measured(..., reference=True)``)."""
+    from .sample import SampleSpectrum
+
+    if mode not in ("direct", "difference"):
+        raise MeasuredDataError(f"mode {mode!r}: give 'direct' or 'difference'")
+    if isinstance(computed, SampleSpectrum):
+        if computed_bulk is not None:
+            raise MeasuredDataError("a SampleSpectrum carries its own bulk: do not give computed_bulk as well")
+        computed, computed_bulk = computed.sample, (computed.bulk if mode == "difference" else None)
+    if alignment not in ALIGNMENTS:
+        raise MeasuredDataError(f"alignment {alignment!r}: give one of {ALIGNMENTS}")
+    if normalisation not in NORMALISATIONS:
+        raise MeasuredDataError(f"normalisation {normalisation!r}: give one of {NORMALISATIONS}")
+    given = {name for name, value in (("shift", shift), ("edge_windows", edge_windows), ("peak_window", peak_window),
+                                      ("computed_peak_window", computed_peak_window),
+                                      ("host_window", host_window)) if value is not None}
+    needed = {"none": set(), "shift": {"shift"}, "edge_half_step": {"edge_windows"},
+              "reference_peak": {"peak_window"}}[alignment]
+    needed = needed | {"edge_step": {"edge_windows"}, "host_peak": {"host_window"}}.get(normalisation, set())
+    optional = {"computed_peak_window"} if alignment == "reference_peak" else set()
+    if needed - given:
+        raise MeasuredDataError(f"alignment {alignment!r} with normalisation {normalisation!r} needs "
+                                f"{sorted(needed - given)}")
+    if given - needed - optional:
+        raise MeasuredDataError(f"{sorted(given - needed - optional)} not used by alignment {alignment!r} with "
+                                f"normalisation {normalisation!r}; refused rather than ignored")
+    if mode == "difference":
+        if normalisation in ("max", "area"):
+            raise MeasuredDataError(
+                f"normalisation {normalisation!r} in difference mode would scale each difference by itself and "
+                "erase its size; use 'host_peak' or 'edge_step' (from the bulk and the undoped spectrum) or 'none'"
+            )
+        if computed_bulk is None or measured_reference is None:
+            raise MeasuredDataError("difference mode needs computed_bulk (or a SampleSpectrum) and "
+                                    "measured_reference, the undoped spectrum")
+    elif computed_bulk is not None or measured_reference is not None:
+        raise MeasuredDataError("computed_bulk and measured_reference are for mode='difference'")
+    if not (np.isfinite(tolerance) and tolerance > 0):
+        raise MeasuredDataError(f"tolerance {tolerance!r}: needs a positive width in x units")
+    if not 0 < prominence <= 1:
+        raise MeasuredDataError(f"prominence {prominence!r}: a fraction of each side's range, in (0, 1]")
+    if x_range is not None:
+        x_range = _window(x_range, "x_range")
+    if isinstance(edge_windows, Mapping):
+        edge_windows = EdgeWindows(**edge_windows)
+    troughs = (mode == "difference") if troughs is None else bool(troughs)
+
+    others = {"measured": measured, "computed bulk": computed_bulk, "undoped": measured_reference}
+    for what, other in others.items():
+        if other is None:
+            continue
+        if other.units != computed.units:
+            raise MeasuredDataError(f"the computed spectrum is in {computed.units} and the {what} one in "
+                                    f"{other.units}: read it with x_units={computed.units!r} (exact conversions "
+                                    "only)")
+        if other.kind != computed.kind:
+            raise MeasuredDataError(f"the computed spectrum is {computed.kind!r} and the {what} one {other.kind!r}")
+
+    xc, yc = _xy(computed, "computed")
+    xm, ym = _xy(measured, "measured")
+    host_c, host_m = (computed_bulk, measured_reference) if mode == "difference" else (computed, measured)
+    source = {key: measured.metadata[key] for key in ("file", "file_sha256", "source") if key in measured.metadata}
+
+    details: dict = {}
+    if alignment == "none":
+        delta = 0.0
+    elif alignment == "shift":
+        delta = float(shift)
+        if not np.isfinite(delta):
+            raise MeasuredDataError(f"shift {shift!r} is not finite")
+    elif alignment == "edge_half_step":
+        details = {"computed_edge": edge(host_c, edge_windows), "measured_edge": edge(host_m, edge_windows)}
+        delta = details["measured_edge"]["half_step"] - details["computed_edge"]["half_step"]
+    else:
+        window_c = peak_window if computed_peak_window is None else computed_peak_window
+        details = {"computed_peak": reference_peak(host_c, window_c),
+                   "measured_peak": reference_peak(host_m, peak_window),
+                   "peak_window": tuple(peak_window), "computed_peak_window": tuple(window_c)}
+        delta = details["measured_peak"] - details["computed_peak"]
+
+    if mode == "difference":
+        xb, yb = _xy(computed_bulk, "computed bulk")
+        if xb.shape != xc.shape or not np.allclose(xb, xc):
+            raise MeasuredDataError("the computed sample and bulk are not on one grid")
+        xr, yr = _xy(measured_reference, "undoped")
+        inside = (xm >= xr[0]) & (xm <= xr[-1])
+        if np.count_nonzero(inside) < 3:
+            raise MeasuredDataError("fewer than three measured points lie within the undoped spectrum's range")
+        source.update({f"undoped_{key}": measured_reference.metadata[key] for key in ("file", "file_sha256")
+                       if key in measured_reference.metadata})
+        source["points_outside_undoped_range"] = int(np.count_nonzero(~inside))
+        yc = yc - yb
+        xm, ym = xm[inside], ym[inside] - np.interp(xm[inside], xr, yr)
+
+    window = _compared_range(xc + delta, xm, x_range)
+    if window is None:
+        raise MeasuredDataError(f"at the stated alignment (shift {delta:g} {computed.units}) the computed spectrum "
+                                "does not overlap the measured one" + (" within x_range" if x_range else ""))
+    edges = {}
+    if normalisation == "edge_step":
+        edges = {"computed": edge(host_c, edge_windows), "measured": edge(host_m, edge_windows)}
+    scales = {
+        side: _scale(normalisation, x=x, y=y, shift=s, window=window, edges=edges.get(side),
+                     host=host if mode == "difference" or normalisation == "host_peak" else None,
+                     host_window=host_window)
+        for side, x, y, s, host in (("computed", xc, yc, delta, host_c), ("measured", xm, ym, 0.0, host_m))
+    }
+    yc = (yc - scales["computed"]["offset"]) / scales["computed"]["scale"]
+    ym = (ym - scales["measured"]["offset"]) / scales["measured"]["scale"]
+    host_names = {"computed": "computed bulk", "measured": "undoped"} if mode == "difference" else \
+        {"computed": "computed", "measured": "measured"}
+    normalisation_record = {"rule": normalisation, **{side: {**scales[side], "from": host_names[side]}
+                                                      for side in scales}}
+    if edge_windows is not None:
+        normalisation_record["edge_windows"] = {"pre": edge_windows.pre, "post": edge_windows.post}
+    if host_window is not None:
+        normalisation_record["host_window"] = tuple(host_window)
+
+    args = (x_range, tolerance, prominence, troughs)
+    return Agreement(
+        mode=mode,
+        units=computed.units,
+        alignment={"rule": alignment, "shift": float(delta), **({"from": host_names} if details else {}), **details},
+        normalisation=normalisation_record,
+        peaks={"prominence": prominence, "prominence_of": "each side's range over the compared points",
+               "tolerance": float(tolerance), "troughs": troughs, "matching": "one to one, same sign, closest first"},
+        x_range=x_range,
+        aligned=_metrics(xc, yc, xm, ym, delta, *args),
+        zero_shift=_metrics(xc, yc, xm, ym, 0.0, *args),
+        measured_source=source,
+        curves={"computed_x": xc + delta, "computed_y": yc, "measured_x": xm, "measured_y": ym},
+    )
+
+
+def compare_parameters(
+    computed: Mapping[str, float],
+    measured: Mapping,
+    *,
+    computed_units: str,
+    measured_units: str,
+    pairs: Mapping[str, str] | None = None,
+    magnitude: bool = False,
+) -> dict:
+    """Computed parameters beside a published fit table, paired by name only
+    (part 3): no pairing is chosen by closeness.
+
+    ``computed``: ``{name: value}``. ``measured``: ``{name: value}`` or
+    ``{name: (value, uncertainty)}``. ``pairs``: ``{computed name: measured
+    name}``, one to one; by default the names they share. Computed values
+    are converted to ``measured_units`` exactly, or refused.
+    ``magnitude=True`` compares |values| (a powder Mössbauer doublet does
+    not give the sign of its splitting). Each row records the difference
+    (computed - measured) and, with an uncertainty, the difference over it;
+    names left unpaired are listed on both sides."""
+    source, target = _x_unit(computed_units, where="computed_units"), _x_unit(measured_units, where="measured_units")
+    _conversion(source, target, None)
+    if pairs is None:
+        pairs = {name: name for name in computed if name in measured}
+    unknown_c = sorted(set(pairs) - set(computed))
+    unknown_m = sorted(set(pairs.values()) - set(measured))
+    if unknown_c or unknown_m:
+        raise MeasuredDataError(f"pairs name what is not there: computed {unknown_c}, measured {unknown_m}")
+    if len(set(pairs.values())) != len(pairs):
+        raise MeasuredDataError("pairs must be one to one: a measured name is paired twice")
+    rows = []
+    for name_c, name_m in pairs.items():
+        entry = measured[name_m]
+        value_m, sigma = (entry, None) if np.isscalar(entry) else tuple(entry)
+        value_m = float(value_m)
+        if sigma is not None and not float(sigma) >= 0:
+            raise MeasuredDataError(f"{name_m}: uncertainty {sigma!r} is not >= 0")
+        value_c = float(convert_x([float(computed[name_c])], source, target, kind=None)[0][0])
+        if magnitude:
+            value_c, value_m = abs(value_c), abs(value_m)
+        difference = value_c - value_m
+        rows.append({
+            "computed_name": name_c, "measured_name": name_m, "computed": value_c, "measured": value_m,
+            "uncertainty": None if sigma is None else float(sigma), "difference": difference,
+            "difference_over_uncertainty": difference / float(sigma) if sigma else None,
+        })
+    return {
+        "units": target,
+        "computed_units": source,
+        "compared": "magnitude" if magnitude else "value",
+        "rows": rows,
+        "unpaired_computed": sorted(set(computed) - set(pairs)),
+        "unpaired_measured": sorted(set(measured) - set(pairs.values())),
+    }

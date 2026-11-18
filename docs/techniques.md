@@ -1554,7 +1554,9 @@ None is compared with a measured spectrum yet.
   splittings are 2.45–3.46 mm/s, except for one Fe in each neutral
   Na-vacancy cell at 0.83 and 0.85 mm/s: the same Fe as the XPS shoulder.
 
-**Not done:** a comparison of any sample sum with a measured spectrum; a
+**Not done:** a comparison of any sample sum with a measured spectrum
+(`measured.agreement` can make one in Python, [`measured.md`](measured.md),
+but no figure or command does yet, and none has been made); a
 sum for a species the bulk does not have (a dopant's own XPS line or
 edge); routes for EFG, hyperfine and Mössbauer parameters, EELS, and EXAFS
 (the site-resolved pattern of XAS, on χ(k)); a visibility table or scan
