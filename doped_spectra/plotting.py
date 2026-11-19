@@ -66,7 +66,9 @@ from ._doped_style import (
     FigureOverrides,
     bulk_defect_colors,
     current_figure_overrides,
+    derived_figsize,
     figure_overrides,
+    figure_width_is_final,
     format_defect_name,
     get_colormap,
     get_legend_font_size,
@@ -425,8 +427,16 @@ def plot_comparison(
         x = np.linspace(lo - pad, hi + pad, 3000)
 
     if ax is None:
-        base_w, base_h = plt.rcParams["figure.figsize"]
-        _, ax = plt.subplots(figsize=(base_w * 2, base_h * (0.5 + 0.5 * len(spectra))))
+        # Twice the preset's width, and taller with every trace -- except
+        # under `publication`, whose width is one column: there the same
+        # figure is fitted to the column, height scaled with the width, and
+        # a constrained layout keeps whatever is drawn beside the axes (the
+        # legend past four entries, direct labels) inside that width rather
+        # than widening the saved file.
+        _, ax = plt.subplots(
+            figsize=derived_figsize(2.0, 0.5 + 0.5 * len(spectra), keep_aspect=True),
+            layout="constrained" if figure_width_is_final() else None,
+        )
 
     defect_labels = [lbl for lbl in spectra if lbl != bulk_label]
     _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
@@ -608,8 +618,17 @@ def _plot_shift_vs_distance(
     if not panels:
         raise ValueError("No panels to plot")
 
+    # Under `publication` the panels share one column, and the axis label
+    # is wider than a third of one: a single label under them all then,
+    # instead of one each (on a figure made here; axes= passed in keep
+    # theirs).
+    shared_xlabel = axes is None and figure_width_is_final() and len(panels) > 1
+    xlabel = r"Distance to defect ($\mathrm{\AA}$)"
+
     if axes is None:
-        base_w, base_h = plt.rcParams["figure.figsize"]
+        # One preset width per panel; under `publication` the panels share
+        # its one column instead (derived_figsize).
+        #
         # layout="constrained": without it, the x-axis label on a figure
         # this much wider than doped.mplstyle's own single-panel figsize
         # (its margins are tuned for that one size, not an arbitrary
@@ -626,7 +645,7 @@ def _plot_shift_vs_distance(
         # every rendering path is correct, not just the one this package's
         # own savefig call happens to touch.
         _, axes = plt.subplots(
-            1, len(panels), figsize=(base_w * len(panels), base_h), sharey=sharey,
+            1, len(panels), figsize=derived_figsize(len(panels), 1.0), sharey=sharey,
             squeeze=False, layout="constrained",
         )
         axes = axes[0]
@@ -648,8 +667,11 @@ def _plot_shift_vs_distance(
         ax.grid(axis="y", zorder=0)
         ax.scatter(x, y, s=18, zorder=3)
         ax.set_title(title)
-        ax.set_xlabel(r"Distance to defect ($\mathrm{\AA}$)")
+        if not shared_xlabel:
+            ax.set_xlabel(xlabel)
 
+    if shared_xlabel:
+        axes[0].figure.supxlabel(xlabel, fontsize=plt.rcParams["axes.labelsize"])
     axes[0].set_ylabel(ylabel)
     return axes
 

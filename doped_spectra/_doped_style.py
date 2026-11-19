@@ -190,13 +190,68 @@ def current_figure_overrides() -> FigureOverrides | None:
     return _FIGURE_OVERRIDES
 
 
-def _family_overrides(family: str) -> dict:
+# The preset styled_plot has in force for the plotting call running now,
+# or None when a style file stands alone. Module-level for the reason
+# _FIGURE_OVERRIDES is: the plotting functions sit behind the decorator,
+# and the few that size their own figure (derived_figsize) need to know
+# whether the width they were given is final.
+_ACTIVE_PRESET: str | None = None
+
+
+@contextmanager
+def _preset_in_force(preset: str | None) -> Iterator[None]:
+    global _ACTIVE_PRESET
+
+    previous = _ACTIVE_PRESET
+    _ACTIVE_PRESET = preset
+    try:
+        yield
+    finally:
+        _ACTIVE_PRESET = previous
+
+
+def _width_is_final(preset: str | None) -> bool:
+    from ._spectra_style import _PRESET_SCALE
+
+    return preset is not None and bool(_PRESET_SCALE[preset].get("final_width", False))
+
+
+def figure_width_is_final() -> bool:
+    """Whether the preset in force fixes the figure's width -- true for
+    ``publication``, whose width is one journal column."""
+    return _width_is_final(_ACTIVE_PRESET)
+
+
+def derived_figsize(
+    width_factor: float = 1.0, height_factor: float = 1.0, *, keep_aspect: bool = False
+) -> tuple[float, float]:
+    """The size of a figure that grows from ``figure.figsize`` -- a stacked
+    comparison twice as wide, a panel plot one width per panel -- for a
+    plotting function that sizes its own figure.
+
+    Under a preset whose width is final (``publication``) the width stays
+    the preset's (or ``--figsize``'s), so the file still fits the column
+    it was made for. ``keep_aspect=True`` scales the height down with it
+    -- the figure the plot would have drawn, fitted to the column (a
+    stacked comparison); otherwise the height is as asked (panels sharing
+    the column, each at the preset's height).
+    """
+    base_w, base_h = plt.rcParams["figure.figsize"]
+    if figure_width_is_final():
+        if keep_aspect:
+            height_factor /= width_factor
+        width_factor = 1.0
+    return base_w * width_factor, base_h * height_factor
+
+
+def _family_overrides(family: str, preset: str) -> dict:
     """Per-family geometry on top of the preset. ``"displacement"``
     figures carry one panel per species/level, so they need more room than
     a single-column spectrum -- the same split doped makes with its two
     mplstyle files, expressed as a size override rather than a second
-    style definition."""
-    if family != "displacement":
+    style definition. None under a preset whose width is final: the
+    panels share its column instead."""
+    if family != "displacement" or _width_is_final(preset):
         return {}
     from ._spectra_style import _PRESET_SCALE
 
@@ -374,13 +429,13 @@ def styled_plot(family: str = "spectrum") -> Callable:
                     stack.enter_context(plt.style.context(str(style_file)))
                     if preset is not None:
                         stack.enter_context(
-                            doped_spectra_style(preset, **_family_overrides(family))
+                            doped_spectra_style(preset, **_family_overrides(family, preset))
                         )
                 elif _USE_HOUSE_STYLE:
                     if preset is None:
                         preset = _DEFAULT_PRESET
                     stack.enter_context(
-                        doped_spectra_style(preset, **_family_overrides(family))
+                        doped_spectra_style(preset, **_family_overrides(family, preset))
                     )
                 else:
                     resolved = _resolve_style_file(None, family)
@@ -388,12 +443,13 @@ def styled_plot(family: str = "spectrum") -> Callable:
                         stack.enter_context(plt.style.context(resolved))
                     if preset is not None:
                         stack.enter_context(
-                            doped_spectra_style(preset, **_family_overrides(family))
+                            doped_spectra_style(preset, **_family_overrides(family, preset))
                         )
                 if overrides is not None and overrides.rcparams:
                     import matplotlib
 
                     stack.enter_context(matplotlib.rc_context(dict(overrides.rcparams)))
+                stack.enter_context(_preset_in_force(preset))
                 result = func(*args, **kwargs)
 
                 if filename is not None:

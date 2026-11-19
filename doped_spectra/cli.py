@@ -1489,8 +1489,10 @@ def _add_figure_style_args(parser: argparse.ArgumentParser) -> None:
              "stacked comparison doubles the width and grows the height with "
              "the number of traces; a per-species panel plot widens per "
              "panel), so the saved figure can be larger than what is asked "
-             "for here. bbox_inches='tight' then trims to the drawn content, "
-             "so the file's exact pixel size is not this times the dpi",
+             "for here -- except under --style-preset publication, where the "
+             "width is final and those plots fit themselves to it. "
+             "bbox_inches='tight' then trims to the drawn content, so the "
+             "file's exact pixel size is not this times the dpi",
     )
     group.add_argument(
         "--font-family", default=None,

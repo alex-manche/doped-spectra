@@ -204,10 +204,13 @@ _PRESET_SCALE["dark"] = dict(_PRESET_SCALE["presentation"])
 # on screen: single column at its final printed size, so the text needs
 # no rescaling, 600 dpi for line art, and an opaque white ground, so the
 # file does not depend on what a journal's production system puts behind
-# it. Its two keys the other presets leave at their defaults:
+# it. Its three keys the other presets leave at their defaults:
 # `fonts`, tried before the package's own stack (Arial or Helvetica is
 # what most journals name; Liberation Sans has Arial's metrics and is the
-# usual Linux stand-in), and `transparent`.
+# usual Linux stand-in), `transparent`, and `final_width`: the figsize
+# width is the column's, so a plot that would widen itself (a stacked
+# comparison, one panel per species) only grows in height
+# (_doped_style.derived_figsize).
 _PRESET_SCALE["publication"] = {
     "figsize": (3.35, 2.5),  # 85 mm single column
     "dpi": 600,
@@ -223,6 +226,7 @@ _PRESET_SCALE["publication"] = {
     "markersize": 3.0,
     "fonts": ("Arial", "Helvetica", "Liberation Sans"),
     "transparent": False,
+    "final_width": True,
 }
 
 

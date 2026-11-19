@@ -277,6 +277,85 @@ def test_publication_is_opaque_from_the_cli_too(spectrum_json, tmp_path, capsys)
     assert "transparent = False" in capsys.readouterr().out
 
 
+def _stick_spectra(n: int) -> dict:
+    from doped_spectra.core import Spectrum
+
+    rng = np.random.default_rng(4)
+    return {
+        f"trace {i}": Spectrum(
+            positions=np.linspace(100.0, 200.0, 8), intensities=rng.random(8),
+            kind="ir", units="cm-1", is_stick=True,
+        )
+        for i in range(n)
+    }
+
+
+def _panel_rows() -> list[dict]:
+    """Three (species, level) panels, as plot_core_level_shifts draws."""
+    return [
+        {"site_index": i, "species": species, "level": level,
+         "distance_ang": 2.0 + i, "shift_eV": 0.1 * (i - 2)}
+        for i, (species, level) in enumerate(
+            [("Cd", "3d"), ("Cd", "3d"), ("Te", "3d"), ("Te", "4d"), ("Te", "4d")]
+        )
+    ]
+
+
+def _saved_width_in(path) -> float:
+    with Image.open(path) as image:
+        return image.size[0] / image.info["dpi"][0]
+
+
+# The widest a one-column file may be: the column, plus the pad
+# bbox_inches="tight" puts on either side.
+_COLUMN_FILE_WIDTH = 3.35 + 2 * plt.rcParams["savefig.pad_inches"] + 0.01
+
+
+@pytest.mark.parametrize("n_traces", [2, 6])
+def test_a_publication_comparison_is_one_column_wide(tmp_path, n_traces):
+    """plot_comparison draws a stacked comparison at twice the preset's
+    width; under `publication` the same figure is fitted to the column,
+    its height halved with its width. Six traces put the legend outside
+    the axes, which must not widen the file past the column either."""
+    from doped_spectra.plotting import plot_comparison
+
+    output = tmp_path / f"comparison_{n_traces}.png"
+    with figure_overrides(FigureOverrides(preset="publication")):
+        ax = plot_comparison(_stick_spectra(n_traces), filename=str(output))
+
+    width, height = ax.figure.get_size_inches()
+    assert width == pytest.approx(3.35)
+    assert height == pytest.approx(2.5 * (0.5 + 0.5 * n_traces) / 2)
+    assert _saved_width_in(output) <= _COLUMN_FILE_WIDTH
+
+
+def test_a_publication_panel_plot_shares_one_column(tmp_path):
+    """One panel per (species, level) at one width each would make three
+    panels three columns wide; under `publication` they share one."""
+    from doped_spectra.plotting import plot_core_level_shifts
+
+    output = tmp_path / "panels.png"
+    with figure_overrides(FigureOverrides(preset="publication")):
+        axes = plot_core_level_shifts(_panel_rows(), filename=str(output))
+
+    assert len(axes) == 3
+    assert tuple(axes[0].figure.get_size_inches()) == pytest.approx((3.35, 2.5))
+    assert _saved_width_in(output) <= _COLUMN_FILE_WIDTH
+
+
+def test_the_other_presets_still_widen_comparisons_and_panels():
+    """Unchanged outside `publication`: twice the width for a stacked
+    comparison, the displacement geometry once per panel."""
+    from doped_spectra.plotting import plot_comparison, plot_core_level_shifts
+
+    with figure_overrides(FigureOverrides(preset="paper")):
+        ax = plot_comparison(_stick_spectra(2))
+        axes = plot_core_level_shifts(_panel_rows())
+
+    assert tuple(ax.figure.get_size_inches()) == pytest.approx((7.0, 3.1 * 1.5))
+    assert tuple(axes[0].figure.get_size_inches()) == pytest.approx((3.5 * 1.35 * 3, 3.1 * 1.45))
+
+
 def test_flags_still_beat_the_publication_preset(spectrum_json, tmp_path):
     """The preset's dpi and background are a layer like any other: an
     explicit --dpi or --transparent wins over them."""

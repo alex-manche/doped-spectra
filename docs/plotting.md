@@ -36,10 +36,15 @@ line art, and an **opaque white background**, so the figure does not
 depend on what a journal's production system puts behind it. Its font
 stack puts Arial and Helvetica first, then Liberation Sans (Arial's
 metrics, the usual stand-in on Linux), then the package's own; PDFs embed
-the face as TrueType, so the text stays editable. `--dpi`,
-`--transparent` and the other flags still override it, as with any
-preset (`spec ir plot ... --style-preset publication`, or
-`set_default_preset("publication")` from Python).
+the face as TrueType, so the text stays editable. **Its width is final**:
+a stacked comparison, which every other preset draws twice as wide, is
+fitted to the column with its proportions kept (its height halved with
+its width), with the legend kept inside the column when it moves beside
+the axes; a per-species panel plot puts its panels side by side in the
+one column, under a single shared x label. `--dpi`, `--transparent` and
+the other flags still override it, as with any preset (`spec ir plot ...
+--style-preset publication`, or `set_default_preset("publication")` from
+Python), and `--figsize` then sets that final width.
 
 ```python
 set_doped_spectra_style("presentation")        # global: also affects your own plt calls
@@ -109,7 +114,8 @@ Two behaviours worth knowing:
   comparison doubles the width and grows the height with the number of
   traces; a per-species panel plot widens per panel), and
   `bbox_inches="tight"` then trims to the drawn content — so the saved
-  file's pixel size is not simply `figsize × dpi`.
+  file's pixel size is not simply `figsize × dpi`. Under `publication`
+  the width is final instead: those plots fit themselves to it.
 
 ### Priority
 
