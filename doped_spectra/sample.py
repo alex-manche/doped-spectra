@@ -34,7 +34,10 @@ Every builder returns dS per defect on a grid, in the units that N
 (cm^-3) times it gives the sample spectrum's, and the bulk S on the same
 grid. Extensive quantities of a cell are made per defect as
 S_defect_cell - (V_defect / V_bulk) S_bulk_cell: the defect cell holds one
-defect and V_defect of host.
+defect and V_defect of host. Each technique is one ``Route`` in
+``ROUTES``: its builder, whether it is lines or a continuous spectrum,
+and the ``spec sample`` flags it takes, which it needs, and the builder
+option each becomes.
 
 - UV-Vis: ``optical.absorption_cross_section``, routed (cm^2).
 - IR: one oscillator per mode, in absolute units (part 5): cm^2.
@@ -103,7 +106,9 @@ and the Lorentz local-field factor is not included.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import warnings
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -133,6 +138,8 @@ __all__ = [
     "xas_excess_from_sites",
     "NOT_A_SAMPLE_SUM",
     "SAMPLE_DEFECT_KEYS",
+    "Route",
+    "ROUTES",
     "TECHNIQUES",
     "technique_dirs",
     "born_donors",
@@ -942,6 +949,7 @@ def site_excess_from_rows(
     bulk_shifts: dict[int, float] | None = None,
     partners: dict[int, int | None] | None = None,
     removed=(),
+    line=lorentzian,
 ) -> tuple[Spectrum, Spectrum]:
     """``(dS, S_bulk)`` from a ``shifts_vs_distance`` table referenced to
     the bulk's species mean. dS is per defect, in cm^3: N dS added to the
@@ -955,7 +963,16 @@ def site_excess_from_rows(
     ``removed`` (no partner: a vacancy, a substituted site) takes its line
     away. Without, the bulk is one line at zero and each row moves from
     it: right only where every ``species`` atom of the host is one site,
-    as in CdTe."""
+    as in CdTe.
+
+    ``line(grid, position, linewidth)``: one atom's line, of area one (the
+    fraction above counts atoms, so a line of another area would scale
+    it). Every line here is drawn with it: the bulk's, each row's at its
+    shift and at its own site, and each removed atom's. By default a
+    Lorentzian of FWHM ``linewidth``; another (a quadrupole doublet, say)
+    is recorded as ``line_shape``, its ``description`` or else its name.
+    With ``grid=None`` the grid reaches 20 linewidths past the largest
+    shift, so a line wider than that needs a grid given."""
     near = [row for row in rows if row["species"] == species and row["distance_ang"] <= radius]
     far = [row for row in rows if row["species"] == species and row["distance_ang"] > radius]
     if not near:
@@ -974,16 +991,16 @@ def site_excess_from_rows(
         grid = _stick_grid([[-reach, reach]], linewidth)
     grid = np.asarray(grid, dtype=float)
     if offsets:
-        line = sum(lorentzian(grid, v, linewidth) for v in offsets.values()) / len(offsets)
+        bulk_line = sum(line(grid, v, linewidth) for v in offsets.values()) / len(offsets)
     else:
-        line = lorentzian(grid, 0.0, linewidth)
+        bulk_line = line(grid, 0.0, linewidth)
     moved = np.zeros_like(grid)
     for row in near:
-        moved += lorentzian(grid, float(row[value_key]), linewidth)
+        moved += line(grid, float(row[value_key]), linewidth)
         if own[row["site_index"]] is not None:
-            moved -= lorentzian(grid, own[row["site_index"]], linewidth)
+            moved -= line(grid, own[row["site_index"]], linewidth)
     for j in removed:
-        moved -= lorentzian(grid, offsets[int(j)], linewidth)
+        moved -= line(grid, offsets[int(j)], linewidth)
 
     def against_own(row):
         reference = own[row["site_index"]]
@@ -1008,11 +1025,15 @@ def site_excess_from_rows(
                    else int(partners[r["site_index"]]),
                    "shift_against_own_site": against_own(r) if own[r["site_index"]] is not None else None}
                   for r in near],
+        # The default is left unrecorded, so the output is the one before
+        # line= existed.
+        **({} if line is lorentzian else
+           {"line_shape": getattr(line, "description", None) or getattr(line, "__name__", repr(line))}),
         **(record or {}),
     }
     excess = _excess(grid, moved / species_density_cm3, kind, units, volume_a3=volume_a3, perturbed_radius=radius,
                      intensity_units="cm^3 (of the bulk line's area one)", record=record)
-    bulk_spectrum = Spectrum(positions=grid, intensities=line, kind=kind, units=units, is_stick=False,
+    bulk_spectrum = Spectrum(positions=grid, intensities=bulk_line, kind=kind, units=units, is_stick=False,
                              metadata={"quantity": "bulk_line", "intensity_units": f"per {units}, area one",
                                        **record})
     return excess, bulk_spectrum
@@ -1157,7 +1178,14 @@ def xas_excess_from_sites(
     points within that common range, and ``energy_range_eV`` and
     ``trimmed_eV`` record what was kept. Spectra that share less than half
     the bulk's window are not on one energy scale and are refused. A given
-    ``grid_eV`` must be covered by all of them."""
+    ``grid_eV`` must be covered by all of them.
+
+    The excess and the bulk keep the kind and units of the spectra given:
+    mu(E) (``xas``, eV) or chi(k) (``exafs``, A^-1), which are summed the
+    same way, absorber by absorber. Spectra of two quantities are refused.
+    ``alignment_eV`` moves an energy axis only: chi(k) is not shifted
+    rigidly by a change of E0, since k = sqrt(2 m_e (E - E0)) / hbar, so a
+    nonzero one on another axis is refused."""
     from .charge import manual_alignment
     from .xas import require_aligned
 
@@ -1175,6 +1203,21 @@ def xas_excess_from_sites(
             f"up with and read the shared far-site calculation. Sum with a radius below {borrowed[0][0]:.3g} A, or "
             f"set the defect up again with --max-radius {radius:g} or more."
         )
+    references = list(bulk_sites.values())
+    kind, units = references[0].kind, references[0].units
+    quantities = {(s.kind, s.units) for s in [*references, *sites.values(), *removed,
+                                              *(s for s in (own or {}).values() if s is not None)]}
+    if len(quantities) > 1:
+        raise ValueError(
+            f"the spectra are not one quantity: {', '.join(f'{k} in {u}' for k, u in sorted(quantities))}. "
+            "Sum mu(E) with mu(E) and chi(k) with chi(k)."
+        )
+    if alignment_eV and units != "eV":
+        raise ValueError(
+            f"alignment_eV = {alignment_eV:g} eV is a shift of the energy zero, and these spectra are on {units}: "
+            "a change of E0 does not move chi(k) rigidly (k = sqrt(2 m_e (E - E0)) / hbar). Align the mu(E) the "
+            "chi(k) is extracted from instead."
+        )
     sites = dict(sites)
     if alignment_eV is not None:
         alignment = manual_alignment(float(alignment_eV), source="defects file")
@@ -1183,7 +1226,6 @@ def xas_excess_from_sites(
             shifted.metadata.update(alignment.as_metadata())
             sites[index] = shifted
     require_aligned({f"site {i}": s for i, s in sites.items()}, caller="sample.xas_excess")
-    references = list(bulk_sites.values())
     weights = np.array([float(s.metadata.get("multiplicity", 1)) for s in references])
     within = {}
     for index, spectrum in sites.items():
@@ -1197,7 +1239,7 @@ def xas_excess_from_sites(
     used = {f"bulk site {i}": s for i, s in bulk_sites.items()}
     used.update({f"site {i}": s for i, s in within.items()})
     used.update({f"removed absorber {k}": s for k, s in enumerate(removed)})
-    grid, energy_record = _common_xas_grid(used, references[0], grid_eV)
+    grid, energy_record = _common_xas_grid(used, references[0], grid_eV, units)
     mean_bulk = sum(w * np.interp(grid, s.positions, s.intensities) for w, s in zip(weights, references)) / weights.sum()
     moved, distances, affected = np.zeros_like(grid), [], 0.0
     for index, spectrum in within.items():
@@ -1214,32 +1256,33 @@ def xas_excess_from_sites(
         affected += multiplicity
     for spectrum in removed:
         moved -= np.interp(grid, spectrum.positions, spectrum.intensities)
-    record = {"technique": "XAS", "species": references[0].metadata.get("species"), "radius_ang": radius,
+    record = {"technique": kind.upper(), "species": references[0].metadata.get("species"), "radius_ang": radius,
               **energy_record,
               "absorbers_within_radius": affected, "distances_ang": distances,
               "affected_per_defect_cm3": affected / absorber_density_cm3,
               "absorber_density_cm-3": absorber_density_cm3, "alignment_eV": alignment_eV,
               "referenced_to": "the bulk's mean" if own is None else "each absorber's own bulk site",
               "removed_per_defect": len(removed), **(record or {})}
-    excess = _excess(grid, moved / absorber_density_cm3, "xas", "eV", volume_a3=defect_volume_a3,
+    excess = _excess(grid, moved / absorber_density_cm3, kind, units, volume_a3=defect_volume_a3,
                      perturbed_radius=radius, intensity_units="cm^3 (per host absorber)", record=record)
-    bulk_spectrum = Spectrum(positions=grid, intensities=mean_bulk, kind="xas", units="eV", is_stick=False,
-                             metadata={"quantity": "bulk_xas_per_absorber", "intensity_units": "per absorber",
+    bulk_spectrum = Spectrum(positions=grid, intensities=mean_bulk, kind=kind, units=units, is_stick=False,
+                             metadata={"quantity": f"bulk_{kind}_per_absorber", "intensity_units": "per absorber",
                                        "aligned": True, **record})
     return excess, bulk_spectrum
 
 
-def _common_xas_grid(spectra: dict, first_bulk, grid_eV) -> tuple[np.ndarray, dict]:
-    """The energies an XAS sum is on (``xas_excess_from_sites``): ``grid_eV``
+def _common_xas_grid(spectra: dict, first_bulk, grid_eV, units: str = "eV") -> tuple[np.ndarray, dict]:
+    """The points an XAS sum is on (``xas_excess_from_sites``): ``grid_eV``
     if given, which every spectrum must cover, else the first bulk site's
-    points within the range every spectrum covers."""
+    points within the range every spectrum covers. ``units``: the spectra's
+    axis, for the messages; the record's keys say eV whatever it is."""
     ranges = {name: (float(np.min(s.positions)), float(np.max(s.positions))) for name, s in spectra.items()}
     if grid_eV is not None:
         grid = np.asarray(grid_eV, dtype=float)
         for name, (lo, hi) in ranges.items():
             if grid.min() < lo - 1e-9 or grid.max() > hi + 1e-9:
-                raise ValueError(f"{name} covers {lo:.4g}-{hi:.4g} eV, not the grid asked for "
-                                 f"({grid.min():.4g}-{grid.max():.4g} eV)")
+                raise ValueError(f"{name} covers {lo:.4g}-{hi:.4g} {units}, not the grid asked for "
+                                 f"({grid.min():.4g}-{grid.max():.4g} {units})")
         return grid, {"energy_range_eV": [float(grid.min()), float(grid.max())], "trimmed_eV": None}
     lo = max(r[0] for r in ranges.values())
     hi = min(r[1] for r in ranges.values())
@@ -1249,8 +1292,8 @@ def _common_xas_grid(spectra: dict, first_bulk, grid_eV) -> tuple[np.ndarray, di
     if len(grid) < 2 or float(grid.max() - grid.min()) < 0.5 * width:
         narrowest = max(ranges, key=lambda name: ranges[name][0])
         raise ValueError(
-            f"the spectra share only {max(hi - lo, 0.0):.3g} eV of the bulk's {width:.3g} eV window "
-            f"({narrowest} starts at {ranges[narrowest][0]:.4g} eV): they are not on one energy scale. "
+            f"the spectra share only {max(hi - lo, 0.0):.3g} {units} of the bulk's {width:.3g} {units} window "
+            f"({narrowest} starts at {ranges[narrowest][0]:.4g} {units}): they are not on one energy scale. "
             "Align them first (a charged VASP cell needs its alignment), or set them up on one window."
         )
     return grid, {"energy_range_eV": [float(grid.min()), float(grid.max())],
@@ -1278,8 +1321,6 @@ NOT_A_SAMPLE_SUM = {
 #: cells; a file without it reads exactly as before.
 SAMPLE_DEFECT_KEYS = {"dirs", "configurations", "larger_dirs", "defect_frac_coords", "alignment", "born_from"}
 SAMPLE_TOP_LEVEL_KEYS = {"larger_bulk"}
-TECHNIQUES = ("optical", "ir", "raman", "photoemission", "nmr", "xps", "xas")
-_STICKS = {"ir", "raman", "nmr", "xps"}
 SCAN_PARAMETERS = ("annealing_temperature", "chempot_limit", "dark_fermi_level")
 
 
@@ -1349,41 +1390,122 @@ def born_donors(file, name: str, technique: str, charges) -> dict[int, Path]:
     return donors
 
 
-def _build_one(technique: str, defect_dir: Path, bulk_dir: Path, options: dict, *, charge: int,
-               alignment: float | None, defect_frac_coords, born_from=None) -> tuple[Spectrum, Spectrum]:
-    options = dict(options)
+# ---------------------------------------------------------------------------
+# The routes: one per technique (spec sample)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Route:
+    """One technique of ``spec sample``: how one defect's excess is built,
+    and the flags it takes. A new technique is one entry in ``ROUTES``.
+
+    ``build(defect_dir, bulk_dir, options, *, charge, alignment,
+    defect_frac_coords, born_from)`` gives ``(dS, S_bulk)`` (part 2) for
+    one charge state's directory. ``options`` is its own copy of the
+    builder options; the keywords are what the defects file says of that
+    state (``alignment`` in eV or None, ``born_from`` the IR Born-charge
+    donor or None), and a builder takes the ones it uses.
+
+    ``sticks``: broadened lines (IR, Raman, NMR, XPS), summed on the union
+    of their ranges and zero outside; else a continuous spectrum, summed on
+    the range every spectrum covers (``build_excesses``).
+
+    ``flags``: ``{flag: builder option}``, each ``spec sample`` flag by its
+    argparse name. ``None`` for a flag the CLI reads itself: a filler's,
+    which together make the one option ``fill``. Every other flag is
+    refused for this technique. ``required``: the flags it cannot do
+    without, in the order the error lists them. ``defaults``: what a flag
+    not given, or given a false value (0, ""), passes instead."""
+
+    build: Callable[..., tuple[Spectrum, Spectrum]]
+    sticks: bool
+    flags: Mapping[str, str | None]
+    required: tuple[str, ...] = ()
+    defaults: Mapping[str, object] = field(default_factory=dict)
+
+
+#: A filler's flags, which complete a ``--displace-within`` defect
+#: calculation (``hessian.py``): the CLI makes the one option ``fill`` of
+#: them all (``cli._filler_from_args``).
+_FILLER_FLAGS = {"fill": "fill", **dict.fromkeys(("bulk_fc", "cutoff", "model", "device", "mlip_validation",
+                                                  "mlip_relax", "no_conservative_check", "model_head",
+                                                  "allow_level_mismatch"))}
+
+#: ``spec sample --radius`` when not given (A): the sites within it are the
+#: defect's own (NMR, XPS, XAS). A choice, not a constant, and recorded in
+#: every excess as ``radius_ang``.
+_DEFAULT_SITE_RADIUS_ANG = 6.0
+
+
+def _optical_route(defect_dir, bulk_dir, options, **_):
     radius = options.pop("perturbed_radius", None)
-    if technique == "optical":
-        return optical_excess(defect_dir, bulk_dir, perturbed_radius=radius, **options)
-    if technique == "ir":
-        fill = options.pop("fill", None)
-        from .ir import is_partial_hessian_directory
+    return optical_excess(defect_dir, bulk_dir, perturbed_radius=radius, **options)
 
-        if charge != 0 and born_from is None:
-            warnings.warn(
-                f"{defect_dir} (q = {charge:+d}) takes its Born charges from its own LEPSILON run: the dielectric "
-                "response of a charged periodic cell is ill defined. Give born_from: {q: DIR} in the defects "
-                "file (a neutral-count donor of this cell) -- recorded either way.",
-                stacklevel=4,
-            )
-        return ir_excess(defect_dir, bulk_dir, perturbed_radius=radius, born_from=born_from,
-                         fill=fill if fill is not None and is_partial_hessian_directory(defect_dir) else None, **options)
-    if technique == "raman":
-        fill = options.pop("fill", None)
-        from .ir import is_partial_hessian_directory
 
-        partial = (Path(defect_dir) / "partial_hessian.yaml").exists() and is_partial_hessian_directory(defect_dir)
-        return raman_excess(defect_dir, bulk_dir, perturbed_radius=radius, fill=fill if partial else None, **options)
-    if technique == "photoemission":
-        return photoemission_excess(defect_dir, bulk_dir, perturbed_radius=radius, **options)
-    if technique in ("nmr", "xps"):
-        return site_shift_excess(technique, defect_dir, bulk_dir, charge=charge, alignment_eV=alignment,
-                                 defect_frac_coords=defect_frac_coords, **options)
-    if technique == "xas":
-        return xas_excess(defect_dir, bulk_dir, alignment_eV=alignment, **options)
-    if technique in NOT_A_SAMPLE_SUM:
-        raise ValueError(NOT_A_SAMPLE_SUM[technique])
-    raise ValueError(f"no sample spectrum for {technique!r}; the techniques are {', '.join(TECHNIQUES)}")
+def _ir_route(defect_dir, bulk_dir, options, *, charge, born_from, **_):
+    from .ir import is_partial_hessian_directory
+
+    radius, fill = options.pop("perturbed_radius", None), options.pop("fill", None)
+    if charge != 0 and born_from is None:
+        warnings.warn(
+            f"{defect_dir} (q = {charge:+d}) takes its Born charges from its own LEPSILON run: the dielectric "
+            "response of a charged periodic cell is ill defined. Give born_from: {q: DIR} in the defects "
+            "file (a neutral-count donor of this cell) -- recorded either way.",
+            stacklevel=4,  # past build_excesses and sample_from_file (or scan), to their caller
+        )
+    return ir_excess(defect_dir, bulk_dir, perturbed_radius=radius, born_from=born_from,
+                     fill=fill if fill is not None and is_partial_hessian_directory(defect_dir) else None, **options)
+
+
+def _raman_route(defect_dir, bulk_dir, options, **_):
+    from .ir import is_partial_hessian_directory
+
+    radius, fill = options.pop("perturbed_radius", None), options.pop("fill", None)
+    partial = (Path(defect_dir) / "partial_hessian.yaml").exists() and is_partial_hessian_directory(defect_dir)
+    return raman_excess(defect_dir, bulk_dir, perturbed_radius=radius, fill=fill if partial else None, **options)
+
+
+def _photoemission_route(defect_dir, bulk_dir, options, **_):
+    radius = options.pop("perturbed_radius", None)
+    return photoemission_excess(defect_dir, bulk_dir, perturbed_radius=radius, **options)
+
+
+def _site_shift_route(technique, defect_dir, bulk_dir, options, *, charge, alignment, defect_frac_coords, **_):
+    options.pop("perturbed_radius", None)  # their R is the perturbed radius
+    return site_shift_excess(technique, defect_dir, bulk_dir, charge=charge, alignment_eV=alignment,
+                             defect_frac_coords=defect_frac_coords, **options)
+
+
+def _xas_route(defect_dir, bulk_dir, options, *, alignment, **_):
+    options.pop("perturbed_radius", None)  # its R is the perturbed radius
+    return xas_excess(defect_dir, bulk_dir, alignment_eV=alignment, **options)
+
+
+#: Every technique ``spec sample`` sums, in the order the CLI lists them.
+ROUTES: dict[str, Route] = {
+    "optical": Route(_optical_route, sticks=False,
+                     flags={"component": "component", "perturbed_radius": "perturbed_radius"}),
+    "ir": Route(_ir_route, sticks=True, required=("linewidth",),
+                flags={"linewidth": "linewidth_cm1", "refractive_index": "refractive_index",
+                       "perturbed_radius": "perturbed_radius", **_FILLER_FLAGS}),
+    # An empty --bulk-tensors is no tensors.
+    "raman": Route(_raman_route, sticks=True, required=("linewidth",), defaults={"bulk_tensors": None},
+                   flags={"linewidth": "linewidth_cm1", "bulk_tensors": "bulk_tensors",
+                          "perturbed_radius": "perturbed_radius", **_FILLER_FLAGS}),
+    "photoemission": Route(_photoemission_route, sticks=False, flags={"perturbed_radius": "perturbed_radius"}),
+    "nmr": Route(functools.partial(_site_shift_route, "nmr"), sticks=True, required=("linewidth", "species"),
+                 defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
+                 flags={"linewidth": "linewidth", "species": "species", "radius": "radius"}),
+    "xps": Route(functools.partial(_site_shift_route, "xps"), sticks=True,
+                 required=("linewidth", "species", "level"), defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
+                 flags={"linewidth": "linewidth", "species": "species", "level": "level", "radius": "radius"}),
+    "xas": Route(_xas_route, sticks=False, defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
+                 flags={"radius": "radius"}),
+}
+
+#: The techniques of ``ROUTES``, for what only needs their names.
+TECHNIQUES = tuple(ROUTES)
 
 
 def _on_grid(spectrum: Spectrum, grid: np.ndarray, zero_outside: bool) -> Spectrum:
@@ -1406,14 +1528,16 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
     (``_convergence.py``)."""
     if technique in NOT_A_SAMPLE_SUM:
         raise ValueError(NOT_A_SAMPLE_SUM[technique])
-    if technique not in TECHNIQUES:
-        raise ValueError(f"no sample spectrum for {technique!r}; the techniques are {', '.join(TECHNIQUES)}")
+    if technique not in ROUTES:
+        raise ValueError(f"no sample spectrum for {technique!r}; the techniques are {', '.join(ROUTES)}")
+    route = ROUTES[technique]
     options = options or {}
     bulk_dir = Path(bulk_dir)
     gate = scf_gate(allow_unconverged)
     built, bulks, larger = {}, [], {}
     larger_bulk = file.extra.get("larger_bulk")
     fill = options.get("fill")
+    takes_filler = "fill" in route.flags.values()
     filled = []
     for name, settings in file.defects.items():
         alignment = file.charges(settings.get("alignment"), "alignment", name)
@@ -1421,15 +1545,15 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
         directories = technique_dirs(file, name, technique)
         donors = born_donors(file, name, technique, directories)
         for charge, directory in directories.items():
-            if fill is not None and technique in ("ir", "raman"):
+            if fill is not None and takes_filler:
                 from .ir import is_partial_hessian_directory
 
                 if is_partial_hessian_directory(directory):
                     filled.append(directory)
             with gate:
-                delta, bulk = _build_one(technique, directory, bulk_dir, options, charge=charge,
-                                         alignment=alignment.get(charge), defect_frac_coords=frac,
-                                         born_from=donors.get(charge))
+                delta, bulk = route.build(directory, bulk_dir, dict(options), charge=charge,
+                                          alignment=alignment.get(charge), defect_frac_coords=frac,
+                                          born_from=donors.get(charge))
             built.setdefault(name, {})[charge] = delta
             bulks.append(bulk)
         for charge, directory in technique_dirs(file, name, technique, key="larger_dirs").items():
@@ -1438,13 +1562,13 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
 
                 raise DefectsFileError(f"{file.path}: larger_dirs need larger_bulk, the bulk of that supercell")
             with gate:
-                larger[(name, charge)] = _build_one(technique, directory, file.resolve_path(larger_bulk), options,
-                                                    charge=charge, alignment=alignment.get(charge),
-                                                    defect_frac_coords=frac)[0]
-    if fill is not None and technique in ("ir", "raman") and not filled:
+                larger[(name, charge)] = route.build(directory, file.resolve_path(larger_bulk), dict(options),
+                                                     charge=charge, alignment=alignment.get(charge),
+                                                     defect_frac_coords=frac, born_from=None)[0]
+    if fill is not None and takes_filler and not filled:
         raise ValueError(f"--fill {getattr(fill, 'name', fill)} completes a --displace-within calculation, and none "
                          "of the defects file's directories is one: it would apply to nothing")
-    sticks = technique in _STICKS
+    sticks = route.sticks
     if sticks:
         lo = min(float(np.min(b.positions)) for b in bulks + [d for q in built.values() for d in q.values()])
         hi = max(float(np.max(b.positions)) for b in bulks + [d for q in built.values() for d in q.values()])

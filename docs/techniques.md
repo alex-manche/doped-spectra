@@ -1388,6 +1388,17 @@ defects:
 | NMR, XPS | each site within R moved from its own bulk site's line to its shift; an atom the cell has not, its line taken away | the bulk's sites' lines, area one |
 | XAS | each absorber within R, its spectrum less its own bulk site's; an absorber the cell has not, its bulk site's spectrum taken away | per absorber |
 
+Each row is one entry of `sample.ROUTES`: its builder, whether it gives
+lines (summed on the union of their ranges) or a continuous spectrum (on
+the range all of them cover), and the `spec sample` flags it takes, needs,
+and passes on. The CLI reads its flags and refusals from there, so a new
+technique is one entry. The site sum takes another line shape
+(`site_excess_from_rows(line=...)`, area one; recorded as `line_shape`),
+and the absorber sum keeps the kind and units of its spectra: χ(k) summed
+absorber by absorber stays χ(k) in Å⁻¹, a sum of μ(E) with χ(k) is
+refused, and so is an energy alignment of χ(k), which a change of E0 does
+not shift rigidly.
+
 - **Raman** gives relative intensities only. An absolute cross-section
   needs the laser frequency and resonance.
 - **NMR, XPS, XAS** are site-resolved: the fraction of nuclei or absorbers
