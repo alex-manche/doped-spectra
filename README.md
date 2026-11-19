@@ -205,6 +205,8 @@ choice): [`docs/techniques.md`](docs/techniques.md).
   is GPL v3): [`docs/licence.md`](docs/licence.md).
 - **EXAFS** (chi(k), the Fourier transform and its conventions, why peaks
   are not bond lengths): [`docs/exafs.md`](docs/exafs.md).
+- **Measured spectra** (reading one with its units, source and checksum;
+  exact unit conversions only): [`docs/measured.md`](docs/measured.md).
 - **Installing FEFF** (not a pip dependency: source, licence caveat, an
   Apptainer recipe, and what the CdTe test case actually gains from it):
   [tutorial section 4
