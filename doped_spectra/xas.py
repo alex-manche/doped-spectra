@@ -336,6 +336,8 @@ def generate_xas_calculation(
     gpaw_core_hole: float = 0.5,
     gpaw_fwhm: float = 0.5,
     gpaw_dks_energies: dict[int, float] | None = None,
+    source_magnetism: tuple[str, str] | None = None,
+    feff_site_scf: dict[int, str] | None = None,
 ) -> dict:
     """Write one calculation per inequivalent ``absorber_species`` site (or
     per truncation bucket, see the module docstring), plus
@@ -404,6 +406,17 @@ def generate_xas_calculation(
         than a tutorial). ``cluster_radius`` defaults to 10.0 Angstrom
         (``MPXANESSet``'s own default) and is this backend's main
         convergence parameter.
+    feff_site_scf
+        ``backend="feff"`` only. ``{site_index: card}``: an SCF card of
+        its own for each site named, the rest keeping the folder's. A
+        card is FEFF's ``rfms1 [lfms1 nscmt ca nmix]`` as one string
+        (``"4.5 0 100 0.1 20"``), or ``"linear"`` for the folder's card
+        with 20 iterations of linear mixing before Broyden, which
+        converged the sites that stopped on "bad counts"
+        (``backends.feff.LINEAR_MIXING_SCF``). For the sites the parse
+        refuses or cannot read, not for a whole folder: each entry of
+        the manifest records the card its ``feff.inp`` carries as
+        ``scf``. A site must be one that gets a calculation here.
     nbands
         ``backend="vasp"`` only. Number of bands. If omitted, computed via ``resolve_nbands`` as
         ``ceil(NBANDS_MULTIPLIER * NELECT / 2)`` -- **not** VASP's own
@@ -445,6 +458,15 @@ def generate_xas_calculation(
         non-magnetic closed-shell hosts and the K edge are supported.
         Each site gets ``gpaw_input.json``, ``generate_setup.py`` and
         ``run_gpaw.py``. See ``docs/gpaw.md`` for execution and convergence.
+    source_magnetism
+        ``backend="feff"`` only. ``(state, reason)`` for the calculation the
+        structure came from, as ``from_doped.magnetic_state`` returns it
+        (``from_doped.for_calculation`` and the CLI's doped route pass it).
+        FEFF is run without spin here, so the manifest records
+        ``spin_treatment: none`` beside this, and a ``"magnetic"`` source is
+        warned about. Left out, ``magmom`` site properties on the structure
+        decide, else the source is recorded as unknown
+        (``backends/feff.py``, "Spin").
 
     Returns
     -------
@@ -459,9 +481,11 @@ def generate_xas_calculation(
         potcar_path=potcar_path, cl_z=cl_z, method=method, nbands=nbands,
         incar_settings=incar_settings, kpoints=kpoints, cluster_radius=cluster_radius,
         corehole=corehole, exchange=exchange, scf_radius=scf_radius,
-        feff_spectrum=feff_spectrum, feff_tags=feff_tags, gpaw_settings=gpaw_settings,
+        feff_spectrum=feff_spectrum, feff_tags=feff_tags, feff_site_scf=feff_site_scf,
+        gpaw_settings=gpaw_settings,
         gpaw_core_hole=gpaw_core_hole, gpaw_fwhm=gpaw_fwhm,
         gpaw_dks_energies=gpaw_dks_energies,
+        source_magnetism=tuple(source_magnetism) if source_magnetism is not None else None,
     )
     sites = inequivalent_absorber_sites(structure, absorber_species, symprec=symprec)
     far_indices: set[int] = set()
@@ -589,15 +613,20 @@ def parse_xas_calculation(
     outcar_name
         ``backend="vasp"`` only: filename to look for inside each
         ``site-*`` directory. Ignored for FEFF directories, which are read
-        via ``xmu.dat``/``feff.inp`` (see ``backends.feff.read_xmu_spectrum``).
+        via ``xmu.dat``/``feff.inp`` (see ``backends.feff.read_xmu_spectrum``),
+        their SCF outcome from ``feff.log`` (``allow_unconverged``).
     metadata
         Merged into every returned ``Spectrum.metadata``.
     allow_unconverged
-        ``backend="vasp"`` only: read a site whose SCF stopped at NELM
-        short of EDIFF anyway, with a warning, recorded in every
-        ``Spectrum.metadata["scf_convergence"]``. By default it is refused
-        (``_convergence.py``): the density check does not see a run whose
-        density still integrates to NELECT.
+        Read a site whose SCF did not converge anyway, with a warning,
+        recorded in every ``Spectrum.metadata["scf_convergence"]``. By
+        default it is refused. ``backend="vasp"``: a run stopped at NELM
+        short of EDIFF (``_convergence.py``), which the density check does
+        not see while its density still integrates to NELECT.
+        ``backend="feff"``: a site whose log says FEFF's SCF ran out of
+        iterations, after which FEFF writes ``xmu.dat`` anyway
+        (``backends.feff.feff_scf_check``). A FEFF site with no log is
+        read and marked ``feff_scf="not_checked"``.
 
     Returns
     -------
@@ -678,6 +707,8 @@ def parse_xas_calculation(
             caller="parse_xas_calculation", command="spec xas parse",
         )
 
+    # Under the gate: the FEFF backend checks every site's log here, before
+    # any spectrum is read, and records the sites it lets through on it.
     with gate:
         parser = engine.xas_parser(root, manifest, outcar_name)
     is_defect_calculation = (

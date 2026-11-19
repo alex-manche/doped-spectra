@@ -51,7 +51,9 @@ as well.
   `spec xanes setup`/`spec exafs setup` (or `spec xas setup --backend
   feff`), then tells you the `parse` command to read the results back.
   Exits 1, naming them, if any site is left without `xmu.dat`, so a failed
-  site fails the job. Guards against being pointed at a VASP
+  site fails the job. Asks Slurm for 4 GB a core: a Na K EXAFS site of a
+  208-atom cell was killed by the kernel with 1 GB, and used 1.4 GB when
+  it ran. Guards against being pointed at a VASP
   (`ICORELEVEL=2`) directory by mistake. See
   [`../docs/backends.md`](../docs/backends.md) for what the FEFF backend
   does and why it exists alongside the VASP one.

@@ -10,9 +10,10 @@ Three kinds of evidence are kept apart in this repository:
    reference.
 
 Most routes have (1); several have (2); few have (3). Each protocol below
-is what (3) would take for one gap. **Status of every protocol: written,
-not executed.** Writing one does not validate anything. None runs in the
-test suite; each would need separate authorisation for its compute.
+is what (3) would take for one gap. **Status: written, not executed,
+except part of P4** (below). Writing one does not validate anything. Only
+that part of P4 runs in the test suite; every other part would need
+separate authorisation for its compute.
 
 Every protocol records, with its result: the commands run, the
 doped-spectra commit, the engine and version, input hashes (POSCAR, POTCAR
@@ -84,6 +85,17 @@ titles, model weights SHA-256), and the `spec info` output.
   between 0.005 and 0.01 A.
 - **Cost.** Each R step adds 6 statics per new atom; a few hundred
   core-hours in total at 64 atoms.
+- **Status: partly executed** (2026-10-18), at no new cost: the 64-atom
+  R series, from the full 378-static v_Cd^0 run (ISPIN = 2, 0.01 A) that
+  already existed, with the bulk filler at R = 5.1, 5.5 and 6 A against
+  the full Hessian (`docs/techniques.md`, "On the real v_Cd(0)"; 5.1 and
+  6 A pinned by `tests/test_vcd0_hybrid_scripts.py`). The Te-Te dimer
+  stretch is within 0.05 cm^-1 of the full result from 5.1 A, and moves by
+  at most 0.02 cm^-1 between successive R; below 5.1 A the bulk filler
+  refuses the cell, as two Cd sit over 0.5 A off their bulk sites. The IR
+  spectrum is not converged by 6 A (L1 difference 0.31 against the full
+  run). Not done: the 216-atom cell and the displacement sizes; the bulk
+  cutoff's effect is not recorded here.
 
 ## P5. Projected-DOS photoemission on a real fixture
 
@@ -112,11 +124,19 @@ titles, model weights SHA-256), and the `spec info` output.
 
 ## P7. Meaningful XAS spectral data (VASP)
 
-- **Gap.** The VASP XAS fixture is NBANDS-starved: it confirms parsing, not
-  a spectrum ([`xas-diagnosis.md`](xas-diagnosis.md)).
-- **Inputs.** The same Te K-edge cell rerun with `resolve_nbands`' default
-  and a converged k-mesh.
+- **Gap.** The VASP XAS fixture's spectrum is empty (998 of its 1,000
+  points exactly zero): it confirms parsing, not a spectrum. `NBANDS` alone
+  does not explain it: the spectrum stayed empty at `NBANDS` 864 on a 2×2×2
+  mesh. The suspects are the grid, since `CH_NEDOS` (left at VASP's 1,000)
+  puts its points 3.19 eV apart over 3,185 eV, and `CH_AMPLIFICATION`,
+  which is never set ([`xas-diagnosis.md`](xas-diagnosis.md)).
+- **Inputs.** First the nine 2-atom variants of `scripts/xas_diagnostics/`
+  (seconds each; not run yet), which change `CH_NEDOS`, `NBANDS`,
+  `CH_SIGMA` and the k-mesh one at a time. Then the same Te K-edge cell
+  rerun with what they single out, `resolve_nbands`' default and a
+  converged k-mesh.
 - **Checks.** Fewer than 10 % of points exactly zero; the edge onset aligned
   between bulk and defect via the core-level shift; the spectrum stable to
-  5 % in its first 20 eV against a 1.5x NBANDS increase.
+  5 % in its first 20 eV against a 1.5x NBANDS increase and against a
+  doubled `CH_NEDOS`.
 - **Cost.** Tens of core-hours.

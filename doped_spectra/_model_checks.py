@@ -73,7 +73,7 @@ and is recorded as unchecked -- never as compatible.
   names could be compared -- a matching name is not matching bytes, and
   this is not called validated;
 - ``"out_of_scope"``: the record's own scope (its charge state, its
-  species) does not cover this calculation;
+  fixed NUPDOWN, its species) does not cover this calculation;
 - ``"failed"`` / ``"passed"``: the record's own verdict, for these weights,
   within its scope. "Passed" means passed *for the documented scope*: the
   partial Hessian of the displaced atoms of the validation calculation,
@@ -416,12 +416,26 @@ def _digest(model: dict) -> str | None:
     return value if _SHA256.fullmatch(value) else None
 
 
+def _moments(value) -> list[float]:
+    """The NUPDOWN values of a charge record (``runs_charge_info``'s list,
+    or one number), sorted."""
+    if value is None:
+        return []
+    values = value if isinstance(value, (list, tuple)) else [value]
+    return sorted(float(v) for v in values)
+
+
+def _shown(moments: list[float]) -> str:
+    return ", ".join(f"{m:g}" for m in moments)
+
+
 def validation_status(validation: dict | None, model: dict | None, *, charge: dict | None = None,
                       species=None, route: str | None = None) -> dict:
     """Whether a spectrum from ``model`` may say ``validated: true`` (module
     docstring, part 2), with the reason in ``validation_status``.
-    ``charge``: this calculation's charge record; ``species``: its
-    elements; both checked against the validation record's ``scope``."""
+    ``charge``: this calculation's charge record, whose ``nupdown`` is
+    checked too; ``species``: its elements; all checked against the
+    validation record's ``scope``."""
     model = model or {}
     if validation is None:
         return {"validated": False, "validation_status": "not_run",
@@ -456,6 +470,14 @@ def validation_status(validation: dict | None, model: dict | None, *, charge: di
     if charge is not None and scope_charge is not None and charge.get("charge") is not None \
             and int(scope_charge) != int(charge["charge"]):
         problems.append(f"validated at q = {int(scope_charge):+d}, used at q = {int(charge['charge']):+d}")
+    # NUPDOWN names the magnetic state as NELECT names the charge. Only
+    # fixed moments can be compared: -1 leaves the moment to VASP, and the
+    # state it found is not in the record.
+    validated_at = _moments((scope.get("charge") or {}).get("nupdown"))
+    used_at = _moments((charge or {}).get("nupdown"))
+    fixed = all(m >= 0 for m in validated_at + used_at)
+    if validated_at and used_at and fixed and validated_at != used_at:
+        problems.append(f"validated at NUPDOWN = {_shown(validated_at)}, used at NUPDOWN = {_shown(used_at)}")
     if species is not None and scope.get("species") is not None:
         outside = sorted(set(species) - set(scope["species"]))
         if outside:
@@ -467,6 +489,10 @@ def validation_status(validation: dict | None, model: dict | None, *, charge: di
     out = {**base, "validated": passed, "validation_status": "passed" if passed else "failed"}
     if not scope:
         out["scope_note"] = "this validation record predates scope recording; its charge and species are unchecked"
+    elif validated_at and used_at and not fixed and validated_at != used_at:
+        out["scope_note"] = (
+            f"validated at NUPDOWN = {_shown(validated_at)}, used at NUPDOWN = {_shown(used_at)}: -1 leaves the "
+            "moment to VASP, so the two magnetic states were not compared")
     if passed:
         out["validated_for"] = scope.get("task", "the partial Hessian of the validation calculation's displaced "
                                                  "atoms, and held-out forces")

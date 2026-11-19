@@ -1051,6 +1051,35 @@ def test_final_state_reorders_per_atom_tags_onto_the_right_atoms(
         )
 
 
+def test_final_state_remaps_tags_given_as_arrays_and_tuples(
+    three_species, three_species_potcar, tmp_path
+):
+    """An array is a list of values as much as a list is. Taken for a
+    scalar, "which the split does not touch", an array LDAUL went to the
+    INCAR one value short and in brackets, and an array MAGMOM unpermuted."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    marked = 7
+    moments = [1.0 if i == marked else 0.0 for i in range(len(three_species))]
+    as_text, as_arrays = tmp_path / "text", tmp_path / "arrays"
+    _final_state(
+        three_species, three_species_potcar, as_text,
+        LDAUL="2 -1 -1", LDAUU="4.0 0.0 0.0", MAGMOM=" ".join(map(str, moments)),
+    )
+    _final_state(
+        three_species, three_species_potcar, as_arrays,
+        LDAUL=np.array([2, -1, -1]), LDAUU=(4.0, 0.0, 0.0), MAGMOM=np.array(moments),
+    )
+    site_dirs = sorted(path.name for path in as_text.glob("site-*"))
+    assert site_dirs and site_dirs == sorted(path.name for path in as_arrays.glob("site-*"))
+    for name in site_dirs:
+        expected = Incar.from_file(as_text / name / "INCAR")
+        written = Incar.from_file(as_arrays / name / "INCAR")
+        assert written["LDAUL"] == expected["LDAUL"] == [2, 2, -1, -1]
+        assert written["LDAUU"] == expected["LDAUU"]
+        assert written["MAGMOM"] == expected["MAGMOM"]
+
+
 def test_final_state_raises_rather_than_writing_a_tag_it_cannot_remap(
     three_species, three_species_potcar, tmp_path
 ):
@@ -1074,6 +1103,50 @@ def test_final_state_leaves_scalar_incar_settings_alone(
     incar = Incar.from_file(sorted(out.glob("site-*"))[0] / "INCAR")
     assert incar["ENCUT"] == 520
     assert incar["LREAL"] == "Auto"
+
+
+_TNB2O5_POLARON = Path(__file__).parent / "data" / "TNb2O5_Li_polaron"
+
+
+def test_the_absorber_split_on_a_real_nupdown_1_polaron_cell_writes_the_hand_corrected_inputs(tmp_path):
+    """The real cell the split was fixed for (ce6f274): Li1Nb64O160 with a Nb
+    3d polaron on Nb 62 (1-based), PBE+U on Nb, ISPIN 2, NUPDOWN 1. Its nine
+    final-state Nb 3d sites were set up before the package rewrote per-species
+    and per-atom tags for the split absorber, and were corrected by hand:
+    LDAUL/U/J gain the absorber's own block, and MAGMOM's 1.0 follows the
+    polaron to atom 61, or to 64 where the polaron is the absorber. The setup
+    now writes those INCARs itself, apart from NCORE, added by hand to eight of
+    the nine. NUPDOWN was not passed to that setup, and is not here."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    cell = Structure.from_file(_TNB2O5_POLARON / "CONTCAR")
+    relax = Incar.from_file(_TNB2O5_POLARON / "INCAR_relax")
+    setup = yaml.safe_load((_TNB2O5_POLARON / "provenance.yaml").read_text())["setup"]
+    potcar = tmp_path / "POTCAR"
+    potcar.write_text(_fake_potcar({"Nb": 11.0, "O": 6.0, "Li": 3.0}))  # Nb_pv, O, Li_sv valences
+    inherited = {
+        tag: relax[tag]
+        for tag in ("ENCUT", "ISPIN", "ISYM", "LASPH", "LMAXMIX", "MAGMOM", "LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ")
+    }
+    out = tmp_path / "xps_final"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        generate_xps_calculation(
+            cell, out, method=setup["method"], absorber_species=setup["absorber_species"], level=setup["level"],
+            potcar_path=potcar, cl_z=setup["cl_z"], core_hole_method=setup["core_hole_method"],
+            defect_frac_coords=setup["defect_frac_coords"], max_radius=setup["max_radius"],
+            incar_settings=inherited,
+        )
+
+    sites = sorted(p.name for p in (_TNB2O5_POLARON / "xps_final").iterdir())
+    assert len(sites) == 9
+    assert sorted(p.name for p in out.glob("site-*")) == sites
+    for site in sites:
+        corrected = dict(Incar.from_file(_TNB2O5_POLARON / "xps_final" / site / "INCAR"))
+        corrected.pop("NCORE", None)
+        assert dict(Incar.from_file(out / site / "INCAR")) == corrected, site
+        species, counts = (out / site / "POSCAR").read_text().splitlines()[5:7]
+        assert (species.split(), counts.split()) == (["Nb", "Nb", "O", "Li"], ["63", "1", "160", "1"])
 
 
 def test_final_state_writes_exactly_one_manifest(

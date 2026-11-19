@@ -63,9 +63,13 @@ the odd part (eps(+) - eps(-))/2, the signal, and the even part
 order u^2 and the noise. The scatter of the even parts across all pairs
 is therefore an upper bound on the noise, measured in the runs
 themselves. Their ratio is recorded for every displacement, and a median
-below ``SIGNAL_TO_NOISE_WARN`` warns. The default displacement and EDIFF
-are to be set from a measurement on real output (``studies/``), not
-from habit.
+below ``SIGNAL_TO_NOISE_WARN`` warns. The setup's displacement (0.01 A)
+and EDIFF (``ir.WITH_EPSILON_EDIFF``, 1e-6) are set from a measurement on
+real output, 64-atom CdTe in
+``studies/2026-10-15_eps_displacement_noise``: there LEPSILON's
+d(eps)/du is 68 times the noise on a symmetry-forbidden component at
+EDIFF 1e-6 and 2,400 times at 1e-8, with the same value to five figures,
+and LCALCEPS reaches 3.4 times only at 0.02 A.
 
 4. Without the extra DFT: projection onto bulk Gamma modes
 ----------------------------------------------------------

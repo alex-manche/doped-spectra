@@ -25,10 +25,12 @@ an LEFG run without QUAD_EFG, covered by a fixture derived from that one.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import shutil
 import tempfile
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -606,6 +608,94 @@ def test_nmr_shifts_allows_same_or_unset_g0_conventions(cdte_supercell):
     c = NMRResult(calc_type="shielding", sites=sites, structure=cdte_supercell)
     nmr_shifts(a, c)
     nmr_shifts(c, a)
+
+
+# ---------------------------------------------------------------------------
+# Real-data regression: the G=0 offset between two cells (2026-10-15).
+# Bulk CdTe's shieldings carry 821.8 ppm of G=0 term and its relaxed
+# v_Cd(0) cell's 452.7, so a shift of one against the other holds their
+# difference, 369.2 ppm, on every site.
+# ---------------------------------------------------------------------------
+
+
+def _cell_an_outcar_ran(path, species):
+    """The last lattice and fractional positions an OUTCAR prints (the
+    first positions block can be the POSCAR's primitive header)."""
+    lines = Path(path).read_text(errors="replace").splitlines()
+    j = max(k for k, line in enumerate(lines) if "position of ions in fractional coordinates" in line)
+    i = max(k for k, line in enumerate(lines[:j]) if "direct lattice vectors" in line)
+    lattice = [[float(x) for x in lines[i + 1 + row].split()[:3]] for row in range(3)]
+    frac = [[float(x) for x in lines[j + 1 + row].split()[:3]] for row in range(len(species))]
+    return Structure(Lattice(lattice), species, frac)
+
+
+@pytest.fixture
+def real_cdte_shielding_pair(tmp_path):
+    """Real VASP 6.6.0 shieldings of bulk CdTe (64 atoms) and of its
+    relaxed neutral Cd vacancy (63), each read with its own cell."""
+    results = {}
+    for label, filename, n_cd in (("bulk", "CdTe_bulk_LCHIMAG_OUTCAR", 32),
+                                  ("defect", "CdTe_vCd0_LCHIMAG_ISPIN1_OUTCAR", 31)):
+        source = Path(__file__).parent / "data" / filename
+        directory = tmp_path / label
+        directory.mkdir()
+        shutil.copy(source, directory / "OUTCAR")
+        cell = _cell_an_outcar_ran(source, ["Cd"] * n_cd + ["Te"] * 32)
+        results[label] = parse_nmr_calculation(directory, structure=cell)
+    return results["bulk"], results["defect"]
+
+
+def test_shifts_against_another_cell_warn_with_the_g0_offset(real_cdte_shielding_pair):
+    """Each cell adds its own G=0 constant to every shielding: 821.8 ppm
+    in bulk CdTe, 452.7 in its v_Cd(0) cell. A shift of the one against
+    the other holds the difference, 369.2 ppm, on every site, and it used
+    to come back without a word. The warning gives the three numbers; the
+    shifts are the ones that came back before."""
+    bulk, defect = real_cdte_shielding_pair
+    with pytest.warns(UserWarning, match="G=0 constant") as caught:
+        shifts = nmr_shifts(defect, bulk)
+    (message,) = [str(w.message) for w in caught if "G=0 constant" in str(w.message)]
+    assert "821.8 ppm" in message and "452.7 ppm" in message and "+369.2 ppm" in message
+    assert "reference_radius" in message and "excl_g0" in message
+
+    te_bulk = np.mean([site.sigma_iso_ppm for site in bulk.sites if site.species == "Te"])
+    te = [(site, shift) for site, shift in zip(defect.sites, shifts) if site.species == "Te"]
+    assert len(te) == 32
+    assert [shift for _, shift in te] == pytest.approx([te_bulk - site.sigma_iso_ppm for site, _ in te])
+
+    # The offset is what the warning says it is: the same shifts from
+    # both cells' EXCLUDING-G=0 columns differ from these by it on every
+    # site, and warn of nothing, no G=0 term being left in them.
+    from doped_spectra.nmr import g0_constant
+
+    def excluding(result):
+        sites = [dataclasses.replace(site, sigma_iso_ppm=site.sigma_iso_ppm_excl_g0) for site in result.sites]
+        return dataclasses.replace(result, sites=sites, g0_convention="excluding")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        without = nmr_shifts(excluding(defect), excluding(bulk))
+    offset = g0_constant(bulk) - g0_constant(defect)
+    assert offset == pytest.approx(369.1596, abs=1e-3)
+    assert shifts - without == pytest.approx(np.full(len(shifts), offset), abs=1e-3)
+
+
+def test_shifts_with_no_g0_offset_in_them_do_not_warn_of_one(real_cdte_shielding_pair, cdte_supercell):
+    """No offset, no warning: a cell against its own far sites; a second
+    calculation with the same G=0 constant (``sample.site_shift_excess``
+    references the bulk to a second parse of itself); and results that
+    carry no G=0 split, where there is nothing to compare."""
+    bulk, defect = real_cdte_shielding_pair
+    bare = NMRResult(calc_type="shielding", sites=[
+        NMRSiteResult(index=i, species=site.specie.symbol, sigma_iso_ppm=2500.0 + i)
+        for i, site in enumerate(cdte_supercell)
+    ])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        nmr_shifts(defect, defect, reference_radius=5.0, defect_frac_coords=[0.5, 0.5, 0.5])
+        nmr_shifts(bulk, dataclasses.replace(bulk, sites=list(bulk.sites)))
+        nmr_shifts(bare, bulk)
+        nmr_shifts(bulk, bare)
 
 
 # ---------------------------------------------------------------------------

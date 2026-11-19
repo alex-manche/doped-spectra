@@ -40,3 +40,4 @@ def test_every_cookbook_command_parses(command):
         cli._parse_kpoints(args.kpoints)
     for item in getattr(args, "incar", None) or []:
         cli._parse_incar_overrides([item])
+    cli._parse_site_scf(getattr(args, "feff_site_scf", None))

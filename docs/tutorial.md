@@ -398,7 +398,9 @@ spec xrd plot --input vCd/xrd/sample_xrd.json
 It prints δa/a and the shift of the strongest reflections. `--resolution`
 is your diffractometer's; nothing is called visible without it.
 `elastic/OUTCAR` is an IBRION = 6, ISIF = 3 run of the primitive cell
-(`--elastic C11 C12 C44` takes cubic constants instead). Two things to
+(`--elastic C11 C12 C44` takes cubic constants instead). Its cell is
+compared with the supercell's, and a warning says so if they are more than
+0.5% apart, since the constants are then not the host's. Two things to
 know first: VASP prints stress as pressure, measured in
 `studies/2026-10-15_xrd_stress_sign/` and built in (`--vasp-stress-sign`
 overrides it), and charged states are refused unless `--allow-charged`, because a charged cell's pressure is
@@ -580,6 +582,9 @@ exit 0 having written no spectrum at all (a self-consistent potential that
 stops on "Bad counts found repeatedly" does exactly that). Once every site
 has been tried, it exits 1 naming the sites still without `xmu.dat`, so a
 batch or array task with a hole in it shows as FAILED rather than COMPLETED.
+It keeps FEFF's output in each site's `feff.log`, which `spec xas parse`
+reads: a site whose SCF ran out of iterations still has an `xmu.dat`, and is
+refused unless `--allow-unconverged` ([backends.md](backends.md)).
 
 ### 4.3 Why it's worth the trouble: the CdTe test case
 

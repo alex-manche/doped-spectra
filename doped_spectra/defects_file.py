@@ -28,9 +28,12 @@ doped's neutral state, and the mixture is an externally imposed
 population, not a charge-neutral one. That is allowed -- it is how a
 measured concentration is used -- but it is recorded
 (``population["neutrality"] == "externally_imposed"``) and warned about,
-never labelled as solved. Re-solving neutrality at a fixed total is not
-offered: doped's public solver takes chemical potentials, not a fixed
-concentration of one defect. ``DarkState.population`` records the
+never labelled as solved. **To re-solve neutrality at a measured total**,
+name it under ``doped: fixed_concentrations`` (``{doped name: cm^-3}``,
+with ``annealing_temperature``): those totals are held through the anneal
+and the quench, the Fermi level and every charge-state fraction follow
+(``from_doped.anneal_with_fixed_totals``), and a defect so fixed takes
+that concentration. ``DarkState.population`` records the
 concentration's source and units, the Fermi level's source and
 convention, the measurement and annealing temperatures, equilibrium
 against frozen-in totals, whether neutrality was solved, imposed or not
@@ -48,7 +51,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 TOP_LEVEL_KEYS = {"defects", "dark_fermi_level", "doped"}
-DOPED_KEYS = {"thermodynamics", "chempot_limit", "annealing_temperature", "bulk_dos", "gap_tolerance"}
+DOPED_KEYS = {"thermodynamics", "chempot_limit", "annealing_temperature", "bulk_dos", "gap_tolerance",
+              "fixed_concentrations"}
 COMMON_DEFECT_KEYS = {"concentration", "dark_charge", "transition_levels", "doped_name"}
 
 #: How much of a defect may sit in charge states the caller has no data for
@@ -158,6 +162,7 @@ class DefectsFile:
                 fermi_level=dark_fermi_level, annealing_temperature=doped.get("annealing_temperature"),
                 limit=doped.get("chempot_limit"),
                 bulk_dos=None if doped.get("bulk_dos") is None else str(self.resolve_path(doped["bulk_dos"])),
+                fixed_concentrations=doped.get("fixed_concentrations"),
             )
             gap = {}
             if host_band_gap_eV is not None:
@@ -167,6 +172,10 @@ class DefectsFile:
             if keep is not None:
                 state = state.restricted_to(keep, max_dropped=max_dropped)
             record = {**state.summary(), **gap}
+            fixed = record.get("fixed_concentrations_cm-3") or {}
+            if concentration is not None and state.defect in fixed and \
+                    abs(concentration - fixed[state.defect]) <= 1e-9 * fixed[state.defect]:
+                concentration = None  # the total neutrality was solved at: nothing is imposed
             concentration_from = "file" if concentration is not None else "doped"
             solved = record.get("fermi_level_from") in ("equilibrium", "quenched")
             if concentration is not None and solved:
@@ -176,7 +185,8 @@ class DefectsFile:
                     f"{name}: the file's concentration ({concentration:.3g} cm^-3) replaces doped's total "
                     f"({state.defect_concentration_cm3:.3g} cm^-3) after doped solved charge neutrality at its "
                     "own totals; the Fermi level and charge-state fractions are NOT re-solved, so this is an "
-                    "externally imposed population, not a charge-neutral state (recorded).",
+                    "externally imposed population, not a charge-neutral state (recorded). To solve neutrality "
+                    "at a measured total, name it under doped: fixed_concentrations.",
                     stacklevel=3,
                 )
             if concentration is None:
@@ -188,14 +198,19 @@ class DefectsFile:
                 "doped_concentration_cm-3": state.defect_concentration_cm3,
                 "fractions_source": "doped formation energies at the Fermi level below",
                 "fermi_level_source": f"doped: {record.get('fermi_level_from')}",
-                "totals": ("frozen in at the annealing temperature" if record.get("fermi_level_from") == "quenched"
+                "totals": (f"frozen in at the annealing temperature, with {', '.join(sorted(fixed))} fixed there "
+                           "and after the quench" if fixed else
+                           "frozen in at the annealing temperature" if record.get("fermi_level_from") == "quenched"
                            else "equilibrium at the measurement temperature" if solved else
                            "at an imposed Fermi level"),
                 "annealing_temperature_K": record.get("annealing_temperature_K"),
                 "neutrality": ("externally_imposed: total replaced after doped solved neutrality; not re-solved"
                                if concentration_from == "file" and solved else
+                               "solved at the fixed totals" if fixed else
                                "solved by doped" if solved else "not checked: the Fermi level was given"),
             }
+            if fixed:
+                population["fixed_concentrations_cm-3"] = dict(fixed)
         elif dark_fermi_level is not None:
             from . import srh
 
@@ -313,9 +328,22 @@ def read_defects_file(path: str | Path, *, defect_keys: set[str] = frozenset(),
         unknown = set(doped) - DOPED_KEYS
         if unknown:
             raise DefectsFileError(f"{path}: unknown key(s) under 'doped': {sorted(unknown)}")
+        fixed = doped.get("fixed_concentrations")
+        if fixed is not None:
+            try:  # YAML reads 1e17 as a string, so float() rather than a type check
+                doped = {**doped, "fixed_concentrations": {str(name): float(value) for name, value in fixed.items()}}
+            except (AttributeError, TypeError, ValueError):
+                raise DefectsFileError(
+                    f"{path}: 'fixed_concentrations' under 'doped' maps doped's defect names to concentrations "
+                    f"in cm^-3 (v_Cd: 1e17), got {fixed!r}") from None
         from . import from_doped
 
         thermo = from_doped._load_thermodynamics(path.parent / str(doped["thermodynamics"]))
+        strangers = sorted(set(doped.get("fixed_concentrations") or {}) - set(thermo.defect_names))
+        if strangers:
+            raise DefectsFileError(
+                f"{path}: 'fixed_concentrations' under 'doped' names {', '.join(strangers)}, not in the "
+                f"DefectThermodynamics; it has {', '.join(thermo.defect_names)}")
     dark_fermi_level = None if data.get("dark_fermi_level") is None else float(data["dark_fermi_level"])
     return DefectsFile(path=path, defects=defects, dark_fermi_level=dark_fermi_level, doped=doped, thermo=thermo,
                        extra={key: data[key] for key in top_level_keys if key in data})

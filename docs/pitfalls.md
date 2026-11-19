@@ -100,8 +100,7 @@ a shielding, similarly requires `vasp_ncl`.)
 convergence" (its error message). Until 2026-10-17 this package sent
 Γ-only Born-charge and dielectric runs to `vasp_gam`; 98 prepared
 atomic-Raman runs and 16 dielectric runs failed in 20 s on BlueBEAR (job
-57850579). It now sends them to `vasp_std`. `LCALCEPS` is not
-refused by `vasp_gam`: four such runs were past 1.5 h when this was written.
+57850579). It now sends them to `vasp_std`. `vasp_gam` does run `LCALCEPS`.
 
 **The trade-off, if `vasp_gam` really is wanted:**
 `nmr_shielding_incar(relativistic="none")` (or `--incar LZORA=False`)
@@ -193,8 +192,9 @@ calculation's INCAR had `ISPIN = 2` and
 Both halves are now closed on the `doped` route
 ([`doped_integration.md`](doped_integration.md)):
 
-- **Propagation.** `ISPIN`, `MAGMOM`, `NUPDOWN`, `ENCUT`, the `LDAU*`
-  block and `LMAXMIX` are carried over from the source calculation,
+- **Propagation.** The functional (`GGA`, `METAGGA`), `ISPIN`, `MAGMOM`,
+  `NUPDOWN`, `ENCUT`, the `LDAU*` block and `LMAXMIX` are carried over
+  from the source calculation,
   below any `--incar` override. Relaxation control, per-technique
   numerics, smearing, output flags and parallelisation are deliberately
   not, each recorded with its reason in a `doped_provenance.yaml`
@@ -336,6 +336,11 @@ To read unconverged runs anyway, pass `--allow-unconverged`
 (`allow_unconverged=True` in Python). It warns, and lists every run it let
 through under `scf_convergence` in the output's metadata.
 
+FEFF has the same trap: it writes `xmu.dat` after an SCF that ran out of
+iterations and exits 0. `spec xas parse` reads each FEFF site's log and
+refuses such a site the same way, under the same flag
+([backends.md](backends.md), "Parsing reads each site's FEFF log").
+
 Better: check OSZICAR as the first runs of an array finish, before the
 rest run. A job script can exit 1 when a run reaches NELM, so that Slurm
 says FAILED. For a cell that will not converge, find an SCF recipe on one
@@ -457,8 +462,11 @@ d(eps)/du ([`techniques.md`](techniques.md#raman-for-every-mode-from-the-ir-disp
   by 0.01 Å changes a cell-averaged eps by little. If that change is not
   well above the SCF noise, the tensors are noise and the spectrum still
   looks like one. The parse bounds the noise from the runs' own ± pairs
-  and warns below a signal-to-noise of 3; the default displacement is to
-  be fixed by the prepared measurement, not by habit.
+  and warns below a signal-to-noise of 3. The defaults, 0.01 Å and
+  EDIFF = 1e-6 on these statics, come from a measurement on 64-atom CdTe
+  (`docs/techniques.md`): LEPSILON's dε/du stands 68 times above the
+  noise there, and 2,420 times at `--incar EDIFF=1e-8`, at 1.7 times the
+  compute. LCALCEPS below 0.02 Å warns at setup.
 - **Bulk tensors from other settings or another k-sampling.** The bulk
   tensors and the defect runs meet at the edge of R, like the bulk and
   DFT force constants. A primitive cell on a dense mesh against a Γ-only
@@ -546,8 +554,9 @@ What it cannot see:
   doped's for that defect; both are recorded.
 - **NMR shifts between two cells.** Each cell adds its own G=0 constant to
   every shielding. Against a separate bulk the two need not agree: 369 ppm
-  apart for bulk CdTe and v_Cd(0) here. The sample records the offset;
-  shifts within one cell (internal referencing) do not carry it.
+  apart for bulk CdTe and v_Cd(0) here. `nmr_shifts` warns with the
+  offset and the sample records it; shifts within one cell (internal
+  referencing) do not carry it.
 
 ## Diffraction from a defect supercell, and the stress of a charged one
 
@@ -607,9 +616,9 @@ identically and the two coincide.
 | `q ≠ 0` | `corrections_metadata`, or a value you supply | the OUTCAR route **refuses**, naming the decomposition |
 
 ```bash
-# neutral: compute C from the two calculations
+# neutral: compute C from a run of each cell that is not the core-level run
 spec xps parse --dir vCd0/xps --reference bulk/xps \
-    --alignment-from-outcars vCd0/xps/OUTCAR bulk/xps/OUTCAR \
+    --alignment-from-outcars vCd0/efg/OUTCAR bulk/efg/OUTCAR \
     --defect-frac-coords 0 0 0 --structure vCd0_CONTCAR
 
 # charged: from a charge-corrected doped entry, or by hand
@@ -620,7 +629,18 @@ spec xps parse --dir vCd-2/xps --reference bulk/xps --alignment -0.31
 
 This package will not re-implement the Ewald sum that computing
 `V_model` would need. On a charged cell with no `corrections_metadata`,
-it refuses and asks for the number.
+it refuses and asks for the number. (The eFNV plateau check below calls
+pydefect's own Ewald sum at a few dozen sites of an entry that already
+has its correction, and checks it against the values pydefect stored
+before using it.)
+
+The two OUTCARs are not the XPS or XAS runs' own. VASP leaves the
+"average (electrostatic) potential at core" block out of an `ICORELEVEL`
+run, complete or not, in every version seen (5.3.5 to 6.6.0; 261 core-level
+OUTCARs in the group's store and none has it), so the route reads another run of each cell at the
+same geometry: its EFG (`LEFG`) or NMR run, or a plain static. Handed a
+core-level OUTCAR it refuses and says so. NFPP's tier 1 took every
+neutral alignment from the cells' EFG runs for this reason.
 
 ### Two alignments are never additive
 
@@ -680,6 +700,47 @@ model potential is subtracted, so it shrinks as the correction scheme
 works better — the real v_Cd(−2) fixture gives 27 meV. Only a value
 indistinguishable from exactly zero is flagged, and that means a field
 that was never computed. The magnitude bounds that remain are upper ones.
+
+### No plateau at all (eFNV)
+
+Both error bars measure how far the far-field sites disagree with one
+another. Neither sees sites that agree with one another on a potential
+that never flattens. Y2Ti2O5S2's S interstitial at q = +6
+(`tests/data/Y2Ti2O5S2_efnv`, 199 atoms, HSE) is one: doped averages the
+11 sites beyond its 11.42 Å defect region, with a standard error of 11%
+of `C`, and the correction is +0.67 eV at a 5 Å region, −2.13 eV at
+11.42 Å, moving steadily in between. Neither is a measurement. The 2023
+analysis of the same runs, which doped reproduces with a 5 Å region,
+differs from doped 3.2.1's default by up to 2.6 eV for that reason.
+
+So the eFNV route also computes `C` with the defect region 1.5 Å smaller
+and records the move as `alignment_plateau_shift_eV`. It warns when the
+correction (`q·C`) moves by more than 0.1 eV and by more than three
+standard errors of `C`:
+
+| | correction move | standard errors | |
+|---|---|---|---|
+| Y2Ti2O5S2 S_i, q = +6 | +1.07 eV | 3.1 | warns |
+| Y2Ti2O5S2 S_i, q = +2 | +0.011 eV | 0.6 | |
+| Y2Ti2O5S2 V_S, q = +2 | −0.013 eV | 2.4 | |
+| CdTe v_Cd, q = −2 | +0.011 eV | 1.9 | |
+
+Across the 61 charged Y2Ti2O5S2 entries (doped's own recomputes at 10 Å,
+BlueBEAR job 62029364) the rule fires on 11 of the 18 S interstitials at
+q = +4…+6 and on none of the 30 other S interstitial states or the 13
+vacancies. The margin in standard errors is thin on the q = +6 case,
+because doped's standard error grows with the scatter a missing plateau
+produces.
+
+The sites a smaller region adds need their point-charge potential, which
+pydefect stores only for the sites it averaged. It comes from pydefect's
+own Ewald sum on the entry's supercells and dielectric, called as doped
+calls it. Before it is used, every site must pair with pydefect's by
+distance and the stored far-field values must come back to 1e-4 V (the
+real records give 4e-7 V). Short of that — an entry without its
+structures, another dielectric, a cell that is not the one doped used —
+the check does not run and the key is `null`. It takes about 3 s on 199
+atoms.
 
 ### How well a 64-atom cell knows its own alignment: about 10 meV
 
@@ -775,7 +836,10 @@ valid, only the level of theory differs.
 is the hybrid-compatible route to the Born charges: several times the cost
 of one DFPT run, which is affordable for IR's single `born_charges/`
 calculation — the displacements need no dielectric response at all — and
-usually prohibitive for Raman's 6N of them. Otherwise re-relax with the
+usually prohibitive for Raman's 6N of them. **For Raman, LCALCEPS at
+small displacements is mostly noise**: on 64-atom CdTe at 0.01 and 0.02 Å
+its dε/du had a signal-to-noise of 1.1 and 3.4, against 2,400 for
+LEPSILON, and came out 7% lower (`docs/techniques.md`). Otherwise re-relax with the
 functional you intend to probe with, and report both.
 
 **The reverse direction — a hybrid probe on a semilocal structure — is not
@@ -1086,6 +1150,10 @@ In roughly the order they tend to bite:
   photoemission setup` all default `NBANDS` generously for exactly this
   reason (`vasp_electrons.resolve_nbands`) — check the value with
   `--verbose` rather than assuming VASP's own default is fine here.
+  For that XAS case more bands were not enough: rerun at `NBANDS` 864 on
+  a 2×2×2 mesh, the spectrum was still empty. `CH_NEDOS`, left at 1,000
+  points over 3,185 eV, and `CH_AMPLIFICATION` are the open suspects
+  ([`xas-diagnosis.md`](xas-diagnosis.md)).
 - **Semi-core POTCARs can silently dominate a photoemission spectrum.**
   A `_pv`/`_sv` POTCAR's semi-core states (e.g. Fe 3p) can have an
   enormous photoionisation cross-section and swamp the whole spectrum

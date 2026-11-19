@@ -259,6 +259,31 @@ def test_validation_status_tells_each_case_apart():
     assert old["validated"] is True and "predates scope" in old["scope_note"]
 
 
+def test_a_validation_at_one_nupdown_does_not_cover_another():
+    """NUPDOWN names the magnetic state as NELECT names the charge: a model
+    validated on NFPP's 90-electron moment says nothing about the 91 one."""
+    model = {"name": "m", "weights_sha256": "a" * 64}
+    passing = {"validated": True, "model": model,
+               "scope": {"charge": {"charge": 0, "nupdown": [90]}, "species": ["Fe", "O"]}}
+
+    same = checks.validation_status(passing, model, charge={"charge": 0, "nupdown": [90]})
+    assert same["validation_status"] == "passed" and "scope_note" not in same
+
+    other = checks.validation_status(passing, model, charge={"charge": 0, "nupdown": [91]})
+    assert other["validated"] is False and other["validation_status"] == "out_of_scope"
+    assert "validated at NUPDOWN = 90, used at NUPDOWN = 91" in other["validation"]["note"]
+
+    # A moment VASP was left to find (-1) cannot be compared with a fixed
+    # one: said, not called out of scope and not called the same.
+    free = checks.validation_status(passing, model, charge={"charge": 0, "nupdown": [-1]})
+    assert free["validation_status"] == "passed"
+    assert "NUPDOWN" in free["scope_note"] and "not compared" in free["scope_note"]
+
+    # Runs that record no NUPDOWN leave the check as it was.
+    unrecorded = checks.validation_status(passing, model, charge={"charge": 0, "nupdown": []})
+    assert unrecorded["validation_status"] == "passed" and "scope_note" not in unrecorded
+
+
 def test_the_whole_cell_route_takes_a_validation_record_and_states_its_identity(tmp_path):
     from _harmonic import write_harmonic_displacements
 

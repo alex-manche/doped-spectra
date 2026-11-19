@@ -38,6 +38,22 @@ charge is dropped from the FEFF input, with a warning, because a cluster
 of neutral-atom potentials has no counterpart for it; the manifest
 records it as `net_charge_dropped`.
 
+FEFF is run **without spin**, whatever the source calculation did. Its
+spin-dependent mode takes a `SPIN` card and a spin amplitude for each
+potential (the `spinph` column of `POTENTIALS`); this backend writes no
+`SPIN` card, and pymatgen's `POTENTIALS` has `spinph = 0` on every row.
+Every FEFF manifest therefore records `spin_treatment: none`, beside what
+is known of the source: `source_magnetism` is `magnetic`, `non_magnetic`
+or `unknown`, read from a doped entry's source INCAR (ISPIN and MAGMOM)
+or from `magmom` site properties on the structure, never guessed from the
+composition. A magnetic source gets a warning at setup, since whatever in
+the spectrum depends on the exchange splitting of the valence states is
+then that of a spin-averaged calculation. A bare `--structure` file
+carries neither, so it is recorded as `unknown` and not warned about.
+`--feff-tag SPIN=...` is passed through and recorded, but the spin
+amplitudes stay zero. The parsed spectra carry `spin_treatment` in their
+metadata.
+
 `spec xanes` is the near-edge region's own subcommand: it defaults to
 `--backend feff` (the route this page recommends) and fixes the region, so
 the `--backend feff --feff-spectrum XANES` pair above is implied rather
@@ -178,7 +194,43 @@ One departure from these defaults: a **transition-metal absorber** gets
 Ti and Mo K edges in an Fe-rich phosphate (NFPP) failed to converge,
 with "bad counts" and "corval: reduce ca1"; the gentler mixing converged.
 `--scf-radius` still sets the first field, `--feff-tag SCF=...` replaces
-the whole card, and the manifest records the card used as `scf`.
+the whole card for every site of the folder, and each entry of the
+manifest records the card its `feff.inp` carries as `scf`.
+
+**One site can be given a card of its own** with
+`--feff-site-scf SITE=CARD` (Python: `feff_site_scf={site_index: card}`),
+repeatable. Every other site keeps the folder's card, and nothing changes
+unless you ask.
+
+```bash
+spec xanes setup --backend feff --structure CONTCAR --absorber-species Na --edge K --output-dir xanes --feff-site-scf site-071=linear
+```
+
+- `SITE` is the site's folder or its index (`site-071` or `71`), as the
+  parse's refusal prints it. `CARD` is the fields after `SCF`, or `linear`.
+- `linear` keeps the folder's first two fields and sets the rest to
+  `100 0.1 20`: twenty iterations of linear mixing before Broyden
+  (`SCF 4.5 0 100 0.1 20` by default). That card converged all 22 NFPP
+  sites whose SCF had given up on bad counts (BlueBEAR jobs 61388083 and
+  61551513).
+- It is neither the default nor a folder-wide switch, because it is not
+  free. It took about 9 minutes a site more in a 208-atom cell. On one
+  Na K EXAFS site that had converged without it, it moved χ(k) by 3.4% of
+  its maximum, all below k = 2 Å⁻¹ (three XANES sites moved by at most
+  0.0002 in μ).
+- The site's manifest entry records the card as `scf` and where it came
+  from as `scf_why`. A site farther than `--max-radius` from the defect
+  reads another site's folder, so setup refuses a card for it and names
+  the sites that have a calculation of their own.
+- On a folder that has already run, run setup again with the same flags
+  plus the card: only the named site's `feff.inp` changes, and the spectra
+  already there are kept. `examples/feff_bluebear_submit.sh` then runs the
+  sites that have no `xmu.dat`. A site that ran out of iterations has one:
+  delete it first.
+- `parse` records the card each site's `feff.inp` carries as `scf_card` in
+  the spectrum's metadata, and the total lists the folders by card when
+  they differ. A `feff.inp` whose card is not the manifest's (edited by
+  hand after setup) warns once, and the input's card is the one recorded.
 
 A second departure: a **XANES setup leaves out `LDOS`**.
 - The card makes FEFF compute the l-projected density of states, one FMS pass per potential type, and nothing in this package reads it.
@@ -186,6 +238,67 @@ A second departure: a **XANES setup leaves out `LDOS`**.
 - `xmu.dat` came out identical without it (max |Δμ| 0.0000).
 
 `--feff-tag LDOS='-30. 15. .1'` puts it back. The manifest lists what was left out as `dropped_cards`.
+
+**Parsing reads each site's FEFF log, not only `xmu.dat`.** FEFF ends its
+SCF in one of three ways and exits 0 after each (FEFF10
+`src/POT/potsub.f90`):
+
+| Log line | What FEFF did | `spec xas parse` |
+|---|---|---|
+| `Convergence reached in N iterations.` | spectrum from self-consistent potentials | reads it, `feff_scf = "converged"` |
+| `:WARNING Convergence not reached; ran out of iterations.` | spectrum anyway, from the last iteration's potentials | **refuses it**, unless `--allow-unconverged` |
+| `Bad counts found repeatedly - pot will exit now.` | gave up: no `pot.bin`, no spectrum | the missing-`xmu.dat` error quotes this line |
+
+- The log is `feff.log` (what `examples/feff_bluebear_submit.sh` captures),
+  else `log1.dat` (FEFF's own log of its potentials module). The last SCF
+  line in it decides, since FEFF can run the SCF more than once.
+- The check runs over every site before any spectrum is read, and goes
+  through the same gate as VASP's NELM check (`_convergence.py`).
+  `--allow-unconverged` (`allow_unconverged=True`) reads the sites anyway,
+  warns, and lists each under `scf_convergence` in the spectra's metadata,
+  with FEFF's line and the last charge distance. `spec sample` and
+  `spec report` inherit both.
+- A site with no log, or no SCF line in it, cannot be checked. It is read
+  as before (hand-made folders and test fixtures have none) and marked
+  `feff_scf = "not_checked"`. The total's `feff_scf` is one outcome when
+  every site shares it, and otherwise lists the site directories by outcome.
+- A spectrum beside a log that says "Bad counts" is left from another run
+  and is refused like an unconverged one.
+
+Seen in the NFPP campaign (1,114 sites): one site,
+`Ti_Fe_C1_O2.04_+1/P/site-071`, ran out of iterations (30 of 30, charge
+distance <= 0.0008 over the last six) and was parsed and summed before
+this check existed; 22 gave up on bad counts.
+
+#### When a site gives up on bad counts
+
+FEFF ends a site with "Bad counts found repeatedly", and no spectrum,
+when its SCF keeps counting more electrons in one angular-momentum channel
+than the channel can hold.
+
+- **The cause in NFPP.** The first Broyden step overshoots: the charge
+  distance jumps from 0.17–0.84 to 1.55–1.94. In the next iteration the
+  4p level of a Mo or Nb in the cluster drops out of the valence window,
+  and FEFF's retry moves the window's floor to where Fe 3p and Na 2s are
+  counted inconsistently. The same event hit 280 of the 1,114 sites; 258
+  recovered on their own.
+- **The fix: linear mixing before Broyden**, `SCF 4.5 0 100 0.1 20`. It
+  converged all 22 sites (11 XANES and the same 11 as EXAFS, jobs 61388083
+  and 61551513), each to a physical configuration. On three sites that
+  had converged without it, it moved the XANES by at most 0.0002 in μ,
+  with no edge shift. It adds about 9 minutes a site (25 against 16).
+- **What did not work**: fixing the window's floor at −87 eV failed all
+  11 sites and one that had converged before.
+- **Checked for XANES only.** On one Na K EXAFS site that had converged
+  without it, the card moved χ(k) by 3.4% of its maximum, all below
+  k = 2 Å⁻¹, against a 1% criterion; on a Nb K site, by 0.03%. Rerun a
+  whole EXAFS edge with one card if its sites are to be summed.
+- **Setting it.** `--feff-site-scf SITE=linear` sets it for the named sites
+  only, and their manifest entries record it (above, "One site can be given
+  a card of its own"); `--feff-tag SCF='4.5 0 100 0.1 20'` sets it for a
+  whole folder. The NFPP campaign predates the per-site option: it changed
+  only the failed sites' `feff.inp` by hand and recorded each change in a
+  `scf_override.yaml` beside it.
 
 None of these are FEFF-internal implementation details -- they are
 exactly the kind of physical choice `xas_sch_incar`'s own docstring

@@ -45,8 +45,10 @@ skipped TODO tests in test_nmr.py/test_xps.py/test_xas.py/test_optical.py.
 from __future__ import annotations
 
 import builtins
+import json
 import sys
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -802,20 +804,117 @@ def test_plot_photoemission_regimes_smoke(monkeypatch, cdte):
 
 
 # ---------------------------------------------------------------------------
+# Spin: the channels are summed, the spectrum says so, and they can be asked
+# for separately (FINALISE 1.4, G5)
+# ---------------------------------------------------------------------------
+
+
+def _two_channel_dos(structure: Structure, npts=600):
+    """A spin-polarised ``CompleteDos``: the same broad background in both
+    channels, a peak 1 eV below E_F in spin up only, and one 3 eV below it
+    in spin down only, both on the first site's p orbital."""
+    from pymatgen.electronic_structure.core import Orbital, Spin
+    from pymatgen.electronic_structure.dos import CompleteDos, Dos
+
+    energies = np.linspace(-6.0, 6.0, npts)
+
+    def _peak(center, width, amp):
+        return amp * np.exp(-((energies - center) ** 2) / (2 * width**2))
+
+    pdoss = {}
+    for i, site in enumerate(structure):
+        p_up = p_down = _peak(-2.5, 1.0, 0.2) + 0.01
+        if i == 0:
+            p_up, p_down = p_up + _peak(-1.0, 0.15, 0.6), p_down + _peak(-3.0, 0.15, 0.6)
+        s = _peak(-4.0, 1.0, 0.1) + 0.01
+        pdoss[site] = {Orbital.s: {Spin.up: s, Spin.down: s.copy()},
+                       Orbital.px: {Spin.up: p_up, Spin.down: p_down}}
+    total = {spin: sum(pdoss[site][orb][spin] for site in pdoss for orb in pdoss[site])
+             for spin in (Spin.up, Spin.down)}
+    return CompleteDos(structure, Dos(0.0, energies, total), pdoss)
+
+
+@requires_galore
+def test_a_spin_polarised_dos_is_summed_and_the_spectrum_says_so(monkeypatch, cdte):
+    dos = _two_channel_dos(cdte)
+    monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
+    for spectrum in (pe.photoemission_spectrum("fake.xml"),
+                     pe.atom_subset_photoemission_spectrum("fake.xml", site_indices=[0])):
+        assert spectrum.metadata["spin_channels"] == 2
+        assert spectrum.metadata["spin_treatment"] == "summed"
+        assert "intensities_by_spin" not in spectrum.metadata
+
+
+@requires_galore
+def test_one_spin_channel_is_recorded_and_cannot_be_resolved(monkeypatch, cdte):
+    dos = _synthetic_complete_dos(cdte)
+    monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
+    spectrum = pe.photoemission_spectrum("fake.xml")
+    assert spectrum.metadata["spin_channels"] == 1
+    assert spectrum.metadata["spin_treatment"] == "not spin-polarised"
+    with pytest.raises(ValueError, match="one spin channel"):
+        pe.photoemission_spectrum("fake.xml", spin_resolved=True)
+    with pytest.raises(ValueError, match="one spin channel"):
+        pe.atom_subset_photoemission_spectrum("fake.xml", site_indices=[0], spin_resolved=True)
+
+
+@requires_galore
+@pytest.mark.parametrize("subset", [False, True])
+@pytest.mark.parametrize("weighting", ["alka", None])
+def test_spin_resolved_output_is_the_two_channels_of_the_same_total(monkeypatch, cdte, subset, weighting):
+    """The total does not change; the two channels add up to it; and each
+    holds the peak that was put in it, at its binding energy."""
+    dos = _two_channel_dos(cdte)
+    monkeypatch.setattr(pe, "_load_vasprun_dos", lambda path: (dos, 0.0, cdte))
+
+    def spectrum(**kwargs):
+        if subset:
+            return pe.atom_subset_photoemission_spectrum("fake.xml", site_indices=[0, 1], weighting=weighting,
+                                                         gaussian=0.2, **kwargs)
+        return pe.photoemission_spectrum("fake.xml", weighting=weighting, gaussian=0.2, **kwargs)
+
+    summed, resolved = spectrum(), spectrum(spin_resolved=True)
+    np.testing.assert_allclose(resolved.positions, summed.positions)
+    np.testing.assert_allclose(resolved.intensities, summed.intensities)
+    assert resolved.metadata["spin_treatment"] == "summed, with each channel in intensities_by_spin"
+    channels = resolved.metadata["intensities_by_spin"]
+    assert set(channels) == {"up", "down"}
+    up, down = np.asarray(channels["up"]), np.asarray(channels["down"])
+    scale = np.max(np.abs(resolved.intensities))
+    np.testing.assert_allclose(up + down, resolved.intensities, rtol=0, atol=1e-9 * scale)
+    assert resolved.positions[np.argmax(up - down)] == pytest.approx(1.0, abs=0.05)
+    assert resolved.positions[np.argmax(down - up)] == pytest.approx(3.0, abs=0.05)
+
+
+# ---------------------------------------------------------------------------
 # TODO(real fixture)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(
-    reason="TODO: no tests/data/ fixture has a LORBIT=11 PDOS vasprun.xml "
-    "yet (checked: no <partial> DOS block currently tracked). Add one "
-    "(e.g. a small CdTe bulk PDOS run) and pin photoemission_spectrum's "
-    "output against it directly, mirroring test_nmr.py's "
-    "test_pin_against_real_lefg_outcar / test_xps.py's "
-    "test_pin_against_real_outcar_final_state."
-)
-def test_pin_against_real_pdos_vasprun():
-    raise NotImplementedError
+_LI2NIO3_PDOS = Path(__file__).parent / "data" / "Li2NiO3_hse_prim_PDOS"
+
+
+@requires_galore
+@pytest.mark.parametrize("weighting", ["alka", "he2", None])
+def test_pin_against_real_pdos_vasprun(weighting):
+    """The group's Li2NiO3 HSE run (24 atoms, ISPIN = 2, LORBIT = 11, NEDOS =
+    2000; VASP 6.4.2), its vasprun.xml without the band projections:
+    scripts/li2nio3_fixtures/extract_pdos_fixture.py checked that the cut
+    changes no spectrum, and wrote the original's to reference.json. The
+    unweighted spectrum's peak, 45.65 eV down, is the Li_sv POTCAR's Li 1s."""
+    pinned = json.loads((_LI2NIO3_PDOS / "reference.json").read_text())[str(weighting)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        spectrum = pe.photoemission_spectrum(_LI2NIO3_PDOS / "vasprun.xml.gz", weighting=weighting)
+
+    x, y = np.asarray(spectrum.positions, dtype=float), np.asarray(spectrum.intensities, dtype=float)
+    assert x.size == pinned["grid_eV"]["count"]
+    assert x[0] == pytest.approx(pinned["grid_eV"]["first"], abs=1e-9)
+    assert x[1] - x[0] == pytest.approx(pinned["grid_eV"]["step"], abs=1e-12)
+    np.testing.assert_allclose(y[::10], pinned["every_10th_intensity"], rtol=1e-8, atol=1e-12)
+    integral = float(((y[1:] + y[:-1]) / 2 * np.diff(x)).sum())
+    assert integral == pytest.approx(pinned["integral"], rel=1e-9)
+    assert x[np.argmax(y)] == pytest.approx(pinned["peak_eV"], abs=1e-9)
 
 
 # ---------------------------------------------------------------------------

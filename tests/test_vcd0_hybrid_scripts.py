@@ -176,3 +176,31 @@ def test_the_bulk_filler_converges_to_the_full_result_and_the_clamped_one_does_n
         assert max(abs(f) for f in rows[(radius, "bulk")]["acoustic_cm1"]) < 1.0
         assert rows[(radius, "clamped")]["ir_l1_difference"] > 0.3
     assert "| full | 63 / 378 |" in _load("convergence").markdown(result)
+
+
+REAL = REPO / "tests" / "data" / "CdTe_vCd0_IR_near"
+
+
+def test_the_real_vcd0_dimer_stretch_with_the_bulk_filler(tmp_path):
+    """The real v_Cd(0) full run (378 ISPIN = 2 statics, BlueBEAR,
+    tests/data/CdTe_vCd0_IR_near): with DFT rows within R and bulk force
+    constants outside, the Te-Te dimer stretch is within 0.05 cm^-1 of the
+    full 153.58 at 5.1 and 6 A, and the translations are at zero. Its
+    weight on the two Te is not monotonic in R (0.895, then 0.853 against
+    the full 0.891), and the IR spectrum is not converged by 6 A."""
+    import shutil
+
+    bulk = tmp_path / "bulk"
+    shutil.copytree(BULK_IR, bulk)
+    result = _load("convergence").converge(REAL, bulk, [3.0, 5.1, 6.0], fwhm=3.0)
+    assert result["full"]["dimer_cm1"] == pytest.approx(153.583851, abs=1e-6)
+    assert result["full"]["dimer_weight"] == pytest.approx(0.891253, abs=1e-6)
+    rows = {(r["radius_ang"], r["filler"]): r for r in result["rows"]}
+    assert "grow R past 5.08 A" in rows[(3.0, "bulk")]["refused"]
+    for radius, weight, l1 in ((5.1, 0.8950, 0.4626), (6.0, 0.8530, 0.3097)):
+        row = rows[(radius, "bulk")]
+        assert abs(row["dimer_shift_cm1"]) < 0.05
+        assert row["dimer_weight"] == pytest.approx(weight, abs=1e-3)
+        assert row["ir_l1_difference"] == pytest.approx(l1, abs=1e-3)
+        assert max(abs(f) for f in row["acoustic_cm1"]) < 1.0
+    assert rows[(3.0, "clamped")]["dimer_shift_cm1"] < -100  # clamped at 3 A: a different mode

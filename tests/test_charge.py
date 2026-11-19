@@ -42,6 +42,7 @@ _NFPP_OUTCAR = _DATA / "NFPP_bulk_LEFG_OUTCAR"
 # A core-hole cell: its modified POTCAR splits the absorber into its own
 # species, so it exercises the ions-per-type/ZVAL pairing hardest.
 _XAS_OUTCAR = _DATA / "CdTe_bulk_XAS_TeK_OUTCAR"
+_XPS_OUTCAR = _DATA / "CdTe_bulk_ICORELEVEL1_OUTCAR"
 # The real charged defect: v_Cd(-2) in CdTe, doped/ShakeNBreak-generated,
 # and the file the two charge_from_outcar bugs were found on. See
 # tests/data/README.md for its provenance.
@@ -370,6 +371,7 @@ def test_alignment_metadata_is_json_safe_and_carries_its_units(cdte_bulk, cdte_v
     # The optimistic bar is the smaller one, always.
     assert alignment.spread_sem_eV < alignment.spread_sd_eV
     assert md["alignment_axis_range_eV"] is None  # FNV-only key
+    assert md["alignment_plateau_shift_eV"] is None  # eFNV-only key
     json.dumps(md)
 
 
@@ -387,6 +389,39 @@ def test_outcar_route_refuses_a_charged_cell(cdte_bulk, cdte_vcd):
     assert "C + <V_model>" in message
     assert "potential_alignment_from_entry" in message
     assert "--alignment" in message
+
+
+def test_an_icorelevel_outcar_has_no_core_potentials_and_the_refusal_names_the_run_that_has(cdte_bulk):
+    """VASP leaves the "average (electrostatic) potential at core" block out
+    of an ICORELEVEL run, in 6.6.0 as in every older version seen. Both real core-level fixtures are
+    complete runs without it, and they are the OUTCARs an XPS or XAS
+    comparison has to hand: NFPP's tier 1 (2026-10-27) took the far field
+    from each cell's EFG run instead. The refusal used to call the block
+    "present in any completed calculation"."""
+    with pytest.raises(ValueError) as refusal:
+        charge.potential_alignment_from_outcars(
+            _XPS_OUTCAR, _BULK_OUTCAR, cdte_bulk, cdte_bulk, (0.0, 0.0, 0.0), charge=0,
+        )
+    message = str(refusal.value)
+    assert _XPS_OUTCAR.name in message
+    assert "ICORELEVEL = 1 run" in message and "VASP leaves that block out of those" in message
+    assert "EFG (LEFG)" in message and "same cell at the same geometry" in message
+    assert "any completed calculation" not in message
+
+    # The by-site reader of the same block, on the real core-hole run.
+    with pytest.raises(ValueError, match=r"ICORELEVEL = 2 run.*without the core hole"):
+        core_level_shift_from_outcar(_XAS_OUTCAR, 0)
+
+
+def test_an_outcar_cut_short_of_its_core_potentials_is_not_called_a_core_level_run(tmp_path):
+    cut = tmp_path / "OUTCAR"
+    lines = _BULK_OUTCAR.read_text(errors="replace").splitlines(keepends=True)
+    first = next(i for i, line in enumerate(lines) if "potential at core" in line)
+    cut.write_text("".join(lines[:first]))
+    with pytest.raises(ValueError) as refusal:
+        core_level_shift_from_outcar(cut, 0, allow_unconverged=True)
+    message = str(refusal.value)
+    assert "stopped before" in message and "ICORELEVEL" not in message
 
 
 def test_outcar_route_refuses_a_species_missing_from_the_bulk_far_field(
@@ -596,10 +631,17 @@ def test_alignment_from_the_real_efnv_parsed_entry():
         "kumagai_charge_correction_error",
     }
 
-    alignment = charge.potential_alignment_from_entry(entry)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        alignment = charge.potential_alignment_from_entry(entry)
+    # A healthy charged cell: in particular, no plateau warning.
+    assert not [w for w in caught if "Potential alignment" in str(w.message)]
     assert alignment.method == "kumagai_efnv"
     assert alignment.charge == -2
     assert alignment.delta_v_eV == pytest.approx(-0.014754826648457880, abs=1e-12)
+    # 14 more sites with the region at 5.04 Angstrom move the correction
+    # by +0.011 eV, 1.9 standard errors.
+    assert alignment.plateau_shift_eV == pytest.approx(-0.0057079, abs=1e-6)
     assert alignment.spread_sem_eV == pytest.approx(0.00297945330555051, abs=1e-12)
     # doped records the standard error here; the scatter it was computed
     # over is 17.1 meV, larger than C itself.
