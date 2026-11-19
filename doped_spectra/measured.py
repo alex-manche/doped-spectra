@@ -175,6 +175,7 @@ _KIND_DIMENSIONS = {
     "exafs": {"inverse_length", "length"},
     "tas": {"energy", "wavenumber", "length"},
     "xrd": {"angle", "inverse_length"},
+    "huang_rhys": {"energy", "wavenumber"},  # a phonon energy, not a photon's
 }
 _PHOTON_KINDS = {"ir", "optical", "pl", "tas"}
 assert set(_KIND_DIMENSIONS) == set(get_args(SpectrumKind)), "every SpectrumKind needs its x dimensions here"

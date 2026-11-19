@@ -133,7 +133,9 @@ doped_spectra/                    grouped below by role
 │   ├── photoemission.py          LORBIT=11 PDOS × Galore cross-sections
 │   ├── tas.py                    WAVEDER transient absorption (PyTASER's method)
 │   ├── srh.py kinetics.py        a defect under the pump: SRH snapshot; across delays
-│   └── photoluminescence.py      1D configuration-coordinate model
+│   ├── photoluminescence.py      1D configuration-coordinate model: sampled path, four points
+│   ├── dscf.py pl_workflow.py    ΔSCF on VASP in stages; charge-state transitions; spec pl
+│   └── lineshape.py embedding.py multi-phonon lineshape; defect phonons in a larger cell
 └── shared, so the techniques cannot drift apart
     ├── inputs.py _manifest.py    every INCAR written; setup ─▶ parse handoff
     ├── geometry.py phonons.py    neighbour shells; which atoms a mode lives on
@@ -172,7 +174,7 @@ d(eps)/du, the bulk's tensors, or a rank-2 TNEP model (`--tensor-model`).
 | Automated bulk-vs-defect analysis | Post-processing layer over every technique above | Validated on synthetic + real-matching (v$_{Cd}^0$) scenarios |
 | X-ray / neutron diffraction | Structure factors (pymatgen's conventions); elastic dipoles from fixed-cell relaxation stresses | Patterns reproduce pymatgen's XRD and neutron calculators to 1e-11; a defect supercell's pattern refused unless asked for; the average crystal at real concentrations: lattice shift and peak shifts against a resolution you give, excess amplitudes at the bulk's reflections. The sign of VASP's printed stress is measured (VASP 6.6.0 prints pressure, so `xrd.VASP_STRESS_SIGN = -1`; run 2026-10-17), and charged cells are refused by default ([`docs/techniques.md`](docs/techniques.md#xrd-the-average-crystal-not-the-supercell)) |
 | Spectra at real defect concentrations | Post-processing: the bulk plus each defect and charge state at its concentration (doped's, or given) | `spec sample`: UV-Vis, IR in absolute units, Raman (relative), photoemission, NMR, XPS and XAS; a visibility table against detection limits you give, and scans over annealing temperature and chemical potentials; checked on known answers, and run on real defects for doped NFPP (PBE+U, x = 0.05, P(overlap) 0.25–0.49, so far from the dilute limit the sum assumes): UV-Vis, XPS with each site against its own bulk site, and 18 FEFF XANES sums at the host edges; none is compared with a measured spectrum yet ([`docs/techniques.md`](docs/techniques.md#spectra-at-real-defect-concentrations)) |
-| Photoluminescence | 1D configuration-coordinate model | Wired; 1D/single-mode/harmonic limits stated explicitly; its total energies are wrong at ISPIN=1 on one VASP 6.6.0 build: setup warns, `--force-ispin2` avoids it ([known issue](docs/pitfalls.md#known-issues)) |
+| Photoluminescence | 1D configuration-coordinate model (sampled path, or four points from ΔSCF or two charge states); multi-phonon lineshape from the defect's phonons, embedded in a larger cell if wanted (Lumabi's method, on VASP) | Wired end to end (`spec pl`), checked against AbiPy's Lumabi on identical inputs and on exact models; one ΔSCF run on VASP 6.6.0 so far (NV⁻ in diamond at Γ: `vasp_std` keeps the occupations, `vasp_gam` does not), setups and guards checked on five real doped datasets, and **no real defect phonons through the lineshape yet** ([pitfalls](docs/pitfalls.md#photoluminescence-a-run-that-finishes-in-the-wrong-state)). Total energies are wrong at ISPIN=1 on one VASP 6.6.0 build: setup warns, `--force-ispin2` avoids it ([known issue](docs/pitfalls.md#known-issues)) |
 
 Full per-technique detail (what's pinned, what's open, why each design
 choice): [`docs/techniques.md`](docs/techniques.md).

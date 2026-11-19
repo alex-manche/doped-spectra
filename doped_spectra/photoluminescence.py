@@ -271,6 +271,16 @@ machine precision. Pinning against real ``CC_templated_NB_V_Cd_*``
 output remains a **named TODO**
 (``test_pin_against_real_cc_diagram_v_cd``), matching this package's
 established pattern for every technique still missing a real fixture.
+
+6. Four points instead of a sampled path
+----------------------------------------
+``four_point_model`` is the 1D model of Lumabi (Bouquiaux et al., JOSS 11,
+9145 (2026)), from the four energies of a Delta-SCF calculation or of a
+pair of charge states. It is the harmonic limit of parts 1-3, and
+``compare_four_point_with_fit`` puts the two side by side. The equations
+and their sources are above the code. Written from the papers and the
+AbiPy Book; AbiPy itself (GPL-2.0) is a test-time reference only, as
+nonrad is (``tests/test_pl_four_point.py``, ``docs/licence.md``).
 """
 
 from __future__ import annotations
@@ -279,6 +289,7 @@ import importlib.util
 import math
 import re
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -303,6 +314,12 @@ __all__ = [
     "pl_spectrum",
     "generate_cc_calculation",
     "parse_cc_calculation",
+    "MASS_TABLE",
+    "FourPoints",
+    "displacement_vectors",
+    "four_point_model",
+    "compare_four_point_with_fit",
+    "charge_transition_zpl",
 ]
 
 _MANIFEST_SCHEMA_VERSION = 1
@@ -1075,3 +1092,282 @@ def parse_cc_calculation(
     result["E_ZPL_from_PES_eV"] = result["excited"]["E0"] - result["ground"]["E0"]
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# The four-point 1D model
+# ---------------------------------------------------------------------------
+#
+# The 1D model of Lumabi's Delta-SCF post-processing (Bouquiaux et al., JOSS
+# 11, 9145 (2026); Jia et al., Phys. Rev. B 96, 125132 (2017)), written from
+# the AbiPy Book's theory page, Eqs. 28-29 and 43-48. It needs four total
+# energies instead of a sampled path:
+#
+#     A_g   ground state,  ground geometry       A_g*  excited state, ground geometry
+#     A_e   ground state,  excited geometry      A_e*  excited state, excited geometry
+#
+#     E_abs  = E(A_g*) - E(A_g)        E_em   = E(A_e*) - E(A_e)
+#     E_ZPL  = E(A_e*) - E(A_g)
+#     E_FC,e = E(A_g*) - E(A_e*)       E_FC,g = E(A_e)  - E(A_g)
+#     dQ^2   = sum_a m_a |R_e,a - R_g,a|^2
+#     Omega_{g,e}^2 = 2 E_FC,{g,e} / dQ^2
+#     S_em = E_FC,g / hbar Omega_g     S_abs = E_FC,e / hbar Omega_e
+#
+# "Excited" and "ground" are the initial and final states of the *emission*.
+# For a transition between two charge states (``transition="charge"``) the
+# excited state is the defect before it captures the carrier, with the
+# carrier at its band edge, and the ground state is the defect after. See
+# ``charge_transition_zpl``.
+#
+# This is the harmonic limit of the sampled path above: on two exactly
+# quadratic surfaces both give the same Omega and S
+# (``compare_four_point_with_fit``); on real ones their difference measures
+# the anharmonicity along the path.
+
+#: Where the atomic masses come from: pymatgen's ``Element.atomic_mass``,
+#: which is what ``doped.utils.configurations.get_dQ`` uses. AbiPy's printed
+#: masses (Sr 87.62, Li 6.941, Eu 151.964) are the same table.
+MASS_TABLE = "pymatgen Element.atomic_mass"
+
+# hbar*Omega in eV from Omega in sqrt(eV/amu)/Angstrom, as in effective_frequency.
+_RAW_OMEGA_TO_EV = _HBAR_EVS * np.sqrt(_EV2J / (_ANGS2M**2 * _AMU2KG))
+
+_SAME_CELL_ATOL_ANG = 1e-5
+
+
+@dataclass(frozen=True)
+class FourPoints:
+    """The four points of a transition: two geometries, four energies (eV)
+    and, when known, the forces (eV/Angstrom) at the two unrelaxed points.
+
+    ``forces_Ae`` is the ground-state force at the excited geometry, the
+    one an emission lineshape needs; ``forces_Ag_star`` is the excited-state
+    force at the ground geometry, for absorption.
+
+    With ``transition="charge"`` the two states hold different numbers of
+    electrons, so only energies of the same charge state are subtracted,
+    and ``E_ZPL`` must be given (the transition level against a band edge,
+    from doped) with ``zpl_source`` saying where it came from.
+    """
+
+    ground_structure: Structure
+    excited_structure: Structure
+    E_Ag: float
+    E_Ag_star: float
+    E_Ae_star: float
+    E_Ae: float
+    forces_Ag_star: np.ndarray | None = None
+    forces_Ae: np.ndarray | None = None
+    transition: str = "dscf"
+    E_ZPL: float | None = None
+    zpl_source: str | None = None
+
+
+def displacement_vectors(ground_structure: Structure, excited_structure: Structure) -> np.ndarray:
+    """``R_e - R_g`` for every atom, (N, 3) in Angstrom, by the nearest
+    periodic image.
+
+    The two structures must be the same cell with the atoms in the same
+    order, as two relaxations of one supercell are. Nothing is re-oriented
+    or re-indexed here (``delta_Q(reorient=True)`` does that for a scalar):
+    the vectors are used atom by atom, against forces and phonon modes of
+    the same cell, so a silent re-indexing would be an error.
+    """
+    if len(ground_structure) != len(excited_structure):
+        raise ValueError(
+            f"The two geometries have {len(ground_structure)} and {len(excited_structure)} atoms. "
+            "The four-point model compares one cell in two electronic states."
+        )
+    if not np.allclose(ground_structure.lattice.matrix, excited_structure.lattice.matrix,
+                       atol=_SAME_CELL_ATOL_ANG, rtol=0):
+        raise ValueError(
+            "The two geometries have different lattices. Relax both states at the same, fixed cell "
+            "(ISIF = 2): the model has no term for a change of cell."
+        )
+    mismatched = [i for i, (a, b) in enumerate(zip(ground_structure, excited_structure))
+                  if a.specie != b.specie]
+    if mismatched:
+        raise ValueError(
+            f"Atom {mismatched[0]} is {ground_structure[mismatched[0]].specie} in one geometry and "
+            f"{excited_structure[mismatched[0]].specie} in the other ({len(mismatched)} such atoms). "
+            "The atoms must be in the same order in both."
+        )
+    lattice = ground_structure.lattice
+    vectors = np.empty((len(ground_structure), 3))
+    for i, (a, b) in enumerate(zip(ground_structure, excited_structure)):
+        _, image = lattice.get_distance_and_image(a.frac_coords, b.frac_coords)
+        vectors[i] = lattice.get_cartesian_coords(b.frac_coords + image - a.frac_coords)
+    return vectors
+
+
+def _masses(structure: Structure) -> np.ndarray:
+    return np.array([float(site.specie.atomic_mass) for site in structure])
+
+
+def four_point_model(points: FourPoints, defect_frac_coords=None) -> dict:
+    """The 1D model from four points (equations above).
+
+    Refused: a Franck-Condon shift that is not positive (the "relaxed"
+    geometry of that state is then not its minimum: an unconverged
+    relaxation, or a Delta-SCF run that fell to another state), and two
+    identical geometries.
+
+    Returns energies in eV, ``delta_Q`` in amu^1/2 Angstrom, ``delta_R`` in
+    Angstrom, the two ``hbar_Omega`` in eV, ``S_em`` and ``S_abs``, the
+    per-atom ``delta_R_vectors`` and force norms, and, with
+    ``defect_frac_coords``, each atom's distance from the defect.
+
+    ``rigid_shift_ang`` is the mass-weighted mean displacement. A relaxation
+    may translate the whole cell; that adds to ``delta_Q`` but couples to no
+    phonon, so ``delta_Q_without_shift`` is given beside it. Neither is
+    substituted for the other.
+    """
+    if points.transition not in ("dscf", "charge"):
+        raise ValueError(f"transition must be 'dscf' or 'charge', got {points.transition!r}")
+
+    e_fc_e = points.E_Ag_star - points.E_Ae_star
+    e_fc_g = points.E_Ae - points.E_Ag
+    for name, value, state in (("E_FC,e", e_fc_e, "excited"), ("E_FC,g", e_fc_g, "ground")):
+        if not value > 0:
+            raise ValueError(
+                f"{name} = {value:.4f} eV is not positive: the {state} state is lower in energy at the "
+                f"other state's geometry than at its own. Its relaxation did not reach its minimum, or "
+                "one of the four runs is not in the electronic state it is labelled with. Check the "
+                "relaxations' convergence and the occupations of each run."
+            )
+
+    if points.transition == "charge":
+        if points.E_ZPL is None or not points.zpl_source:
+            raise ValueError(
+                "A transition between charge states needs E_ZPL and zpl_source: total energies of "
+                "cells with different electron counts are not subtracted here. Take the transition "
+                "level and its charge correction from doped (charge_transition_zpl)."
+            )
+        e_zpl = float(points.E_ZPL)
+        zpl_source = points.zpl_source
+    else:
+        e_zpl = points.E_Ae_star - points.E_Ag
+        zpl_source = points.zpl_source or "E(A_e*) - E(A_g)"
+        if points.E_ZPL is not None and abs(points.E_ZPL - e_zpl) > 1e-6:
+            raise ValueError(
+                f"E_ZPL = {points.E_ZPL} eV was given, but the four energies give {e_zpl:.6f} eV. "
+                "For a Delta-SCF transition leave E_ZPL out."
+            )
+
+    vectors = displacement_vectors(points.ground_structure, points.excited_structure)
+    masses = _masses(points.ground_structure)
+    delta_q = float(np.sqrt(np.sum(masses[:, None] * vectors**2)))
+    if delta_q == 0:
+        raise ValueError("The two geometries are identical, so there is no configuration coordinate.")
+    shift = (masses[:, None] * vectors).sum(axis=0) / masses.sum()
+    delta_q_internal = float(np.sqrt(np.sum(masses[:, None] * (vectors - shift) ** 2)))
+
+    hbar_omega_g = float(_RAW_OMEGA_TO_EV * np.sqrt(2 * e_fc_g) / delta_q)
+    hbar_omega_e = float(_RAW_OMEGA_TO_EV * np.sqrt(2 * e_fc_e) / delta_q)
+
+    result = {
+        "transition": points.transition,
+        "E_abs_eV": e_zpl + e_fc_e,
+        "E_em_eV": e_zpl - e_fc_g,
+        "E_ZPL_eV": e_zpl,
+        "zpl_source": zpl_source,
+        "E_FC_e_eV": e_fc_e,
+        "E_FC_g_eV": e_fc_g,
+        "stokes_shift_eV": e_fc_e + e_fc_g,
+        "delta_Q_amu_sqrt_angstrom": delta_q,
+        "delta_Q_without_shift": delta_q_internal,
+        "rigid_shift_ang": float(np.linalg.norm(shift)),
+        "delta_R_angstrom": float(np.sqrt(np.sum(vectors**2))),
+        "hbar_Omega_g_eV": hbar_omega_g,
+        "hbar_Omega_e_eV": hbar_omega_e,
+        "S_em": e_fc_g / hbar_omega_g,
+        "S_abs": e_fc_e / hbar_omega_e,
+        "mass_table": MASS_TABLE,
+        "delta_R_vectors": vectors,
+        "delta_R_per_atom": np.linalg.norm(vectors, axis=1),
+    }
+    n = len(points.ground_structure)
+    for key, forces in (("forces_Ae", points.forces_Ae), ("forces_Ag_star", points.forces_Ag_star)):
+        if forces is None:
+            continue
+        forces = np.asarray(forces, dtype=float)
+        if forces.shape != (n, 3):
+            raise ValueError(f"{key} has shape {forces.shape}, expected ({n}, 3).")
+        result[f"{key}_per_atom"] = np.linalg.norm(forces, axis=1)
+    if defect_frac_coords is not None:
+        lattice = points.ground_structure.lattice
+        centre = np.asarray(defect_frac_coords, dtype=float)
+        result["distance_from_defect"] = np.array(
+            [lattice.get_distance_and_image(centre, site.frac_coords)[0] for site in points.ground_structure]
+        )
+    return result
+
+
+def compare_four_point_with_fit(four_point: dict, cc_result: dict) -> dict:
+    """The four-point model beside the sampled-path fit of
+    ``parse_cc_calculation``, for the same pair of geometries.
+
+    For each branch: the two ``hbar_Omega``, their relative difference
+    ``(four-point - fit) / fit``, and the two Huang-Rhys factors
+    (``S = Omega dQ^2 / 2 hbar`` for the fit). The four-point frequency is
+    the secant of the surface between the two geometries, the fit its
+    curvature over the sampled range. They agree on a parabola; the
+    difference measures anharmonicity along the path, and is reported, not
+    acted on.
+    """
+    dq_four = four_point["delta_Q_amu_sqrt_angstrom"]
+    dq_fit = cc_result["delta_Q_amu_sqrt_angstrom"]
+    if abs(dq_four - dq_fit) > 1e-3 * max(dq_four, dq_fit):
+        raise ValueError(
+            f"The four-point model has delta_Q = {dq_four:.4f} and the sampled path {dq_fit:.4f} "
+            "amu^1/2 Angstrom: they are not the same pair of geometries, so comparing them says nothing."
+        )
+    out: dict = {}
+    for branch, four_key, s_key in (("ground", "hbar_Omega_g_eV", "S_em"), ("excited", "hbar_Omega_e_eV", "S_abs")):
+        fit = cc_result[branch]["effective_frequency_eV"]
+        four = four_point[four_key]
+        out[branch] = {
+            "hbar_Omega_four_point_eV": four,
+            "hbar_Omega_fit_eV": fit,
+            "relative_difference": (four - fit) / fit,
+            "S_four_point": four_point[s_key],
+            "S_fit": huang_rhys_factor(dq_fit, fit),
+            "fit_anharmonicity_rms_eV": cc_result[branch]["anharmonicity_rms_eV"],
+        }
+    return out
+
+
+def charge_transition_zpl(level_above_vbm_eV: float, band_gap_eV: float, band_edge: str) -> dict:
+    """Zero-phonon line of a defect-band transition from doped's numbers
+    (Alkauskas et al., Phys. Rev. Lett. 109, 267401 (2012)).
+
+    ``level_above_vbm_eV`` is the thermodynamic transition level
+    eps(q/q-1), with its charge corrections, as doped reports it; nothing
+    is recomputed here.
+
+    - ``band_edge="CBM"``: an electron at the conduction-band minimum is
+      captured. Excited state: the defect in q, plus that electron. Ground
+      state: the defect in q-1. ``E_ZPL = gap - level``.
+    - ``band_edge="VBM"``: an electron of the defect recombines with a hole
+      at the valence-band maximum. Excited state: the defect in q-1, plus
+      that hole. Ground state: the defect in q. ``E_ZPL = level``.
+    """
+    edge = str(band_edge).upper()
+    if edge not in ("CBM", "VBM"):
+        raise ValueError(f"band_edge must be 'CBM' or 'VBM', got {band_edge!r}")
+    if not 0 <= level_above_vbm_eV <= band_gap_eV:
+        raise ValueError(
+            f"The level ({level_above_vbm_eV} eV above the VBM) is outside the gap ({band_gap_eV} eV): "
+            "there is no defect-band emission from a level inside a band."
+        )
+    e_zpl = band_gap_eV - level_above_vbm_eV if edge == "CBM" else level_above_vbm_eV
+    return {
+        "E_ZPL_eV": float(e_zpl),
+        "band_edge": edge,
+        "zpl_source": (
+            f"transition level {level_above_vbm_eV:g} eV above the VBM, gap {band_gap_eV:g} eV, "
+            f"carrier at the {edge}"
+        ),
+        "excited_state": "q with an electron at the CBM" if edge == "CBM" else "q-1 with a hole at the VBM",
+        "ground_state": "q-1" if edge == "CBM" else "q",
+    }
