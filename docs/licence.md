@@ -55,6 +55,22 @@ al., "doped: Python toolkit for robust and repeatable charged defect
 supercell calculations", *J. Open Source Softw.* 9, 6433 (2024),
 doi:10.21105/joss.06433.
 
+[AbiPy](https://github.com/abinit/abipy) is **GPL-2.0**, and holds Lumabi
+(`abipy/lumi/`, `abipy/embedding/`), the method `photoluminescence.py`'s
+four-point model and `dscf.py` bring to VASP. The port is clean-room:
+every equation is written from the papers and from the theory pages of the
+AbiPy Book, and no AbiPy source, docstring or test was copied or
+translated. AbiPy is **imported at test time only**, in parity tests that
+skip without it (the `parity` extra, which is not part of `all`). It is
+not a runtime dependency and is in no runtime extra. Those tests call
+AbiPy's public classes on the reference files AbiPy ships and compare
+numbers; the files themselves are read from the installed package, not
+copied here. Citation: J. Bouquiaux, M. Giantomassi, S. Poncé, Y. Jia,
+M. Mikami and X. Gonze, "Lumabi: a Python package to streamline the
+computation of phonon-resolved luminescence spectra of defects and dopants
+in solids", *J. Open Source Softw.* 11(121), 9145 (2026),
+doi:10.21105/joss.09145.
+
 ## Interatomic potentials (`--fill mlip`)
 
 No potential and no weights ship with this package. The `mlip` extra

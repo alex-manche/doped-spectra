@@ -52,12 +52,15 @@ not a uniform default:
   spectrum's own outlier peaks are reported; use ``xas.align_spectra`` +
   ``plotting.plot_xas_comparison`` directly for a real aligned comparison.
 
-Photoluminescence is out of scope here: it compares a ground and an
-excited *state of the same defect* (``photoluminescence.py``'s
-configuration-coordinate workflow), not a bulk/defect supercell pair, so
-it doesn't fit this module's "bulk_dirs vs. defect_dirs" shape at all --
-call ``photoluminescence``/``plotting.plot_configuration_coordinate_
-diagram`` directly for that.
+Photoluminescence does not fit the bulk-against-defect shape: it compares
+two electronic states of one defect. It gets a section of its own
+(``_pl_section``) from a ``spec pl setup`` directory, with no bulk
+directory and no windows: the four-point table, the Huang-Rhys factors,
+the anharmonicity and harmonic-identity diagnostics, the Delta-SCF state
+checks, the 1D band and the configuration-coordinate diagram. The
+multi-phonon numbers are reported when ``spec pl parse --model multid``
+has been run in that directory (they need widths and phonons the report
+does not choose); otherwise the section says they are missing.
 """
 
 from __future__ import annotations
@@ -444,7 +447,96 @@ def _sample_lines(entry: dict) -> list[str]:
     return lines
 
 
-def _write_summary(techniques: dict[str, dict], skipped: dict[str, str], path: Path) -> None:
+def _pl_section(directory, output_dir: Path, defect_frac_coords, allow_unconverged: bool) -> dict:
+    """The photoluminescence section (module docstring): figures and the
+    lines of ``summary.md``."""
+    import json
+
+    import matplotlib.pyplot as plt
+
+    from . import photoluminescence as pl
+    from . import pl_workflow, plotting
+
+    directory = Path(directory)
+    kind = pl_workflow.transition_kind(directory)
+    lines: list[str] = []
+    if kind == "path":
+        cc = pl.parse_cc_calculation(directory)
+        omega = cc["ground"]["effective_frequency_eV"]
+        s = pl.huang_rhys_factor(cc["delta_Q_amu_sqrt_angstrom"], omega)
+        zpl, diagram = cc["E_ZPL_from_PES_eV"], cc
+        lines += ["Sampled path between two geometries, 1D model (parabola fits).", "",
+                  "| quantity | value |", "|---|---|",
+                  f"| E_ZPL (from the fits) | {zpl:.4f} eV |",
+                  f"| dQ | {cc['delta_Q_amu_sqrt_angstrom']:.4f} amu^1/2 A |",
+                  f"| hbar Omega, ground / excited | {1000 * omega:.2f} / "
+                  f"{1000 * cc['excited']['effective_frequency_eV']:.2f} meV |",
+                  f"| S (ground branch) | {s:.3f} |", ""]
+        for branch in ("ground", "excited"):
+            if cc[branch]["anharmonic"]:
+                lines += [f"The {branch} branch is not a parabola (fit residual "
+                          f"{cc[branch]['anharmonicity_rms_eV']:.4f} eV): the 1D harmonic model is not reliable here.", ""]
+        checks = {}
+    else:
+        parsed = pl_workflow.parse_four_points(directory, defect_frac_coords=defect_frac_coords,
+                                               allow_unconverged=allow_unconverged)
+        model, checks = parsed["model"], parsed["checks"]
+        zpl, omega, s = model["E_ZPL_eV"], model["hbar_Omega_g_eV"], model["S_em"]
+        diagram = plotting.four_point_diagram(model)
+        what = ("internal transition by Delta-SCF (constrained occupations)" if kind == "dscf"
+                else "transition between two charge states, carrier at a band edge")
+        lines += [f"Four points, {what}.", "", f"Zero-phonon line: {model['zpl_source']}.", "",
+                  "| quantity | value |", "|---|---|",
+                  f"| E_ZPL | {zpl:.4f} eV |", f"| E_abs / E_em | {model['E_abs_eV']:.4f} / {model['E_em_eV']:.4f} eV |",
+                  f"| E_FC, ground / excited | {model['E_FC_g_eV']:.4f} / {model['E_FC_e_eV']:.4f} eV |",
+                  f"| dQ | {model['delta_Q_amu_sqrt_angstrom']:.4f} amu^1/2 A |",
+                  f"| dR | {model['delta_R_angstrom']:.4f} A |",
+                  f"| hbar Omega, ground / excited | {1000 * omega:.2f} / {1000 * model['hbar_Omega_e_eV']:.2f} meV |",
+                  f"| S_em / S_abs (1D) | {s:.3f} / {model['S_abs']:.3f} |", ""]
+        if kind == "dscf":
+            character = checks.get("character", {})
+            kept = checks["excited_relax"]["occupations_kept_at_every_step"]
+            lines += ["State checks: occupations kept at every ionic step of the relaxation: "
+                      f"{'yes' if kept else 'NO'}; " + (
+                          "orbital character between A_g* and A_e*: " + ", ".join(
+                              f"band {o['band']} ({o['spin']}) {o['similarity']:.2f}" for o in character.get("orbitals", []))
+                          if character.get("done") else "orbital character NOT compared") + ".", ""]
+            flagged = [name for name in ("Ag_star", "Ae_star") if checks[name]["level_ordering"]["flagged"]]
+            if flagged:
+                lines += [f"Level ordering flagged at {', '.join(flagged)}: levels crossed, or an occupied level "
+                          "above an empty one that the excitation did not make.", ""]
+            overridden = parsed["metadata"].get("state_checks_overridden") or []
+            lines += [f"**Overridden state check**: {item}" for item in overridden] + ([""] if overridden else [])
+        lines += ["Absolute energies from a semilocal functional are not predictions; the lineshape is the result.", ""]
+
+    saved = directory / "pl_summary.json"
+    multi = json.loads(saved.read_text()).get("multi_phonon") if saved.exists() else None
+    if multi:
+        identity = multi["harmonic_identity"]
+        lines += [f"Multi-phonon model ({multi['route']} route, {multi['mode_record']['modes']} modes): "
+                  f"S = {multi['S_total']:.3f}; sum S hbar omega = {identity['sum_S_hbar_omega_eV']:.4f} eV"
+                  + (f" against E_FC = {identity['E_FC_eV']:.4f} eV ({identity['difference_eV']:+.4f} eV: "
+                     "anharmonicity or inconsistent settings)" if "E_FC_eV" in identity else "") + ".", ""]
+        if "routes" in multi:
+            lines += [f"Displacement route S = {multi['routes']['S_total_displacements']:.3f}, force route "
+                      f"S = {multi['routes']['S_total_forces']:.3f}.", ""]
+    else:
+        lines += ["No multi-phonon result in this directory: run `spec pl parse --model multid` (it needs the "
+                  "final state's phonons and a zero-phonon-line width, which are not chosen here). The band "
+                  "below is the 1D model's.", ""]
+
+    spectrum = pl.pl_spectrum(zpl, s, omega)
+    figures = []
+    for name, draw in (("pl_overview.png", lambda path: plotting.plot_pl_spectrum(spectrum, filename=path)),
+                       ("pl_diagram.png", lambda path: plotting.plot_configuration_coordinate_diagram(diagram, filename=path))):
+        ax = draw(output_dir / name)
+        plt.close(ax.figure)
+        figures.append(output_dir / name)
+    lines = [f"1D band (0 K, 0.02 eV Gaussian per line): `{figures[0].name}`; diagram: `{figures[1].name}`", ""] + lines
+    return {"kind": kind, "spectrum": spectrum, "figures": figures, "lines": lines, "checks": checks}
+
+
+def _write_summary(techniques: dict[str, dict], skipped: dict[str, str], path: Path, pl_section: dict | None = None) -> None:
     lines = ["# Defect analysis summary", ""]
 
     if skipped:
@@ -454,8 +546,12 @@ def _write_summary(techniques: dict[str, dict], skipped: dict[str, str], path: P
             lines.append(f"- **{kind}**: {skipped[kind]}")
         lines.append("")
 
+    if pl_section is not None:
+        lines += ["## pl", "", *pl_section["lines"]]
+
     if not techniques:
-        lines.append("No technique produced a usable spectrum.")
+        if pl_section is None:
+            lines.append("No technique produced a usable spectrum.")
         path.write_text("\n".join(lines) + "\n")
         return
 
@@ -626,14 +722,24 @@ def analyse_defect(
             except Exception as exc:  # noqa: BLE001 -- as for the techniques: recorded, never raised
                 skipped[f"{kind} at real concentrations"] = f"{type(exc).__name__}: {exc}"
 
+    pl_section = None
+    if "pl" in defect_dirs:
+        try:
+            with gate:
+                pl_section = _pl_section(defect_dirs["pl"], output_dir, defect_frac_coords, gate.allow)
+        except Exception as exc:  # noqa: BLE001 -- as for the others: recorded, never raised
+            skipped["pl"] = f"{type(exc).__name__}: {exc}"
+
     summary_path = output_dir / "summary.md"
-    _write_summary(techniques, skipped, summary_path)
+    _write_summary(techniques, skipped, summary_path, pl_section)
 
     return {
         "techniques": {k: {"windows": v["windows"], "figures": v["figures"],
                            **({"sample": {key: v["sample"][key] for key in ("figure", "visibility", "checks")}}
                               if "sample" in v else {})}
                        for k, v in techniques.items()},
+        **({"pl": {"kind": pl_section["kind"], "figures": pl_section["figures"], "checks": pl_section["checks"]}}
+           if pl_section is not None else {}),
         "skipped": skipped,
         "summary_path": summary_path,
         **gate.provenance(),
