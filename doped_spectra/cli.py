@@ -2471,20 +2471,11 @@ def _add_xrd_parser(techniques: argparse._SubParsersAction) -> None:
 # sample: spectra at real defect concentrations
 # ---------------------------------------------------------------------------
 
-#: Which ``spec sample`` flags each technique takes; the rest are refused.
-#: The filler flags (--fill and what goes with it) are IR and Raman only,
-#: and checked together by ``_check_model_options``.
-_FILL_FLAGS = {"fill", "bulk_fc", "cutoff", "model", "device", "mlip_validation", "mlip_relax",
-               "no_conservative_check", "model_head", "allow_level_mismatch"}
-_SAMPLE_FLAGS = {
-    "optical": {"component", "perturbed_radius"},
-    "ir": {"linewidth", "refractive_index", "perturbed_radius", *_FILL_FLAGS},
-    "raman": {"linewidth", "bulk_tensors", "perturbed_radius", *_FILL_FLAGS},
-    "photoemission": {"perturbed_radius"},
-    "nmr": {"linewidth", "species", "radius"},
-    "xps": {"linewidth", "species", "level", "radius"},
-    "xas": {"radius"},
-}
+#: The technique-specific ``spec sample`` flags, by argparse name. Which
+#: technique takes which, which it needs and the builder option each
+#: becomes are its route's (``sample.ROUTES``); the rest are refused. The
+#: filler flags (--fill and what goes with it) are checked together by
+#: ``_check_model_options``.
 _SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refractive-index", "fill": "--fill",
                       "bulk_tensors": "--bulk-tensors", "species": "--species", "level": "--level",
                       "radius": "--radius", "component": "--component", "perturbed_radius": "--perturbed-radius",
@@ -2496,8 +2487,11 @@ _SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refract
 
 def _sample_options(args: argparse.Namespace) -> dict:
     """The builder options of ``--technique`` from the flags, refusing
-    flags that belong to another technique and missing ones it needs.
-    Every flag accepted here reaches the builder; none is dropped."""
+    flags that belong to another technique and missing ones it needs, as
+    its route says (``sample.ROUTES``). Every flag accepted here reaches
+    the builder; none is dropped."""
+    from .sample import ROUTES
+
     technique = args.technique
     if (getattr(args, "backend", "vasp") or "vasp") != "vasp":
         raise CLIError(
@@ -2506,39 +2500,32 @@ def _sample_options(args: argparse.Namespace) -> dict:
             "--displace-within calculation use --fill mlip --model M (the model fills the atoms outside R); "
             "for whole-cell model spectra run 'spec ir parse --backend nep' per state"
         )
-    allowed = _SAMPLE_FLAGS[technique]
+    route = ROUTES[technique]
+    allowed = set(route.flags)
     given = {key for key in _SAMPLE_FLAG_NAMES
              if getattr(args, key, None) not in (None, False, "clamped") and not (key == "component" and
                                                                                   args.component == "isotropic")}
     stray = sorted(given - allowed)
     if stray:
+        # A site route's R (--radius) is its perturbed radius.
         why = (" (their radius R is the perturbed radius: give --radius)" if "perturbed_radius" in stray
-               and technique in ("nmr", "xps", "xas") else "")
+               and "radius" in allowed else "")
         raise CLIError(f"{', '.join(_SAMPLE_FLAG_NAMES[k] for k in stray)} do not apply to --technique "
                        f"{technique}{why}")
-    needed = {"ir": ["linewidth"], "raman": ["linewidth"], "nmr": ["linewidth", "species"],
-              "xps": ["linewidth", "species", "level"]}.get(technique, [])
-    missing = [_SAMPLE_FLAG_NAMES[k] for k in needed if getattr(args, k, None) is None]
+    missing = [_SAMPLE_FLAG_NAMES[k] for k in route.required if getattr(args, k, None) is None]
     if missing:
         raise CLIError(f"--technique {technique} needs {', '.join(missing)}")
-    options: dict = {"perturbed_radius": args.perturbed_radius}
-    if technique in ("ir", "raman"):
-        options["linewidth_cm1"] = args.linewidth
-        options["fill"] = _filler_from_args(args, directory_check=False)
-    if technique == "ir":
-        options["refractive_index"] = args.refractive_index
-    if technique == "raman" and args.bulk_tensors:
-        options["bulk_tensors"] = args.bulk_tensors
-    if technique in ("nmr", "xps"):
-        options.update(species=args.species, linewidth=args.linewidth, radius=args.radius or 6.0)
-    if technique == "xps":
-        options["level"] = args.level
-    if technique == "xas":
-        options["radius"] = args.radius or 6.0
-    if technique == "optical":
-        options["component"] = args.component
-    if technique in ("nmr", "xps", "xas"):
-        options.pop("perturbed_radius")  # their R is the perturbed radius
+    options: dict = {}
+    for flag, option in route.flags.items():
+        if option is None:  # a filler's, read by _filler_from_args with --fill
+            continue
+        if flag == "fill":
+            options[option] = _filler_from_args(args, directory_check=False)
+            continue
+        value = getattr(args, flag, None)
+        if flag in route.defaults and not value:
+            value = route.defaults[flag]
+        options[option] = value
     return options
 
 
