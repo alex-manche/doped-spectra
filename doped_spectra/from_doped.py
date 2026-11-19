@@ -166,6 +166,8 @@ __all__ = [
     "DarkDefectState",
     "dark_defect_state",
     "anneal_with_fixed_totals",
+    "charge_transition",
+    "CONFIGURATION_WINDOW_EV",
     "HOST_GAP_TOLERANCE_EV",
     "CHARGED_CELL_UNSUPPORTED",
     "PROPAGATED_INCAR_TAGS",
@@ -906,7 +908,7 @@ def source_kpoints(entry) -> dict | None:
 #: levels, EFG, shieldings), at the mesh it was converged at. Not optical,
 #: photoemission or TAS, whose spectra converge far more slowly with k and
 #: whose mesh is asked for on purpose; not FEFF or GPAW, which take none.
-KPOINTS_INHERITED_TECHNIQUES = ("ir", "raman", "nmr", "xps", "xas")
+KPOINTS_INHERITED_TECHNIQUES = ("ir", "raman", "nmr", "xps", "xas", "pl")
 
 
 def kpoints_object(record: dict):
@@ -2097,3 +2099,101 @@ def dark_defect_state(
             **fixed_record,
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# A transition between two charge states, for photoluminescence
+# ---------------------------------------------------------------------------
+
+#: Other configurations of a charge state within this of the one named
+#: (eV, about 4 kT at room temperature) are listed in the record: which
+#: one emits is then a question, and it is not answered silently.
+CONFIGURATION_WINDOW_EV = 0.1
+
+
+def charge_transition(thermodynamics, ground_name: str, excited_name: str) -> dict:
+    """The thermodynamic transition level between two named entries of a
+    doped ``DefectThermodynamics`` (or its JSON), as a zero-phonon line.
+
+    ``ground_name`` is the defect after the emission, ``excited_name``
+    before it; their charges must differ by one. The level is the
+    difference of the two entries' formation energies at E_F = 0, which
+    are doped's, with doped's charge corrections; nothing is recomputed.
+    The band edge follows from the direction: one more electron in the
+    ground state means an electron was captured from the conduction band;
+    one fewer, a hole from the valence band
+    (``photoluminescence.charge_transition_zpl``).
+
+    The entries used are the ones named. Other configurations of either
+    charge state within ``CONFIGURATION_WINDOW_EV`` of them are listed
+    under ``competing_configurations``, and ``is_lowest`` says whether a
+    named entry is the lowest of its charge state.
+    """
+    from .photoluminescence import charge_transition_zpl
+
+    thermo = _load_thermodynamics(thermodynamics)
+    if not hasattr(thermo, "all_entries") or not hasattr(thermo, "band_gap"):
+        raise ValueError(
+            "The transition level needs a doped DefectThermodynamics (formation energies, VBM and gap); "
+            "this object is not one. Give the zero-phonon line explicitly instead (--e-zpl)."
+        )
+    found: dict[str, tuple] = {}
+    for defect, entries in thermo.all_entries.items():
+        for entry in entries:
+            if entry.name in (ground_name, excited_name):
+                found[entry.name] = (defect, entry)
+    missing = [name for name in (ground_name, excited_name) if name not in found]
+    if missing:
+        raise ValueError(f"{', '.join(missing)} not in the DefectThermodynamics.")
+    (defect_g, ground), (defect_e, excited) = found[ground_name], found[excited_name]
+    if defect_g != defect_e:
+        raise ValueError(f"{ground_name} and {excited_name} are entries of different defects ({defect_g}, {defect_e}).")
+    q_ground, q_excited = int(ground.charge_state), int(excited.charge_state)
+    if abs(q_ground - q_excited) != 1:
+        raise ValueError(
+            f"{ground_name} (charge {_charge_label(q_ground)}) and {excited_name} ({_charge_label(q_excited)}) differ by "
+            f"{abs(q_ground - q_excited)} electrons. A band-edge transition moves one."
+        )
+
+    def formation(entry) -> float:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="No chemical potentials supplied")
+            return float(entry.formation_energy(vbm=thermo.vbm, fermi_level=0.0))
+
+    energies = {name: formation(entry) for name, (_, entry) in found.items()}
+    higher, lower = (excited_name, ground_name) if q_excited > q_ground else (ground_name, excited_name)
+    level = energies[lower] - energies[higher]  # eps(q/q-1) above the VBM
+    band_edge = "CBM" if q_ground < q_excited else "VBM"
+    gap = float(thermo.band_gap)
+    try:
+        zpl = charge_transition_zpl(level, gap, band_edge)
+    except ValueError as exc:
+        raise ValueError(f"{higher} / {lower}: {exc}") from exc
+
+    competing, is_lowest = {}, {}
+    for name, (defect, entry) in found.items():
+        same = [(other.name, formation(other)) for other in thermo.all_entries[defect]
+                if int(other.charge_state) == int(entry.charge_state) and other.name != name]
+        is_lowest[name] = all(energy >= energies[name] - 1e-6 for _, energy in same)
+        competing[name] = [{"name": other, "formation_energy_minus_named_eV": energy - energies[name]}
+                           for other, energy in same if abs(energy - energies[name]) <= CONFIGURATION_WINDOW_EV]
+    return {
+        **zpl,
+        "level_above_vbm_eV": level,
+        "level": f"eps({_charge_label(int(found[higher][1].charge_state))}/"
+                 f"{_charge_label(int(found[lower][1].charge_state))})",
+        "band_gap_eV": gap,
+        "ground_entry": ground_name,
+        "excited_entry": excited_name,
+        "ground_charge": q_ground,
+        "excited_charge": q_excited,
+        "charge_corrections_eV": {name: {key: float(value) for key, value in (entry.corrections or {}).items()}
+                                  for name, (_, entry) in found.items()},
+        "zpl_source": (
+            f"doped: formation energies of {higher} and {lower} at E_F = 0 (charge corrections included), "
+            f"level {level:.4f} eV above the VBM, gap {gap:.4f} eV, carrier at the {band_edge}"
+        ),
+        "is_lowest": is_lowest,
+        "competing_configurations": competing,
+        "configuration_window_eV": CONFIGURATION_WINDOW_EV,
+    }

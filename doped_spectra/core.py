@@ -30,7 +30,8 @@ __all__ = ["Spectrum", "SpectrumKind", "gaussian", "lorentzian"]
 # without also giving it a label, rather than silently falling back to a
 # plain Spectrum.units string.
 SpectrumKind = Literal[
-    "ir", "raman", "nmr", "xas", "xps", "optical", "photoemission", "pl", "exafs", "tas", "xrd"
+    "ir", "raman", "nmr", "xas", "xps", "optical", "photoemission", "pl", "exafs", "tas", "xrd",
+    "huang_rhys",
 ]
 
 
@@ -59,7 +60,8 @@ class Spectrum:
     kind
         One of ``SpectrumKind``'s values: ``"ir"``, ``"raman"``, ``"nmr"``,
         ``"xas"``, ``"xps"``, ``"optical"``, ``"photoemission"``, ``"pl"``,
-        ``"exafs"``, ``"tas"``.
+        ``"exafs"``, ``"tas"``, ``"xrd"``, ``"huang_rhys"`` (the Huang-Rhys
+        spectral function S(hbar omega) of ``lineshape.py``, in meV).
     units
         Unit of ``positions`` (e.g. ``"cm-1"``, ``"ppm"``, ``"eV"``).
     is_stick

@@ -5551,9 +5551,258 @@ def _add_tas_parser(techniques: argparse._SubParsersAction) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _pl_static_ground(args: argparse.Namespace) -> int:
+    """``--transition dscf --stage ground``: a spin-polarised static of the
+    relaxed ground state that keeps its WAVECAR, which the constrained
+    runs start from and doped's relaxations rarely keep."""
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from ._files import copy_potcar_if_needed
+    from .inputs import cc_static_incar
+
+    structure = _setup_structure(args, "pl")
+    kpoints = _parse_kpoints(args.kpoints)
+    settings = _inherited_incar_settings(args, _incar_overrides_with_shortcuts(args)) or {}
+    if int(settings.get("ISPIN", 2)) != 2:
+        raise CLIError(
+            "A Delta-SCF excitation empties an orbital of one spin channel, so the ground state must run with "
+            "ISPIN = 2 (closed shells with MAGMOM = N*0). Drop the ISPIN = 1."
+        )
+    settings = {"MAGMOM": [0.0] * len(structure), **settings, "ISPIN": 2, "LWAVE": True, "LORBIT": 11}
+
+    def _setup(output_dir: Path) -> dict:
+        directory = output_dir / "ground"
+        directory.mkdir(parents=True, exist_ok=True)
+        Poscar(structure).write_file(directory / "POSCAR")
+        cc_static_incar(user_incar_settings=settings).write_file(directory / "INCAR")
+        kpoints.write_file(directory / "KPOINTS")
+        if args.potcar:
+            copy_potcar_if_needed(args.potcar, directory / "POTCAR")
+        if args.phonons != "none":
+            _pl_phonons(args, structure, settings, kpoints, output_dir)
+        return {"output_dir": output_dir}
+
+    status = _run_setup(args, _setup, structure)
+    print("Next: run ground/, then 'spec pl setup --transition dscf --stage excited --output-dir "
+          f"{args.output_dir} --excitation ...' (band indices are in ground/OUTCAR).")
+    return status
+
+
+def _pl_phonons(args: argparse.Namespace, structure, settings: dict, kpoints, output_dir: Path) -> None:
+    from . import pl_workflow
+
+    if args.displace_within is not None and args.defect_frac_coords is None:
+        raise CLIError("--displace-within measures its radius from the defect: give --defect-frac-coords "
+                       "(--from-json supplies it).")
+    phonon_settings = {key: value for key, value in settings.items() if key not in ("LWAVE", "LORBIT")}
+    info = pl_workflow.generate_final_state_phonons(
+        structure, output_dir / "phonons", incar_settings=phonon_settings, kpoints=kpoints,
+        potcar_path=args.potcar, displace_within=args.displace_within, defect_frac_coords=args.defect_frac_coords,
+        distance=args.distance,
+    )
+    print(f"Phonons of the final state: {len(info['displacement_dirs'])} displacement statics under phonons/"
+          + (f", the atoms within {args.displace_within:g} A of the defect only" if args.displace_within else "")
+          + ("; parse with --bulk-phonons DIR to embed them in a larger cell" if args.phonons == "embedded" else "")
+          + ".")
+
+
+def _pl_excitation(args: argparse.Namespace):
+    tokens = args.excitation
+    if tokens is None:
+        return None
+    if len(tokens) == 1:
+        return tokens[0]
+    if len(tokens) == 3:
+        try:
+            return tokens[0], int(tokens[1]), int(tokens[2])
+        except ValueError:
+            pass
+    raise CLIError("--excitation takes 'homo-lumo:up' / 'homo-lumo:down', or SPIN FROM_BAND TO_BAND "
+                   "(e.g. --excitation down 126 127; bands counted from 1 as in the OUTCAR).")
+
+
+def _pl_dscf_stage(args: argparse.Namespace) -> int:
+    """The stages of ``dscf.py`` that read an earlier stage's output. Under
+    ``--dry-run`` they run on a copy of what they read, without WAVECARs,
+    so every check is made and nothing is written."""
+    import shutil
+
+    from . import dscf
+
+    root = Path(args.output_dir)
+    user = _parse_incar_overrides(args.incar)
+
+    def run(target: Path, copy_wavecar: bool) -> dict:
+        if args.dscf_stage == "excited":
+            ground_dir = Path(args.ground_dir) if args.ground_dir else root / "ground"
+            return dscf.generate_dscf_excited(
+                ground_dir, target, _pl_excitation(args),
+                occupations=args.occupations, algo=args.algo, allow_spin_flip=args.allow_spin_flip,
+                nsw=args.nsw, potcar_path=args.potcar, user_incar_settings=user or None,
+                copy_wavecar=copy_wavecar, allow_magnetic=args.allow_magnetic,
+            )
+        if args.dscf_stage == "statics":
+            return dscf.generate_dscf_statics(target, user_incar_settings=user or None, copy_wavecar=copy_wavecar)
+        return dscf.generate_dscf_check(target, copy_wavecar=copy_wavecar)
+
+    if (args.excitation is None) == (args.occupations is None) and args.dscf_stage == "excited":
+        raise CLIError("--stage excited needs the excitation: --excitation ... or --occupations FILE, one of them.")
+    try:
+        if not args.dry_run:
+            info = run(root, True)
+            print(f"Wrote {', '.join(str(d) for d in info['stage_dirs'])} (manifest: {info['manifest_path']})")
+            return 0
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "root"
+            if args.dscf_stage == "excited":
+                copy.mkdir()
+            else:
+                shutil.copytree(root, copy, ignore=shutil.ignore_patterns("WAVECAR*", "CHG*", "vasprun.xml*", "PROCAR*"))
+            before = {p for p in copy.rglob("*") if p.is_file()}
+            run(copy, False)
+            new = Path(tmp) / "new"
+            for path in sorted(p for p in copy.rglob("*") if p.is_file() and p not in before):
+                (new / path.relative_to(copy)).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(path, new / path.relative_to(copy))
+            _print_dry_run_tree(new, args.output_dir)
+            print("(WAVECARs are copied by the real run, not listed here.)")
+        return 0
+    except (ValueError, FileNotFoundError) as exc:
+        raise CLIError(str(exc)) from exc
+
+
+def _pl_setup_charge(args: argparse.Namespace) -> int:
+    import copy
+
+    from . import pl_workflow
+    from .from_doped import _load_thermodynamics, charge_transition, load_defect_entries
+
+    if not (args.from_json and args.defect_entry and args.excited_entry):
+        raise CLIError(
+            "--transition charge takes the two charge states from doped: --from-json FILE --defect-entry NAME "
+            "(the state after the emission) --excited-entry NAME (the state before it)."
+        )
+    ground_args, excited_args = copy.copy(args), copy.copy(args)
+    ground_args.structure = args.ground_structure
+    excited_args.structure, excited_args.defect_entry = args.excited_structure, args.excited_entry
+    ground = _setup_structure(ground_args, "pl")
+    excited = _setup_structure(excited_args, "pl")
+    kpoints = _parse_kpoints(ground_args.kpoints)
+    overrides = _incar_overrides_with_shortcuts(args)
+    ground_settings = _inherited_incar_settings(
+        ground_args, {**overrides, **_parse_incar_overrides(args.ground_incar)}) or {}
+    excited_settings = _inherited_incar_settings(
+        excited_args, {**overrides, **_parse_incar_overrides(args.excited_incar)}) or {}
+    # A neutral entry gets no NELECT from the guards (VASP's default is right for it). Here both
+    # counts are written out, so that each static says which charge state it is and the parse can check.
+    if args.potcar:
+        from .vasp_electrons import neutral_nelect
+
+        for settings, structure, state_args in ((ground_settings, ground, ground_args),
+                                                (excited_settings, excited, excited_args)):
+            if "NELECT" not in settings:
+                settings["NELECT"] = neutral_nelect(structure, args.potcar) - state_args._defect_context.charge_state
+    # The sidecar and the messages of _run_setup describe the final state.
+    for name in ("_defect_context", "_doped_incar_record", "_kpoints_record", "_electron_count", "_potcar_record"):
+        if hasattr(ground_args, name):
+            setattr(args, name, getattr(ground_args, name))
+    args.defect_frac_coords = ground_args.defect_frac_coords
+
+    # A hybrid source: doped drops its hybrid tags from the inherited INCAR, so the statics would be
+    # semilocal while the two relaxed energies taken from doped are hybrid. E_FC would then subtract
+    # energies of two functionals. Refused unless every point runs at one level.
+    hybrid = {ctx.label: ctx.hybrid_tags for ctx in (ground_args._defect_context, excited_args._defect_context)
+              if ctx.is_hybrid_source}
+    hybrid_record = None
+    if hybrid:
+        typed = {key for key, value in overrides.items() if key in ("LHFCALC", "HFSCREEN", "AEXX")}
+        listed = "; ".join(f"{label}: {', '.join(tags)}" for label, tags in hybrid.items())
+        if "LHFCALC" in typed and args.all_four:
+            hybrid_record = f"hybrid source ({listed}); all four points run with the hybrid tags given by --incar"
+        elif "LHFCALC" in typed:
+            raise CLIError(
+                f"The entries were computed with a hybrid functional ({listed}) and the hybrid tags were given, but "
+                "the two relaxed points would still be doped's own energies, from runs this setup cannot check "
+                "against the new statics. Add --all-four, so that all four points run with the same INCAR."
+            )
+        elif args.allow_mixed_theory and args.all_four:
+            hybrid_record = (f"hybrid source ({listed}); all four points run SEMILOCAL on the hybrid geometries "
+                             "(--allow-mixed-theory): a consistent energy surface, not the source's")
+        else:
+            raise CLIError(
+                f"The entries were computed with a hybrid functional ({listed}). doped does not carry hybrid tags "
+                "into an INCAR, so the cross statics would be semilocal while the two relaxed energies taken from "
+                "doped are hybrid: the Franck-Condon shifts would subtract energies of two functionals. Either give "
+                "the hybrid tags (--incar LHFCALC=True --incar HFSCREEN=0.2 ..., as the source ran) with --all-four, "
+                "or --all-four --allow-mixed-theory to run all four points semilocally on these geometries."
+            )
+    zpl = None
+    if hasattr(_load_thermodynamics(args.from_json), "all_entries"):
+        try:
+            zpl = charge_transition(args.from_json, args.defect_entry, args.excited_entry)
+        except ValueError as exc:
+            raise CLIError(str(exc)) from exc
+    relaxed = None
+    if not args.all_four:
+        entries = load_defect_entries(args.from_json)
+        try:
+            relaxed = {"Ag": float(entries[args.defect_entry].sc_entry.energy),
+                       "Ae_star": float(entries[args.excited_entry].sc_entry.energy)}
+        except (AttributeError, TypeError):
+            raise CLIError(
+                "These entries carry no supercell energy (they were not parsed from calculations), so the two "
+                "relaxed points must be run: add --all-four."
+            ) from None
+
+    def _setup(output_dir: Path) -> dict:
+        try:
+            info = pl_workflow.generate_charge_transition(
+                ground, excited, output_dir, ground_incar_settings=ground_settings,
+                excited_incar_settings=excited_settings, kpoints=kpoints, potcar_path=args.potcar, zpl=zpl,
+                relaxed_energies=relaxed, all_four=args.all_four,
+                labels={"ground": args.defect_entry, "excited": args.excited_entry},
+                defect_frac_coords=args.defect_frac_coords, level_of_theory=hybrid_record,
+            )
+        except ValueError as exc:
+            raise CLIError(str(exc)) from exc
+        if args.phonons != "none":
+            _pl_phonons(args, ground, ground_settings or {}, kpoints, output_dir)
+        return info
+
+    status = _run_setup(args, _setup, ground)
+    if zpl is None:
+        print("No zero-phonon line: --from-json is not a DefectThermodynamics. Give it at parse time (--e-zpl).")
+    else:
+        print(f"Zero-phonon line {zpl['E_ZPL_eV']:.3f} eV: {zpl['level']} {zpl['level_above_vbm_eV']:.3f} eV above "
+              f"the VBM, carrier at the {zpl['band_edge']} (gap {zpl['band_gap_eV']:.3f} eV; from doped).")
+        for name, others in zpl["competing_configurations"].items():
+            for other in others:
+                print(f"  note: {other['name']} is another configuration of {name}'s charge state, "
+                      f"{other['formation_energy_minus_named_eV']:+.3f} eV from it. {name} is the one used.")
+        for name, lowest in zpl["is_lowest"].items():
+            if not lowest:
+                print(f"  note: {name} is not the lowest configuration of its charge state.")
+    if not args.all_four:
+        print("Ag and Ae_star take the relaxations' own energies from doped. They are only comparable with the "
+              "new statics if those run with the same code, settings and POTCARs; --all-four runs them instead.")
+    return status
+
+
 def _cmd_pl_setup(args: argparse.Namespace) -> int:
+    if args.transition == "charge":
+        return _pl_setup_charge(args)
+    if args.transition == "dscf":
+        if args.dscf_stage is None:
+            raise CLIError("--transition dscf is set up in stages: --stage ground, excited, statics or check.")
+        return _pl_static_ground(args) if args.dscf_stage == "ground" else _pl_dscf_stage(args)
+
     from . import photoluminescence as pl
 
+    if not (args.ground_structure and args.excited_structure):
+        raise CLIError(
+            "The sampled path (--transition path, the default) needs --ground-structure and "
+            "--excited-structure. For four points instead of a path: --transition dscf or charge."
+        )
     ground = _read_structure(args.ground_structure)
     excited = _read_structure(args.excited_structure)
     kpoints = _parse_kpoints(args.kpoints)
@@ -5571,46 +5820,333 @@ def _cmd_pl_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup, ground)
 
 
+def _pl_summary(parsed: dict, factors: dict | None, loaded: dict | None, comparison: dict | None) -> dict:
+    """What ``pl_summary.json`` holds: the four-point table, the per-atom
+    relaxation, the checks, and the multi-phonon diagnostics."""
+    model, four = parsed["model"], parsed["four_points"]
+    summary = {
+        "four_point_model": {key: value for key, value in model.items() if np.ndim(value) == 0},
+        "per_atom": {
+            "species": [site.specie.symbol for site in four.ground_structure],
+            "delta_R_angstrom": model["delta_R_per_atom"],
+            **{key: model[key] for key in ("forces_Ae_per_atom", "forces_Ag_star_per_atom", "distance_from_defect")
+               if key in model},
+        },
+        "checks": parsed["checks"],
+        "metadata": parsed["metadata"],
+    }
+    if comparison is not None:
+        summary["four_point_against_sampled_path"] = comparison
+    if factors is not None:
+        summary["multi_phonon"] = {key: value for key, value in factors.items()
+                                   if key not in ("energies_eV", "S", "delta_Q", "localisation_ratio")}
+        summary["phonons"] = loaded["record"]
+    return summary
+
+
+def _pl_print_model(model: dict) -> None:
+    print(f"E_ZPL {model['E_ZPL_eV']:.4f} eV   E_abs {model['E_abs_eV']:.4f}   E_em {model['E_em_eV']:.4f}   "
+          f"E_FC,g {model['E_FC_g_eV']:.4f}   E_FC,e {model['E_FC_e_eV']:.4f}")
+    print(f"dQ {model['delta_Q_amu_sqrt_angstrom']:.4f} amu^1/2 A   dR {model['delta_R_angstrom']:.4f} A   "
+          f"hbar Omega_g {1000 * model['hbar_Omega_g_eV']:.2f} meV   hbar Omega_e {1000 * model['hbar_Omega_e_eV']:.2f} meV   "
+          f"S_em {model['S_em']:.3f}   S_abs {model['S_abs']:.3f}")
+    print(f"(zero-phonon line: {model['zpl_source']})")
+
+
 def _cmd_pl_parse(args: argparse.Namespace) -> int:
     from . import photoluminescence as pl
+    from . import pl_workflow
 
-    cc_result = pl.parse_cc_calculation(args.dir, anharmonicity_threshold=args.anharmonicity_threshold)
-    branch = cc_result[args.frequency_branch]
-    effective_frequency_eV = branch["effective_frequency_eV"]
-    huang_rhys = pl.huang_rhys_factor(cc_result["delta_Q_amu_sqrt_angstrom"], effective_frequency_eV)
-    e_zpl = args.e_zpl if args.e_zpl is not None else cc_result["E_ZPL_from_PES_eV"]
-
-    _vprint(
-        args,
-        f"(delta_Q={cc_result['delta_Q_amu_sqrt_angstrom']:.4g} amu^0.5 Ang, "
-        f"hbar*Omega={effective_frequency_eV:.4g} eV from the {args.frequency_branch} branch, "
-        f"S={huang_rhys:.4g}, E_ZPL={e_zpl:.4g} eV)",
-    )
-    for branch_name in ("ground", "excited"):
-        if cc_result[branch_name]["anharmonic"]:
-            print(f"warning: the {branch_name} branch's harmonic fit looks anharmonic (see parse_cc_calculation's docstring)", file=sys.stderr)
-
-    spectrum = pl.pl_spectrum(
-        e_zpl, huang_rhys, effective_frequency_eV, temperature=args.temperature,
-        gaussian_fwhm_eV=args.gaussian_fwhm, n_max=args.n_max, xmin=args.xmin, xmax=args.xmax,
-        npoints=args.npoints,
-    )
+    try:
+        kind = pl_workflow.transition_kind(args.dir)
+    except FileNotFoundError as exc:
+        raise CLIError(str(exc)) from exc
+    temperatures = args.temperature
     output = args.output or str(Path(args.dir) / "pl_spectrum.json")
-    _write_spectrum_json(spectrum, output)
-    print(f"Wrote {output}")
+
+    def write_all(spectra: dict[float, Spectrum]) -> None:
+        _write_spectrum_json(spectra[temperatures[0]], output)
+        print(f"Wrote {output}")
+        if len(spectra) > 1:
+            for temperature, spectrum in spectra.items():
+                path = Path(output).with_name(f"{Path(output).stem}_{temperature:g}K.json")
+                _write_spectrum_json(spectrum, path)
+                print(f"Wrote {path}")
+
+    if kind == "path":
+        if args.model == "multid":
+            raise CLIError(
+                f"{args.dir} is a sampled path, which gives the 1D model only. The multi-phonon model needs the "
+                "four points: 'spec pl setup --transition dscf' or '--transition charge'."
+            )
+        cc_result = pl.parse_cc_calculation(args.dir, anharmonicity_threshold=args.anharmonicity_threshold)
+        branch = cc_result[args.frequency_branch]
+        effective_frequency_eV = branch["effective_frequency_eV"]
+        huang_rhys = pl.huang_rhys_factor(cc_result["delta_Q_amu_sqrt_angstrom"], effective_frequency_eV)
+        e_zpl = args.e_zpl if args.e_zpl is not None else cc_result["E_ZPL_from_PES_eV"]
+        _vprint(
+            args,
+            f"(delta_Q={cc_result['delta_Q_amu_sqrt_angstrom']:.4g} amu^0.5 Ang, "
+            f"hbar*Omega={effective_frequency_eV:.4g} eV from the {args.frequency_branch} branch, "
+            f"S={huang_rhys:.4g}, E_ZPL={e_zpl:.4g} eV)",
+        )
+        for branch_name in ("ground", "excited"):
+            if cc_result[branch_name]["anharmonic"]:
+                print(f"warning: the {branch_name} branch's harmonic fit looks anharmonic (see parse_cc_calculation's docstring)", file=sys.stderr)
+        write_all({temperature: pl.pl_spectrum(
+            e_zpl, huang_rhys, effective_frequency_eV, temperature=temperature,
+            gaussian_fwhm_eV=args.gaussian_fwhm, n_max=args.n_max, xmin=args.xmin, xmax=args.xmax,
+            npoints=args.npoints,
+        ) for temperature in temperatures})
+        return 0
+
+    try:
+        parsed = pl_workflow.parse_four_points(
+            args.dir, e_zpl=args.e_zpl,
+            zpl_source="--e-zpl on the command line" if args.e_zpl is not None else None,
+            defect_frac_coords=args.defect_frac_coords, radius=args.radius,
+            allow_state_mismatch=args.allow_state_mismatch, allow_unconverged=args.allow_unconverged,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise CLIError(str(exc)) from exc
+    model = parsed["model"]
+    _pl_print_model(model)
+    statics = pl_workflow.static_directories(args.dir)
+    combined = dict(statics)
+    if args.model == "multid":
+        phonons_dir = Path(args.phonons_dir) if args.phonons_dir else Path(args.dir) / "phonons"
+        if phonons_dir.is_dir():  # a missing one is load_modes's to explain
+            combined["defect phonons"] = phonons_dir
+        if args.bulk_phonons:
+            combined["bulk phonons"] = Path(args.bulk_phonons)
+    try:
+        settings = pl_workflow.check_consistent_settings(
+            combined, spin_settings_equivalent=args.spin_settings_equivalent) if combined else None
+    except (ValueError, FileNotFoundError) as exc:
+        raise CLIError(str(exc)) from exc
+    if settings is not None:
+        functional = next(iter(settings["runs"].values()))["functional"]
+        print(f"Functional: {functional}. The transition energy is a total-energy difference at this level"
+              + ("" if "hybrid" in functional.lower() else
+                 "; from a semilocal functional the band's position is not a prediction. Its shape is the result")
+              + ".")
+        for message in settings["spin_differences_declared_equivalent"]:
+            print(f"  declared equivalent (--spin-settings-equivalent): {message}")
+    if args.defect_frac_coords is None and parsed["metadata"].get("defect_frac_coords") is not None:
+        args.defect_frac_coords = parsed["metadata"]["defect_frac_coords"]  # the setup's, from the entry
+    comparison = None
+    if args.cc_dir:
+        comparison = pl.compare_four_point_with_fit(
+            model, pl.parse_cc_calculation(args.cc_dir, anharmonicity_threshold=args.anharmonicity_threshold))
+        for branch_name, row in comparison.items():
+            print(f"{branch_name} branch: hbar Omega {1000 * row['hbar_Omega_four_point_eV']:.2f} meV from four "
+                  f"points, {1000 * row['hbar_Omega_fit_eV']:.2f} meV from the sampled path "
+                  f"({100 * row['relative_difference']:+.1f}%: anharmonicity along the path)")
+
+    factors = loaded = None
+    sizes: list[dict] = []
+    if args.model == "1d":
+        use = ("S_em", "hbar_Omega_g_eV") if args.process == "emission" else ("S_abs", "hbar_Omega_e_eV")
+        if args.process == "absorption":
+            raise CLIError("The 1D model here is the emission band (pl_spectrum). For absorption use --model multid.")
+        spectra = {temperature: pl.pl_spectrum(
+            model["E_ZPL_eV"], model[use[0]], model[use[1]], temperature=temperature,
+            gaussian_fwhm_eV=args.gaussian_fwhm, n_max=args.n_max, xmin=args.xmin, xmax=args.xmax,
+            npoints=args.npoints,
+            metadata={"model": "1D, four points", "transition": model["transition"], "zpl_source": model["zpl_source"],
+                      **{key: parsed["metadata"][key] for key in ("energies_eV", "sources") if key in parsed["metadata"]}},
+        ) for temperature in temperatures}
+    else:
+        from . import lineshape
+
+        if args.zpl_width is None and args.inhomogeneous_width is None:
+            raise CLIError(
+                "The multi-phonon lineshape needs a width for the zero-phonon line, and none is assumed: "
+                "--zpl-width EV (Lorentzian, every line) or --inhomogeneous-width EV (Gaussian, whole band). "
+                "--broadening EV smooths the phonon sideband only."
+            )
+        n_defect = len(parsed["four_points"].ground_structure)
+        targets: list = [None]
+        if args.embed_into is not None:
+            targets = [pl_workflow.embed_multiples(n_defect, into=args.embed_into)]
+        elif args.embed_atoms is not None:
+            targets = sorted({pl_workflow.embed_multiples(n_defect, atoms=n) for n in args.embed_atoms},
+                             key=lambda m: m[0] * m[1] * m[2])
+        radii = None if args.radii is None else (args.radii[0], args.radii[1] if len(args.radii) > 1 else None)
+        try:
+            for multiples in targets:  # ascending: the largest target gives the spectrum
+                loaded = pl_workflow.load_modes(
+                    args.phonons_dir or Path(args.dir) / "phonons", bulk_phonons=args.bulk_phonons,
+                    multiples=multiples, radii=radii, defect_frac_coords=args.defect_frac_coords,
+                    max_atoms=args.max_atoms, allow_unconverged=args.allow_unconverged,
+                )
+                factors = pl_workflow.huang_rhys(
+                    parsed, loaded, process=args.process, route=args.route,
+                    defect_frac_coords=args.defect_frac_coords,
+                    equal_mode_approximation=args.equal_mode_approximation, allow_soft_modes=args.allow_soft_modes,
+                )
+                sizes.append({"target": list(multiples) if multiples else [1, 1, 1],
+                              "atoms": loaded["record"]["phonon_atoms"], "S_total": factors["S_total"],
+                              "route": factors["route"], "embedded": loaded["record"]["embedded"]})
+            spectra = {temperature: lineshape.multiphonon_spectrum(
+                model["E_ZPL_eV"], factors, zpl_width_eV=args.zpl_width or 0.0,
+                broadening_fwhm_eV=args.broadening, inhomogeneous_fwhm_eV=args.inhomogeneous_width or 0.0,
+                temperature=temperature, process=args.process,
+                equal_mode_approximation=args.equal_mode_approximation,
+                metadata={"transition": model["transition"], "zpl_source": model["zpl_source"],
+                          "phonons": loaded["record"]},
+            ) for temperature in temperatures}
+        except (ValueError, FileNotFoundError, ImportError) as exc:
+            raise CLIError(str(exc)) from exc
+        identity = factors["harmonic_identity"]
+        print(f"S = {factors['S_total']:.3f} from {len(factors['S'])} modes of {loaded['record']['phonon_atoms']} "
+              f"atoms ({factors['route']} route); sum S hbar omega = {identity['sum_S_hbar_omega_eV']:.4f} eV"
+              + (f", E_FC = {identity['E_FC_eV']:.4f} eV ({identity['difference_eV']:+.4f})" if "E_FC_eV" in identity else ""))
+        if "routes" in factors:
+            print(f"  displacement route S = {factors['routes']['S_total_displacements']:.3f}, force route "
+                  f"S = {factors['routes']['S_total_forces']:.3f}")
+        if len(sizes) > 1:
+            print("S against the size of the phonon cell:")
+            for row in sizes:
+                print(f"  {row['atoms']:6d} atoms ({'x'.join(str(n) for n in row['target'])}): S = {row['S_total']:.3f}")
+            last, before = sizes[-1]["S_total"], sizes[-2]["S_total"]
+            print(f"  last step {last - before:+.3f} ({100 * (last - before) / last:+.1f}%). The spectrum is the "
+                  "largest cell's; judge the convergence from the trend, not from one step.")
+        elif not loaded["record"]["embedded"]:
+            print(f"  note: S is that of the {loaded['record']['phonon_atoms']}-atom defect cell alone. Couplings to "
+                  "long-wavelength and, in a polar host, LO phonons converge slowly with cell size: embed "
+                  "(--bulk-phonons DIR --embed-atoms N1 N2 ...) and watch S before trusting the sideband.")
+        spectral_path = Path(output).with_name("pl_huang_rhys.json")
+        _write_spectrum_json(lineshape.spectral_function(factors), spectral_path)
+        print(f"Wrote {spectral_path}")
+
+    write_all(spectra)
+    summary_path = Path(output).with_name("pl_summary.json")
+    summary = _pl_summary(parsed, factors, loaded, comparison)
+    if settings is not None:
+        summary["settings_of_the_runs_combined"] = settings
+    if sizes:
+        summary["S_against_cell_size"] = sizes
+    summary_path.write_text(json.dumps(summary, indent=2, default=_json_default))
+    print(f"Wrote {summary_path}")
     return 0
 
 
+def _cmd_pl_plot(args: argparse.Namespace) -> int:
+    from . import plotting
+
+    if args.what == "spectrum":
+        if not args.input:
+            raise CLIError("--what spectrum (the default) plots one Spectrum JSON: give --input.")
+        return _cmd_plot_generic(args)
+    if not args.dir:
+        raise CLIError(f"--what {args.what} reads the files 'spec pl parse' wrote: give --dir.")
+    root = Path(args.dir)
+    kwargs = {"xlim": tuple(args.xlim)} if args.xlim is not None else {}
+    if args.what == "diagram":
+        from . import photoluminescence as pl
+        from . import pl_workflow
+
+        if pl_workflow.transition_kind(root) == "path":
+            plotting.plot_configuration_coordinate_diagram(pl.parse_cc_calculation(root), filename=args.output)
+        else:
+            summary = _pl_read_summary(root)
+            plotting.plot_configuration_coordinate_diagram(
+                plotting.four_point_diagram(summary["four_point_model"]), filename=args.output)
+    elif args.what == "lineshapes":
+        paths = sorted(root.glob("pl_spectrum_*K.json"), key=lambda p: float(p.stem.rsplit("_", 1)[1][:-1]))
+        paths = paths or [root / "pl_spectrum.json"]
+        if not paths[0].exists():
+            raise CLIError(f"No pl_spectrum*.json in {root}: run 'spec pl parse' first.")
+        spectra = {}
+        for path in paths:
+            spectrum = _read_spectrum_json(path)
+            spectra[f"{spectrum.metadata.get('temperature_K', 0):g} K"] = spectrum
+        plotting.plot_pl_lineshapes(spectra, filename=args.output, **kwargs)
+    elif args.what == "spectral-function":
+        path = root / "pl_huang_rhys.json"
+        if not path.exists():
+            raise CLIError(f"No {path}: it is written by 'spec pl parse --model multid'.")
+        plotting.plot_huang_rhys_spectral_function(_read_spectrum_json(path), fwhm_meV=args.fwhm,
+                                                   filename=args.output, **kwargs)
+    else:
+        summary = _pl_read_summary(root)
+        if "distance_from_defect" not in summary["per_atom"]:
+            raise CLIError("The summary has no distances from the defect: parse again with --defect-frac-coords.")
+        plotting.plot_relaxation_vs_distance(summary["per_atom"], filename=args.output)
+    print(f"Wrote {args.output}")
+    return 0
+
+
+def _pl_read_summary(root: Path) -> dict:
+    path = root / "pl_summary.json"
+    if not path.exists():
+        raise CLIError(f"No {path}: run 'spec pl parse' on a dscf or charge transition first.")
+    return json.loads(path.read_text())
+
+
 def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
-    pl_parser = techniques.add_parser("pl", help="Photoluminescence (1D configuration-coordinate model)")
+    pl_parser = techniques.add_parser(
+        "pl", help="Photoluminescence: 1D configuration-coordinate model, or the multi-phonon lineshape")
     stages = pl_parser.add_subparsers(dest="stage", required=True)
 
-    setup = stages.add_parser("setup", help="Write static-energy points along the ground<->excited path")
-    setup.add_argument("--ground-structure", required=True)
-    setup.add_argument("--excited-structure", required=True)
+    setup = stages.add_parser("setup", help="Write the inputs of a transition")
+    setup.add_argument(
+        "--transition", choices=("path", "dscf", "charge"), default="path",
+        help="path (default): static points along the line between two structures. dscf: an internal "
+             "transition by constrained occupations, in --stage steps. charge: a transition between two "
+             "charge states doped has relaxed (--from-json, --defect-entry, --excited-entry)",
+    )
+    setup.add_argument("--ground-structure", default=None,
+                       help="path: the ground geometry. charge: a relaxed CONTCAR to use in place of the "
+                            "ground entry's own supercell")
+    setup.add_argument("--excited-structure", default=None, help="As --ground-structure, for the excited state")
+    setup.add_argument("--structure", default=None, help="dscf --stage ground: the relaxed ground-state structure")
+    setup.add_argument("--from-json", default=None, metavar="FILE",
+                       help="doped JSON to take structures, charge states and INCAR settings from")
+    setup.add_argument("--defect-entry", default=None, metavar="NAME",
+                       help="The defect entry: for charge, the state AFTER the emission (the final state)")
+    setup.add_argument("--excited-entry", default=None, metavar="NAME",
+                       help="charge: the entry of the state BEFORE the emission; its charge differs by one")
+    setup.add_argument("--all-four", action="store_true",
+                       help="charge: also write statics for the two relaxed points (Ag, Ae_star) instead of "
+                            "taking their energies from doped. Needed for the force route in a larger cell "
+                            "only if the cross statics are missing; safest when the relaxations ran with "
+                            "another code version or ISPIN")
+    setup.add_argument("--stage", dest="dscf_stage", choices=("ground", "excited", "statics", "check"), default=None,
+                       help="dscf: which stage to write. Each reads the output of the one before")
+    setup.add_argument("--ground-dir", default=None,
+                       help="dscf --stage excited: the finished ground-state run (default: <output-dir>/ground)")
+    setup.add_argument("--excitation", nargs="+", default=None, metavar="SPEC",
+                       help="dscf: 'homo-lumo:down', or SPIN FROM_BAND TO_BAND (bands from 1)")
+    setup.add_argument("--occupations", default=None, metavar="FILE",
+                       help="dscf: a file with FERWE and FERDO lines, instead of --excitation")
+    setup.add_argument("--algo", choices=("All", "Damped"), default="All", help="dscf: ALGO of the constrained runs")
+    setup.add_argument("--allow-spin-flip", action="store_true", help="dscf: allow occupations that change the moment")
+    setup.add_argument("--nsw", type=int, default=200, help="dscf: NSW of the excited-state relaxation")
+    setup.add_argument("--phonons", choices=("none", "defect", "embedded"), default="none",
+                       help="Also write displacement runs for the phonons of the final state, under phonons/ "
+                            "(charge, or dscf --stage ground). embedded: the same runs, to be embedded in a "
+                            "larger cell at parse time")
+    setup.add_argument("--displace-within", type=float, default=None, metavar="R",
+                       help="--phonons: displace only the atoms within R Angstrom of the defect")
+    setup.add_argument("--defect-frac-coords", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"))
+    setup.add_argument("--distance", type=float, default=0.01, help="--phonons: displacement in Angstrom")
+    setup.add_argument("--allow-charged", action="store_true", help=argparse.SUPPRESS)
+    setup.add_argument("--allow-magnetic", action="store_true",
+                       help="dscf --stage excited: go ahead on a host with d or f moments of 0.5 mu_B or more "
+                            "(refused by default: not a validated case); recorded")
+    setup.add_argument("--allow-mixed-theory", action="store_true",
+                       help="charge, hybrid entries, with --all-four: run all four points semilocally on the "
+                            "hybrid geometries; recorded")
+    setup.add_argument("--allow-potcar-mismatch", action="store_true",
+                       help="With --from-json and --potcar: go ahead although the POTCAR is not the source's")
     setup.add_argument("--output-dir", default=".")
     setup.add_argument("--potcar", default=None)
-    setup.add_argument("--kpoints", default="gamma")
+    setup.set_defaults(_kpoints_fallback="gamma")
+    setup.add_argument("--kpoints", default=None,
+                       help="'gamma', three integers, or 'monkhorst 4 4 4'. Default: with --from-json the entry's "
+                            "source mesh, else gamma")
     setup.add_argument("--encut", type=float, default=None)
     setup.add_argument("--ispin", type=int, choices=(1, 2), default=None)
     setup.add_argument("--force-ispin2", action="store_true", help=_FORCE_ISPIN2_HELP)
@@ -5623,21 +6159,68 @@ def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
     setup.add_argument("--verbose", action="store_true")
     setup.set_defaults(func=_cmd_pl_setup)
 
-    parse = stages.add_parser("parse", help="Parse a completed calculation into a PL Spectrum JSON")
-    parse.add_argument("--dir", required=True, help="generate_cc_calculation output directory")
-    parse.add_argument("--frequency-branch", choices=("ground", "excited"), default="ground", help="Which branch's effective frequency to use (see pl_spectrum's docstring)")
-    parse.add_argument("--e-zpl", type=float, default=None, help="Override for the zero-phonon-line energy (default: from the fitted PES branches)")
-    parse.add_argument("--temperature", type=float, default=0.0, help="Kelvin (default: 0, the T=0 Poissonian progression)")
+    parse = stages.add_parser("parse", help="Parse a completed transition into PL Spectrum JSON")
+    parse.add_argument("--dir", required=True, help="The 'spec pl setup' output directory")
+    parse.add_argument("--model", choices=("1d", "multid"), default="1d",
+                       help="1d: one effective mode. multid: every phonon mode of the final state (needs phonons)")
+    parse.add_argument("--process", choices=("emission", "absorption"), default="emission")
+    parse.add_argument("--frequency-branch", choices=("ground", "excited"), default="ground", help="Sampled path: which branch's effective frequency to use (see pl_spectrum's docstring)")
+    parse.add_argument("--e-zpl", type=float, default=None, help="The zero-phonon-line energy (eV). Sampled path: overrides the fit's. charge: required when the setup had no DefectThermodynamics")
+    parse.add_argument("--temperature", type=float, nargs="+", default=[0.0], help="Kelvin, one or several (default: 0)")
     parse.add_argument("--anharmonicity-threshold", type=float, default=None)
-    parse.add_argument("--gaussian-fwhm", type=float, default=0.02, help="Instrumental broadening FWHM (eV) applied to every vibronic line (default: 0.02)")
-    parse.add_argument("--n-max", type=int, default=None, help="Max phonon quanta summed over; default: derived from the Huang-Rhys factor S (see pl_spectrum's docstring)")
+    parse.add_argument("--cc-dir", default=None,
+                       help="A sampled-path directory of the same two geometries: its fit is reported beside the "
+                            "four-point model")
+    parse.add_argument("--defect-frac-coords", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
+                       help="The defect's position: distances for the relaxation plot, and the centre of --radius "
+                            "and --radii")
+    parse.add_argument("--radius", type=float, default=None,
+                       help="dscf: compare the constrained orbitals' character on the atoms within this of the defect")
+    parse.add_argument("--allow-state-mismatch", action="store_true",
+                       help="dscf: read on past a failed state check (character, PROCAR, static against relaxation); recorded")
+    parse.add_argument("--allow-unconverged", action="store_true", help="Read runs whose SCF stopped at NELM; recorded")
+    parse.add_argument("--phonons-dir", default=None, help="multid: the final state's phonons (default: <dir>/phonons)")
+    parse.add_argument("--bulk-phonons", default=None, metavar="DIR",
+                       help="multid: a bulk IR directory, to embed the defect's force constants in a larger cell "
+                            "or to complete a --displace-within calculation")
+    target = parse.add_mutually_exclusive_group()
+    target.add_argument("--embed-into", type=int, nargs=3, default=None, metavar=("N1", "N2", "N3"),
+                        help="multid: the target cell, in defect cells")
+    target.add_argument("--embed-atoms", type=int, nargs="+", default=None, metavar="N",
+                        help="multid: the smallest n x n x n target with at least N atoms. Several values: S is "
+                             "reported for each size, and the spectrum is the largest's")
+    parse.add_argument("--spin-settings-equivalent", action="store_true",
+                       help="The runs combined differ in ISPIN or in whether a moment is set, and were shown to "
+                            "give the same forces: go ahead; recorded")
+    parse.add_argument("--radii", type=float, nargs="+", default=None, metavar="R",
+                       help="multid embedding: R_d [R_b] in Angstrom. Within R_d of the defect the defect cell's "
+                            "force constants; pairs farther apart than R_b are zero")
+    parse.add_argument("--max-atoms", type=int, default=None, help="multid embedding: allow a target this large")
+    route = parse.add_mutually_exclusive_group()
+    route.add_argument("--force-route", dest="route", action="store_const", const="force",
+                       help="multid: Huang-Rhys factors from the forces (the only route in a larger cell)")
+    route.add_argument("--displacement-route", dest="route", action="store_const", const="displacement",
+                       help="multid: from the displacements (the transition's own cell only)")
+    parse.set_defaults(route=None)
+    parse.add_argument("--zpl-width", type=float, default=None, metavar="EV",
+                       help="multid: Lorentzian full width of every line. No default")
+    parse.add_argument("--broadening", type=float, default=0.0, metavar="EV",
+                       help="multid: Gaussian FWHM applied to the Huang-Rhys spectral function (the sideband only)")
+    parse.add_argument("--inhomogeneous-width", type=float, default=None, metavar="EV",
+                       help="multid: Gaussian FWHM on the whole band, zero-phonon line included")
+    parse.add_argument("--equal-mode-approximation", action="store_true",
+                       help="multid absorption: use the ground state's phonons for the excited state; recorded")
+    parse.add_argument("--allow-soft-modes", action="store_true",
+                       help="multid: leave out modes below 5 cm^-1 that are not translations instead of refusing; recorded")
+    parse.add_argument("--gaussian-fwhm", type=float, default=0.02, help="1d: instrumental broadening FWHM (eV) applied to every vibronic line (default: 0.02)")
+    parse.add_argument("--n-max", type=int, default=None, help="1d: max phonon quanta summed over; default: derived from the Huang-Rhys factor S (see pl_spectrum's docstring)")
     parse.add_argument(
         "--xmin", type=float, default=None,
-        help="Output energy grid lower bound (eV); default: derived from E_ZPL/effective_frequency_eV/n_max. "
+        help="1d: output energy grid lower bound (eV); default: derived from E_ZPL/effective_frequency_eV/n_max. "
              "If pl_spectrum reports 'Resolved xmin >= xmax', an explicit --xmin/--xmax/--n-max is how to fix it",
     )
-    parse.add_argument("--xmax", type=float, default=None, help="Output energy grid upper bound (eV), same convention as --xmin")
-    parse.add_argument("--npoints", type=int, default=2000, help="Number of points on the output energy grid (default: 2000)")
+    parse.add_argument("--xmax", type=float, default=None, help="1d: output energy grid upper bound (eV), same convention as --xmin")
+    parse.add_argument("--npoints", type=int, default=2000, help="1d: number of points on the output energy grid (default: 2000)")
     parse.add_argument("--output", default=None)
     parse.add_argument("--verbose", action="store_true")
     parse.add_argument(
@@ -5647,9 +6230,24 @@ def _add_pl_parser(techniques: argparse._SubParsersAction) -> None:
     )
     parse.set_defaults(func=_cmd_pl_parse)
 
-    plot = stages.add_parser("plot", help="Plot a PL Spectrum JSON")
-    _add_common_plot_args(plot)
-    plot.set_defaults(func=_cmd_plot_generic)
+    plot = stages.add_parser("plot", help="Plot a PL spectrum, or what 'spec pl parse' wrote in a directory")
+    plot.add_argument("--what", choices=("spectrum", "lineshapes", "spectral-function", "relaxation", "diagram"),
+                      default="spectrum",
+                      help="spectrum: one Spectrum JSON (--input). From --dir: lineshapes at every temperature "
+                           "parsed, the Huang-Rhys spectral function coloured by localisation, dR and dF against "
+                           "distance from the defect, or the configuration-coordinate diagram")
+    plot.add_argument("--input", default=None, help="Spectrum JSON, for --what spectrum")
+    plot.add_argument("--dir", default=None, help="The parsed directory, for every other --what")
+    plot.add_argument("--bulk", default=None, help=argparse.SUPPRESS)
+    plot.add_argument("--bulk-label", default=None, help=argparse.SUPPRESS)
+    plot.add_argument("--output", required=True, help="Figure file to write")
+    plot.add_argument("--fwhm", type=float, default=None,
+                      help="spectral-function: Gaussian FWHM in meV of the curve drawn over the sticks (none without it)")
+    plot.add_argument("--xlim", type=float, nargs=2, metavar=("MIN", "MAX"), default=None)
+    plot.add_argument("--label", default=None)
+    plot.add_argument("--verbose", action="store_true")
+    _add_figure_style_args(plot)
+    plot.set_defaults(func=_cmd_pl_plot)
 
 
 # ---------------------------------------------------------------------------
@@ -5686,7 +6284,8 @@ def _parse_dir_map(items: list[str] | None, flag: str, valid: Sequence[str] | No
 def _cmd_report(args: argparse.Namespace) -> int:
     from .report import _ADAPTERS, analyse_defect
 
-    defect_dirs = _parse_dir_map(args.defect, "--defect", valid=_ADAPTERS)
+    # PL has a section of its own (report._pl_section), not an adapter: no bulk to diff against.
+    defect_dirs = _parse_dir_map(args.defect, "--defect", valid=(*_ADAPTERS, "pl"))
     if not defect_dirs:
         raise CLIError("spec report needs at least one --defect TECHNIQUE=DIR")
     bulk_dirs = _parse_dir_map(args.bulk, "--bulk", valid=_ADAPTERS)
@@ -5723,6 +6322,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
                 f"  zoom {i}: [{window['xmin']:.4g}, {window['xmax']:.4g}] "
                 f"score={window['score']:.3g} ({window['method']}) -- {entry['figures'][i]}",
             )
+    if "pl" in result:
+        print(f"pl: {result['pl']['kind']} transition -- {result['pl']['figures'][0]}")
     for kind in sorted(result["skipped"]):
         print(f"{kind}: skipped -- {result['skipped'][kind]}", file=sys.stderr)
 

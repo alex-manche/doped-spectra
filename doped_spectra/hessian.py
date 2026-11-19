@@ -95,6 +95,10 @@ run), or from a ``Phonopy`` object that has them.
   the pair's own value; above it, two pairs of the large cell would read
   the same, aliased number. A bulk cell larger than the defect cell is
   refused.
+- **A larger target cell** than the defect cell is ``embedding.py``: the
+  same site mapping and the same finishing steps
+  (``finish_force_constants``), with the bulk force constants
+  Fourier-interpolated into the target cell.
 - **Refused**, rather than filled with a wrong number: a vacancy whose
   missing atom lies outside R, a substituent or interstitial outside R,
   a complex doped cannot name as one point defect, and any atom outside R
@@ -159,6 +163,7 @@ __all__ = [
     "MLIPFiller",
     "resolve_filler",
     "assemble_hybrid_force_constants",
+    "finish_force_constants",
     "perpendicular_widths",
     "supercell_matrix",
     "nac_refusal",
@@ -305,6 +310,19 @@ def assemble_hybrid_force_constants(
 
     fc[displaced] = dft
     fc[:, displaced] = dft.transpose(1, 0, 3, 2)
+    return finish_force_constants(fc, structure, cutoff, displaced)
+
+
+def finish_force_constants(
+    fc: np.ndarray, structure: Structure, cutoff: float | None, inside: list[int]
+) -> tuple[np.ndarray, dict]:
+    """What every mix of two force-constant sources needs once the values
+    are in place: symmetrise, zero the pairs beyond ``cutoff`` (Angstrom),
+    and restore the acoustic sum rule (module docstring, part 2). ``inside``
+    lists the atoms of the defect region, for the record only.
+
+    The same-cell hybrid Hessian above and the embedding into a larger
+    cell (``embedding.py``) both end here."""
     fc = 0.5 * (fc + fc.transpose(1, 0, 3, 2))
 
     zeroed = 0
@@ -316,7 +334,7 @@ def assemble_hybrid_force_constants(
         fc[far] = 0.0
         zeroed = int(far.sum() // 2)
 
-    asr = _restore_acoustic_sum_rule(fc, displaced)
+    asr = _restore_acoustic_sum_rule(fc, list(inside))
     return fc, {"cutoff_ang": cutoff, "pairs_zeroed": zeroed, "acoustic_sum_rule": asr}
 
 
