@@ -115,6 +115,10 @@ __all__ = [
     "plot_photoemission_regimes",
     "plot_configuration_coordinate_diagram",
     "plot_pl_spectrum",
+    "four_point_diagram",
+    "plot_pl_lineshapes",
+    "plot_huang_rhys_spectral_function",
+    "plot_relaxation_vs_distance",
     "plot_exafs_k",
     "plot_exafs_r",
     "plot_tas",
@@ -2238,3 +2242,157 @@ def plot_xrd(
         zoom.ticklabel_format(axis="x", useOffset=False)
         zoom.tick_params(axis="x", labelrotation=45)
     return ax
+
+
+# ---------------------------------------------------------------------------
+# Photoluminescence from four points and many modes (lineshape.py)
+# ---------------------------------------------------------------------------
+
+
+def four_point_diagram(model: dict) -> dict:
+    """The four-point model (``photoluminescence.four_point_model``, or
+    its scalars as ``spec pl parse`` saves them) in the shape
+    ``plot_configuration_coordinate_diagram`` draws: two parabolas through
+    two computed points each, energies from the ground-state minimum."""
+    dq, zpl = model["delta_Q_amu_sqrt_angstrom"], model["E_ZPL_eV"]
+    q = np.array([0.0, dq])
+    return {
+        "delta_Q_amu_sqrt_angstrom": dq,
+        "E_ZPL_from_PES_eV": zpl,
+        "ground": {"Q": q, "energies_eV": np.array([0.0, model["E_FC_g_eV"]]), "Q0": 0.0, "E0": 0.0,
+                   "effective_frequency_eV": model["hbar_Omega_g_eV"]},
+        "excited": {"Q": q, "energies_eV": np.array([zpl + model["E_FC_e_eV"], zpl]), "Q0": dq, "E0": zpl,
+                    "effective_frequency_eV": model["hbar_Omega_e_eV"]},
+    }
+
+
+@styled_plot(family="spectrum")
+def plot_pl_lineshapes(
+    spectra: dict[str, Spectrum],
+    normalise: bool = True,
+    xlim: tuple[float, float] | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """Several luminescence (or absorption) bands on one axis, one per
+    label: the same transition at several temperatures, usually.
+    ``normalise`` scales each to its own maximum; unit-area bands are
+    drawn as they are otherwise. Without ``xlim`` the axis covers where
+    any band is above 0.1% of its maximum."""
+    if ax is None:
+        _, ax = plt.subplots()
+    cmap = plt.get_cmap(colormap or "plasma")
+    lo, hi = np.inf, -np.inf
+    for i, (label, spectrum) in enumerate(spectra.items()):
+        peak = spectrum.intensities.max()
+        y = spectrum.intensities / peak if normalise and peak > 0 else spectrum.intensities
+        ax.plot(spectrum.positions, y, color=cmap(0.85 * i / max(len(spectra) - 1, 1)), label=label)
+        seen = spectrum.positions[spectrum.intensities > 1e-3 * peak]
+        if seen.size:
+            lo, hi = min(lo, seen.min()), max(hi, seen.max())
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    elif np.isfinite(lo):
+        pad = 0.05 * (hi - lo)
+        ax.set_xlim(lo - pad, hi + pad)
+    ax.set_xlabel(_XLABELS["pl"])
+    ax.set_ylabel("Intensity (arb. units)" if normalise else "Intensity (1/eV)")
+    if len(spectra) > 1:
+        _legend(ax, n_entries=len(spectra))
+    return ax
+
+
+@styled_plot(family="spectrum")
+def plot_huang_rhys_spectral_function(
+    spectrum: Spectrum,
+    fwhm_meV: float | None = None,
+    xlim: tuple[float, float] | None = None,
+    colormap=None,
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+) -> Axes:
+    """The Huang-Rhys spectral function: a stick per mode at its energy,
+    as tall as its partial Huang-Rhys factor and coloured by its
+    localisation ratio beta (1 for a bulk-like mode, large for a local
+    one; ``spectrum.metadata["localisation_ratio"]``). With ``fwhm_meV``
+    the Gaussian-broadened S(hbar omega) is drawn on a second axis; no
+    width is chosen for you."""
+    from matplotlib.colors import LogNorm, Normalize
+
+    if ax is None:
+        _, ax = plt.subplots()
+    energies, factors = spectrum.positions, spectrum.intensities
+    beta = np.asarray(spectrum.metadata.get("localisation_ratio", np.ones_like(energies)), dtype=float)
+    cmap = plt.get_cmap(colormap or "viridis")
+    low, high = max(float(beta.min()), 1.0), max(float(beta.max()), 1.0)
+    if high <= low:
+        high = low + 1.0
+    # A log scale only when the ratios span more than a decade; on a narrow range its ticks are unreadable.
+    norm = LogNorm(vmin=low, vmax=high) if high / low > 20 else Normalize(vmin=low, vmax=high)
+    order = np.argsort(beta)
+    ax.vlines(energies[order], 0, factors[order], colors=cmap(norm(beta[order])), lw=1.2)
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel(_XLABELS["huang_rhys"])
+    ax.set_ylabel(r"Partial Huang-Rhys factor $S_\nu$")
+    panels = [ax]
+    if fwhm_meV:
+        x = np.linspace(0.0, energies.max() + 4 * fwhm_meV, 2000)
+        _, y = spectrum.broadened(x=x, fwhm=fwhm_meV, shape="gaussian")
+        twin = ax.twinx()
+        twin.plot(x, y, color="0.3", lw=1.0)
+        twin.set_ylim(bottom=0)
+        twin.set_ylabel(r"$S(\hbar\omega)$ (1/meV)")
+        twin.spines["right"].set_visible(True)
+        panels.append(twin)
+    # After the second axis exists, and with room for its labels.
+    mappable = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+    ax.figure.colorbar(mappable, ax=panels, pad=0.13 if fwhm_meV else 0.04,
+                       label=r"Localisation ratio $\beta_\nu$")
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    else:
+        ax.set_xlim(0, energies.max() * 1.05 + (4 * fwhm_meV if fwhm_meV else 0))
+    return ax
+
+
+@styled_plot(family="displacement")
+def plot_relaxation_vs_distance(
+    per_atom: dict,
+    axes=None,
+    style_file: str | None = None,
+    filename: str | None = None,
+):
+    """What the transition does to each atom, against its distance from
+    the defect: the displacement between the two geometries, and under it
+    the force at the unrelaxed point when there is one (``forces_Ae``: the
+    ground-state force at the excited geometry, the one an emission
+    lineshape is built from). ``per_atom`` is the block of that name in
+    ``pl_summary.json``. One colour per species. Forces die out faster
+    than displacements, which is why a larger cell takes the forces."""
+    distance = np.asarray(per_atom["distance_from_defect"], dtype=float)
+    species = list(per_atom["species"])
+    rows = [("delta_R_angstrom", r"$|\Delta R|$ ($\mathrm{\AA}$)")]
+    for key, label in (("forces_Ae_per_atom", r"$|F|$ at $A_e$ (eV/$\mathrm{\AA}$)"),
+                       ("forces_Ag_star_per_atom", r"$|F|$ at $A_g^*$ (eV/$\mathrm{\AA}$)")):
+        if key in per_atom:
+            rows.append((key, label))
+    if axes is None:
+        _, axes = plt.subplots(len(rows), 1, sharex=True, figsize=(plt.rcParams["figure.figsize"][0],
+                                                                  0.6 * plt.rcParams["figure.figsize"][1] * len(rows)))
+    axes = np.atleast_1d(axes)
+    unique = sorted(set(species))
+    cmap = plt.get_cmap("tab10")
+    for ax, (key, label) in zip(axes, rows):
+        values = np.asarray(per_atom[key], dtype=float)
+        for i, symbol in enumerate(unique):
+            mask = np.array([s == symbol for s in species])
+            ax.vlines(distance[mask], 0, values[mask], color=cmap(i), lw=1.0, alpha=0.6)
+            ax.plot(distance[mask], values[mask], "o", ms=3, color=cmap(i), label=symbol)
+        ax.set_ylim(bottom=0)
+        ax.set_ylabel(label)
+    axes[0].legend(frameon=False)
+    axes[-1].set_xlabel(r"Distance from the defect ($\mathrm{\AA}$)")
+    return axes

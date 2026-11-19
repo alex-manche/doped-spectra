@@ -99,6 +99,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -133,6 +134,8 @@ __all__ = [
     "parse_dscf_calculation",
     "parse_dscf_check",
     "reorder_wavecar",
+    "MAGNETIC_MOMENT_MIN",
+    "d_f_moments",
     "CHARACTER_SIMILARITY_MIN",
     "STATIC_VS_RELAX_TOL_EV",
 ]
@@ -172,6 +175,55 @@ _ALGOS = ("All", "Damped")
 _CONSTRAINT_TAGS = ("ISMEAR", "FERWE", "FERDO", "NBANDS", "NUPDOWN", "LDIAG", "ISPIN")
 _REPLACED_TAGS = (*_CONSTRAINT_TAGS, "SIGMA", "IBRION", "NSW", "ISIF", "ISTART", "ICHARG", "ALGO", "IALGO",
                   "LWAVE", "LCHARG", "LORBIT", "NELECT")
+
+
+#: A d or f moment of this size (mu_B) on any atom makes the host magnetic
+#: for ``generate_dscf_excited``. Half a Bohr magneton: well above the
+#: induced moments around a paramagnetic defect in a closed-shell host
+#: (the NV- centre's carbons carry about 0.3 in p, none in d), well below
+#: any transition-metal ion with an open shell.
+MAGNETIC_MOMENT_MIN = 0.5
+
+
+def d_f_moments(ground_dir: str | Path, structure: Structure, incar: dict) -> dict:
+    """The d and f moments of the ground state, atom by atom: from the
+    OUTCAR's last "magnetization (x)" table when it has one (LORBIT set),
+    else the INCAR's MAGMOM on d- and f-block elements. Returns
+    ``largest`` (absolute, mu_B), ``n_magnetic`` and ``source``."""
+    from monty.io import zopen
+
+    outcar = _first_existing(Path(ground_dir), ("OUTCAR",))
+    table: list[float] = []
+    if outcar is not None:
+        with zopen(outcar, "rt", errors="replace") as handle:
+            lines = iter(handle)
+            for line in lines:
+                if line.strip() != "magnetization (x)":
+                    continue
+                columns, current = [], []
+                for row in lines:
+                    tokens = row.split()
+                    if row.startswith("# of ion"):
+                        columns = tokens[3:]
+                    elif tokens and tokens[0].isdigit() and columns:
+                        values = dict(zip(columns, (float(t) for t in tokens[1:])))
+                        current.append(max(abs(values.get("d", 0.0)), abs(values.get("f", 0.0))))
+                    elif tokens and tokens[0] == "tot":
+                        break
+                table = current or table
+    if table:
+        moments, source = np.array(table), f"{outcar.name}, magnetization (x)"
+    else:
+        raw = incar.get("MAGMOM")
+        values = list(raw) if isinstance(raw, (list, tuple)) else []
+        if len(values) == len(structure):
+            moments = np.array([abs(float(m)) if site.specie.block in ("d", "f") else 0.0
+                                for m, site in zip(values, structure)])
+            source = "the INCAR's MAGMOM on d- and f-block elements (no magnetization table in the OUTCAR)"
+        else:
+            moments, source = np.zeros(len(structure)), "nothing: no magnetization table and no per-atom MAGMOM"
+    return {"largest": float(moments.max()) if len(moments) else 0.0,
+            "n_magnetic": int((moments >= MAGNETIC_MOMENT_MIN).sum()), "source": source}
 
 
 class DscfStateError(ValueError):
@@ -603,7 +655,7 @@ def _write_incar(settings: dict, path: Path) -> None:
     path.write_text(text)
 
 
-def _copy_wavecar(source_dir: Path, target_dir: Path) -> str:
+def _copy_wavecar(source_dir: Path, target_dir: Path, copy: bool = True) -> str:
     """Copy ``source_dir/WAVECAR`` into ``target_dir`` when it is there.
     A copy, not a link: these runs write their own WAVECAR, and through a
     link that would overwrite the one they started from. The return value
@@ -613,6 +665,8 @@ def _copy_wavecar(source_dir: Path, target_dir: Path) -> str:
     if target.is_symlink() or target.exists():
         target.unlink()
     if source.exists() and source.stat().st_size > 0:
+        if not copy:
+            return f"to be copied from {source} (not copied: copy_wavecar=False)"
         shutil.copy(source, target)
         return f"copied from {source}"
     return (
@@ -667,6 +721,8 @@ def generate_dscf_excited(
     nsw: int = 200,
     potcar_path: str | Path | None = None,
     user_incar_settings: dict | None = None,
+    copy_wavecar: bool = True,
+    allow_magnetic: bool = False,
 ) -> dict:
     """Stage 1: the relaxation in the excited state, from the ground
     geometry and WAVECAR. Writes ``output_dir/excited_relax`` and
@@ -680,6 +736,18 @@ def generate_dscf_excited(
     Give ``excitation`` ((spin, from_band, to_band), bands from 1, or
     ``"homo-lumo:down"``) or ``occupations`` (an ``Occupations``, or a file
     with FERWE and FERDO lines), not both.
+
+    Refused on a magnetic host: a cell whose ground state has a d or f
+    moment of ``MAGNETIC_MOMENT_MIN`` or more on any atom
+    (``d_f_moments``). Delta-SCF on d-d transitions with DFT+U and many
+    open shells is not a validated use of this workflow: the constrained
+    orbital sits among dozens of near-degenerate ones of the same
+    character, and the checks of part 3 cannot tell them apart.
+    ``allow_magnetic=True`` goes ahead and records it.
+
+    A hybrid functional in the ground INCAR is kept (never added), warned
+    about and recorded: Xiong & Hautier found convergence to wrong states
+    with HSE06 on every VASP 6 version they tried.
     """
     if (excitation is None) == (occupations is None):
         raise ValueError("Give either excitation or occupations, one of them.")
@@ -697,6 +765,32 @@ def generate_dscf_excited(
     kpoints = Kpoints.from_file(ground_dir / "KPOINTS")
     structure = Structure.from_file(ground_dir / "CONTCAR")
     nbands, nkpts = ground.occupations.nbands, ground.occupations.nkpts
+
+    moments = d_f_moments(ground_dir, structure, ground_incar)
+    if moments["largest"] >= MAGNETIC_MOMENT_MIN and not allow_magnetic:
+        many = moments["n_magnetic"] > 1
+        raise ValueError(
+            f"The ground state is magnetic: {moments['n_magnetic']} atom{'s carry' if many else ' carries'} a d or "
+            f"f moment of {MAGNETIC_MOMENT_MIN} mu_B or more (largest {moments['largest']:.2f}, from "
+            f"{moments['source']}). "
+            + ("Delta-SCF among many open d or f shells, usually with +U, is not a validated case here: the state "
+               "checks cannot tell one near-degenerate d orbital from another. " if many else
+               "Delta-SCF on a localised d or f electron (a small polaron, say), usually with +U, is not a validated "
+               "case here: the occupied d orbital can rotate among its near-degenerate partners on the same atom, "
+               "which the character check does not see. ")
+            + "Pass allow_magnetic=True (--allow-magnetic) to go ahead; it is recorded."
+        )
+    hybrid = [tag for tag in ("LHFCALC", "HFSCREEN", "AEXX") if ground_incar.get(tag) not in (None, False, "")]
+    if ground_incar.get("LHFCALC") in (None, False):
+        hybrid = []
+    if hybrid:
+        warnings.warn(
+            "The ground state used a hybrid functional, and the constrained runs inherit it. Hybrid Delta-SCF "
+            "in VASP is known to converge to wrong states (Xiong & Hautier, arXiv:2505.04748: only a patched "
+            "5.4.4, restarted from PBE orbitals, was reliable). Run the reordering check (stage 'check'), and "
+            "consider converging the constrained state with PBE first and restarting from its WAVECAR.",
+            stacklevel=2,
+        )
 
     how: dict
     if excitation is not None:
@@ -741,7 +835,7 @@ def generate_dscf_excited(
         copy_potcar_if_needed(potcar, relax_dir / "POTCAR")
         potcar_record = f"copied from {potcar}"
         charge = neutral_nelect(structure, potcar) - ground.nelect
-    wavecar = _copy_wavecar(ground_dir, relax_dir)
+    wavecar = _copy_wavecar(ground_dir, relax_dir, copy_wavecar)
 
     manifest = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
@@ -764,6 +858,8 @@ def generate_dscf_excited(
             "ground_occupations": ground.occupations.incar_tags(),
             "excited_occupations": target.incar_tags(),
             "algo": algo,
+            "hybrid_functional": hybrid or None,
+            "magnetic_host": {**moments, "allowed": bool(allow_magnetic and moments["largest"] >= MAGNETIC_MOMENT_MIN)},
             "isym": ground_incar.get("ISYM", "VASP default"),
             "user_incar_settings": {key: str(value) for key, value in user.items()},
             "vasp_binary": "vasp_std",
@@ -799,7 +895,8 @@ def _changed_bands(manifest: dict) -> dict[str, list[int]]:
     return out
 
 
-def generate_dscf_statics(output_dir: str | Path, user_incar_settings: dict | None = None) -> dict:
+def generate_dscf_statics(output_dir: str | Path, user_incar_settings: dict | None = None,
+                          copy_wavecar: bool = True) -> dict:
     """Stage 2: the four statics, with ``LORBIT = 11``.
 
     ``Ag`` and ``Ae`` run the ground state's own INCAR; ``Ag_star`` and
@@ -859,7 +956,7 @@ def generate_dscf_statics(output_dir: str | Path, user_incar_settings: dict | No
         if potcar is not None and potcar.exists():
             copy_potcar_if_needed(potcar, directory / "POTCAR")
         records[name] = {"dir": name, "what": what, "poscar_sha256": poscar_sha256(structure),
-                         "wavecar": _copy_wavecar(wavecar_from, directory)}
+                         "wavecar": _copy_wavecar(wavecar_from, directory, copy_wavecar)}
     manifest["stages"]["statics"] = records
     manifest["provenance"]["excited_poscar_sha256"] = poscar_sha256(excited_structure)
     manifest_path = _dump_manifest(output_dir, manifest)
@@ -867,7 +964,7 @@ def generate_dscf_statics(output_dir: str | Path, user_incar_settings: dict | No
             "stage_dirs": [output_dir / name for name in points]}
 
 
-def generate_dscf_check(output_dir: str | Path, nsw: int = 5) -> dict:
+def generate_dscf_check(output_dir: str | Path, nsw: int = 5, copy_wavecar: bool = True) -> dict:
     """The reordering check of module docstring part 4, from ``Ae_star``.
     Writes ``check/``; reorders the WAVECAR too when ``Ae_star/WAVECAR``
     is there, and otherwise records the permutation for
@@ -899,7 +996,7 @@ def generate_dscf_check(output_dir: str | Path, nsw: int = 5) -> dict:
     target = directory / "WAVECAR"
     if target.is_symlink() or target.exists():
         target.unlink()
-    if wavecar.exists() and wavecar.stat().st_size > 0:
+    if copy_wavecar and wavecar.exists() and wavecar.stat().st_size > 0:
         reorder_wavecar(wavecar, target, order)
         wavecar_record = f"reordered from {wavecar}"
     else:

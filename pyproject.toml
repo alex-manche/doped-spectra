@@ -282,3 +282,4 @@ include = ["doped_spectra*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["hybrid: a PL test that sees doped's CdTe entries as the hybrid runs they are (tests/test_pl_workflow.py)"]

@@ -650,3 +650,71 @@ def test_reordering_check_stage(fake):
     result = dscf.parse_dscf_check(fake.root)
     assert result["passed"] is False and result["ionic_steps"] == 2
     assert result["energy_minus_Ae_star_eV"] == pytest.approx(-0.3)
+
+
+# ---------------------------------------------------------------------------
+# Hosts and functionals the workflow is not validated on
+# ---------------------------------------------------------------------------
+
+
+def _magnetization(moments_d) -> str:
+    lines = ["", " magnetization (x)", "", "# of ion       s       p       d       tot",
+             "------------------------------------------"]
+    lines += [f"{i + 1:5d}       0.010   0.020  {d:6.3f}  {d + 0.03:6.3f}" for i, d in enumerate(moments_d)]
+    lines += ["--------------------------------------------------", f"tot        0.0 0.0 {sum(moments_d):.3f} 0.0", ""]
+    return "\n".join(lines)
+
+
+def test_a_magnetic_host_is_refused_unless_allowed(fake):
+    """High-spin Fe(II) in NFPP carries 3.7 mu_B in d; the carbons around
+    NV- carry none there."""
+    n = len(fake.ground_structure)
+    outcar = fake.ground_dir / "OUTCAR"
+    plain = outcar.read_text()
+    outcar.write_text(plain + _magnetization([0.0] * n) + _magnetization([3.7, -3.7] + [0.02] * (n - 2)))
+    moments = dscf.d_f_moments(fake.ground_dir, fake.ground_structure, {})
+    assert moments["largest"] == pytest.approx(3.7) and moments["n_magnetic"] == 2 and "magnetization (x)" in moments["source"]
+    with pytest.raises(ValueError, match=r"2 atoms carry a d or f moment of 0.5 mu_B or more \(largest 3.70.*many open"):
+        fake.setup_excited()
+    out = fake.setup_excited(allow_magnetic=True)
+    record = yaml.safe_load(out["manifest_path"].read_text())["provenance"]["magnetic_host"]
+    assert record["allowed"] is True and record["largest"] == pytest.approx(3.7)
+
+    # A paramagnetic defect in a closed-shell host: small d moments, not refused, and nothing to allow.
+    outcar.write_text(plain + _magnetization([0.3] * n))
+    out = fake.setup_excited()
+    assert yaml.safe_load(out["manifest_path"].read_text())["provenance"]["magnetic_host"]["allowed"] is False
+
+
+def test_moments_fall_back_to_magmom_on_d_and_f_elements():
+    structure = Structure(Lattice.cubic(4.0), ["Fe", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    moments = dscf.d_f_moments(DATA / "nowhere", structure, {"MAGMOM": [4.0, 2.0]})
+    assert moments["largest"] == 4.0 and moments["n_magnetic"] == 1 and "MAGMOM" in moments["source"]  # O is not counted
+    assert dscf.d_f_moments(DATA / "nowhere", structure, {})["largest"] == 0.0
+
+
+def test_a_hybrid_ground_state_is_kept_warned_about_and_recorded(fake):
+    incar = Incar.from_file(fake.ground_dir / "INCAR")
+    incar.update({"LHFCALC": True, "HFSCREEN": 0.2, "AEXX": 0.25})
+    incar.write_file(fake.ground_dir / "INCAR")
+    with pytest.warns(UserWarning, match="known to converge to wrong states"):
+        out = fake.setup_excited()
+    assert yaml.safe_load(out["manifest_path"].read_text())["provenance"]["hybrid_functional"] == [
+        "LHFCALC", "HFSCREEN", "AEXX"]
+    written = Incar.from_file(fake.root / "excited_relax" / "INCAR")
+    assert written["LHFCALC"] is True and written["AEXX"] == 0.25
+    # Never added: a semilocal ground state stays semilocal, and nothing is recorded.
+    incar.pop("LHFCALC"), incar.pop("HFSCREEN"), incar.pop("AEXX")
+    incar.write_file(fake.ground_dir / "INCAR")
+    out = fake.setup_excited()
+    assert yaml.safe_load(out["manifest_path"].read_text())["provenance"]["hybrid_functional"] is None
+    assert "LHFCALC" not in Incar.from_file(fake.root / "excited_relax" / "INCAR")
+
+
+def test_one_localised_moment_is_refused_with_its_own_reason(fake):
+    """T-Nb2O5's small polaron: one Nb with 0.85 mu_B (BlueBEAR, 2026-11-18)."""
+    n = len(fake.ground_structure)
+    outcar = fake.ground_dir / "OUTCAR"
+    outcar.write_text(outcar.read_text() + _magnetization([0.85] + [0.01] * (n - 1)))
+    with pytest.raises(ValueError, match=r"1 atom carries .*a localised d or f electron"):
+        fake.setup_excited()

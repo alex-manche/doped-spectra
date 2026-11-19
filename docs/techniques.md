@@ -16,7 +16,7 @@ wired up, what's pinned against real VASP output, and what's still open
 | Transient absorption (TAS) | Ground-state `LOPTICS` (+ `LVEL`): the `WAVEDER`'s interband matrix elements, re-weighted with pump-on and pump-off occupations | `tas.py` | setup (`generate_tas_calculation`, `inputs.tas_incar`: LOPTICS + LVEL, symmetry left on, required k-mesh) + parse (`parse_tas_calculation` -> `OpticalTransitions`, which **rebuilds VASP's own LOPTICS eps2 from the WAVEDER on every parse and refuses a mismatch above 1%**) + `transient_absorption(transitions, temperature, carrier_density)` -> a signed `Spectrum(kind="tas")` of Delta alpha in cm^-1, decomposed exactly into bleach / stimulated emission / hole / electron absorption and into band pairs, plus `plotting.plot_tas`. The method is PyTASER's (Aggarwal et al., JOSS 9, 5999 (2024)), reimplemented rather than wrapped; PyTASER is a test-only reference, reproduced to 1e-7 where the two agree. **Bulk host**, with defects added in the dilute limit (`defect_transient_absorption`, `spec tas defect`: the host at the free-carrier densities plus the charge states' cross-sections). Pinned against PyTASER's own VASP 6.3.0 CdTe fixtures (`tests/data/CdTe_prim_LOPTICS/`); VASP 6.6.x's WAVEDER is not yet checked |
 | Photoemission (valence band, UPS/XPS/HAXPES) | Projected DOS (`LORBIT=11`) weighted by photoionisation cross-sections via [Galore](https://github.com/SMTG-UCL/galore) (Scanlon Materials Theory Group) | `photoemission.py` | setup (`generate_pdos_calculation`, required dense k-mesh, `ISMEAR=-5`→`0` fallback on a Gamma-only mesh) + parse (`photoemission_spectrum`, delegating to `galore.process_pdos` — called directly, not reimplemented) wired for all three regimes (`REGIMES`: UPS `"he2"`, XPS `"alka"`, HAXPES `"yeh_haxpes"` or an arbitrary keV via the Scofield fit); the deliverable is **`compare_bulk_defect_pdos`** (bulk-vs-defect overlay + in-gap excess weight, mirroring `optical.subgap_absorption`'s excess-vs-bulk pattern) plus an atom-subset projection (`atom_subset_photoemission_spectrum`, e.g. a defect's own dimer atoms — composed from pymatgen's per-site DOS + Galore's own broadening/weighting primitives, since Galore's own file-reading shortcut only groups by whole element, see `photoemission.py`'s module docstring part 4); plotting via `plotting.plot_photoemission_comparison`/`plot_photoemission_regimes`. **`occupied_only=True` (default)** truncates the DOS to the occupied side (before broadening/weighting, not after — see the module docstring) since UPS/XPS/HAXPES can never show unoccupied states — a real bug caught on Na4Fe3(PO4)2(P2O7) (PBE+U gap 3.0 eV), where the naive spectrum's dominant peak was an empty, in-gap minority-spin Fe 3d state; invisible on CdTe's own narrow ~0.7 eV gap, which is why it went unnoticed there. A related, separate pitfall on the same system: semi-core POTCARs (`_pv`/`_sv`) can leave enormous-cross-section semi-core states (e.g. Fe 3p) dominating the whole spectrum — `occupied_only` doesn't catch this (they're occupied, just implausibly deep), so an explicit `xmin`/`xmax` window is needed (`spec photoemission parse --xmin ... --xmax ...`); a heuristic warning fires when no `xmin` is given and suspiciously deep density is present. **Not the same physics as XPS above** — that module is core levels, this one is the valence band under a given photon source (see `photoemission.py`'s module docstring part 0 and `xps.py`'s cross-reference). Galore is an **optional** dependency (`pip install "doped-spectra[photoemission]"`) and is **GPL v3, not MIT** — never vendored, only imported at runtime if installed (see `photoemission.py`'s module docstring part 1); citation: Jackson, A. J. et al., Galore, https://github.com/SMTG-UCL/galore; cross-sections from Yeh, J.J. and Lindau, I. (1985), *At. Data Nucl. Data Tables* 32, 1-155, and J. H. Scofield (1973), LLNL Report UCRL-51326. No `tests/data/` fixture has a usable PDOS `vasprun.xml` yet — see the named TODO in `tests/test_photoemission.py` |
 | Automated bulk-vs-defect analysis (no manual `fwhm`/`xlim` tuning) | — (post-processing layer over every technique above) | `report.py` / `windows.py` | `analyse_defect(bulk_dirs, defect_dirs, defect_frac_coords, output_dir, ...)` parses whatever technique directories are actually given (any subset of `ir`/`raman`/`nmr`/`xps`/`xas`/`optical`/`photoemission` — a missing one is skipped, not an error, so it works identically whether all seven or just one is available) and writes `{technique}_overview.png` + `{technique}_zoom_<n>.png` figures plus a `summary.md` (windows found, their score, and up to 5 dominant lines per window with atomic assignment — species/site index/distance-to-defect — where available). The two pieces of judgement this removes from the caller: **`windows.interesting_windows(spectrum, reference=None, threshold=0.05, ...)`** finds the regions actually worth looking at — a connected-region bulk-vs-defect difference above `threshold` when a reference `Spectrum` is given (`ir`/`raman`/`optical`/`photoemission`, none of which have a cross-supercell energy-zero problem), or IQR-outlier peak detection on the spectrum's own peaks otherwise (`nmr`/`xps`, whose *internal* referencing already produces a shift spectrum with no separate bulk `Spectrum` to diff against — see `report.py`'s module docstring for exactly which technique gets which method and why, including why `xas` deliberately never gets the bulk-diff method even if a bulk directory is given); and **`windows.default_broadening_fwhm(spectrum)`** picks a technique-appropriate broadening width from the spectrum's own peak spacing/spread (a fraction of the median nearest-neighbour spacing or the position spread, whichever is smaller, clipped to a per-technique physically-reasonable instrumental range) instead of one hardcoded number that happens to suit XPS (`~0.15 eV`) or NMR (`~200 ppm`) but not the other. Photoluminescence is out of scope (it compares ground/excited states of the *same* defect, not a bulk/defect pair — call `plotting.plot_configuration_coordinate_diagram` directly). Both functions are independently public/testable; validated on synthetic known-answer cases (a single line moved in an otherwise-identical massif → exactly one window, centred on it) and on scenarios built to match real, previously hand-identified v_Cd(0)/CdTe results (Te 3d XPS shoulders at -0.47/+0.53 eV, NMR dimer shifts at +18000/-25000 ppm, the 153.6 cm⁻¹ Raman mode) |
-| Photoluminescence (1D configuration-coordinate model) | Static-energy points along the ground↔excited linear path (`doped.utils.configurations.get_path_structures`, extrapolation included) → parabolic PES fits → 1D Franck-Condon lineshape | `photoluminescence.py` | physics core (`delta_Q` — delegates to `doped.utils.configurations.get_dQ`, a hard dependency, not reimplemented; `huang_rhys_factor`/`relaxation_energy`; `effective_frequency` — a `numpy.polyfit` parabola fit, verified to reproduce `nonrad.ccd.get_omega_from_PES` exactly) wired; setup/parse (`generate_cc_calculation` + `parse_cc_calculation`, the latter flagging a branch whose harmonic fit residual is large relative to one vibrational quantum) wired; the PES is fitted to total energies, which are wrong at ISPIN=1 on one VASP 6.6.0 build, so `generate_cc_calculation` warns when it would write ISPIN=1 and `--force-ispin2` avoids it (see [`pitfalls.md`](pitfalls.md#known-issues)); the PL lineshape (`pl_spectrum`) implements the standard single-effective-mode, harmonic, linearly-coupled Franck-Condon progression, **including the exact closed-form finite-temperature thermal generating function** (Bessel-function based, not the cheaper `S·coth` broadening-only approximation) for "population of initial vibrational levels, Boltzmann distribution" — verified numerically (Σ weights = 1 at every T; T→0 limit reproduces the plain Poissonian formula); plotting via `plotting.plot_configuration_coordinate_diagram` (the canonical two-parabola figure) and `plotting.plot_pl_spectrum`. **`nonrad` (MIT, `pip install nonrad`) was investigated but deliberately not made a runtime dependency** — its `ccd.py` utilities are small, easily-reproduced (and reproduced-and-verified here) functions; its genuinely hard-to-reproduce value (electron-phonon coupling, non-radiative capture *rates*) is out of scope for this module by design — see `photoluminescence.py`'s module docstring part 0. **Limits, stated explicitly**: 1D/single-effective-mode/harmonic — breaks down for strongly anharmonic or multi-mode-coupled defects, for which `CarrierCapture.jl` (not reimplemented) is the appropriate tool; a real, published example of exactly this failure mode is cited directly (Kavanagh et al., *ACS Energy Lett.* 6, 1533 (2021), CdTe's own V_Cd metastable Te-dimer↔tetrahedral transformation). No non-radiative capture rates are computed (use `nonrad`/`CarrierCapture.jl` directly). Validation against Kavanagh et al.'s Zenodo CC-diagram data (DOI [10.5281/zenodo.4541602](https://doi.org/10.5281/zenodo.4541602)) is a named TODO — checked directly: not already present anywhere in this environment, and the archive is 4.8 GB, not fetched here; citations: Alkauskas, Yan & Van de Walle, *Phys. Rev. B* 90, 075202 (2014); Alkauskas et al., *New J. Phys.* 16, 073026 (2014); Turiansky et al. (`nonrad`), *Comput. Phys. Commun.* 267, 108056 (2021); Kim, Park & Walsh (`CarrierCapture.jl`), https://github.com/WMD-group/CarrierCapture.jl |
+| Photoluminescence (1D configuration-coordinate model) | Static-energy points along the ground↔excited linear path (`doped.utils.configurations.get_path_structures`, extrapolation included) → parabolic PES fits → 1D Franck-Condon lineshape | `photoluminescence.py` | physics core (`delta_Q` — delegates to `doped.utils.configurations.get_dQ`, a hard dependency, not reimplemented; `huang_rhys_factor`/`relaxation_energy`; `effective_frequency` — a `numpy.polyfit` parabola fit, verified to reproduce `nonrad.ccd.get_omega_from_PES` exactly) wired; setup/parse (`generate_cc_calculation` + `parse_cc_calculation`, the latter flagging a branch whose harmonic fit residual is large relative to one vibrational quantum) wired; the PES is fitted to total energies, which are wrong at ISPIN=1 on one VASP 6.6.0 build, so `generate_cc_calculation` warns when it would write ISPIN=1 and `--force-ispin2` avoids it (see [`pitfalls.md`](pitfalls.md#known-issues)); the PL lineshape (`pl_spectrum`) implements the standard single-effective-mode, harmonic, linearly-coupled Franck-Condon progression, **including the exact closed-form finite-temperature thermal generating function** (Bessel-function based, not the cheaper `S·coth` broadening-only approximation) for "population of initial vibrational levels, Boltzmann distribution" — verified numerically (Σ weights = 1 at every T; T→0 limit reproduces the plain Poissonian formula); plotting via `plotting.plot_configuration_coordinate_diagram` (the canonical two-parabola figure) and `plotting.plot_pl_spectrum`. **`nonrad` (MIT, `pip install nonrad`) was investigated but deliberately not made a runtime dependency** — its `ccd.py` utilities are small, easily-reproduced (and reproduced-and-verified here) functions; its genuinely hard-to-reproduce value (electron-phonon coupling, non-radiative capture *rates*) is out of scope for this module by design — see `photoluminescence.py`'s module docstring part 0. **Limits, stated explicitly**: 1D/single-effective-mode/harmonic — breaks down for strongly anharmonic or multi-mode-coupled defects, for which `CarrierCapture.jl` (not reimplemented) is the appropriate tool; a real, published example of exactly this failure mode is cited directly (Kavanagh et al., *ACS Energy Lett.* 6, 1533 (2021), CdTe's own V_Cd metastable Te-dimer↔tetrahedral transformation). No non-radiative capture rates are computed (use `nonrad`/`CarrierCapture.jl` directly). Validation against Kavanagh et al.'s Zenodo CC-diagram data (DOI [10.5281/zenodo.4541602](https://doi.org/10.5281/zenodo.4541602)) is a named TODO — checked directly: not already present anywhere in this environment, and the archive is 4.8 GB, not fetched here; citations: Alkauskas, Yan & Van de Walle, *Phys. Rev. B* 90, 075202 (2014); Alkauskas et al., *New J. Phys.* 16, 073026 (2014); Turiansky et al. (`nonrad`), *Comput. Phys. Commun.* 267, 108056 (2021); Kim, Park & Walsh (`CarrierCapture.jl`), https://github.com/WMD-group/CarrierCapture.jl; **Four points and many modes** (Lumabi's method on VASP, see "PL from four points" below): `four_point_model` from a ΔSCF run (`dscf.py`) or from two charge states doped has relaxed (`pl_workflow.py`, `from_doped.charge_transition`); the multi-phonon lineshape (`lineshape.py`) from the defect's phonons, optionally embedded in a larger cell (`embedding.py`); `spec pl setup --transition {path,dscf,charge}`, `spec pl parse --model {1d,multid}`, `spec pl plot --what ...`, a section in `spec report`. Checked against AbiPy's `DeltaSCF`, `Lineshape` and `Embedded_phonons` on identical inputs and against exact spring models; **not yet run on VASP ΔSCF output or on real defect phonons** |
 
 Not rows of their own above, but documented separately:
 
@@ -1349,8 +1349,12 @@ Lumabi (Bouquiaux *et al.*, JOSS 11, 9145 (2026)) computes
 phonon-resolved luminescence with ABINIT. Its method is being brought to
 VASP in packages. **Done so far: the four-point 1D model and the ΔSCF
 stages (P1a), the multi-phonon lineshape (P1b), and the embedding of
-force constants into a larger cell (P1c).** Not done: the CLI, the plots
-and the doped route. No ΔSCF run of VASP has been parsed yet, and the
+force constants into a larger cell (P1c), and `spec pl` with the doped
+route, the plots and the report section (P2a), and the guards across
+calculations (P2b; [`pitfalls.md`](pitfalls.md), "Photoluminescence").**
+A worked example on a model with exact answers is
+[`examples/05_photoluminescence.ipynb`](../examples/05_photoluminescence.ipynb).
+Not done: any run on real VASP output (the validation package). No ΔSCF run of VASP has been parsed yet, and the
 lineshape has not been run on real defect phonons; see "What is not
 validated" below.
 
@@ -1595,8 +1599,90 @@ lattice (it removed nearest-neighbour bonds and produced modes at
 246i cm⁻¹), so it was set out of reach and `r_bulk` has no AbiPy
 counterpart in the tests.
 
+### From the command line
+
+A transition between two charge states doped has relaxed. `--defect-entry`
+is the state after the emission, `--excited-entry` the state before it:
+
+```bash
+spec pl setup --transition charge --from-json thermo.json \
+    --defect-entry v_Cd_-1 --excited-entry v_Cd_0 --ispin 2 --potcar POTCAR \
+    --phonons defect --output-dir pl
+# run pl/Ag_star, pl/Ae and pl/phonons/phonon_displacements/disp-*
+spec pl parse --dir pl                                     # 1D model, four points
+spec pl parse --dir pl --model multid --zpl-width 0.001 --broadening 0.006 --temperature 10 300
+spec pl parse --dir pl --model multid --zpl-width 0.001 \
+    --bulk-phonons bulk_ir --embed-into 3 3 3 --radii 3.0 6.0     # embedded: the force route
+spec pl plot --what lineshapes --dir pl --output band.png          # or spectral-function, relaxation, diagram
+spec report --defect pl=pl --output-dir report
+```
+
+- Only the two cross statics are written: `Ag_star` (the initial charge at
+  the final geometry) and `Ae` (the final charge at the initial one). The
+  two relaxed points take doped's own supercell energies, which is only
+  right if the new statics run with the same code, settings and POTCARs;
+  `--all-four` runs them instead.
+- The zero-phonon line is doped's: the difference of the two named
+  entries' formation energies at E_F = 0, charge corrections included,
+  against the band edge the carrier comes from. On doped's CdTe example,
+  v_Cd ε(0/−1) is 0.483 eV above the VBM, so electron capture by v_Cd(0)
+  has E_ZPL = 1.016 eV in a 1.499 eV gap. Without a `DefectThermodynamics`
+  the line must be given at parse time (`--e-zpl`), and is recorded as
+  given.
+- The entries used are the ones named. Other configurations of either
+  charge state within 0.1 eV are printed and recorded; none is chosen for
+  you.
+- Each state's INCAR is inherited from its entry, with NELECT from the
+  charge-state guards, written for both states so that the parse can check
+  which charge each static ran at. Any other tag that differs between the
+  two is refused: on the CdTe example the neutral entry ran with ISPIN = 1
+  and the charged one did not say, so `--ispin 2` has to be given for
+  both.
+- doped's two relaxations need not list their atoms in the same order or
+  image (in the CdTe example the vacancy is at the origin in one cell and
+  at the centre in the other). The excited cell is re-indexed onto the
+  ground one with doped's `orient_s2_like_s1`, and the manifest records
+  the largest displacement before and after (11.2 Å and 0.78 Å there).
+- `--phonons defect` (or `embedded`) writes the displacement runs of the
+  final state under `phonons/`, with that state's NELECT and no Born step;
+  `--displace-within R` displaces only the atoms near the defect, and the
+  parse then needs `--bulk-phonons`.
+
+An internal transition by ΔSCF, in stages (each reads the one before;
+`--dry-run` makes every check and writes nothing):
+
+```bash
+spec pl setup --transition dscf --stage ground  --from-json thermo.json --defect-entry NAME --output-dir pl
+spec pl setup --transition dscf --stage excited --output-dir pl --excitation down 126 127
+spec pl setup --transition dscf --stage statics --output-dir pl
+spec pl setup --transition dscf --stage check   --output-dir pl     # optional
+spec pl parse --dir pl --defect-frac-coords 0.5 0.5 0.5 --radius 3.0
+```
+
+The sampled path (`--ground-structure`, `--excited-structure`) is still
+the default of `spec pl setup` and parses as before. `spec pl parse
+--cc-dir DIR` puts its fit beside the four-point model.
+
+`spec pl parse` writes `pl_spectrum.json` (and one file per temperature
+when several are given), `pl_huang_rhys.json` (multid) and
+`pl_summary.json`: the four-point table, each atom's displacement and
+force with its distance from the defect, the state checks, and the
+multi-phonon diagnostics. The multi-phonon model needs a width for the
+zero-phonon line and has no default: `--zpl-width`, or
+`--inhomogeneous-width`. A band of which less than half lies at positive
+photon energy is refused: the relaxation energy then exceeds the
+transition energy and there is no such band.
+
+`spec report --defect pl=DIR` gives PL a section of its own (no bulk to
+compare with): the four-point table, the state checks, the 1D band and the
+diagram, and the multi-phonon numbers when `spec pl parse --model multid`
+has been run in that directory.
+
 ### What is not validated
 
+- `spec pl` has been run end to end on written outputs only: doped's real
+  CdTe thermodynamics for the entries and the level, a spring model for
+  the statics' energies and forces and for the phonons.
 - The embedding has been run on spring models and on bulk CdTe only, not
   on a real defect.
 - The lineshape has been run on synthetic phonons only. Its first real
