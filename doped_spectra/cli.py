@@ -1468,7 +1468,8 @@ def _add_figure_style_args(parser: argparse.ArgumentParser) -> None:
     )
     group.add_argument(
         "--transparent", dest="transparent", action="store_true", default=None,
-        help="Transparent figure background (the DEFAULT), so a figure drops "
+        help="Transparent figure background (the DEFAULT, except under "
+             "--style-preset publication), so a figure drops "
              "into a slide or poster with no white rectangle. Note the "
              "trade-off: the ink then has to suit the background it lands "
              "on, and the default ink is charcoal -- correct on light "
@@ -1488,8 +1489,10 @@ def _add_figure_style_args(parser: argparse.ArgumentParser) -> None:
              "stacked comparison doubles the width and grows the height with "
              "the number of traces; a per-species panel plot widens per "
              "panel), so the saved figure can be larger than what is asked "
-             "for here. bbox_inches='tight' then trims to the drawn content, "
-             "so the file's exact pixel size is not this times the dpi",
+             "for here -- except under --style-preset publication, where the "
+             "width is final and those plots fit themselves to it. "
+             "bbox_inches='tight' then trims to the drawn content, so the "
+             "file's exact pixel size is not this times the dpi",
     )
     group.add_argument(
         "--font-family", default=None,
@@ -1525,8 +1528,10 @@ def _add_figure_style_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--style-preset", choices=tuple(PRESETS), default=None,
         help="'paper' (default: single-column geometry, 9pt), 'presentation' "
-             "(slide geometry, 14pt, heavier lines) or 'dark' (presentation "
-             "geometry with the ink inverted for dark backgrounds)",
+             "(slide geometry, 14pt, heavier lines), 'dark' (presentation "
+             "geometry with the ink inverted for dark backgrounds) or "
+             "'publication' (a journal's single column, 3.35 x 2.5 in, 7pt, "
+             "600 dpi, Arial/Helvetica, opaque)",
     )
 
 
@@ -1616,7 +1621,21 @@ def _figure_overrides_from_args(args: argparse.Namespace):
 
     transparent = args.transparent
     if transparent is None:
-        _record("transparent", DEFAULT_TRANSPARENT, "default")
+        # The preset in force decides (styled_plot saves with its
+        # savefig.transparent); only `publication` differs from the
+        # package default, and only then is the preset named as the source.
+        from ._doped_style import _DEFAULT_PRESET, _USE_HOUSE_STYLE
+
+        in_force = preset or (_DEFAULT_PRESET if _USE_HOUSE_STYLE else None)
+        resolved = (
+            DEFAULT_TRANSPARENT
+            if in_force is None
+            else style_rcparams(in_force)["savefig.transparent"]
+        )
+        if resolved == DEFAULT_TRANSPARENT:
+            _record("transparent", DEFAULT_TRANSPARENT, "default")
+        else:
+            _record("transparent", resolved, f"preset {in_force!r}")
     else:
         _record("transparent", transparent, "--transparent" if transparent else "--no-transparent")
         rcparams["savefig.transparent"] = transparent

@@ -46,9 +46,10 @@ Design, and why each choice
   present -- the style degrades to a different face, never to a missing
   -font warning or a failed render.
 
-The three presets differ only in typography, line weight and figure size
-(and, for ``dark``, in which end of the value scale the ink sits) -- the
-*semantic* colours are the same in all three, so a figure keeps its
+The presets differ only in typography, line weight and figure size (and,
+for ``dark``, in which end of the value scale the ink sits; for
+``publication``, in its fonts and its opaque background) -- the
+*semantic* colours are the same in all of them, so a figure keeps its
 meaning when it moves from a paper to a slide.
 """
 
@@ -160,7 +161,7 @@ def montserrat_available() -> bool:
 # Presets
 # ---------------------------------------------------------------------------
 
-PRESETS: tuple[str, ...] = ("paper", "presentation", "dark")
+PRESETS: tuple[str, ...] = ("paper", "presentation", "dark", "publication")
 
 # Typography/weight/geometry per preset. Semantic colours are *not* here:
 # they are shared by construction (see the module docstring), with only
@@ -199,6 +200,34 @@ _PRESET_SCALE: dict[str, dict] = {
 # and ground exchanged -- defined by reference rather than copied, so the
 # two can't drift apart.
 _PRESET_SCALE["dark"] = dict(_PRESET_SCALE["presentation"])
+# `publication` is the file a journal asks for, not a figure to look at
+# on screen: single column at its final printed size, so the text needs
+# no rescaling, 600 dpi for line art, and an opaque white ground, so the
+# file does not depend on what a journal's production system puts behind
+# it. Its three keys the other presets leave at their defaults:
+# `fonts`, tried before the package's own stack (Arial or Helvetica is
+# what most journals name; Liberation Sans has Arial's metrics and is the
+# usual Linux stand-in), `transparent`, and `final_width`: the figsize
+# width is the column's, so a plot that would widen itself (a stacked
+# comparison, one panel per species) only grows in height
+# (_doped_style.derived_figsize).
+_PRESET_SCALE["publication"] = {
+    "figsize": (3.35, 2.5),  # 85 mm single column
+    "dpi": 600,
+    "font_size": 7.0,
+    "axes_labelsize": 7.0,
+    "titlesize": 7.0,
+    "ticklabelsize": 6.5,
+    "legend_fontsize": 6.5,
+    "linewidth": 1.0,
+    "spine_width": 0.6,
+    "tick_width": 0.6,
+    "tick_len": 2.5,
+    "markersize": 3.0,
+    "fonts": ("Arial", "Helvetica", "Liberation Sans"),
+    "transparent": False,
+    "final_width": True,
+}
 
 
 def _ink_and_ground(preset: str) -> tuple[str, str, str]:
@@ -224,6 +253,10 @@ def style_rcparams(preset: str = "paper", *, font: str | Sequence[str] | None = 
 
     scale = _PRESET_SCALE[preset]
     ink, ground, grid = _ink_and_ground(preset)
+    # An explicit font first, then the preset's own preference, then the
+    # standard stack.
+    preferred = [] if font is None else [font] if isinstance(font, str) else list(font)
+    preferred += [f for f in scale.get("fonts", ()) if f not in preferred]
     from cycler import cycler  # matplotlib's own dependency, not a new one
 
     return {
@@ -235,14 +268,14 @@ def style_rcparams(preset: str = "paper", *, font: str | Sequence[str] | None = 
         "savefig.dpi": scale["dpi"],
         "savefig.facecolor": ground,
         "savefig.edgecolor": ground,
-        # True to match what _doped_style.styled_plot actually passes to
-        # savefig (DEFAULT_TRANSPARENT), so inspecting rcParams does not
-        # contradict the files this package writes -- and so that a
-        # user's own plt.savefig() after set_doped_spectra_style() gets
-        # the same behaviour as spec's. See styled_plot's docstring for
-        # the ink-vs-background trade-off this carries, and the `dark`
-        # preset for the case it matters most.
-        "savefig.transparent": True,
+        # True (False for `publication`) to match what
+        # _doped_style.styled_plot actually passes to savefig, so
+        # inspecting rcParams does not contradict the files this package
+        # writes -- and so that a user's own plt.savefig() after
+        # set_doped_spectra_style() gets the same behaviour as spec's. See
+        # styled_plot's docstring for the ink-vs-background trade-off this
+        # carries, and the `dark` preset for the case it matters most.
+        "savefig.transparent": scale.get("transparent", True),
         # -- vector output ------------------------------------------------
         # Type-42 embeds real glyphs (editable/selectable text in a PDF,
         # not outlines); svg.fonttype "none" keeps SVG text as text, so a
@@ -252,7 +285,7 @@ def style_rcparams(preset: str = "paper", *, font: str | Sequence[str] | None = 
         "svg.fonttype": "none",
         # -- typography ---------------------------------------------------
         "font.family": "sans-serif",
-        "font.sans-serif": resolve_font_stack(font),
+        "font.sans-serif": resolve_font_stack(preferred or None),
         "font.size": scale["font_size"],
         "text.usetex": False,
         "text.color": ink,
@@ -341,8 +374,10 @@ def set_doped_spectra_style(
         with doped_spectra_style("dark"):                # for one figure
             ...
 
-    ``preset``: ``"paper"`` (default), ``"presentation"`` or ``"dark"``.
-    ``font``: family name(s) to try before the standard fallbacks.
+    ``preset``: ``"paper"`` (default), ``"presentation"``, ``"dark"`` or
+    ``"publication"`` (a journal's single column at 600 dpi, opaque).
+    ``font``: family name(s) to try before the preset's and the standard
+    fallbacks.
     ``**overrides``: any further rcParams, applied last, so a caller
     always wins over the preset (``set_doped_spectra_style("paper",
     **{"figure.figsize": (7, 3)})``).

@@ -138,6 +138,30 @@ def test_dark_preset_inverts_ink_and_ground_but_keeps_series_colours():
     assert dark["axes.prop_cycle"] == light["axes.prop_cycle"]
 
 
+def test_publication_preset_is_the_single_column_journal_spec():
+    """Exact numbers here, unlike the presets above: these are what a
+    journal's figure guidelines ask for, not a taste decision."""
+    params = style_rcparams("publication")
+    assert params["figure.figsize"] == (3.35, 2.5)
+    assert params["figure.dpi"] == params["savefig.dpi"] == 600
+    assert params["font.size"] == params["axes.labelsize"] == 7.0
+    assert params["xtick.labelsize"] == params["ytick.labelsize"] == 6.5
+    assert params["legend.fontsize"] == 6.5
+    assert params["lines.linewidth"] == 1.0
+    assert params["axes.linewidth"] == 0.6
+    assert params["font.sans-serif"][:2] == ["Arial", "Helvetica"]
+    assert params["savefig.transparent"] is False
+    assert params["savefig.facecolor"] == "white"
+    # The same semantic colours as every other preset.
+    assert params["axes.prop_cycle"] == style_rcparams("paper")["axes.prop_cycle"]
+
+
+def test_an_explicit_font_goes_before_the_publication_fonts():
+    stack = style_rcparams("publication", font="Fira Sans")["font.sans-serif"]
+    assert stack[:3] == ["Fira Sans", "Arial", "Helvetica"]
+    assert stack[-1] == "DejaVu Sans"
+
+
 # ---------------------------------------------------------------------------
 # Fonts
 # ---------------------------------------------------------------------------

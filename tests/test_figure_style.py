@@ -24,6 +24,7 @@ import pytest  # noqa: E402
 
 from doped_spectra import cli  # noqa: E402
 from doped_spectra._doped_style import DEFAULT_TRANSPARENT, styled_plot  # noqa: E402
+from doped_spectra._spectra_style import PRESETS, doped_spectra_style  # noqa: E402
 from doped_spectra.plotting import FigureOverrides, figure_overrides  # noqa: E402
 
 Image = pytest.importorskip("PIL.Image", reason="pillow is in the 'tests' extra")
@@ -194,6 +195,180 @@ def _luminance(colour) -> float:
 
     red, green, blue = to_rgb(colour)
     return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+# ---------------------------------------------------------------------------
+# The publication preset: its dpi and opaque background reach the file
+# ---------------------------------------------------------------------------
+
+
+def _saved_dpi(path) -> tuple[float, float]:
+    """The resolution written into the PNG's pHYs chunk, in whole pixels
+    per metre (so 600 dpi reads back as 599.9988 and 150 as 150.0124)."""
+    with Image.open(path) as image:
+        return image.info["dpi"]
+
+
+def test_a_publication_figure_is_saved_at_600_dpi_and_opaque(tmp_path):
+    """The preset's dpi and background must still be in force when the
+    file is written, not only when the figure is made. Run inside the
+    paper style applied globally (as ``set_doped_spectra_style("paper")``
+    leaves a session: 400 dpi, transparent), so a save that fell back to
+    the session's settings would show here."""
+    output = tmp_path / "publication.png"
+    with doped_spectra_style("paper"), figure_overrides(FigureOverrides(preset="publication")):
+        figure = _probe(filename=output)
+        pad = plt.rcParams["savefig.pad_inches"]
+
+    assert tuple(figure.get_size_inches()) == pytest.approx((3.35, 2.5))
+    assert _saved_dpi(output) == pytest.approx((600.0, 600.0), abs=0.05)
+
+    # bbox_inches="tight" sizes the file to the drawn content plus the
+    # pad, so that, at 600 dpi and in the preset's own fonts, is the pixel
+    # size to expect.
+    with doped_spectra_style("publication"):
+        bbox = figure.get_tightbbox(figure.canvas.get_renderer()).padded(pad)
+    with Image.open(output) as image:
+        width, height = image.size
+        rgba = image.convert("RGBA")
+        alpha_range = rgba.getextrema()[3]
+        corner = rgba.getpixel((0, 0))
+    assert width == pytest.approx(bbox.width * 600, abs=2)
+    assert height == pytest.approx(bbox.height * 600, abs=2)
+
+    assert alpha_range == (255, 255)  # no transparent pixel anywhere
+    assert corner == (255, 255, 255, 255)  # a white ground
+
+
+@pytest.mark.parametrize("preset", PRESETS)
+def test_a_saved_pdf_carries_the_preset_font_as_truetype(tmp_path, preset):
+    """Fonts are looked up when the file is drawn, not when the figure
+    is made, so they too must be in force at save time: the face the
+    preset's stack resolves to on this machine (Montserrat for the house
+    presets, Arial or Helvetica for ``publication``, where installed),
+    embedded as Type 42 (``pdf.fonttype``) rather than as Type 3
+    outlines. Asserted against what matplotlib resolves here, so it holds
+    whichever fonts the machine has."""
+    import re
+
+    from matplotlib import font_manager
+    from matplotlib.ft2font import FT2Font
+
+    output = tmp_path / f"{preset}.pdf"
+    with figure_overrides(FigureOverrides(preset=preset)):
+        _probe(filename=output)
+    with doped_spectra_style(preset):
+        # A list: a bare string alone would be parsed as a fontconfig pattern.
+        sans = font_manager.FontProperties(family=["sans-serif"])
+        expected = FT2Font(font_manager.findfont(sans)).postscript_name
+
+    pdf = output.read_bytes()
+    embedded = set(re.findall(rb"/BaseFont /(?:[A-Z]{6}\+)?([A-Za-z0-9-]+)", pdf))
+    assert expected.encode() in embedded
+    assert b"/Subtype /Type3" not in pdf
+
+
+def test_publication_is_opaque_from_the_cli_too(spectrum_json, tmp_path, capsys):
+    output = tmp_path / "publication_cli.png"
+    assert _plot(spectrum_json, output, "--style-preset", "publication", "--verbose") == 0
+    assert _corner_alpha(output) == 255
+    assert _saved_dpi(output) == pytest.approx((600.0, 600.0), abs=0.05)
+    # --verbose names the preset, not the package default, as the source.
+    assert "transparent = False" in capsys.readouterr().out
+
+
+def _stick_spectra(n: int) -> dict:
+    from doped_spectra.core import Spectrum
+
+    rng = np.random.default_rng(4)
+    return {
+        f"trace {i}": Spectrum(
+            positions=np.linspace(100.0, 200.0, 8), intensities=rng.random(8),
+            kind="ir", units="cm-1", is_stick=True,
+        )
+        for i in range(n)
+    }
+
+
+def _panel_rows() -> list[dict]:
+    """Three (species, level) panels, as plot_core_level_shifts draws."""
+    return [
+        {"site_index": i, "species": species, "level": level,
+         "distance_ang": 2.0 + i, "shift_eV": 0.1 * (i - 2)}
+        for i, (species, level) in enumerate(
+            [("Cd", "3d"), ("Cd", "3d"), ("Te", "3d"), ("Te", "4d"), ("Te", "4d")]
+        )
+    ]
+
+
+def _saved_width_in(path) -> float:
+    with Image.open(path) as image:
+        return image.size[0] / image.info["dpi"][0]
+
+
+# The widest a one-column file may be: the column, plus the pad
+# bbox_inches="tight" puts on either side.
+_COLUMN_FILE_WIDTH = 3.35 + 2 * plt.rcParams["savefig.pad_inches"] + 0.01
+
+
+@pytest.mark.parametrize("n_traces", [2, 6])
+def test_a_publication_comparison_is_one_column_wide(tmp_path, n_traces):
+    """plot_comparison draws a stacked comparison at twice the preset's
+    width; under `publication` the same figure is fitted to the column,
+    its height halved with its width. Six traces put the legend outside
+    the axes, which must not widen the file past the column either."""
+    from doped_spectra.plotting import plot_comparison
+
+    output = tmp_path / f"comparison_{n_traces}.png"
+    with figure_overrides(FigureOverrides(preset="publication")):
+        ax = plot_comparison(_stick_spectra(n_traces), filename=str(output))
+
+    width, height = ax.figure.get_size_inches()
+    assert width == pytest.approx(3.35)
+    assert height == pytest.approx(2.5 * (0.5 + 0.5 * n_traces) / 2)
+    assert _saved_width_in(output) <= _COLUMN_FILE_WIDTH
+
+
+def test_a_publication_panel_plot_shares_one_column(tmp_path):
+    """One panel per (species, level) at one width each would make three
+    panels three columns wide; under `publication` they share one."""
+    from doped_spectra.plotting import plot_core_level_shifts
+
+    output = tmp_path / "panels.png"
+    with figure_overrides(FigureOverrides(preset="publication")):
+        axes = plot_core_level_shifts(_panel_rows(), filename=str(output))
+
+    assert len(axes) == 3
+    assert tuple(axes[0].figure.get_size_inches()) == pytest.approx((3.35, 2.5))
+    assert _saved_width_in(output) <= _COLUMN_FILE_WIDTH
+
+
+def test_the_other_presets_still_widen_comparisons_and_panels():
+    """Unchanged outside `publication`: twice the width for a stacked
+    comparison, the displacement geometry once per panel."""
+    from doped_spectra.plotting import plot_comparison, plot_core_level_shifts
+
+    with figure_overrides(FigureOverrides(preset="paper")):
+        ax = plot_comparison(_stick_spectra(2))
+        axes = plot_core_level_shifts(_panel_rows())
+
+    assert tuple(ax.figure.get_size_inches()) == pytest.approx((7.0, 3.1 * 1.5))
+    assert tuple(axes[0].figure.get_size_inches()) == pytest.approx((3.5 * 1.35 * 3, 3.1 * 1.45))
+
+
+def test_flags_still_beat_the_publication_preset(spectrum_json, tmp_path):
+    """The preset's dpi and background are a layer like any other: an
+    explicit --dpi or --transparent wins over them."""
+    output = tmp_path / "publication_flags.png"
+    assert (
+        _plot(
+            spectrum_json, output, "--style-preset", "publication",
+            "--dpi", "150", "--transparent",
+        )
+        == 0
+    )
+    assert _corner_alpha(output) == 0
+    assert _saved_dpi(output) == pytest.approx((150.0, 150.0), abs=0.05)
 
 
 # ---------------------------------------------------------------------------

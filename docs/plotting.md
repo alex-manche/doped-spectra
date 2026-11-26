@@ -22,11 +22,29 @@ from doped_spectra.plotting import (
 | `paper` (default) | Journal figures | 9 pt, single column | 1.6 pt | 3.5 × 3.1 in, 400 dpi |
 | `presentation` | Slides | 14 pt | 2.6 pt | 7.0 × 4.4 in |
 | `dark` | Dark slides | 14 pt, light ink on `#16191C` | 2.6 pt | 7.0 × 4.4 in |
+| `publication` | Journal submission | 7 pt (6.5 pt ticks and legend), Arial/Helvetica | 1.0 pt | 3.35 × 2.5 in, 600 dpi, opaque |
 
 The presets differ only in typography, line weight, figure size and (for
 `dark`) which end of the value scale the ink sits on. **The semantic
-colours are identical in all three**, so a figure keeps its meaning when
+colours are identical in all of them**, so a figure keeps its meaning when
 it moves from a paper to a slide.
+
+`publication` is the file a journal asks for rather than a figure to look
+at on screen: one 85 mm column at its printed size, so 7 pt text is
+7 pt in print with no rescaling, 0.6 pt spines and ticks, 600 dpi for
+line art, and an **opaque white background**, so the figure does not
+depend on what a journal's production system puts behind it. Its font
+stack puts Arial and Helvetica first, then Liberation Sans (Arial's
+metrics, the usual stand-in on Linux), then the package's own; PDFs embed
+the face as TrueType, so the text stays editable. **Its width is final**:
+a stacked comparison, which every other preset draws twice as wide, is
+fitted to the column with its proportions kept (its height halved with
+its width), with the legend kept inside the column when it moves beside
+the axes; a per-species panel plot puts its panels side by side in the
+one column, under a single shared x label. `--dpi`, `--transparent` and
+the other flags still override it, as with any preset (`spec ir plot ...
+--style-preset publication`, or `set_default_preset("publication")` from
+Python), and `--figsize` then sets that final width.
 
 ```python
 set_doped_spectra_style("presentation")        # global: also affects your own plt calls
@@ -38,9 +56,11 @@ set_default_preset("dark")                     # what this package's plot_* call
 ## Transparent backgrounds, and the trade-off
 
 **Every figure this package saves has a transparent background by
-default** — `savefig(..., transparent=True)`, applied once in
-`_doped_style.styled_plot` (the decorator every `plot_*` function wears)
-rather than function by function. A figure therefore drops into a slide
+default** (the `publication` preset excepted) — `savefig(...,
+transparent=True)`, applied once in `_doped_style.styled_plot` (the
+decorator every `plot_*` function wears) rather than function by
+function. The file is written while the style is still in force, so a
+preset's fonts, PDF font type and dpi reach it too. A figure therefore drops into a slide
 or a poster with no white rectangle around it.
 
 That is not free, and the cost is worth stating plainly: **a transparent
@@ -54,7 +74,8 @@ nearly invisible on a dark slide. One file cannot satisfy both. So:
 | dark slides | `--style-preset dark`, which inverts text, axes, ticks and labels to `#E8EAED` — and which is only *useful* transparent, since its own dark ground would otherwise be baked into the file |
 | anything else | `--no-transparent`, plus `--facecolor` to choose the colour |
 
-The rcParam `savefig.transparent` is set to `True` to match, so
+The rcParam `savefig.transparent` is set to `True` (`False` for
+`publication`) to match, so
 inspecting rcParams cannot contradict the files that get written — and a
 `plt.savefig()` of your own, after `set_doped_spectra_style()`, behaves
 the same way as `spec`'s.
@@ -79,7 +100,7 @@ spec raman plot --input raman.json --output raman.pdf     --style-preset present
 | `--facecolor` / `--edgecolor` | background and border, when not transparent |
 | `--grid` / `--no-grid` | `axes.grid` |
 | `--format {png,pdf,svg}` | inferred from `--output`'s extension when omitted |
-| `--style-preset {paper,presentation,dark}` | one of the presets above |
+| `--style-preset {paper,presentation,dark,publication}` | one of the presets above |
 
 Two behaviours worth knowing:
 
@@ -93,7 +114,8 @@ Two behaviours worth knowing:
   comparison doubles the width and grows the height with the number of
   traces; a per-species panel plot widens per panel), and
   `bbox_inches="tight"` then trims to the drawn content — so the saved
-  file's pixel size is not simply `figsize × dpi`.
+  file's pixel size is not simply `figsize × dpi`. Under `publication`
+  the width is final instead: those plots fit themselves to it.
 
 ### Priority
 
