@@ -1495,6 +1495,24 @@ built in. `--scan` repeats the sum over annealing temperatures,
 chemical-potential limits or Fermi levels, with the excesses built once,
 and draws the defect signal against the condition.
 
+**A concentration series** (new): `--scan concentration_scale 0.2 1 2`
+multiplies fixed totals by each factor, `--scale-defects` names which
+(file or doped names; default every `fixed_concentrations` total, or
+without a doped block every file `concentration`), and `--scan-labels
+"x=0.01" "x=0.05" "x=0.10"` labels the points. Where doped solves the Fermi
+level, neutrality is re-solved at the scaled totals
+(`anneal_with_fixed_totals`), so the defects left free follow the dopant:
+in Te-rich CdTe, V_Cd held at 3 × 10¹⁷ instead of 10¹⁷ cm⁻³ lowers the
+anneal's Fermi level by 53 meV, and the 2+ donor Te_i freezes in
+exp(2 ΔE_F / kT) = 4.1 times more. Scale 1 is the unscaled sample, number
+for number. A defect doped solves freely cannot be scaled (its total
+would not be the one neutrality was solved at): name it under
+`fixed_concentrations`. Without a doped block, or at a given Fermi level,
+the file concentrations scale alone. A point where a defect is above its
+supercell's own concentration is kept in the scan JSON as `refused`, with
+the defect, both concentrations and why, and marked on the figure; scans
+over the other conditions still stop there, as before.
+
 **In the report:** `spec report --defects FILE` adds, for each technique
 the file has directories for, its sample figure and table to
 `summary.md`. The linewidth defaults to the report's own broadening and

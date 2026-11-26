@@ -39,13 +39,30 @@ convention, the measurement and annealing temperatures, equilibrium
 against frozen-in totals, whether neutrality was solved, imposed or not
 checked, and the population dropped with charge states that have no
 data.
- Every refusal of the
-file's structure is a ``DefectsFileError``; the CLI reports those as
-usage errors.
+
+A concentration series
+----------------------
+``dark_state``'s overrides ``concentration_scale`` (a factor) and
+``scaled_defects`` (names) draw the same sample at other dopant contents
+(``DefectsFile.scaling``): each defect named has its file
+``concentration`` and its ``fixed_concentrations`` total multiplied by the
+factor. Where doped solves the Fermi level, neutrality is then re-solved at
+the scaled totals (``anneal_with_fixed_totals``), so the defects left free
+follow: a vacancy that compensates a donor dopant, say. Only a fixed total
+can be scaled: a defect whose total doped solves freely is refused, since
+scaling it would leave the Fermi level solved at another total. Without a
+doped block, or at a given Fermi level, nothing is solved and the file
+concentrations scale alone. By default every fixed total scales: doped's
+``fixed_concentrations``, or with nothing solved, every file
+``concentration``.
+
+Every refusal of the file's structure is a ``DefectsFileError``; the CLI
+reports those as usage errors.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -54,6 +71,9 @@ TOP_LEVEL_KEYS = {"defects", "dark_fermi_level", "doped"}
 DOPED_KEYS = {"thermodynamics", "chempot_limit", "annealing_temperature", "bulk_dos", "gap_tolerance",
               "fixed_concentrations"}
 COMMON_DEFECT_KEYS = {"concentration", "dark_charge", "transition_levels", "doped_name"}
+#: ``dark_state`` overrides that scale concentrations rather than replace a
+#: doped setting (module docstring, "A concentration series").
+SCALING_KEYS = ("concentration_scale", "scaled_defects")
 
 #: How much of a defect may sit in charge states the caller has no data for
 #: before it refuses: ``DarkDefectState.restricted_to``'s default.
@@ -63,6 +83,8 @@ __all__ = [
     "DefectsFileError",
     "DefectsFile",
     "DarkState",
+    "Scaling",
+    "SCALING_KEYS",
     "read_defects_file",
     "restrict_populations",
     "MAX_DROPPED",
@@ -96,6 +118,30 @@ class DarkState:
         return {int(self.dark): 1.0} if isinstance(self.dark, int) else dict(self.dark)
 
 
+@dataclass(frozen=True)
+class Scaling:
+    """What a ``concentration_scale`` scales (``DefectsFile.scaling``):
+    ``scale``, the names asked for, the file defects whose ``concentration``
+    is multiplied, doped's names whose ``fixed_concentrations`` total is,
+    and the ``fixed_concentrations`` after it (``None`` without them).
+    ``solved``: doped re-solves neutrality at those totals."""
+
+    scale: float
+    requested: tuple[str, ...]
+    file_defects: frozenset[str]
+    fixed_defects: frozenset[str]
+    fixed_concentrations: dict | None
+    solved: bool
+
+    def record(self, name: str, doped_name: str | None = None) -> dict:
+        """JSON-ready, for ``name``'s population record."""
+        return {"scale": self.scale, "scaled_defects": list(self.requested),
+                "this_defect_scaled": name in self.file_defects or doped_name in self.fixed_defects,
+                "fixed_totals_scaled": sorted(self.fixed_defects),
+                "neutrality": ("re-solved at the scaled fixed totals" if self.solved else
+                               "not solved: the file concentrations scale alone")}
+
+
 @dataclass
 class DefectsFile:
     """A parsed ``--defects`` file: its defects' raw settings, checked for
@@ -115,6 +161,83 @@ class DefectsFile:
     def resolve_path(self, value) -> Path:
         """A path in the file, relative to the file (absolute paths stay)."""
         return self.base / str(value)
+
+    def doped_name(self, name: str) -> str:
+        """The name doped knows the file's defect ``name`` by."""
+        return str(self.defects[name].get("doped_name", name))
+
+    def scaling(self, overrides: dict | None) -> Scaling | None:
+        """What ``overrides``' ``concentration_scale`` scales (module
+        docstring, "A concentration series"), checked; ``None`` without one.
+
+        ``scaled_defects`` names file defects or doped's names (a
+        ``fixed_concentrations`` key need not be in the file: a dopant with
+        no spectrum still sets the Fermi level). Default: every fixed total.
+        Refused: a name in neither; and a defect with no fixed total to
+        scale, one doped solves freely or, at a given Fermi level, one whose
+        concentration is doped's."""
+        overrides = overrides or {}
+        if "concentration_scale" not in overrides:
+            if overrides.get("scaled_defects") is not None:
+                raise ValueError("scaled_defects names what concentration_scale scales: give a concentration_scale")
+            return None
+        try:
+            scale = float(overrides["concentration_scale"])
+        except (TypeError, ValueError):
+            raise ValueError(f"concentration_scale is a factor on the concentrations, got "
+                             f"{overrides['concentration_scale']!r}") from None
+        if not (math.isfinite(scale) and scale > 0):
+            raise ValueError(f"concentration_scale is a factor on the concentrations and must be positive, got {scale:g}")
+        dark_fermi_level = overrides.get("dark_fermi_level", self.dark_fermi_level)
+        doped = {**(self.doped or {}), **{k: v for k, v in overrides.items()
+                                          if k != "dark_fermi_level" and k not in SCALING_KEYS}}
+        fixed = doped.get("fixed_concentrations") if self.thermo is not None else None
+        solved = self.thermo is not None and dark_fermi_level is None
+        requested = overrides.get("scaled_defects")
+        if requested is None:
+            requested = (sorted(fixed or {}) if solved else
+                         [n for n, settings in self.defects.items() if settings.get("concentration") is not None])
+            if not requested:
+                raise ValueError(
+                    f"{self.path}: concentration_scale has nothing to scale: "
+                    + ("doped solves every total here freely (no doped: fixed_concentrations). Name the dopant's "
+                       "total under doped: fixed_concentrations, and neutrality is re-solved as it scales"
+                       if solved else "no defect has a concentration in the file"))
+        elif isinstance(requested, str):
+            requested = [requested]
+        requested = tuple(str(name) for name in requested)
+        if not requested:
+            raise ValueError("scaled_defects is empty: name the defects to scale, or leave it out to scale every "
+                             "fixed total")
+        files, fixed_names = set(), set()
+        for name in requested:
+            own = self.doped_name(name) if name in self.defects else name
+            matched = {n for n in self.defects if n == name or (self.thermo is not None and self.doped_name(n) == own)}
+            known = bool(matched) or (self.thermo is not None and own in self.thermo.defect_names)
+            if not known:
+                raise ValueError(f"{self.path}: scaled_defects names {name}, which is not a defect in the file"
+                                 + (" or in doped's thermodynamics" if self.thermo is not None else "")
+                                 + f"; the file has {', '.join(self.defects)}")
+            if solved:
+                if own not in (fixed or {}):
+                    raise ValueError(
+                        f"{self.path}: {name} cannot be scaled: doped solves its total freely (it is not under doped: "
+                        "fixed_concentrations), so a scaled total would not be the one neutrality was solved at. "
+                        "Name it under fixed_concentrations to scale it with neutrality re-solved, or scale the "
+                        "fixed totals it follows")
+                fixed_names.add(own)
+                files |= {n for n in matched if self.defects[n].get("concentration") is not None}
+                continue
+            given = {n for n in matched if self.defects[n].get("concentration") is not None}
+            if self.thermo is not None and given != matched:
+                raise ValueError(
+                    f"{self.path}: {name} cannot be scaled: at the given Fermi level its concentration is doped's, "
+                    "from its formation energy, not a fixed total. Give it a concentration in the file to scale it")
+            files |= matched
+        scaled = None if fixed is None else {k: v * scale if k in fixed_names else v for k, v in fixed.items()}
+        return Scaling(scale=scale, requested=requested, file_defects=frozenset(files),
+                       fixed_defects=frozenset(fixed_names), fixed_concentrations=scaled,
+                       solved=solved and bool(fixed_names))
 
     def charges(self, mapping, what: str, name: str, convert: Callable = float) -> dict[int, Any]:
         """``{q: convert(value)}`` from a charge-keyed mapping: YAML int keys
@@ -144,11 +267,16 @@ class DefectsFile:
         needs (TAS with capture coefficients). ``host_band_gap_eV``: check
         doped's gap against the host's (TAS). ``overrides``: doped settings
         that replace the file's (``annealing_temperature``, ``chempot_limit``,
-        ``dark_fermi_level``), for a scan."""
+        ``dark_fermi_level``), for a scan; or ``concentration_scale`` and
+        ``scaled_defects``, which scale fixed totals and re-solve
+        neutrality at them (module docstring, "A concentration series")."""
         settings = self.defects[name]
         overrides = overrides or {}
+        scaling = self.scaling(overrides)
         concentration = settings.get("concentration")
         concentration = None if concentration is None else float(concentration)
+        if scaling is not None and concentration is not None and name in scaling.file_defects:
+            concentration *= scaling.scale
         dark_fermi_level = overrides.get("dark_fermi_level", self.dark_fermi_level)
         if self.thermo is not None:
             from . import from_doped
@@ -156,13 +284,15 @@ class DefectsFile:
             if "dark_charge" in settings or "transition_levels" in settings:
                 raise DefectsFileError(f"{self.path}: with 'doped', {name}'s dark state comes from doped: "
                                        "drop its dark_charge and transition_levels")
-            doped = {**self.doped, **{k: v for k, v in overrides.items() if k != "dark_fermi_level"}}
+            doped = {**self.doped, **{k: v for k, v in overrides.items()
+                                      if k != "dark_fermi_level" and k not in SCALING_KEYS}}
             state = from_doped.dark_defect_state(
-                self.thermo, str(settings.get("doped_name", name)), temperature=temperature,
+                self.thermo, self.doped_name(name), temperature=temperature,
                 fermi_level=dark_fermi_level, annealing_temperature=doped.get("annealing_temperature"),
                 limit=doped.get("chempot_limit"),
                 bulk_dos=None if doped.get("bulk_dos") is None else str(self.resolve_path(doped["bulk_dos"])),
-                fixed_concentrations=doped.get("fixed_concentrations"),
+                fixed_concentrations=(doped.get("fixed_concentrations") if scaling is None else
+                                      scaling.fixed_concentrations),
             )
             gap = {}
             if host_band_gap_eV is not None:
@@ -264,6 +394,9 @@ class DefectsFile:
             "dropped_fraction": float(sum(dropped.values())),
             "max_dropped": max_dropped if keep is not None else None,
         }
+        if scaling is not None:
+            population["concentration_scale"] = scaling.record(
+                name, self.doped_name(name) if self.thermo is not None else None)
         return DarkState(name=name, concentration_cm3=concentration, dark=dark, source=source,
                          fermi_level_eV=fermi_level, concentration_from=concentration_from, record=record,
                          population=population)

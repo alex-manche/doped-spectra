@@ -309,13 +309,18 @@ uses its own LEPSILON. Several techniques in one file name them:
 ```bash
 spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 5 --fill bulk --bulk-fc bulk/ir --output-dir sample   # linewidth material-specific
 spec sample --technique ir --bulk bulk/ir --defects defects.yaml --linewidth 5 --fill bulk --bulk-fc bulk/ir --scan annealing_temperature 700 800 900 --output-dir scan
+spec sample --technique xps --bulk bulk/xps --defects defects.yaml --linewidth 0.4 --species Te --level 3d --scan concentration_scale 0.2 1 2 --scale-defects v_Cd --scan-labels "x=0.01" "x=0.05" "x=0.10" --output-dir series   # fixed totals scaled, neutrality re-solved
 spec sample --technique xps --bulk bulk/xps --defects defects.yaml --linewidth 0.4 --species Te --level 3d --radius 6 --output-dir sample
 spec report --defect ir=vcd/ir --bulk ir=bulk/ir --defects defects.yaml --sample-option ir.linewidth=5 --output-dir report
 ```
 
 Outputs: `sample_<t>.json`, `bulk_<t>.json`, `contributions_<t>/`,
-`visibility_<t>.md`, `sample_<t>.png`. A concentration above the
-supercell's own (N V_cell > 1) is refused; the overlap probability is a
+`visibility_<t>.md`, `sample_<t>.png`; a scan writes
+`scan_<t>_<condition>.json` (one row per point, in order, with its
+`spectrum` file and `label`), `sample_<t>_<condition>_<value>.json` and
+`scan_<t>_<condition>.png`. A concentration above the supercell's own
+(N V_cell > 1) is refused; in a `concentration_scale` series that point is
+a row with `refused` and no spectrum. The overlap probability is a
 warning, not a limit. `--backend nep` is refused here (one model per charge
 state); `--fill mlip --model M` fills a `--displace-within` defect's outer
 atoms. `pl` and `tas` are not sample mixtures.
