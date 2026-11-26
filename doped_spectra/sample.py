@@ -80,7 +80,11 @@ The sample spectrum, each defect and charge state's contribution, the
 bulk, and a visibility table: in each window ``windows.interesting_windows``
 finds, the defect signal relative to the bulk, "visible" or not only
 against a detection limit the user gives. Scans: the same over annealing
-temperatures or chemical-potential limits.
+temperatures, chemical-potential limits, Fermi levels, or a concentration
+series (``concentration_scale``: the fixed totals scaled, neutrality
+re-solved at them, ``defects_file``'s "A concentration series"). A series
+point past N V_cell > 1 is kept in the scan as a ``RefusedPoint``, with
+why, not dropped.
 
 5. IR in absolute units
 -----------------------
@@ -122,6 +126,8 @@ __all__ = [
     "CONFIGURATION_WINDOW_KT",
     "IR_INTEGRATED_ABSORPTION_CM",
     "SampleSpectrum",
+    "DiluteLimitError",
+    "RefusedPoint",
     "sample_spectrum",
     "visibility_table",
     "configuration_check",
@@ -195,6 +201,38 @@ class SampleSpectrum:
         return self.sample.intensities - self.bulk.intensities
 
 
+class DiluteLimitError(ValueError):
+    """A defect above its supercell's own concentration, N V_cell > 1
+    (part 3): ``defect``, its ``concentration_cm3`` and the supercell's
+    ``supercell_concentration_cm3``."""
+
+    def __init__(self, message: str, *, defect: str, concentration_cm3: float, supercell_concentration_cm3: float):
+        super().__init__(message)
+        self.defect = defect
+        self.concentration_cm3 = concentration_cm3
+        self.supercell_concentration_cm3 = supercell_concentration_cm3
+
+
+@dataclass(frozen=True)
+class RefusedPoint:
+    """A concentration-series point with no spectrum (``scan``): a defect
+    there is above its supercell's own concentration, which the sum
+    refuses (part 3). Kept in its place in the scan, with why."""
+
+    reason: str
+    defect: str
+    concentration_cm3: float
+    supercell_concentration_cm3: float
+    conditions: dict
+
+    def record(self) -> dict:
+        """JSON-ready, for the scan's row."""
+        return {"refused": self.reason, "defect": self.defect,
+                "defect_concentration_cm-3": self.concentration_cm3,
+                "supercell_defect_concentration_cm-3": self.supercell_concentration_cm3,
+                "conditions": dict(self.conditions)}
+
+
 def _label(name: str, charge: int) -> str:
     from .srh import _charge_label
 
@@ -251,11 +289,12 @@ def sample_spectrum(
                                                                        "configuration") if k in md}}
         supercell = 1e24 / max(volumes)
         if concentration > supercell:
-            raise ValueError(
+            raise DiluteLimitError(
                 f"{name}: {concentration:.3g} cm^-3 is above its supercell's own defect concentration "
                 f"({supercell:.3g} cm^-3, one per {max(volumes):.4g} A^3). The excess is the dilute limit, so the "
                 "sample would be more concentrated than the calculation: use a smaller concentration or a "
-                "smaller supercell's result knowingly."
+                "smaller supercell's result knowingly.",
+                defect=name, concentration_cm3=concentration, supercell_concentration_cm3=supercell,
             )
         radius = max(radii)
         exposure += concentration * 4.0 / 3.0 * np.pi * radius**3 * 1e-24
@@ -1321,7 +1360,7 @@ NOT_A_SAMPLE_SUM = {
 #: cells; a file without it reads exactly as before.
 SAMPLE_DEFECT_KEYS = {"dirs", "configurations", "larger_dirs", "defect_frac_coords", "alignment", "born_from"}
 SAMPLE_TOP_LEVEL_KEYS = {"larger_bulk"}
-SCAN_PARAMETERS = ("annealing_temperature", "chempot_limit", "dark_fermi_level")
+SCAN_PARAMETERS = ("annealing_temperature", "chempot_limit", "dark_fermi_level", "concentration_scale")
 
 
 def technique_dirs(file, name: str, technique: str, key: str = "dirs") -> dict[int, Path]:
@@ -1643,19 +1682,49 @@ def sample_from_file(technique: str, bulk_dir, file, *, temperature: float = 300
 
 def scan(technique: str, bulk_dir, file, parameter: str, values, *, temperature: float = 300.0,
          max_dropped: float | None = None, options: dict | None = None,
-         allow_unconverged: bool = False) -> list[tuple]:
+         allow_unconverged: bool = False, scaled_defects=None) -> list[tuple]:
     """The sample spectrum at each of ``values`` of ``parameter``
     (``annealing_temperature``, ``chempot_limit`` or ``dark_fermi_level``),
     through ``dark_defect_state`` at each point; the excesses are built
-    once."""
+    once.
+
+    ``concentration_scale``: a concentration series. Each value is the
+    factor on the fixed totals of ``scaled_defects`` (default every one),
+    with neutrality re-solved at them where doped solves it, so the free
+    defects follow (``DefectsFile.scaling``); without a doped block the
+    file's concentrations scale alone. A point where a defect is above its
+    supercell's own concentration is a ``RefusedPoint`` in its place, not
+    an error: the series keeps what it could not draw, and why.
+
+    Returns ``[(value, SampleSpectrum or RefusedPoint), ...]`` in the order
+    given."""
     if parameter not in SCAN_PARAMETERS:
         raise ValueError(f"scan over {parameter!r}? The conditions are {', '.join(SCAN_PARAMETERS)}")
-    if parameter != "dark_fermi_level" and file.thermo is None:
+    series = parameter == "concentration_scale"
+    if scaled_defects is not None and not series:
+        raise ValueError(f"scaled_defects names what a concentration_scale scan scales, not a {parameter} scan")
+    if parameter not in ("dark_fermi_level", "concentration_scale") and file.thermo is None:
         raise ValueError(f"a scan over {parameter} needs a 'doped' block in the defects file")
+    conditions = []
+    for value in values:
+        overrides = {parameter: value}
+        if series:
+            resolved = file.scaling({**overrides, "scaled_defects": scaled_defects})  # refused before any build
+            overrides["scaled_defects"] = list(resolved.requested)
+        conditions.append(overrides)
     with scf_gate(allow_unconverged) as gate:
         built = build_excesses(technique, bulk_dir, file, options=options)
-    samples = [(value, sample_from_file(technique, bulk_dir, file, temperature=temperature, max_dropped=max_dropped,
-                                        overrides={parameter: value}, built=built)) for value in values]
-    for _, sample in samples:
-        sample.sample.metadata.update(gate.provenance())
+    samples = []
+    for value, overrides in zip(values, conditions):
+        try:
+            point = sample_from_file(technique, bulk_dir, file, temperature=temperature, max_dropped=max_dropped,
+                                     overrides=overrides, built=built)
+        except DiluteLimitError as exc:
+            if not series:
+                raise
+            point = RefusedPoint(reason=str(exc), defect=exc.defect, concentration_cm3=exc.concentration_cm3,
+                                 supercell_concentration_cm3=exc.supercell_concentration_cm3, conditions=overrides)
+        else:
+            point.sample.metadata.update(gate.provenance())
+        samples.append((value, point))
     return samples

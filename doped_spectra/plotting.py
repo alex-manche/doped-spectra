@@ -2177,34 +2177,56 @@ def plot_sample_scan(
     ax: Axes | None = None,
     style_file: str | None = None,
     filename: str | None = None,
+    labels: Sequence[str] | None = None,
 ) -> Axes:
     """The defect signal against a condition (``sample.scan``): for each
     point, the largest change the defects make anywhere in the spectrum,
     relative to the bulk's largest value, on a log scale. Chemical-
-    potential limits are categories, in the order given.
+    potential limits are categories, in the order given. A refused point
+    (``sample.RefusedPoint``, a concentration above a supercell's own) has
+    no signal: it is marked at the bottom of the axis, not left out.
 
     Parameters
     ----------
     points
-        ``[(value, SampleSpectrum), ...]`` from ``sample.scan``.
+        ``[(value, SampleSpectrum or RefusedPoint), ...]`` from ``sample.scan``.
     parameter
-        ``annealing_temperature``, ``chempot_limit`` or ``dark_fermi_level``.
+        ``annealing_temperature``, ``chempot_limit``, ``dark_fermi_level``
+        or ``concentration_scale``.
+    labels
+        One tick label per point (``x = 0.05``), in place of the values.
     """
-    labels = {"annealing_temperature": "Annealing temperature (K)", "chempot_limit": "Chemical-potential limit",
-              "dark_fermi_level": "Fermi level (eV above the VBM)"}
+    from .sample import RefusedPoint
+
+    names = {"annealing_temperature": "Annealing temperature (K)", "chempot_limit": "Chemical-potential limit",
+             "dark_fermi_level": "Fermi level (eV above the VBM)",
+             "concentration_scale": "Concentration scale (times the file's totals)"}
     if not points:
         raise ValueError("No scan points given")
+    if labels is not None and len(labels) != len(points):
+        raise ValueError(f"{len(labels)} labels for {len(points)} scan points")
+    drawn = [i for i, (_, r) in enumerate(points) if not isinstance(r, RefusedPoint)]
+    if not drawn:
+        raise ValueError("Every scan point was refused (above a supercell's own concentration): nothing to draw")
     if ax is None:
         _, ax = plt.subplots()
     categorical = parameter == "chempot_limit"
     x = np.arange(len(points)) if categorical else np.array([float(v) for v, _ in points])
-    signal = [float(np.abs(r.defect_signal).max() / max(np.abs(r.bulk.intensities).max(), 1e-300)) for _, r in points]
+    signal = [float(np.abs(points[i][1].defect_signal).max() / max(np.abs(points[i][1].bulk.intensities).max(), 1e-300))
+              for i in drawn]
     _, colors = bulk_defect_colors(1, colormap)
-    ax.plot(x, signal, marker="o", color=colors[0], lw=1.5, zorder=3)
+    ax.plot(x[drawn], signal, marker="o", color=colors[0], lw=1.5, zorder=3)
     ax.set_yscale("log")
-    if categorical:
+    refused = [i for i in range(len(points)) if i not in drawn]
+    if refused:
+        ax.scatter(x[refused], np.full(len(refused), 0.04), transform=ax.get_xaxis_transform(), marker="x",
+                   color=colors[0], clip_on=False, zorder=3, label="refused: above a supercell's own concentration")
+        ax.legend()
+    if labels is not None:
+        ax.set_xticks(x, [str(label) for label in labels])
+    elif categorical:
         ax.set_xticks(x, [str(v) for v, _ in points])
-    ax.set_xlabel(labels.get(parameter, parameter))
+    ax.set_xlabel(names.get(parameter, parameter))
     ax.set_ylabel("Defect signal / bulk maximum")
     return ax
 

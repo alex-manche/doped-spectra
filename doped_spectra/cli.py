@@ -2558,29 +2558,67 @@ def _cmd_sample(args: argparse.Namespace) -> int:
             sample.technique_dirs(file, name, args.technique)
     except defects_file.DefectsFileError as exc:
         raise CLIError(str(exc)) from None
+    technique = args.technique
+    scan_parameter, scan_values = _scan_values(args.scan) if args.scan else (None, [])
+    if args.scale_defects is not None and scan_parameter != "concentration_scale":
+        raise CLIError("--scale-defects names what --scan concentration_scale scales: give that scan")
+    if args.scan_labels is not None:
+        if not args.scan:
+            raise CLIError("--scan-labels label the points of a --scan: give one")
+        if len(args.scan_labels) != len(scan_values):
+            raise CLIError(f"--scan-labels gives {len(args.scan_labels)} labels for {len(scan_values)} --scan values")
+    if scan_parameter == "concentration_scale":
+        try:  # a name it cannot scale is a usage error, refused before any spectrum is built
+            for value in scan_values:
+                file.scaling({"concentration_scale": value, "scaled_defects": args.scale_defects})
+        except ValueError as exc:
+            raise CLIError(f"--scan concentration_scale: {exc}") from None
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    technique = args.technique
     if args.scan:
-        parameter, values = _scan_values(args.scan)
+        parameter, values = scan_parameter, scan_values
+        labels = args.scan_labels or [None] * len(values)
+        series = parameter == "concentration_scale"
         points = sample.scan(technique, args.bulk, file, parameter, values, temperature=args.temperature,
-                             max_dropped=args.max_dropped, options=options)
-        rows = []
-        for value, result in points:
+                             max_dropped=args.max_dropped, options=options,
+                             scaled_defects=args.scale_defects if series else None)
+        rows, refused = [], 0
+        for (value, result), label in zip(points, labels):
+            if isinstance(result, sample.RefusedPoint):
+                refused += 1
+                rows.append({"value": value, **({"label": label} if label is not None else {}), **result.record()})
+                continue
             signal = float(np.abs(result.defect_signal).max())
-            rows.append({"value": value, "defect_signal": signal,
+            spectrum_file = f"sample_{technique}_{parameter}_{value}.json"
+            rows.append({"value": value, **({"label": label} if label is not None else {}), "defect_signal": signal,
                          "relative_to_bulk_maximum": signal / max(float(np.abs(result.bulk.intensities).max()), 1e-300),
                          "defects": {name: {k: d[k] for k in ("defect_concentration_cm-3", "fractions", "fermi_level_eV")}
                                      for name, d in result.checks["defects"].items()},
-                         "overlap_probability": result.checks["overlap_probability"]})
-            _write_spectrum_json(result.sample, output / f"sample_{technique}_{parameter}_{value}.json")
+                         "overlap_probability": result.checks["overlap_probability"],
+                         "spectrum": spectrum_file})
+            if series:
+                scaled = next(iter(result.checks["defects"].values()))["population"]["concentration_scale"]
+                rows[-1].update({"scaled_defects": scaled["scaled_defects"], "neutrality": scaled["neutrality"]})
+            if label is not None:
+                result.sample.metadata["scan_label"] = label
+            _write_spectrum_json(result.sample, output / spectrum_file)
         (output / f"scan_{technique}_{parameter}.json").write_text(json.dumps(
             {"technique": technique, "parameter": parameter, "points": rows}, indent=1, default=_json_default))
         figure = output / f"scan_{technique}_{parameter}.png"
-        plotting.plot_sample_scan(points, parameter, filename=str(figure))
-        print(f"Scanned {parameter} over {len(values)} values: wrote {figure} and scan_{technique}_{parameter}.json")
+        if refused == len(points):
+            print(f"Scanned {parameter} over {len(values)} values: every point refused (above a supercell's own "
+                  f"concentration), so no figure; wrote scan_{technique}_{parameter}.json")
+        else:
+            plotting.plot_sample_scan(points, parameter, labels=args.scan_labels, filename=str(figure))
+            print(f"Scanned {parameter} over {len(values)} values: wrote {figure} and scan_{technique}_{parameter}.json"
+                  + (f"; {refused} refused (above a supercell's own concentration)" if refused else ""))
         for row in rows:
-            print(f"  {row['value']}: defect signal {row['relative_to_bulk_maximum']:.3g} of the bulk's maximum")
+            point = f"{row['value']}" + (f" ({row['label']})" if "label" in row else "")
+            if "refused" in row:
+                print(f"  {point}: refused: {row['defect']} at {row['defect_concentration_cm-3']:.3g} cm^-3 is above "
+                      f"its supercell's own {row['supercell_defect_concentration_cm-3']:.3g} cm^-3")
+            else:
+                print(f"  {point}: defect signal {row['relative_to_bulk_maximum']:.3g} of the bulk's maximum")
         return 0
 
     result = sample.sample_from_file(technique, args.bulk, file, temperature=args.temperature,
@@ -2678,7 +2716,16 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
                         help="Smallest change a measurement resolves, in the spectrum's own units")
     parser.add_argument("--threshold", type=float, default=0.05, help="Window threshold (windows.interesting_windows)")
     parser.add_argument("--scan", nargs="+", default=None, metavar="CONDITION VALUE",
-                        help="annealing_temperature T1 T2 ..., chempot_limit L1 L2 ..., or dark_fermi_level E1 E2 ...")
+                        help="annealing_temperature T1 T2 ..., chempot_limit L1 L2 ..., dark_fermi_level E1 E2 ..., "
+                             "or concentration_scale S1 S2 ...: a concentration series, each fixed total times S "
+                             "with neutrality re-solved at them (a point above a supercell's own concentration is "
+                             "recorded as refused)")
+    parser.add_argument("--scale-defects", nargs="+", default=None, metavar="DEFECT",
+                        help="With --scan concentration_scale: the defects whose totals scale (file names or doped's; "
+                             "default every doped fixed_concentrations total, or without one every file "
+                             "concentration). A defect doped solves freely is refused")
+    parser.add_argument("--scan-labels", nargs="+", default=None, metavar="LABEL",
+                        help="One label per --scan value (x=0.01 x=0.05 ...), recorded with each point and drawn")
     parser.add_argument("--output-dir", default=".")
     _add_fill_args(parser)
     _add_figure_style_args(parser)
