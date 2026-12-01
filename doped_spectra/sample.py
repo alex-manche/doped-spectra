@@ -300,6 +300,8 @@ def sample_spectrum(
         exposure += concentration * 4.0 / 3.0 * np.pi * radius**3 * 1e-24
         defects[name] = {
             "defect_concentration_cm-3": concentration,
+            "kind": getattr(state, "kind", None),
+            "kind_from": getattr(state, "kind_from", None),
             "concentration_from": state.concentration_from,
             "dark_state_from": state.source,
             "fermi_level_eV": state.fermi_level_eV,
@@ -1636,12 +1638,36 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
     return bulk, excess
 
 
+def host_elements(file, bulk_dir=None) -> set[str] | None:
+    """The host's elements, for a defect's ``kind``: from doped's bulk
+    supercell when the file has a doped block, else from the bulk
+    directory's POSCAR, CONTCAR or vasprun.xml; ``None`` when neither
+    gives them."""
+    if file.thermo is not None:
+        for entry in getattr(file.thermo, "defect_entries", {}).values():
+            entry = entry if not isinstance(entry, (list, tuple)) else entry[0]
+            cell = getattr(entry, "bulk_supercell", None) or getattr(getattr(entry, "defect", None), "structure", None)
+            if cell is not None:
+                return {el.symbol for el in cell.composition.elements}
+    if bulk_dir is not None:
+        directory = Path(bulk_dir)
+        try:
+            if any((directory / n).exists() for n in ("POSCAR", "CONTCAR")) or _vasprun_path(directory):
+                return {el.symbol for el in _structure_of(directory).composition.elements}
+        except Exception:  # no readable cell: the kind is then the file's, unchecked
+            return None
+    return None
+
+
 def dark_states(file, technique: str, *, temperature: float = 300.0, max_dropped: float | None = None,
-                overrides: dict | None = None) -> dict:
+                overrides: dict | None = None, bulk_dir=None) -> dict:
     """Each defect's concentration and charge-state fractions, kept to the
     charge states it has a ``technique`` directory for, with the
-    configurations checked against doped (part 3)."""
-    from .defects_file import MAX_DROPPED
+    configurations checked against doped (part 3), and its ``kind``
+    (``defects_file.defect_kind``) against the host of ``bulk_dir``."""
+    from .defects_file import MAX_DROPPED, defect_kind
+
+    hosts = host_elements(file, bulk_dir)
 
     states = {}
     for name, settings in file.defects.items():
@@ -1654,7 +1680,8 @@ def dark_states(file, technique: str, *, temperature: float = 300.0, max_dropped
             configurations = configuration_check(file.thermo, str(settings.get("doped_name", name)), keep,
                                                  float(frozen_at or temperature), settings.get("configurations"))
             state = dataclasses.replace(state, record={**record, "configurations": configurations})
-        states[name] = state
+        kind, kind_from = defect_kind(file.doped_name(name), hosts, settings.get("kind"))
+        states[name] = dataclasses.replace(state, kind=kind, kind_from=kind_from)
     return states
 
 
@@ -1668,7 +1695,8 @@ def sample_from_file(technique: str, bulk_dir, file, *, temperature: float = 300
     let through are listed in the metadata."""
     with scf_gate(allow_unconverged) as gate:
         bulk, excess = built if built is not None else build_excesses(technique, bulk_dir, file, options=options)
-    states = dark_states(file, technique, temperature=temperature, max_dropped=max_dropped, overrides=overrides)
+    states = dark_states(file, technique, temperature=temperature, max_dropped=max_dropped, overrides=overrides,
+                         bulk_dir=bulk_dir)
     for name, state in states.items():
         configurations = (state.record or {}).get("configurations") or {}
         for charge, delta in excess[name].items():

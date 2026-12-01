@@ -1005,7 +1005,7 @@ def sample_from_defects_file(
     lam = wavelength_of(pattern.get("wavelength", "CuKa"))
     two_theta_range = pattern.get("two_theta_range", (0.0, 90.0))
     hkl, _ = reflections(bulk.lattice, lam, two_theta_range)
-    states = dark_states(file, "xrd", temperature=temperature, max_dropped=max_dropped)
+    states = dark_states(file, "xrd", temperature=temperature, max_dropped=max_dropped, bulk_dir=bulk_supercell_dir)
     contributions, details = [], {}
     for name, state in states.items():
         for charge, directory in technique_dirs(file, name, "xrd").items():
