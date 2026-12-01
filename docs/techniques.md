@@ -1286,6 +1286,18 @@ shares (next section). It refuses a key it would not use: `transition_levels`
 with neither `dark_fermi_level` nor a `doped:` block, and `doped_name`
 without a `doped:` block.
 
+Each defect may also give `kind: intrinsic` or `kind: extrinsic`. Without
+it, `spec sample` infers the kind from the defect's doped-style name (its
+`doped_name` if given) and the host's elements (doped's bulk supercell, or
+the `--bulk` directory's POSCAR, CONTCAR or vasprun.xml): a vacancy `v_X`
+is intrinsic; a substitution `A_B` or an interstitial `A_i` is extrinsic
+when `A` is not a host element, intrinsic otherwise (an antisite, a
+self-interstitial). A `kind` that contradicts the host, or any other value,
+is refused, naming the defect. When the host or the name's form is unknown,
+a given `kind` is kept unchecked and an absent one is `null`. The kind is
+recorded per defect in `checks.defects` of `sample_<technique>.json` and in
+each point of a scan's JSON.
+
 ## Spectra at real defect concentrations
 
 A defect supercell holds one defect: 63-atom CdTe holds 4.5×10²⁰ cm⁻³.

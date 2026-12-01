@@ -56,6 +56,18 @@ concentrations scale alone. By default every fixed total scales: doped's
 ``fixed_concentrations``, or with nothing solved, every file
 ``concentration``.
 
+Intrinsic and extrinsic
+-----------------------
+Each defect may give ``kind: intrinsic`` or ``kind: extrinsic``. Without
+it, the kind is inferred from the defect's doped-style name (its
+``doped_name`` if given) and the host's elements (``defect_kind``): a
+vacancy (``v_X``) is intrinsic; a substitution ``A_B`` or an interstitial
+``A_i`` is extrinsic when ``A`` is not a host element, intrinsic otherwise
+(an antisite, a self-interstitial). A ``kind`` that contradicts this is
+refused, naming the defect. Where the host's elements are not known, or
+the name is not doped's form (``X``), a given ``kind`` is kept unchecked
+and an absent one stays ``None``.
+
 Every refusal of the file's structure is a ``DefectsFileError``; the CLI
 reports those as usage errors.
 """
@@ -70,7 +82,9 @@ from typing import Any, Callable
 TOP_LEVEL_KEYS = {"defects", "dark_fermi_level", "doped"}
 DOPED_KEYS = {"thermodynamics", "chempot_limit", "annealing_temperature", "bulk_dos", "gap_tolerance",
               "fixed_concentrations"}
-COMMON_DEFECT_KEYS = {"concentration", "dark_charge", "transition_levels", "doped_name"}
+COMMON_DEFECT_KEYS = {"concentration", "dark_charge", "transition_levels", "doped_name", "kind"}
+#: A defect's ``kind`` (module docstring, "Intrinsic and extrinsic").
+KINDS = ("intrinsic", "extrinsic")
 #: ``dark_state`` overrides that scale concentrations rather than replace a
 #: doped setting (module docstring, "A concentration series").
 SCALING_KEYS = ("concentration_scale", "scaled_defects")
@@ -86,6 +100,8 @@ __all__ = [
     "Scaling",
     "SCALING_KEYS",
     "read_defects_file",
+    "defect_kind",
+    "KINDS",
     "restrict_populations",
     "MAX_DROPPED",
 ]
@@ -112,6 +128,10 @@ class DarkState:
     #: What the concentration and fractions mean (module docstring, "What a
     #: concentration override means").
     population: dict | None = None
+    #: "intrinsic", "extrinsic" or None (unknown), and how it was found:
+    #: "file", "file, checked against the host", "inferred" or None.
+    kind: str | None = None
+    kind_from: str | None = None
 
     def fractions(self) -> dict[int, float]:
         """``{q: fraction}`` whichever the source."""
@@ -453,6 +473,8 @@ def read_defects_file(path: str | Path, *, defect_keys: set[str] = frozenset(),
         unknown = set(settings) - known
         if unknown:
             raise DefectsFileError(f"{path}: unknown key(s) for {name}: {sorted(unknown)}; expected {sorted(known)}")
+        if "kind" in settings and settings["kind"] not in KINDS:
+            raise DefectsFileError(f"{path}: {name}'s kind is {settings['kind']!r}; expected intrinsic or extrinsic")
         defects[str(name)] = settings
     doped, thermo = data.get("doped"), None
     if doped is not None:
@@ -480,6 +502,45 @@ def read_defects_file(path: str | Path, *, defect_keys: set[str] = frozenset(),
     dark_fermi_level = None if data.get("dark_fermi_level") is None else float(data["dark_fermi_level"])
     return DefectsFile(path=path, defects=defects, dark_fermi_level=dark_fermi_level, doped=doped, thermo=thermo,
                        extra={key: data[key] for key in top_level_keys if key in data})
+
+
+def added_species(name: str) -> str | None:
+    """The element a doped-style defect name adds to the host: ``A`` of
+    ``A_B`` (substitution) or ``A_i`` (interstitial); ``""`` for a vacancy
+    (``v_X``, ``Va_X``); ``None`` when the name is not of that form."""
+    from pymatgen.core.periodic_table import Element
+
+    head, _, rest = str(name).partition("_")
+    if not rest:
+        return None
+    if head in ("v", "Va", "vac", "Vac"):  # doped writes v_X; "V_X" is vanadium on X
+        return ""
+    return head if Element.is_valid_symbol(head) else None
+
+
+def defect_kind(name: str, host_elements, given: str | None = None) -> tuple[str | None, str | None]:
+    """``(kind, kind_from)`` for a defect named ``name`` (doped's form) in
+    a host of ``host_elements`` (``None`` if unknown), with the file's
+    ``given`` kind. A contradiction is a ``DefectsFileError`` naming the
+    defect (module docstring, "Intrinsic and extrinsic")."""
+    if given is not None and given not in KINDS:
+        raise DefectsFileError(f"{name}'s kind is {given!r}; expected intrinsic or extrinsic")
+    added = added_species(name)
+    inferred = None
+    if added is not None and host_elements is not None:
+        hosts = {str(e) for e in host_elements}
+        inferred = "intrinsic" if added == "" or added in hosts else "extrinsic"
+    elif added == "":
+        inferred = "intrinsic"
+    if given is None:
+        return inferred, None if inferred is None else "inferred"
+    if inferred is None:
+        return given, "file"
+    if given != inferred:
+        what = "a vacancy" if added == "" else f"it adds {added}, {'a' if inferred == 'intrinsic' else 'not a'} host element"
+        raise DefectsFileError(f"{name} is given kind: {given}, but {what} (host: "
+                               f"{', '.join(sorted(map(str, host_elements or [])))}), so it is {inferred}")
+    return given, "file, checked against the host"
 
 
 def _order(key: str) -> tuple:

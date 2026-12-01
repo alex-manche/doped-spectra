@@ -2592,7 +2592,7 @@ def _cmd_sample(args: argparse.Namespace) -> int:
             spectrum_file = f"sample_{technique}_{parameter}_{value}.json"
             rows.append({"value": value, **({"label": label} if label is not None else {}), "defect_signal": signal,
                          "relative_to_bulk_maximum": signal / max(float(np.abs(result.bulk.intensities).max()), 1e-300),
-                         "defects": {name: {k: d[k] for k in ("defect_concentration_cm-3", "fractions", "fermi_level_eV")}
+                         "defects": {name: {k: d[k] for k in ("defect_concentration_cm-3", "fractions", "fermi_level_eV", "kind")}
                                      for name, d in result.checks["defects"].items()},
                          "overlap_probability": result.checks["overlap_probability"],
                          "spectrum": spectrum_file})
