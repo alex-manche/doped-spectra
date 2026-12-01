@@ -2105,3 +2105,43 @@ has been run in that directory.
 - Not modelled at all: excitonic effects beyond ΔSCF, Herzberg-Teller
   terms, Duschinsky rotation, Jahn-Teller dynamics.
 
+## Figure colours: by defect kind
+
+Every figure with one line per defect or defect state colours it by the
+defect's kind (`_spectra_style.KIND_COLORS`, `kind_color(kind, index)`):
+
+| kind | colours (in order) |
+|---|---|
+| intrinsic | blues, from Okabe & Ito's `#0072B2`: `#0072B2 #08306B #4A5FD9 #1F8FBF #2A4D80 #6A7FB8` |
+| extrinsic | oranges, from Okabe & Ito's vermilion `#D55E00`: `#D55E00 #8C3800 #D97700 #B5651D #C4320A #7A4A1F` |
+| unknown | greys: `#555555 #1F1F1F #919191 #393939 #727272 #000000` |
+| bulk | dashed, in the figure's existing bulk colour (charcoal in comparisons, muted grey in sample figures) |
+
+The n-th defect of a kind takes the n-th colour of that kind; a seventh
+repeats the first. Each colour is at least 3:1 against white (WCAG 2.1,
+non-text contrast) and any two of one kind are at least 10 apart in CIE
+L\*a\*b\*; `tests/test_kind_colours.py` checks both.
+
+Where the kind comes from: in sample figures, from the sample's own
+record (`checks["defects"][name]["kind"]`, set from the defects file);
+elsewhere, and for a sample defect with no recorded kind, from the label
+with `defects_file.defect_kind` and the `host_elements=` the caller gives.
+A vacancy is intrinsic in any host; `A_B` and `A_i` need the host, and
+without it they are unknown and grey, never guessed. Passing `colormap=`
+explicitly turns this off for that figure.
+
+Functions coloured this way: `plot_comparison`, `plot_xas_comparison`,
+`plot_photoemission_comparison`, `plot_exafs_k`, `plot_exafs_r`,
+`plot_differential_absorption`, `plot_subgap_absorption` (its one defect)
+and the contributions panel of `plot_sample_spectrum`, whose legend lists
+intrinsic, then extrinsic, then unknown; the sample curve there is
+charcoal, so no kind colour stands for the total. Figures whose colour
+means something else keep their own: `plot_sample_series` (the scan
+parameter), `plot_xas_vs_distance` (distance), `plot_tas` (channels),
+`plot_tas_kinetics` (probe energies), `plot_pl_lineshapes`
+(temperatures), `plot_relaxation_vs_distance` (species),
+`plot_huang_rhys_spectral_function` (localisation), and the single-curve
+plots (`plot_pl_spectrum`, `plot_mode_character`, `plot_sample_scan`,
+`plot_xrd`, `plot_configuration_coordinate_diagram`,
+`plot_photoemission_regimes`, the shift-vs-distance panels).
+

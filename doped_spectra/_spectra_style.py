@@ -62,6 +62,10 @@ __all__ = [
     "PALETTE",
     "PRESETS",
     "spectra_palette",
+    "KIND_COLORS",
+    "KIND_ORDER",
+    "kind_color",
+    "kind_colors",
     "set_doped_spectra_style",
     "doped_spectra_style",
     "style_rcparams",
@@ -115,6 +119,61 @@ def spectra_palette(n: int | None = None) -> list[str]:
     if n < 0:
         raise ValueError(f"n must be non-negative, got {n}")
     return [SERIES_COLORS[i % len(SERIES_COLORS)] for i in range(n)]
+
+
+# ---------------------------------------------------------------------------
+# Colour by defect kind
+# ---------------------------------------------------------------------------
+#
+# One scheme for every figure with a line (or bar) per defect or defect
+# state: intrinsic defects in blues, extrinsic in oranges, defects whose
+# kind is unknown in neutral greys; the bulk is dashed in its own muted or
+# charcoal colour and never takes a kind colour. A reader can then tell
+# native from added defects across techniques without the legend.
+#
+# Each sequence starts at the Okabe & Ito colour of its family (blue
+# #0072B2, vermilion #D55E00), then alternates dark and light so that
+# neighbours in the sequence differ most. Every colour has a contrast
+# ratio of at least 3:1 against white -- WCAG 2.1 success criterion 1.4.11
+# (non-text contrast) asks 3:1 for graphical objects; contrast ratio and
+# relative luminance as defined in WCAG 2.1 ("contrast ratio", "relative
+# luminance" glossary entries) -- and any two colours of one kind are at
+# least 10 apart in CIE 1976 L*a*b* (Delta E*ab), about where two thin
+# lines stop being confusable side by side. Both are checked in
+# tests/test_kind_colours.py. Six per kind; a seventh defect of one kind
+# repeats the first colour (as spectra_palette repeats its cycle).
+
+KIND_COLORS: dict[str | None, tuple[str, ...]] = {
+    "intrinsic": ("#0072B2", "#08306B", "#4A5FD9", "#1F8FBF", "#2A4D80", "#6A7FB8"),
+    "extrinsic": ("#D55E00", "#8C3800", "#D97700", "#B5651D", "#C4320A", "#7A4A1F"),
+    None: ("#555555", "#1F1F1F", "#919191", "#393939", "#727272", "#000000"),  # L* 36, 12, 60, 24, 48, 0
+}
+
+# Legend order: intrinsic first, then extrinsic, then unknown.
+KIND_ORDER: tuple[str | None, ...] = ("intrinsic", "extrinsic", None)
+
+
+def kind_color(kind: str | None, index: int = 0) -> str:
+    """The colour of the ``index``-th defect (from 0) of ``kind``
+    (``"intrinsic"``, ``"extrinsic"`` or ``None`` for unknown)."""
+    if kind not in KIND_COLORS:
+        raise ValueError(f"kind must be intrinsic, extrinsic or None, got {kind!r}")
+    if index < 0:
+        raise ValueError(f"index must be non-negative, got {index}")
+    sequence = KIND_COLORS[kind]
+    return sequence[index % len(sequence)]
+
+
+def kind_colors(kinds: Sequence[str | None]) -> list[str]:
+    """One colour per entry of ``kinds``, each the next of its own kind's
+    sequence: ``["intrinsic", "extrinsic", "intrinsic"]`` gives the first
+    blue, the first orange, the second blue."""
+    seen: dict[str | None, int] = {}
+    colors = []
+    for kind in kinds:
+        colors.append(kind_color(kind, seen.get(kind, 0)))
+        seen[kind] = seen.get(kind, 0) + 1
+    return colors
 
 
 # ---------------------------------------------------------------------------

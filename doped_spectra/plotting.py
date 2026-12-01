@@ -78,6 +78,8 @@ from ._doped_style import (
 from ._spectra_style import (
     PALETTE,
     doped_spectra_style,
+    KIND_ORDER,
+    kind_colors,
     set_doped_spectra_style,
     spectra_palette,
 )
@@ -169,6 +171,37 @@ assert set(get_args(SpectrumKind)) <= set(_XLABELS), (
     f"_XLABELS is missing an entry for: {set(get_args(SpectrumKind)) - set(_XLABELS)} "
     "-- every core.SpectrumKind value needs a label here."
 )
+
+
+def _infer_kind(label: str, host_elements=None) -> str | None:
+    """A defect label's kind (``"intrinsic"``/``"extrinsic"``), from its
+    doped-style name with ``defects_file.defect_kind``; ``None`` when the
+    name or the host cannot tell. A vacancy is intrinsic whatever the host;
+    ``A_B``/``A_i`` needs ``host_elements`` -- without it, ``None``, never
+    a guess. Only the part before a ``", q = "`` charge suffix counts."""
+    from .defects_file import defect_kind
+
+    name = str(label).split(", q = ")[0]
+    try:
+        kind, _ = defect_kind(name, host_elements)
+    except Exception:  # an unparseable name: unknown, not an error in a figure
+        return None
+    return kind
+
+
+def _defect_colors(labels, colormap=None, host_elements=None, kinds=None) -> dict:
+    """``{label: colour}`` for the defect traces of one figure, by defect
+    kind (``_spectra_style.KIND_COLORS``: intrinsic blues, extrinsic
+    oranges, unknown greys). ``kinds`` gives them directly; otherwise each
+    is inferred from its label (``_infer_kind``). An explicit ``colormap``
+    keeps the old behaviour: evenly sampled from that map, kind ignored."""
+    labels = list(labels)
+    if colormap is not None:
+        _, colors = bulk_defect_colors(max(len(labels), 1), colormap)
+        return dict(zip(labels, colors))
+    if kinds is None:
+        kinds = [_infer_kind(label, host_elements) for label in labels]
+    return dict(zip(labels, kind_colors(list(kinds))))
 
 
 def _legend(ax: Axes, *, outside: bool | None = None, n_entries: int | None = None) -> None:
@@ -345,6 +378,7 @@ def plot_comparison(
     xlim: tuple[float, float] | None = None,
     bulk_label: str | None = None,
     colormap=None,
+    host_elements=None,
     direct_labels: bool = False,
     ax: Axes | None = None,
     style_file: str | None = None,
@@ -391,15 +425,20 @@ def plot_comparison(
     bulk_label
         If given and present in ``spectra``, that trace is drawn in the
         shared bulk colour/linestyle (``_doped_style.BULK_COLOR``/
-        ``BULK_LINESTYLE``) and every other trace in colour from
-        ``colormap`` (``_doped_style.get_colormap``) -- the same
-        bulk-vs-defect convention used across every technique's
-        comparison plot here. ``None`` (default): every trace coloured
-        from ``colormap`` in turn (matplotlib's own default cycling if
-        ``colormap`` is also ``None``).
+        ``BULK_LINESTYLE``) and every other trace coloured by defect kind
+        (below) -- the same bulk-vs-defect convention used across every
+        technique's comparison plot here. ``None`` (default): every trace
+        coloured by defect kind.
     colormap
-        Forwarded to ``_doped_style.get_colormap`` for the (non-bulk)
-        defect traces.
+        ``None`` (default): each defect trace coloured by its kind
+        (``_spectra_style.KIND_COLORS``: intrinsic blues, extrinsic
+        oranges, unknown greys), inferred from its label with
+        ``defects_file.defect_kind``. Given: forwarded to
+        ``_doped_style.get_colormap`` and sampled evenly, kind ignored.
+    host_elements
+        The host's elements (``["Cd", "Te"]``), so that ``Te_Cd`` reads
+        as intrinsic and ``Cu_Cd`` as extrinsic. Without it only vacancies
+        have a kind (intrinsic); every other label is unknown, grey.
     """
     if not spectra:
         raise ValueError("No spectra given")
@@ -439,8 +478,7 @@ def plot_comparison(
         )
 
     defect_labels = [lbl for lbl in spectra if lbl != bulk_label]
-    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
-    color_by_label = dict(zip(defect_labels, defect_colors))
+    color_by_label = _defect_colors(defect_labels, colormap, host_elements)
     if bulk_label is not None and bulk_label in spectra:
         color_by_label[bulk_label] = BULK_COLOR
 
@@ -839,6 +877,7 @@ def plot_xas_comparison(
     xlim: tuple[float, float] | None = None,
     bulk_label: str | None = None,
     colormap=None,
+    host_elements=None,
     ax: Axes | None = None,
     style_file: str | None = None,
     filename: str | None = None,
@@ -868,7 +907,7 @@ def plot_xas_comparison(
     uses -- see ``_DEFAULT_XLIM``'s comment), so omitting it leaves
     matplotlib's full-data-range limits alone.
 
-    ``bulk_label``/``colormap``: same bulk-vs-defect colour convention as
+    ``bulk_label``/``colormap``/``host_elements``: same bulk-vs-defect colour convention as
     ``plot_comparison`` -- see there.
     """
     if not spectra:
@@ -882,8 +921,7 @@ def plot_xas_comparison(
         _, ax = plt.subplots()
 
     defect_labels = [lbl for lbl in spectra if lbl != bulk_label]
-    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
-    color_by_label = dict(zip(defect_labels, defect_colors))
+    color_by_label = _defect_colors(defect_labels, colormap, host_elements)
     if bulk_label is not None and bulk_label in spectra:
         color_by_label[bulk_label] = BULK_COLOR
 
@@ -999,6 +1037,7 @@ def plot_subgap_absorption(
     gap_energy: float,
     bulk_label: str = "bulk",
     defect_label: str = "defect",
+    host_elements=None,
     ax: Axes | None = None,
     style_file: str | None = None,
     filename: str | None = None,
@@ -1021,11 +1060,14 @@ def plot_subgap_absorption(
         name`` when they match its ``<name>_<charge>`` convention (e.g.
         pass ``defect_label="v_Cd_0"``), left as-is otherwise (the
         default plain ``"bulk"``/``"defect"`` text).
+    host_elements
+        As ``plot_comparison``: the defect curve takes the first colour of
+        ``defect_label``'s kind (grey when the label does not tell).
     """
     if ax is None:
         _, ax = plt.subplots()
 
-    _, (defect_color,) = bulk_defect_colors(1)
+    defect_color = _defect_colors([defect_label], host_elements=host_elements)[defect_label]
 
     # Fill at 0.10 opacity, not an opaque grey block: the band marks a
     # *region of interest*, and at full opacity it competes with the two
@@ -1066,6 +1108,7 @@ def plot_differential_absorption(
     gap_energy: float | None = None,
     xlim: tuple[float, float] | None = None,
     colormap=None,
+    host_elements=None,
     ax: Axes | None = None,
     style_file: str | None = None,
     filename: str | None = None,
@@ -1089,7 +1132,7 @@ def plot_differential_absorption(
     gap_energy
         The bulk gap (eV), marked with a dashed line, as in
         ``plot_subgap_absorption``.
-    xlim, colormap, ax, style_file, filename
+    xlim, colormap, host_elements, ax, style_file, filename
         As ``plot_comparison``.
     """
     if not spectra:
@@ -1112,11 +1155,12 @@ def plot_differential_absorption(
     if ax is None:
         _, ax = plt.subplots()
 
-    _, colors = bulk_defect_colors(len(spectra), colormap)
+    colors = _defect_colors(spectra, colormap, host_elements)
     ax.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
     if gap_energy is not None:
         ax.axvline(gap_energy, color=MUTED_COLOR, lw=1.0, ls="--", zorder=1)
-    for (label, spectrum), color in zip(spectra.items(), colors):
+    for label, spectrum in spectra.items():
+        color = colors[label]
         ax.plot(spectrum.positions, spectrum.intensities, color=color, lw=1.5, zorder=3,
                 label=_label(label))
 
@@ -1279,6 +1323,7 @@ def plot_photoemission_comparison(
     gap_window: tuple[float, float] | None = None,
     xlim: tuple[float, float] | None = None,
     colormap=None,
+    host_elements=None,
     ax: Axes | None = None,
     style_file: str | None = None,
     filename: str | None = None,
@@ -1305,7 +1350,7 @@ def plot_photoemission_comparison(
         common absolute scale between a bulk and a (different-sized, if
         charged/relaxed differently) defect supercell, so this defaults
         to ``True``, same reasoning as ``plot_xas_comparison``.
-    bulk_label, colormap
+    bulk_label, colormap, host_elements
         Same bulk-vs-defect colour convention as ``plot_xas_comparison``/
         ``plot_comparison`` -- see there.
     gap_window
@@ -1331,8 +1376,7 @@ def plot_photoemission_comparison(
         _, ax = plt.subplots()
 
     defect_labels = [lbl for lbl in spectra if lbl != bulk_label]
-    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
-    color_by_label = dict(zip(defect_labels, defect_colors))
+    color_by_label = _defect_colors(defect_labels, colormap, host_elements)
     if bulk_label is not None and bulk_label in spectra:
         color_by_label[bulk_label] = BULK_COLOR
 
@@ -1615,6 +1659,7 @@ def plot_exafs_k(
     xlim: tuple[float, float] | None = None,
     bulk_label: str | None = None,
     colormap=None,
+    host_elements=None,
     show_window: bool = False,
     window: str = "hanning",
     dk: float = 1.0,
@@ -1651,7 +1696,7 @@ def plot_exafs_k(
     show_window
         Draw that band. ``False`` by default: it is context for a paired
         figure, not something every k-space plot needs.
-    xlim, bulk_label, colormap, ax, style_file, filename
+    xlim, bulk_label, colormap, host_elements, ax, style_file, filename
         As ``plot_comparison``.
     """
     if not spectra:
@@ -1672,8 +1717,7 @@ def plot_exafs_k(
         _, ax = plt.subplots()
 
     defect_labels = [lbl for lbl in spectra if lbl != bulk_label]
-    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
-    color_by_label = dict(zip(defect_labels, defect_colors))
+    color_by_label = _defect_colors(defect_labels, colormap, host_elements)
     if bulk_label is not None and bulk_label in spectra:
         color_by_label[bulk_label] = BULK_COLOR
 
@@ -1719,6 +1763,7 @@ def plot_exafs_r(
     xlim: tuple[float, float] | None = (0.0, 6.0),
     bulk_label: str | None = None,
     colormap=None,
+    host_elements=None,
     ax: Axes | None = None,
     style_file: str | None = None,
     filename: str | None = None,
@@ -1760,7 +1805,7 @@ def plot_exafs_r(
         background-removal residual rather than by any shell, and beyond
         ~6 A single peaks stop being assignable. Pass ``None`` for the
         full transform range.
-    bulk_label, colormap, ax, style_file, filename
+    bulk_label, colormap, host_elements, ax, style_file, filename
         As ``plot_comparison``.
     """
     if not spectra:
@@ -1797,8 +1842,7 @@ def plot_exafs_r(
         _, ax = plt.subplots()
 
     defect_labels = [lbl for lbl in r_spectra if lbl != bulk_label]
-    _, defect_colors = bulk_defect_colors(max(len(defect_labels), 1), colormap)
-    color_by_label = dict(zip(defect_labels, defect_colors))
+    color_by_label = _defect_colors(defect_labels, colormap, host_elements)
     if bulk_label is not None and bulk_label in r_spectra:
         color_by_label[bulk_label] = BULK_COLOR
 
@@ -2123,6 +2167,7 @@ def plot_sample_spectrum(
     result,
     xlim: tuple[float, float] | None = None,
     colormap=None,
+    host_elements=None,
     ax: Axes | None = None,
     style_file: str | None = None,
     filename: str | None = None,
@@ -2136,9 +2181,12 @@ def plot_sample_spectrum(
     ----------
     result
         ``sample.sample_spectrum`` or ``sample.sample_from_file``.
-    xlim, colormap, ax, style_file, filename
+    xlim, colormap, host_elements, ax, style_file, filename
         As ``plot_comparison``; with ``ax`` given, only the upper panel is
-        drawn, on it.
+        drawn, on it. Each contribution is coloured by its defect's kind
+        as the sample recorded it (``checks["defects"][name]["kind"]``),
+        else inferred from the name with ``host_elements``; the legend
+        lists intrinsic, then extrinsic, then unknown. The bulk is dashed.
     """
     bulk, sample = result.bulk, result.sample
     units = (bulk.metadata or {}).get("intensity_units")
@@ -2150,15 +2198,29 @@ def plot_sample_spectrum(
         figure, (ax, below) = plt.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": (2, 1)})
     else:
         below = None
-    _, colors = bulk_defect_colors(max(len(result.contributions), 1) + 1, colormap)
-    ax.plot(bulk.positions, bulk.intensities, color=MUTED_COLOR, lw=1.2, zorder=2, label="bulk")
-    ax.plot(sample.positions, sample.intensities, color=colors[0], lw=1.5, zorder=3, label="sample")
+    # Bulk dashed and muted, the sample in charcoal ink: neither takes a
+    # kind colour, which the panel below keeps for the defects.
+    ax.plot(bulk.positions, bulk.intensities, color=MUTED_COLOR, lw=1.2, ls=BULK_LINESTYLE, zorder=2, label="bulk")
+    ax.plot(sample.positions, sample.intensities, color=BULK_COLOR, lw=1.5, zorder=3, label="sample")
     ax.set_ylabel(ylabel)
     _legend(ax, n_entries=2)
     if below is not None:
         below.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
-        for (label, part), color in zip(result.contributions.items(), colors[1:]):
-            below.plot(part.positions, part.intensities, color=color, lw=1.2, zorder=3, label=_label(label))
+        defects = (result.checks or {}).get("defects", {})
+
+        def kind_of(label):
+            name = str(label).split(", q = ")[0]
+            given = (defects.get(name) or {}).get("kind")
+            return given if given is not None else _infer_kind(name, host_elements)
+
+        # Intrinsic first, then extrinsic, then unknown, in the order given
+        # within each: the legend groups by kind.
+        labels = sorted(result.contributions, key=lambda lbl: KIND_ORDER.index(kind_of(lbl)))
+        colors = _defect_colors(labels, colormap, kinds=[kind_of(lbl) for lbl in labels])
+        for label in labels:
+            part = result.contributions[label]
+            below.plot(part.positions, part.intensities, color=colors[label], lw=1.2, zorder=3,
+                       label=_label(label))
         below.set_ylabel("Defects" + (f" ({units})" if units else ""))
         below.set_xlabel(_XLABELS[sample.kind])
         _legend(below, n_entries=len(result.contributions))
