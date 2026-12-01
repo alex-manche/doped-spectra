@@ -1505,7 +1505,14 @@ bulk, their ratio. "Visible" only against `--detection-limit` (relative to
 the bulk) or `--absolute-detection-limit`, which the user gives: none is
 built in. `--scan` repeats the sum over annealing temperatures,
 chemical-potential limits or Fermi levels, with the excesses built once,
-and draws the defect signal against the condition.
+and draws the defect signal against the condition
+(`scan_<technique>_<parameter>.png`). Beside it, `series_<technique>_<parameter>.png`
+(`plotting.plot_sample_series`) overlays the sample spectrum at every
+point, the bulk dashed, coloured along the parameter on a sequential
+colormap (viridis; the colourbar's ticks are the values, or
+`--scan-labels`), with the excess (sample − bulk) at each point in a
+panel below. Refused points are not drawn; a note under the figure names
+them and the defect that refused them.
 
 **A concentration series** (new): `--scan concentration_scale 0.2 1 2`
 multiplies fixed totals by each factor, `--scale-defects` names which

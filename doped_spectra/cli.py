@@ -2610,7 +2610,10 @@ def _cmd_sample(args: argparse.Namespace) -> int:
                   f"concentration), so no figure; wrote scan_{technique}_{parameter}.json")
         else:
             plotting.plot_sample_scan(points, parameter, labels=args.scan_labels, filename=str(figure))
-            print(f"Scanned {parameter} over {len(values)} values: wrote {figure} and scan_{technique}_{parameter}.json"
+            series_figure = output / f"series_{technique}_{parameter}.png"
+            plotting.plot_sample_series(points, parameter, labels=args.scan_labels, filename=str(series_figure))
+            print(f"Scanned {parameter} over {len(values)} values: wrote {figure}, {series_figure} and "
+                  f"scan_{technique}_{parameter}.json"
                   + (f"; {refused} refused (above a supercell's own concentration)" if refused else ""))
         for row in rows:
             point = f"{row['value']}" + (f" ({row['label']})" if "label" in row else "")

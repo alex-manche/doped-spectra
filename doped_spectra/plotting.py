@@ -2198,9 +2198,7 @@ def plot_sample_scan(
     """
     from .sample import RefusedPoint
 
-    names = {"annealing_temperature": "Annealing temperature (K)", "chempot_limit": "Chemical-potential limit",
-             "dark_fermi_level": "Fermi level (eV above the VBM)",
-             "concentration_scale": "Concentration scale (times the file's totals)"}
+    names = _SCAN_NAMES
     if not points:
         raise ValueError("No scan points given")
     if labels is not None and len(labels) != len(points):
@@ -2229,6 +2227,121 @@ def plot_sample_scan(
     ax.set_xlabel(names.get(parameter, parameter))
     ax.set_ylabel("Defect signal / bulk maximum")
     return ax
+
+
+@styled_plot(family="spectrum")
+def plot_sample_series(
+    points,
+    parameter: str,
+    excess: bool = True,
+    xlim: tuple[float, float] | None = None,
+    colormap="viridis",
+    ax: Axes | None = None,
+    style_file: str | None = None,
+    filename: str | None = None,
+    labels: Sequence[str] | None = None,
+) -> Axes:
+    """The sample spectrum at each point of a scan (``sample.scan``), with
+    the bulk dashed: the spectra ``plot_sample_spectrum`` draws one at a
+    time, overlaid. The colour runs along the parameter on a sequential
+    colormap, read off the colourbar (ticks at the values, or ``labels``);
+    the lines are drawn in the parameter's order, whatever the scan's.
+    Chemical-potential limits are categories, coloured in the order given.
+
+    A refused point (``sample.RefusedPoint``) has no spectrum: it is not
+    drawn, and is named in a note under the figure.
+
+    Parameters
+    ----------
+    points
+        ``[(value, SampleSpectrum or RefusedPoint), ...]`` from ``sample.scan``.
+    parameter
+        The scanned condition, as ``plot_sample_scan``.
+    excess
+        A second panel below with the excess, sample minus bulk, at each
+        point. Ignored when ``ax`` is given (only the upper panel is drawn).
+    labels
+        One label per point (``x = 0.05``), for the colourbar's ticks and
+        the note.
+    xlim, colormap, ax, style_file, filename
+        As ``plot_sample_spectrum``; ``colormap`` is a sequential
+        matplotlib colormap, by name or object.
+    """
+    import matplotlib as mpl
+
+    from .sample import RefusedPoint
+
+    if not points:
+        raise ValueError("No scan points given")
+    if labels is not None and len(labels) != len(points):
+        raise ValueError(f"{len(labels)} labels for {len(points)} scan points")
+    names = [str(labels[i]) if labels is not None else str(v) for i, (v, _) in enumerate(points)]
+    categorical = parameter == "chempot_limit"
+
+    def key(i: int) -> float:
+        return float(i) if categorical else float(points[i][0])
+
+    drawn = sorted((i for i, (_, r) in enumerate(points) if not isinstance(r, RefusedPoint)), key=key)
+    refused = [i for i, (_, r) in enumerate(points) if isinstance(r, RefusedPoint)]
+    if not drawn:
+        raise ValueError("Every scan point was refused (above a supercell's own concentration): nothing to draw")
+
+    if ax is None:
+        if excess:
+            figure, (ax, below) = plt.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": (2, 1)})
+        else:
+            figure, ax = plt.subplots()
+            below = None
+    else:
+        figure, below = ax.figure, None
+    cmap = plt.get_cmap(colormap) if colormap is None or isinstance(colormap, str) else colormap
+    keys = np.array([key(i) for i in drawn])
+    low, high = float(keys.min()), float(keys.max())
+    norm = mpl.colors.Normalize(vmin=low, vmax=high if high > low else low + 1.0)
+    # 0.1-0.9 of the map: its ends (viridis' pale yellow) vanish on a white background.
+    position = {i: 0.1 + 0.8 * float(norm(key(i))) for i in drawn}
+
+    first = points[drawn[0]][1]
+    bulk = first.bulk
+    units = (bulk.metadata or {}).get("intensity_units")
+    if units:
+        for plain, tex in (("^-1", "$^{-1}$"), ("^-3", "$^{-3}$"), ("^3", "$^{3}$"), ("^2", "$^{2}$")):
+            units = units.replace(plain, tex)
+    bulk_line, = ax.plot(bulk.positions, bulk.intensities, color=MUTED_COLOR, lw=1.2, ls="--", zorder=4,
+                         label="bulk")
+    for i in drawn:
+        spectrum = points[i][1].sample
+        ax.plot(spectrum.positions, spectrum.intensities, color=cmap(position[i]), lw=1.3, zorder=3, label=names[i])
+    ax.set_ylabel("Intensity" + (f" ({units})" if units else ""))
+    if below is not None:
+        below.axhline(0.0, color=MUTED_COLOR, lw=0.8, zorder=1)
+        for i in drawn:
+            result = points[i][1]
+            below.plot(result.sample.positions, result.defect_signal, color=cmap(position[i]), lw=1.2, zorder=3,
+                       label=names[i])
+        below.set_ylabel("Sample $-$ bulk" + (f" ({units})" if units else ""))
+        below.set_xlabel(_XLABELS[first.sample.kind])
+    else:
+        ax.set_xlabel(_XLABELS[first.sample.kind])
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+
+    mappable = mpl.cm.ScalarMappable(norm=mpl.colors.Normalize(vmin=0.0, vmax=1.0), cmap=cmap)
+    bar = figure.colorbar(mappable, ax=[a for a in (ax, below) if a is not None], pad=0.02)
+    bar.set_ticks([position[i] for i in drawn], labels=[names[i] for i in drawn])
+    bar.set_label(_SCAN_NAMES.get(parameter, parameter))
+    ax.legend(handles=[bulk_line])
+    if refused:
+        note = ("Not drawn, above a supercell's own concentration: "
+                + "; ".join(f"{names[i]} ({points[i][1].defect})" for i in refused))
+        figure.text(0.01, 0.0, note, ha="left", va="top", fontsize="x-small", gid="refused-note")
+    return ax
+
+
+#: Axis names of the scan conditions.
+_SCAN_NAMES = {"annealing_temperature": "Annealing temperature (K)", "chempot_limit": "Chemical-potential limit",
+               "dark_fermi_level": "Fermi level (eV above the VBM)",
+               "concentration_scale": "Concentration scale (times the file's totals)"}
 
 
 @styled_plot(family="spectrum")
