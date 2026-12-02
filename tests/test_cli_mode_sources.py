@@ -257,4 +257,7 @@ def test_sample_help_does_not_list_pl_or_tas_as_mixtures(capsys):
     with pytest.raises(SystemExit):
         cli.main(["sample", "--help"])
     out = capsys.readouterr().out
-    assert "{optical,ir,raman,photoemission,nmr,xps,xas}" in out and "Not 'pl' or 'tas'" in out
+    from doped_spectra.sample import TECHNIQUES
+
+    assert TECHNIQUES[:7] == ("optical", "ir", "raman", "photoemission", "nmr", "xps", "xas")
+    assert "{" + ",".join(TECHNIQUES) + "}" in out and "pl" not in TECHNIQUES and "tas" not in TECHNIQUES and "Not 'pl' or 'tas'" in out
