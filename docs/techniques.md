@@ -1394,6 +1394,7 @@ defects:
 | technique | ΔS per defect | S_bulk |
 |---|---|---|
 | UV-Vis | `absorption_cross_section`, cm² | α, cm⁻¹ |
+| EELS | V (ε_defect − ε_bulk), cm³, complex: summed as ε, then the loss taken (below) | −Im(1/ε_bulk) |
 | IR | each mode's integrated absorption on a Lorentzian, defect cell less bulk, cm² | α, cm⁻¹ |
 | Raman | activity relative to the bulk's strongest line, per volume | relative |
 | photoemission | weighted PDOS from `compare_bulk_defect_pdos`, defect cell less bulk | per cm³ |
@@ -1413,6 +1414,23 @@ not shift rigidly.
 
 - **Raman** gives relative intensities only. An absolute cross-section
   needs the laser frequency and resonance.
+- **EELS: sum ε, then take the loss.** The loss −Im(1/ε) is not linear in
+  N; ε is. `spec sample --technique eels` (`sample.eels_excess`) builds
+  ΔQ = V (ε_defect − ε_bulk) on the bulk's energies, the defect's ε
+  splined onto them as for the UV-Vis cross-section, and
+  `sample.transformed` gives −Im(1/(ε_bulk + Σ N f ΔQ)), with the rule of
+  `optical.energy_loss_function` (`optical.loss_function`) and no
+  broadening beyond the runs' own CSHIFT or η. `--component` as for UV-Vis.
+  The contributions written are the scaled per-defect losses,
+  N f V (L(ε_defect) − L(ε_bulk)); `non_additivity` (sample metadata, and
+  a summary in `checks`) is the sample less the bulk and those: what
+  summing the loss itself would get wrong. It falls with N at first
+  order, as the defect signal does, so relative to the signal it need not
+  vanish. Refused when either run has no real part of ε. The directories
+  are the LOPTICS (or GPAW) runs, under `dirs: {eels: ...}` or bare
+  charge states. `sample.transformed` takes any transform in
+  `sample.TRANSFORMS` (a route's `transform`), with the linear quantity in
+  each spectrum's `metadata["linear"]`.
 - **NMR, XPS, XAS** are site-resolved: the fraction of nuclei or absorbers
   a defect affects is N n_R / n_species, recorded. Sites beyond R are
   taken as the bulk's; one shifted by more than half a linewidth is
@@ -1606,7 +1624,7 @@ None is compared with a measured spectrum yet.
 (`measured.agreement` can make one in Python, [`measured.md`](measured.md),
 but no figure or command does yet, and none has been made); a
 sum for a species the bulk does not have (a dopant's own XPS line or
-edge); routes for EFG, hyperfine and Mössbauer parameters, EELS, and EXAFS
+edge); routes for EFG, hyperfine and Mössbauer parameters, and EXAFS
 (the site-resolved pattern of XAS, on χ(k)); a visibility table or scan
 for TAS; Raman absolute cross-sections; and the local field.
 

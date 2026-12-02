@@ -40,6 +40,9 @@ and the ``spec sample`` flags it takes, which it needs, and the builder
 option each becomes.
 
 - UV-Vis: ``optical.absorption_cross_section``, routed (cm^2).
+- EELS: not summed itself. The loss -Im(1/eps) is not linear in N; eps
+  is. ``eels_excess`` gives dQ = V (eps_defect - eps_bulk) (cm^3, complex),
+  and ``transformed`` sums eps and takes the loss of the sum (part 2b).
 - IR: one oscillator per mode, in absolute units (part 5): cm^2.
 - Raman: activities relative to the bulk's strongest line per volume. No
   absolute cross-section: that needs the laser frequency and resonance.
@@ -57,6 +60,24 @@ option each becomes.
 - TAS: ``tas.defects_transient_absorption`` already is the sample
   spectrum, through ``spec tas defect --defects`` and the same file.
 - PL: not applicable. Concentration scales the intensity, not the shape.
+
+2b. Sum what adds, then transform
+---------------------------------
+Where the measured quantity is a non-linear function T of one that adds
+in N (EELS: L = -Im(1/eps) of eps), the route names T (``Route.transform``,
+``TRANSFORMS``) and ``transformed`` gives
+
+    S_sample = T(Q_bulk + sum N f dQ),
+
+where dQ = V (Q_defect - Q_bulk) is the linear excess, carried beside each
+excess in ``metadata["linear"]``. The bulk is T(Q_bulk); a contribution is
+N f V (T(Q_defect) - T(Q_bulk)), the "scaled defect transform" a sum of the
+measured quantity itself would use. ``non_additivity`` is
+T(sum) - (T(Q_bulk) + sum of those): how wrong summing T would be. It
+goes to zero with N, at first order in N: T(Q + N dQ) is linear in N at
+small N, but its slope T'(Q) dQ is V (T(Q + dQ/V) - T(Q)) only when dQ/V
+is small. So relative to the defect signal it need not vanish
+(``checks["non_additivity"]``).
 
 3. Checks, recorded in the metadata
 -----------------------------------
@@ -134,6 +155,9 @@ __all__ = [
     "ir_integrated_absorption",
     "ir_excess",
     "optical_excess",
+    "eels_excess",
+    "TRANSFORMS",
+    "transformed",
     "raman_excess",
     "raman_excess_from_spectra",
     "photoemission_excess",
@@ -195,6 +219,8 @@ class SampleSpectrum:
     contributions: dict[str, Spectrum]
     excess: dict[str, Spectrum]
     checks: dict = field(default_factory=dict)
+    #: ``transformed`` only: T(sum) - (T(bulk) + sum of contributions).
+    non_additivity: Spectrum | None = None
 
     @property
     def defect_signal(self) -> np.ndarray:
@@ -331,6 +357,99 @@ def sample_spectrum(
     sample = Spectrum(positions=positions, intensities=total, kind=bulk.kind, units=bulk.units, is_stick=False,
                       metadata=md)
     return SampleSpectrum(sample=sample, bulk=bulk, contributions=contributions, excess=excesses, checks=checks)
+
+
+def _energy_loss(eps: np.ndarray) -> np.ndarray:
+    from .optical import loss_function
+
+    return loss_function(eps)
+
+
+#: The named transforms of ``transformed`` (part 2b): the measured quantity
+#: from the linear one, ``{name: f(array) -> real array}``.
+TRANSFORMS: dict[str, Callable[[np.ndarray], np.ndarray]] = {
+    # EELS loss Im(-1/eps), the rule of optical.energy_loss_function
+    # (M. Dressel & G. Gruener, Electrodynamics of Solids).
+    "energy_loss": _energy_loss,
+}
+
+
+def _linear_of(spectrum: Spectrum, what: str) -> np.ndarray:
+    linear = spectrum.metadata.get("linear")
+    if linear is None:
+        raise ValueError(f"{what} carries no linear quantity (metadata['linear']) to sum before the transform")
+    values = np.asarray(linear["real"], dtype=float)
+    if linear.get("imag") is not None:
+        values = values + 1j * np.asarray(linear["imag"], dtype=float)
+    if values.shape != np.shape(spectrum.positions):
+        raise ValueError(f"{what}: its linear quantity is not on its own grid")
+    return values
+
+
+def _without_linear(spectrum: Spectrum) -> Spectrum:
+    md = {k: v for k, v in spectrum.metadata.items() if k != "linear"}
+    return Spectrum(positions=spectrum.positions, intensities=spectrum.intensities, kind=spectrum.kind,
+                    units=spectrum.units, is_stick=False, labels=None, metadata=md)
+
+
+def transformed(
+    bulk: Spectrum,
+    excess: dict[str, dict[int, Spectrum]],
+    states: dict,
+    transform: str,
+    *,
+    overlap_warning: float = OVERLAP_WARNING,
+    metadata: dict | None = None,
+) -> SampleSpectrum:
+    """T(Q_bulk + sum N_X f_{X,q} dQ_{X,q}) (part 2b): sum the quantity that
+    adds in N, then apply ``TRANSFORMS[transform]``.
+
+    ``bulk`` and each excess are as ``sample_spectrum`` takes them, their
+    intensities already the measured quantity (T(Q_bulk); V (T(Q_defect) -
+    T(Q_bulk)) per defect), with the linear one in ``metadata["linear"]``:
+    ``{"real": array, "imag": array or None}``, Q_bulk or dQ on the same
+    grid. Every check of ``sample_spectrum`` applies, the dilute-limit
+    refusal with them. The contributions are the scaled defect
+    transforms; the sample is T of the linear sum; ``non_additivity`` (a
+    Spectrum, summarised in ``checks``) is the sample less the bulk and
+    the contributions."""
+    if transform not in TRANSFORMS:
+        raise ValueError(f"no transform {transform!r}; the transforms are {', '.join(TRANSFORMS)}")
+    function = TRANSFORMS[transform]
+    bulk_linear = _linear_of(bulk, "the bulk")
+    plain_excess = {name: {q: _without_linear(d) for q, d in charges.items()} for name, charges in excess.items()}
+    summed = sample_spectrum(_without_linear(bulk), plain_excess, states, overlap_warning=overlap_warning,
+                             metadata=metadata)
+    labels = {_label(name, q): (name, q) for name, charges in excess.items() for q in charges}
+    linear_sum = bulk_linear
+    for label, part in summed.contributions.items():
+        name, charge = labels[label]
+        weight = float(part.metadata["defect_concentration_cm-3"]) * float(part.metadata["fraction"])
+        linear_sum = linear_sum + weight * _linear_of(excess[name][charge], f"the excess of {label}")
+    bulk_values = np.asarray(function(bulk_linear), dtype=float)
+    sample_values = np.asarray(function(linear_sum), dtype=float)
+    additive = bulk_values + sum((np.asarray(p.intensities, dtype=float) for p in summed.contributions.values()),
+                                 np.zeros_like(bulk_values))
+    difference = sample_values - additive
+    signal = float(np.max(np.abs(sample_values - bulk_values)))
+    worst = float(np.max(np.abs(difference)))
+    checks = {**summed.checks, "non_additivity": {
+        "transform": transform, "max_abs": worst, "relative_to_defect_signal": worst / signal if signal > 0 else 0.0,
+        "note": ("T(sum) - (T(bulk) + the scaled defect transforms): what summing the measured quantity itself "
+                 "would get wrong. It falls with N at first order, as the defect signal does (sample.py, part 2b)."),
+    }}
+    md = {**summed.sample.metadata, "checks": checks, "transform": transform,
+          "linear_quantity": bulk.metadata["linear"].get("quantity"), "non_additivity": difference}
+    positions = summed.sample.positions
+    sample = Spectrum(positions=positions, intensities=sample_values, kind=bulk.kind, units=bulk.units,
+                      is_stick=False, metadata=md)
+    bulk_out = Spectrum(positions=positions, intensities=bulk_values, kind=bulk.kind, units=bulk.units, is_stick=False,
+                        metadata=dict(summed.bulk.metadata))
+    non_additivity = Spectrum(positions=positions, intensities=difference, kind=bulk.kind, units=bulk.units,
+                              is_stick=False, metadata={"quantity": "non_additivity", "transform": transform,
+                                                        "intensity_units": bulk.metadata.get("intensity_units")})
+    return SampleSpectrum(sample=sample, bulk=bulk_out, contributions=summed.contributions, excess=summed.excess,
+                          checks=checks, non_additivity=non_additivity)
 
 
 def visibility_table(
@@ -587,6 +706,62 @@ def optical_excess(
                              kind="optical", units="eV", is_stick=False,
                              metadata={"quantity": "bulk_absorption_coefficient", "intensity_units": "cm^-1",
                                        "bulk_dir": str(bulk_dir), "component": component})
+    return excess, bulk_spectrum
+
+
+def eels_excess(
+    defect_dir,
+    bulk_dir,
+    *,
+    component: str = "isotropic",
+    local_field_effects: bool | None = None,
+    perturbed_radius: float | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for EELS (part 2b). Intensities are the loss
+    L = -Im(1/eps) (``optical.loss_function``, the rule of
+    ``energy_loss_function``): L(eps_bulk), and V (L(eps_defect) -
+    L(eps_bulk)) in cm^3 per defect. The linear quantity rides in
+    ``metadata["linear"]`` for ``transformed`` to sum: eps_bulk, and
+    dQ = V (eps_defect - eps_bulk) in cm^3. On the bulk's own energies
+    where the defect's cover them, the defect's eps splined onto them
+    (``optical._complex_eps``, as the UV-Vis cross-section); no
+    broadening beyond the runs' own (CSHIFT, eta). Refused when either
+    run has no real part of eps."""
+    from . import optical
+
+    defect = optical.parse_optical_calculation(defect_dir, local_field_effects=local_field_effects)
+    bulk = optical.parse_optical_calculation(bulk_dir, local_field_effects=local_field_effects)
+    for directory, diel in ((defect_dir, defect), (bulk_dir, bulk)):
+        eps1, eps2 = optical._eps1_eps2(diel, component)
+        if not np.all(np.isfinite(eps1)) or (not np.any(eps1) and np.any(eps2)):
+            raise ValueError(f"{directory}: the {component} dielectric function has no real part (eps1 missing or "
+                             "all zero). The loss -Im(1/eps) needs eps1 as well as eps2: rerun so that the real part "
+                             "is written (VASP LOPTICS writes both blocks)")
+    if defect.structure is None:
+        raise ValueError(f"{defect_dir}: no structure to take the supercell volume from")
+    lo, hi = float(defect.energies_eV.min()), float(defect.energies_eV.max())
+    grid = np.asarray(bulk.energies_eV, dtype=float)
+    grid = grid[(grid >= lo) & (grid <= hi)]
+    if grid.size < 2:
+        raise ValueError(f"the dielectric function of {defect_dir} covers {lo:.3g}-{hi:.3g} eV, outside the "
+                         "bulk's grid")
+    eps_bulk = optical._complex_eps(bulk, component, grid)
+    eps_defect = optical._complex_eps(defect, component, grid)
+    volume_a3 = float(defect.structure.volume)
+    volume_cm3 = volume_a3 * 1e-24
+    delta = volume_cm3 * (eps_defect - eps_bulk)
+    loss_bulk = optical.loss_function(eps_bulk)
+    radius = perturbed_radius or _half_width(defect.structure)
+    record = {"technique": "eels", "defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir), "component": component,
+              "linear": {"quantity": "dielectric_function_excess", "units": "cm^3", "real": delta.real,
+                         "imag": delta.imag}}
+    excess = _excess(grid, volume_cm3 * (optical.loss_function(eps_defect) - loss_bulk), "optical", "eV",
+                     volume_a3=volume_a3, perturbed_radius=radius, intensity_units="cm^3", record=record)
+    bulk_spectrum = Spectrum(positions=grid, intensities=loss_bulk, kind="optical", units="eV", is_stick=False,
+                             metadata={"quantity": "bulk_energy_loss_function", "intensity_units": "dimensionless",
+                                       "bulk_dir": str(bulk_dir), "component": component,
+                                       "linear": {"quantity": "dielectric_function", "units": "dimensionless",
+                                                  "real": eps_bulk.real, "imag": eps_bulk.imag}})
     return excess, bulk_spectrum
 
 
@@ -1464,6 +1639,9 @@ class Route:
     flags: Mapping[str, str | None]
     required: tuple[str, ...] = ()
     defaults: Mapping[str, object] = field(default_factory=dict)
+    #: A key of ``TRANSFORMS`` when the measured quantity is not the one
+    #: that adds (part 2b): the sum is then ``transformed``'s.
+    transform: str | None = None
 
 
 #: A filler's flags, which complete a ``--displace-within`` defect
@@ -1482,6 +1660,10 @@ _DEFAULT_SITE_RADIUS_ANG = 6.0
 def _optical_route(defect_dir, bulk_dir, options, **_):
     radius = options.pop("perturbed_radius", None)
     return optical_excess(defect_dir, bulk_dir, perturbed_radius=radius, **options)
+
+
+def _eels_route(defect_dir, bulk_dir, options, **_):
+    return eels_excess(defect_dir, bulk_dir, **options)
 
 
 def _ir_route(defect_dir, bulk_dir, options, *, charge, born_from, **_):
@@ -1527,6 +1709,8 @@ def _xas_route(defect_dir, bulk_dir, options, *, alignment, **_):
 ROUTES: dict[str, Route] = {
     "optical": Route(_optical_route, sticks=False,
                      flags={"component": "component", "perturbed_radius": "perturbed_radius"}),
+    "eels": Route(_eels_route, sticks=False, transform="energy_loss",
+                  flags={"component": "component", "perturbed_radius": "perturbed_radius"}),
     "ir": Route(_ir_route, sticks=True, required=("linewidth",),
                 flags={"linewidth": "linewidth_cm1", "refractive_index": "refractive_index",
                        "perturbed_radius": "perturbed_radius", **_FILLER_FLAGS}),
@@ -1553,8 +1737,15 @@ def _on_grid(spectrum: Spectrum, grid: np.ndarray, zero_outside: bool) -> Spectr
     order = np.argsort(spectrum.positions)
     x, y = np.asarray(spectrum.positions)[order], np.asarray(spectrum.intensities)[order]
     values = np.interp(grid, x, y, left=0.0, right=0.0) if zero_outside else np.interp(grid, x, y)
+    metadata = dict(spectrum.metadata)
+    linear = metadata.get("linear")
+    if linear is not None:  # a transformed route's linear quantity moves with it (part 2b)
+        metadata["linear"] = {**linear, **{
+            k: (np.interp(grid, x, np.asarray(linear[k], dtype=float)[order], left=0.0, right=0.0) if zero_outside
+                else np.interp(grid, x, np.asarray(linear[k], dtype=float)[order]))
+            for k in ("real", "imag") if linear.get(k) is not None}}
     return Spectrum(positions=grid, intensities=values, kind=spectrum.kind, units=spectrum.units, is_stick=False,
-                    labels=None, metadata=dict(spectrum.metadata))
+                    labels=None, metadata=metadata)
 
 
 def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = None,
@@ -1705,6 +1896,9 @@ def sample_from_file(technique: str, bulk_dir, file, *, temperature: float = 300
     metadata = {"technique": technique, "bulk_dir": str(bulk_dir), "defects_file": str(file.path),
                 "temperature_K": temperature, "max_dropped": max_dropped, "conditions": overrides or {},
                 **(gate.provenance() if built is None else {})}
+    transform = ROUTES[technique].transform if technique in ROUTES else None
+    if transform is not None:
+        return transformed(bulk, {name: excess[name] for name in states}, states, transform, metadata=metadata)
     return sample_spectrum(bulk, {name: excess[name] for name in states}, states, metadata=metadata)
 
 

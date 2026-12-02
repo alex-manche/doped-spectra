@@ -519,6 +519,16 @@ def absorption_coefficient(
     )
 
 
+def loss_function(eps: np.ndarray) -> np.ndarray:
+    """Im(-1/eps) = eps2 / (eps1^2 + eps2^2) of a complex eps array, and 0
+    where |eps| = 0: the rule ``energy_loss_function`` and the sample
+    route (``sample.TRANSFORMS["energy_loss"]``) share. No broadening of
+    its own: the run's (VASP CSHIFT, GPAW eta) is the only one."""
+    eps = np.asarray(eps, dtype=complex)
+    denom = eps.real**2 + eps.imag**2
+    return np.divide(eps.imag, denom, out=np.zeros_like(denom), where=denom > 0)
+
+
 def energy_loss_function(
     diel: DielectricFunction, component: str = "isotropic", metadata: dict | None = None
 ) -> Spectrum:
@@ -528,8 +538,7 @@ def energy_loss_function(
     energies.
     """
     eps1, eps2 = _eps1_eps2(diel, component)
-    denom = eps1**2 + eps2**2
-    loss = np.divide(eps2, denom, out=np.zeros_like(denom), where=denom > 0)
+    loss = loss_function(eps1 + 1j * eps2)
     md = {
         **diel.metadata,
         "technique": "optical",
