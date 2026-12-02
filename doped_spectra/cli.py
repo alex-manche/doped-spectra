@@ -2713,7 +2713,7 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--perturbed-radius", type=float, default=None,
                         help="For the overlap check: the radius each defect perturbs (A; default half its "
                              "supercell's smallest width, or --radius)")
-    parser.add_argument("--component", default="isotropic", help="UV-Vis: the dielectric component")
+    parser.add_argument("--component", default="isotropic", help="UV-Vis, EELS: the dielectric component")
     parser.add_argument("--bulk-tensors", default=None, help="Raman, atomic route: the bulk's tensors (as raman parse)")
     limits = parser.add_mutually_exclusive_group()
     limits.add_argument("--detection-limit", type=float, default=None,
