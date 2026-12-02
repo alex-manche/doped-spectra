@@ -2483,6 +2483,7 @@ _SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refract
                       "mlip_validation": "--mlip-validation", "mlip_relax": "--mlip-relax",
                       "no_conservative_check": "--no-conservative-check", "model_head": "--model-head",
                       "allow_level_mismatch": "--allow-level-mismatch"}
+_SAMPLE_FLAG_NAMES["efg_quantity"] = "--efg-quantity"  # sample.ROUTES["efg"]
 
 
 def _sample_options(args: argparse.Namespace) -> dict:
@@ -2699,13 +2700,16 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
                         help="How much of a defect may sit in charge states with no directory before it is refused "
                              "(default 1e-3; recorded)")
     parser.add_argument("--linewidth", type=float, default=None,
-                        help="IR, Raman (cm^-1), NMR (ppm), XPS (eV): FWHM of every line, Lorentzian")
+                        help="IR, Raman (cm^-1), NMR (ppm), XPS (eV), Moessbauer (mm/s), EFG (MHz, or none "
+                             "for eta): FWHM of every line, Lorentzian")
     parser.add_argument("--refractive-index", type=float, default=None,
                         help="IR: the host's refractive index at these wavenumbers (default sqrt(eps_inf); recorded)")
-    parser.add_argument("--species", default=None, help="NMR, XPS: the element observed")
+    parser.add_argument("--species", default=None, help="NMR, XPS, EFG: the element observed")
     parser.add_argument("--level", default=None, help="XPS: the core level, e.g. 3d")
+    parser.add_argument("--efg-quantity", default=None, choices=("c_q", "eta"),
+                        help="EFG: the site distribution of |C_Q| (MHz, the default) or of eta (dimensionless)")
     parser.add_argument("--radius", type=float, default=None,
-                        help="NMR, XPS, XAS: the sites within R of the defect are its own (A, default 6; XAS: "
+                        help="NMR, XPS, XAS, Moessbauer, EFG: the sites within R of the defect are its own (A, default 6; XAS: "
                              "at most the setup's --max-radius)")
     parser.add_argument("--perturbed-radius", type=float, default=None,
                         help="For the overlap check: the radius each defect perturbs (A; default half its "

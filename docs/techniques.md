@@ -1559,6 +1559,39 @@ species is one site, the result is the one-line route's. `pair_sites`
 finds each atom's own site in a shuffled, relaxed cell, and the vacancy
 and the substituted site.
 
+**Mössbauer and EFG at concentration** (`spec sample --technique
+mossbauer` and `--technique efg`, `sample.quadrupole_excess`). Both read
+LEFG runs with `nmr.parse_nmr_calculation` and follow the NMR site route:
+each atom is one line of area one, the atoms within `--radius` of the
+defect move from their own bulk site's line to their own
+(`geometry.pair_sites`), and an atom the defect cell does not have (a
+vacancy, or the site a substitution took) takes its line away. Counting
+atoms is linear in N, so the sum leaves no remainder other than the
+defects' overlap.
+
+- `mossbauer` (⁵⁷Fe only). Each Fe atom is a zero-field powder doublet
+  with its lines at ±|ΔE_Q|/2 mm/s (`nmr.mossbauer_quadrupole_splitting_mm_s`,
+  Q = 160 mb, E_γ = 14.4129 keV), half the area on each line. A site's
+  area is its share of the Fe atoms. This assumes the same ⁵⁷Fe abundance
+  and the same Lamb–Mössbauer factor at every site, and a thin absorber.
+  **The isomer shift is not computed and is set to zero.** Every doublet
+  is centred at 0 mm/s, and every excess records `isomer_shift_mm_s: 0`
+  and says so in `notes`. A measured spectrum therefore matches only in
+  its splittings, not in its centre shifts. `--linewidth` is the FWHM of
+  each line, in mm/s.
+- `efg` (`--species`, `--efg-quantity c_q|eta`). The site-weighted
+  distribution of |C_Q| (MHz; a powder sees only its magnitude) or of η
+  (dimensionless): one Lorentzian of FWHM `--linewidth` per atom. It is a
+  distribution of parameters, not an NMR lineshape.
+- Refused: Fe in `efg` (57Fe has no quadrupolar NMR state; use
+  `mossbauer`), a species with no quadrupolar isotope
+  (`QUAD_EFG_MOMENTS` None, such as P, Cd or Te), any atom with no C_Q
+  (no moment known) or no splitting, and any species other than Fe in
+  `mossbauer`. Checked in `tests/test_sample_mossbauer_efg.py`: the doublet
+  positions from a hand-computed V_zz, the area fractions, a removed and a
+  moved Fe, the |C_Q| and η distributions, the concentration-scale-1 point
+  equal to the unscaled sum, and each refusal.
+
 **Run on real defects: doped NFPP.** Ti, Nb and Mo on Fe and the Na
 vacancy: 16 defect states and the bulk, 208 atoms each, PBE+U, summed at
 x = 0.05 in the reducing and the oxidising limit. The runs and
@@ -1597,8 +1630,9 @@ None is compared with a measured spectrum yet.
   Nb or Mo site to take the excess against, so `spec sample` has no route
   for them. Compare a dopant edge between cells, or with a reference
   compound.
-- **EFG.** `spec nmr parse` read all 17 cells. `spec sample` has no route
-  for quadrupolar parameters, so they are not summed. The ⁵⁷Fe quadrupole
+- **EFG.** `spec nmr parse` read all 17 cells. `spec sample` now has the
+  `mossbauer` and `efg` routes (below), but they have not been run on these
+  cells yet, so they are not summed. The ⁵⁷Fe quadrupole
   splittings are 2.45–3.46 mm/s, except for one Fe in each neutral
   Na-vacancy cell at 0.83 and 0.85 mm/s: the same Fe as the XPS shoulder.
 
@@ -1606,7 +1640,7 @@ None is compared with a measured spectrum yet.
 (`measured.agreement` can make one in Python, [`measured.md`](measured.md),
 but no figure or command does yet, and none has been made); a
 sum for a species the bulk does not have (a dopant's own XPS line or
-edge); routes for EFG, hyperfine and Mössbauer parameters, EELS, and EXAFS
+edge); routes for hyperfine parameters, EELS, and EXAFS
 (the site-resolved pattern of XAS, on χ(k)); a visibility table or scan
 for TAS; Raman absolute cross-sections; and the local field.
 

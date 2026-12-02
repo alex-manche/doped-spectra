@@ -31,7 +31,7 @@ __all__ = ["Spectrum", "SpectrumKind", "gaussian", "lorentzian"]
 # plain Spectrum.units string.
 SpectrumKind = Literal[
     "ir", "raman", "nmr", "xas", "xps", "optical", "photoemission", "pl", "exafs", "tas", "xrd",
-    "huang_rhys",
+    "huang_rhys", "mossbauer", "efg",
 ]
 
 
