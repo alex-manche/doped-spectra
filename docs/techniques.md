@@ -1394,6 +1394,7 @@ defects:
 | technique | ΔS per defect | S_bulk |
 |---|---|---|
 | UV-Vis | `absorption_cross_section`, cm² | α, cm⁻¹ |
+| EELS | V (ε_defect − ε_bulk), cm³, complex: summed as ε, then the loss taken (below) | −Im(1/ε_bulk) |
 | IR | each mode's integrated absorption on a Lorentzian, defect cell less bulk, cm² | α, cm⁻¹ |
 | Raman | activity relative to the bulk's strongest line, per volume | relative |
 | photoemission | weighted PDOS from `compare_bulk_defect_pdos`, defect cell less bulk | per cm³ |
@@ -1413,6 +1414,23 @@ not shift rigidly.
 
 - **Raman** gives relative intensities only. An absolute cross-section
   needs the laser frequency and resonance.
+- **EELS: sum ε, then take the loss.** The loss −Im(1/ε) is not linear in
+  N; ε is. `spec sample --technique eels` (`sample.eels_excess`) builds
+  ΔQ = V (ε_defect − ε_bulk) on the bulk's energies, the defect's ε
+  splined onto them as for the UV-Vis cross-section, and
+  `sample.transformed` gives −Im(1/(ε_bulk + Σ N f ΔQ)), with the rule of
+  `optical.energy_loss_function` (`optical.loss_function`) and no
+  broadening beyond the runs' own CSHIFT or η. `--component` as for UV-Vis.
+  The contributions written are the scaled per-defect losses,
+  N f V (L(ε_defect) − L(ε_bulk)); `non_additivity` (sample metadata, and
+  a summary in `checks`) is the sample less the bulk and those: what
+  summing the loss itself would get wrong. It falls with N at first
+  order, as the defect signal does, so relative to the signal it need not
+  vanish. Refused when either run has no real part of ε. The directories
+  are the LOPTICS (or GPAW) runs, under `dirs: {eels: ...}` or bare
+  charge states. `sample.transformed` takes any transform in
+  `sample.TRANSFORMS` (a route's `transform`), with the linear quantity in
+  each spectrum's `metadata["linear"]`.
 - **NMR, XPS, XAS** are site-resolved: the fraction of nuclei or absorbers
   a defect affects is N n_R / n_species, recorded. Sites beyond R are
   taken as the bulk's; one shifted by more than half a linewidth is
@@ -1425,6 +1443,19 @@ not shift rigidly.
   otherwise), and its excess is its spectrum less that site's. Where they
   are all one site (CdTe), that site is every absorber's own, and the bulk
   may be any cell of the host.
+- **XAS at a dopant's own edge** (`spec sample --technique xas
+  --dopant-edge Ti`): the host has no Ti, Nb or Mo site, so there is no
+  bulk spectrum and no excess per host absorber (the host-edge route
+  would divide by zero host absorbers, and now refuses, pointing here).
+  The sample's edge is the average over every dopant absorber:
+  Σ_X Σ_q N_X f_{X,q} Σ_sites μ_site / Σ_X Σ_q N_X f_{X,q} n_X, with n_X
+  the atoms of the element in X's cell, read from its structure and
+  checked against the sites' multiplicities. A cell with two dopants
+  counts both; doubling every concentration leaves the edge unchanged.
+  The bulk term is zero and the result says so in its `notes`. A defect
+  whose cell has no such atom adds to neither sum and is refused by name
+  (leave it out of the file); so is an element the host has, which is a
+  host edge (`sample.dopant_edge_average`, `DopantEdgeError`).
 - **NMR, XPS: each site against its own.** A host's inequivalent sites
   of one species sit at different shifts: NFPP's 15 O sites span 1.82 eV
   of O 1s. So the bulk's line is its sites' lines, each at its shift
@@ -1626,10 +1657,6 @@ None is compared with a measured spectrum yet.
   the sum keeps the range every site has: it trimmed 0.46 eV at the bottom
   and 1.13 eV at the top. Mo's Na and Fe sums needed 22 sites rerun
   ([`backends.md`](backends.md#when-a-site-gives-up-on-bad-counts)).
-- **The dopants' own K edges are parsed, not summed.** The bulk has no Ti,
-  Nb or Mo site to take the excess against, so `spec sample` has no route
-  for them. Compare a dopant edge between cells, or with a reference
-  compound.
 - **EFG.** `spec nmr parse` read all 17 cells. `spec sample` now has the
   `mossbauer` and `efg` routes (below), but they have not been run on these
   cells yet, so they are not summed. The ⁵⁷Fe quadrupole
@@ -1640,7 +1667,7 @@ None is compared with a measured spectrum yet.
 (`measured.agreement` can make one in Python, [`measured.md`](measured.md),
 but no figure or command does yet, and none has been made); a
 sum for a species the bulk does not have (a dopant's own XPS line or
-edge); routes for hyperfine parameters, EELS, and EXAFS
+edge); routes for hyperfine parameters, and EXAFS
 (the site-resolved pattern of XAS, on χ(k)); a visibility table or scan
 for TAS; Raman absolute cross-sections; and the local field.
 

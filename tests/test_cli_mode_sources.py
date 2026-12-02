@@ -257,7 +257,7 @@ def test_sample_help_does_not_list_pl_or_tas_as_mixtures(capsys):
     with pytest.raises(SystemExit):
         cli.main(["sample", "--help"])
     out = " ".join(capsys.readouterr().out.split())  # argparse wraps by terminal width
-    from doped_spectra.sample import ROUTES
+    from doped_spectra.sample import TECHNIQUES
 
-    assert "{" + ",".join(ROUTES) + "}" in out and "Not 'pl' or 'tas'" in out
-    assert not {"pl", "tas"} & set(ROUTES)
+    assert "{" + ",".join(TECHNIQUES) + "}" in out and "Not 'pl' or 'tas'" in out
+    assert "eels" in TECHNIQUES and not {"pl", "tas"} & set(TECHNIQUES)
