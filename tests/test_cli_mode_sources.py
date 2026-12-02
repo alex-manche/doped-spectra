@@ -256,7 +256,7 @@ def test_sample_refuses_a_filler_that_would_apply_to_no_directory(network, tmp_p
 def test_sample_help_does_not_list_pl_or_tas_as_mixtures(capsys):
     with pytest.raises(SystemExit):
         cli.main(["sample", "--help"])
-    out = capsys.readouterr().out
+    out = " ".join(capsys.readouterr().out.split())  # argparse wraps by terminal width
     from doped_spectra.sample import TECHNIQUES
 
     assert "{" + ",".join(TECHNIQUES) + "}" in out and "Not 'pl' or 'tas'" in out

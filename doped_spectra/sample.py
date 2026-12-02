@@ -63,6 +63,10 @@ option each becomes.
   dopant absorber in the sample, sum_X sum_q N_X f_{X,q} sum_sites mu_site
   / sum_X sum_q N_X f_{X,q} n_X, with n_X the absorbers in X's cell counted
   from its structure. No bulk term, no excess (``dopant_edge_average``).
+- Moessbauer, EFG: as NMR, from LEFG runs, each atom one line of area
+  one: a 57Fe quadrupole doublet at +-|Delta E_Q|/2 with the isomer shift
+  set to zero, or a Lorentzian at the atom's |C_Q| or eta
+  (``quadrupole_excess``).
 - TAS: ``tas.defects_transient_absorption`` already is the sample
   spectrum, through ``spec tas defect --defects`` and the same file.
 - PL: not applicable. Concentration scales the intensity, not the shape.
@@ -176,6 +180,9 @@ __all__ = [
     "xas_dopant_edge",
     "xas_dopant_edge_from_sites",
     "dopant_edge_average",
+    "quadrupole_excess",
+    "quadrupole_excess_from_results",
+    "QUADRUPOLE_QUANTITIES",
     "NOT_A_SAMPLE_SUM",
     "SAMPLE_DEFECT_KEYS",
     "Route",
@@ -1265,6 +1272,197 @@ def site_excess_from_rows(
     return excess, bulk_spectrum
 
 
+# ---------------------------------------------------------------------------
+# Quadrupole routes: 57Fe Moessbauer doublets and the NMR EFG (C_Q, eta)
+# ---------------------------------------------------------------------------
+
+#: What each quadrupole route sums: ``(value key, unit, Spectrum kind)``.
+#: ``mossbauer``: |Delta E_Q| of 57Fe in mm/s, Doppler velocity
+#: (``nmr.mossbauer_quadrupole_splitting_mm_s``); ``c_q``: |C_Q| = |e Q
+#: V_zz / h| in MHz (a powder measures its magnitude); ``eta``: the EFG
+#: asymmetry, dimensionless, 0 to 1.
+QUADRUPOLE_QUANTITIES = {
+    "mossbauer": ("splitting_mm_s", "mm/s", "mossbauer"),
+    "c_q": ("c_q_mhz", "MHz", "efg"),
+    "eta": ("eta", "1", "efg"),
+}
+
+#: The note every Moessbauer excess carries (docs/techniques.md).
+MOSSBAUER_NOTE = (
+    "Quadrupole doublets only: every 57Fe doublet is centred at zero velocity, because the isomer shift is not "
+    "computed (it needs the contact density at the nucleus and a calibration against measured shifts, which "
+    "this package does not do). Each site's area is its 57Fe count: equal natural abundance and equal "
+    "Lamb-Moessbauer factor at every Fe site, a thin absorber, a random powder (equal doublet lines)."
+)
+
+
+def _quadrupole_doublet(grid, splitting, linewidth):
+    """One 57Fe site's zero-field powder doublet, area one: two Lorentzians
+    of FWHM ``linewidth`` at -|Delta E_Q|/2 and +|Delta E_Q|/2 about a zero
+    isomer shift. Equal halves: the two 3/2 -> 1/2 transitions of a
+    randomly oriented thin absorber have equal intensity (P. Guetlich, E.
+    Bill, A. X. Trautwein, Moessbauer Spectroscopy and Transition Metal
+    Chemistry, Springer 2011, ch. 4, electric quadrupole interaction)."""
+    half = abs(float(splitting)) / 2.0
+    return 0.5 * (lorentzian(grid, -half, linewidth) + lorentzian(grid, half, linewidth))
+
+
+_quadrupole_doublet.description = "57Fe quadrupole doublet at +-|dE_Q|/2, isomer shift zero, Lorentzian halves"
+
+
+def _quadrupole_values(result, structure, species: str, quantity: str, where) -> dict[int, float]:
+    """``{atom: value}`` for every ``species`` atom of a parsed LEFG run,
+    refusing an atom without one."""
+    values = {}
+    for site in result.sites:
+        if structure[site.index].specie.symbol != species:
+            continue
+        if quantity == "mossbauer":
+            value = site.quadrupole_splitting_mm_s
+        elif quantity == "c_q":
+            value = None if site.c_q_mhz is None else abs(site.c_q_mhz)
+        else:
+            value = site.eta_efg
+        if value is None or not np.isfinite(value):
+            raise ValueError(
+                f"{where}: {species} atom {site.index} has no {QUADRUPOLE_QUANTITIES[quantity][0]}: "
+                + ("no quadrupole moment is known for it (set QUAD_EFG in the run, or add a sourced value "
+                   "to nmr.QUAD_EFG_MOMENTS)" if quantity == "c_q" else "it is not an LEFG run")
+            )
+        values[site.index] = float(value)
+    count = sum(1 for s in structure if s.specie.symbol == species)
+    if len(values) != count:
+        raise ValueError(f"{where}: {count - len(values)} of its {count} {species} atoms have no EFG")
+    return values
+
+
+def check_quadrupole_species(quantity: str, species: str) -> None:
+    """Refuse a species the route cannot observe. Moessbauer is 57Fe only
+    (the one isotope whose Q and E_gamma are in ``nmr``). The EFG route
+    needs a quadrupolar isotope (I > 1/2, ``nmr.QUAD_EFG_MOMENTS`` not
+    None); Fe has none: its 160 mb is the 57Fe Moessbauer state's."""
+    from .nmr import QUAD_EFG_MOMENTS
+
+    if quantity == "mossbauer":
+        if species != "Fe":
+            raise ValueError(f"Moessbauer here is 57Fe only, not {species}: no other isotope's excited-state Q "
+                             "and gamma energy are in the package")
+        return
+    if species == "Fe":
+        raise ValueError("Fe has no quadrupolar NMR isotope (57Fe is I = 1/2 in its ground state); its 160 mb is "
+                         "the Moessbauer state's: use --technique mossbauer")
+    if species in QUAD_EFG_MOMENTS and QUAD_EFG_MOMENTS[species] is None:
+        raise ValueError(f"{species} has no quadrupolar isotope (I <= 1/2, nmr.QUAD_EFG_MOMENTS), so it has no "
+                         "C_Q or eta to observe")
+
+
+def quadrupole_excess_from_results(
+    defect,
+    bulk,
+    *,
+    structure,
+    bulk_structure,
+    defect_frac_coords,
+    quantity: str,
+    species: str,
+    linewidth: float,
+    radius: float,
+    grid: np.ndarray | None = None,
+    record: dict | None = None,
+    where="the defect cell",
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` from two parsed LEFG runs (``nmr.NMRResult``).
+
+    ``quantity="mossbauer"``: each Fe atom is one 57Fe doublet of area one
+    at +-|Delta E_Q|/2 (mm/s, isomer shift zero, ``MOSSBAUER_NOTE``), so a
+    site's area fraction is its share of the Fe atoms. ``"c_q"``, ``"eta"``:
+    each ``species`` atom is one Lorentzian of area one at its |C_Q| (MHz)
+    or eta (dimensionless): a site-weighted distribution.
+
+    The sum is ``site_excess_from_rows``'s: the bulk's lines, area one;
+    each atom within ``radius`` of the defect moves from its own bulk
+    site's line (``geometry.pair_sites``) to its own; an atom the defect
+    cell has not (a vacancy, the site a substitution took) takes its line
+    away. Counting atoms is linear in N: N dS added to the bulk is the
+    sample's lines, with no remainder but the overlap of defects (part 3)."""
+    from .geometry import distance_table, pair_sites
+
+    if quantity not in QUADRUPOLE_QUANTITIES:
+        raise ValueError(f"quantity is one of {', '.join(QUADRUPOLE_QUANTITIES)}, not {quantity!r}")
+    check_quadrupole_species(quantity, species)
+    key, units, kind = QUADRUPOLE_QUANTITIES[quantity]
+    count = sum(1 for site in bulk_structure if site.specie.symbol == species)
+    if count == 0:
+        raise ValueError(f"the bulk has no {species}")
+    bulk_values = _quadrupole_values(bulk, bulk_structure, species, quantity, "the bulk")
+    own = _quadrupole_values(defect, structure, species, quantity, where)
+    frac = defect_frac_coords
+    rows = distance_table(structure, frac, list(own), [species] * len(own), list(own.values()), value_key=key)
+    pairing = pair_sites(structure, bulk_structure, species)
+    for label, cell, indices in (("removed from", bulk_structure, pairing["removed"]),
+                                 ("added to", structure, pairing["added"])):
+        beyond = [i for i in indices if cell.lattice.get_distance_and_image(frac, cell[i].frac_coords)[0] > radius]
+        if beyond:
+            raise ValueError(
+                f"{where}: {len(beyond)} {species} atom(s) {label} the defect cell lie beyond R = {radius:g} A "
+                "of the defect: the defect is not where its position says, or the two cells are not one supercell"
+            )
+    if quantity == "mossbauer":
+        about = {"isotope": "57Fe", "isomer_shift_mm_s": 0.0, "notes": MOSSBAUER_NOTE}
+    else:
+        about = {"notes": f"{species} {'|C_Q| (MHz)' if quantity == 'c_q' else 'EFG asymmetry eta'}: one "
+                          "Lorentzian of area one per atom, a site-weighted distribution, not a lineshape"}
+    record = {"quantity_summed": quantity, "value_units": units, **about,
+              "pairing": {"largest_displacement_ang": pairing["largest_displacement_ang"],
+                          "tolerance_ang": pairing["tolerance_ang"],
+                          "removed": pairing["removed"], "added": pairing["added"]},
+              **(record or {})}
+    partners = {row["site_index"]: pairing["partners"].get(row["site_index"]) for row in rows}
+    excess, bulk_spectrum = site_excess_from_rows(
+        rows, value_key=key, species=species, grid=grid, linewidth=linewidth, radius=radius,
+        species_density_cm3=count / (bulk_structure.volume * 1e-24), kind=kind, units=units,
+        volume_a3=structure.volume, record=record, bulk_shifts=bulk_values, partners=partners,
+        removed=pairing["removed"], line=_quadrupole_doublet if quantity == "mossbauer" else lorentzian)
+    # site_excess_from_rows names the technique by kind; this one's is the quantity's.
+    for spectrum in (excess, bulk_spectrum):
+        spectrum.metadata["technique"] = "MOSSBAUER" if quantity == "mossbauer" else f"EFG ({quantity})"
+    return excess, bulk_spectrum
+
+
+def quadrupole_excess(
+    defect_dir,
+    bulk_dir,
+    grid: np.ndarray | None = None,
+    *,
+    quantity: str,
+    species: str,
+    linewidth: float,
+    radius: float,
+    defect_frac_coords=None,
+    charge: int = 0,
+) -> tuple[Spectrum, Spectrum]:
+    """``quadrupole_excess_from_results`` for two LEFG run directories,
+    parsed with ``nmr.parse_nmr_calculation``. The EFG is a ground-state
+    density property and nothing here sits on an energy zero, so a charged
+    cell needs no alignment."""
+    from .nmr import parse_nmr_calculation
+
+    check_quadrupole_species(quantity, species)  # before any parse
+    defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
+    cells = {d: _structure_of(d) if any((d / n).exists() for n in ("POSCAR", "CONTCAR")) else None
+             for d in (defect_dir, bulk_dir)}
+    defect = parse_nmr_calculation(defect_dir, structure=cells[defect_dir])
+    bulk = parse_nmr_calculation(bulk_dir, structure=cells[bulk_dir])
+    structure = defect.structure or _structure_of(defect_dir)
+    bulk_structure = bulk.structure or _structure_of(bulk_dir)
+    frac = _defect_position(defect, defect_frac_coords, defect_dir)
+    return quadrupole_excess_from_results(
+        defect, bulk, structure=structure, bulk_structure=bulk_structure, defect_frac_coords=frac,
+        quantity=quantity, species=species, linewidth=linewidth, radius=radius, grid=grid, where=defect_dir,
+        record={"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir), "charge": charge,
+                "validity": {"defect": defect.validity, "bulk": bulk.validity}})
+
+
 def xas_excess(
     defect_dir,
     bulk_dir,
@@ -1846,6 +2044,16 @@ def _site_shift_route(technique, defect_dir, bulk_dir, options, *, charge, align
                              defect_frac_coords=defect_frac_coords, **options)
 
 
+def _quadrupole_route(technique, defect_dir, bulk_dir, options, *, charge, defect_frac_coords, **_):
+    options.pop("perturbed_radius", None)  # its R is the perturbed radius
+    if technique == "mossbauer":
+        quantity, options["species"] = "mossbauer", "Fe"
+    else:
+        quantity = options.pop("quantity", None) or "c_q"
+    return quadrupole_excess(defect_dir, bulk_dir, quantity=quantity, charge=charge,
+                             defect_frac_coords=defect_frac_coords, **options)
+
+
 def _xas_route(defect_dir, bulk_dir, options, *, alignment, **_):
     options.pop("perturbed_radius", None)  # its R is the perturbed radius
     dopant = options.pop("dopant_edge", None)
@@ -1876,6 +2084,15 @@ ROUTES: dict[str, Route] = {
                  flags={"linewidth": "linewidth", "species": "species", "level": "level", "radius": "radius"}),
     "xas": Route(_xas_route, sticks=False, defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
                  flags={"radius": "radius", "dopant_edge": "dopant_edge"}),
+    # 57Fe only: --linewidth is each doublet line's FWHM, mm/s.
+    "mossbauer": Route(functools.partial(_quadrupole_route, "mossbauer"), sticks=True, required=("linewidth",),
+                       defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
+                       flags={"linewidth": "linewidth", "radius": "radius"}),
+    # --efg-quantity c_q (|C_Q|, MHz; the default) or eta (dimensionless).
+    "efg": Route(functools.partial(_quadrupole_route, "efg"), sticks=True, required=("linewidth", "species"),
+                 defaults={"radius": _DEFAULT_SITE_RADIUS_ANG, "efg_quantity": "c_q"},
+                 flags={"linewidth": "linewidth", "species": "species", "radius": "radius",
+                        "efg_quantity": "quantity"}),
 }
 
 #: The techniques of ``ROUTES``, for what only needs their names.

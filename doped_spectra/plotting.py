@@ -158,6 +158,10 @@ _XLABELS = {
     # The Huang-Rhys spectral function of lineshape.py: sticks at the phonon
     # energies, in meV, not a photon-energy axis.
     "huang_rhys": "Phonon energy (meV)",
+    # sample.quadrupole_excess: 57Fe doublets on a Doppler-velocity axis,
+    # and the EFG site distribution (its default quantity, |C_Q|).
+    "mossbauer": "Velocity (mm/s)",
+    "efg": r"$|C_Q|$ (MHz)",
 }
 # This used to silently drift from core.SpectrumKind (it once had "pl" but
 # was missing "optical", while SpectrumKind had "optical" but was missing
