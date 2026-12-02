@@ -57,6 +57,12 @@ option each becomes.
   paired as NMR and XPS are, and an absorber the defect cell has not takes
   its bulk site's away. Where the bulk's absorbers are all one site, that
   site is every absorber's own.
+- XAS at a dopant's own edge (``dopant_edge``, ``--dopant-edge``): an
+  element the host has not (Ti, Nb, Mo in NFPP) has no bulk spectrum to
+  take an excess against. Its edge is the per-absorber average over every
+  dopant absorber in the sample, sum_X sum_q N_X f_{X,q} sum_sites mu_site
+  / sum_X sum_q N_X f_{X,q} n_X, with n_X the absorbers in X's cell counted
+  from its structure. No bulk term, no excess (``dopant_edge_average``).
 - TAS: ``tas.defects_transient_absorption`` already is the sample
   spectrum, through ``spec tas defect --defects`` and the same file.
 - PL: not applicable. Concentration scales the intensity, not the shape.
@@ -166,6 +172,10 @@ __all__ = [
     "site_excess_from_rows",
     "xas_excess",
     "xas_excess_from_sites",
+    "DopantEdgeError",
+    "xas_dopant_edge",
+    "xas_dopant_edge_from_sites",
+    "dopant_edge_average",
     "NOT_A_SAMPLE_SUM",
     "SAMPLE_DEFECT_KEYS",
     "Route",
@@ -1284,6 +1294,9 @@ def xas_excess(
     bulk_structure, defect_structure = _structure_of(bulk_dir), _structure_of(defect_dir)
     species = next(iter(bulk["sites"].values())).metadata.get("species")
     count = sum(1 for site in bulk_structure if site.specie.symbol == species)
+    if count == 0:
+        raise DopantEdgeError(f"{bulk_dir}: the bulk cell has no {species} atom, so there is no host absorber to "
+                              f"take an excess per; for a dopant's own edge use --dopant-edge {species}")
     sites, own, removed = defect["sites"], None, ()
     record = {"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir)}
     if len(bulk["sites"]) > 1:
@@ -1405,6 +1418,9 @@ def xas_excess_from_sites(
     from .charge import manual_alignment
     from .xas import require_aligned
 
+    if not absorber_density_cm3 > 0:
+        raise DopantEdgeError(f"the host's absorber density is {absorber_density_cm3!r} cm^-3: an edge the host has "
+                              "no absorber of has no excess per host absorber (use the dopant-edge route)")
     borrowed = sorted((float(s.metadata["distance_to_defect"]), index, s.metadata["shares_dir_with"])
                       for index, s in sites.items()
                       if s.metadata.get("shares_dir_with") is not None
@@ -1485,6 +1501,136 @@ def xas_excess_from_sites(
                              metadata={"quantity": f"bulk_{kind}_per_absorber", "intensity_units": "per absorber",
                                        "aligned": True, **record})
     return excess, bulk_spectrum
+
+
+class DopantEdgeError(ValueError):
+    """A dopant-edge XAS sum that cannot be made: the edge element is in the
+    host (use the host-edge route), absent from a defect cell, or held by no
+    defect of the sample, which would be a division by zero absorbers."""
+
+
+def xas_dopant_edge_from_sites(
+    sites: dict[int, Spectrum],
+    *,
+    absorbers_per_cell: int,
+    defect_volume_a3: float,
+    perturbed_radius: float,
+    alignment_eV: float | None = None,
+    record: dict | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(sum, zero)`` for a dopant's own edge in one defect cell: the sum
+    of its absorbers' spectra, sum_sites multiplicity * mu_site (per defect,
+    not per absorber), and a zero "bulk" on the same grid, since the host
+    has no such absorber. ``absorbers_per_cell``, the atoms of the element
+    in the cell's structure, is recorded as ``dopant_absorbers_per_defect``
+    and must equal the sites' multiplicities: every absorber is counted
+    once. ``dopant_edge_average`` divides the sample's sum by the
+    concentration-weighted absorber count. Charged cells must be aligned,
+    as for ``xas_excess_from_sites``."""
+    from .charge import manual_alignment
+    from .xas import require_aligned
+
+    if absorbers_per_cell <= 0:
+        raise DopantEdgeError("the defect cell has no absorber of the edge's element: it adds nothing to the "
+                              "dopant edge; leave it out of the sum")
+    if not sites:
+        raise DopantEdgeError("no absorber spectrum to sum")
+    quantities = {(s.kind, s.units) for s in sites.values()}
+    if len(quantities) > 1:
+        raise ValueError(f"the spectra are not one quantity: {sorted(quantities)}")
+    first = next(iter(sites.values()))
+    kind, units = first.kind, first.units
+    if alignment_eV and units != "eV":
+        raise ValueError(f"alignment_eV = {alignment_eV:g} eV shifts an energy zero; these spectra are on {units}")
+    sites = dict(sites)
+    if alignment_eV is not None:
+        alignment = manual_alignment(float(alignment_eV), source="defects file")
+        for index, spectrum in sites.items():
+            shifted = spectrum.shifted(alignment.delta_v_eV)
+            shifted.metadata.update(alignment.as_metadata())
+            sites[index] = shifted
+    require_aligned({f"site {i}": s for i, s in sites.items()}, caller="sample.xas_dopant_edge")
+    shared = sorted(i for i, s in sites.items() if s.metadata.get("shares_dir_with") is not None)
+    if shared:
+        raise DopantEdgeError(f"site(s) {shared} read another site's calculation (beyond the setup's max_radius): "
+                              "every dopant absorber needs its own; set the defect up with a larger --max-radius")
+    counted = sum(float(s.metadata.get("multiplicity", 1)) for s in sites.values())
+    if abs(counted - absorbers_per_cell) > 1e-9:
+        raise DopantEdgeError(f"the sites' multiplicities count {counted:g} absorbers and the cell has "
+                              f"{absorbers_per_cell}: each must be counted once")
+    grid, energy_record = _common_xas_grid({f"site {i}": s for i, s in sites.items()}, first, None, units)
+    total = sum(float(s.metadata.get("multiplicity", 1)) * np.interp(grid, s.positions, s.intensities)
+                for s in sites.values())
+    note = ("dopant edge: an element the host has not, so there is no bulk term and no excess; the sample "
+            "spectrum is the per-absorber average over every dopant absorber, weighted by concentration")
+    record = {"technique": kind.upper(), "species": first.metadata.get("species"), "dopant_edge": True,
+              "dopant_absorbers_per_defect": int(absorbers_per_cell), "alignment_eV": alignment_eV,
+              "notes": note, **energy_record, **(record or {})}
+    summed = _excess(grid, total, kind, units, volume_a3=defect_volume_a3, perturbed_radius=perturbed_radius,
+                     intensity_units="per defect (sum over its dopant absorbers)", record=record)
+    summed.metadata["quantity"] = "per_defect_dopant_edge_sum"
+    zero = Spectrum(positions=grid, intensities=np.zeros_like(grid), kind=kind, units=units, is_stick=False,
+                    metadata={"quantity": "no_bulk_term", "intensity_units": "per dopant absorber", "aligned": True,
+                              **record})
+    return summed, zero
+
+
+def xas_dopant_edge(defect_dir, bulk_dir, *, species: str, radius: float,
+                    alignment_eV: float | None = None) -> tuple[Spectrum, Spectrum]:
+    """``xas_dopant_edge_from_sites`` from a ``spec xas setup`` calculation
+    of ``species`` in the defect cell; the absorber count is the cell's
+    atoms of ``species``. Refused when the bulk cell has ``species`` (the
+    host-edge route applies) or the defect cell has none. ``radius`` is
+    only the perturbed radius of the overlap check."""
+    from .xas import parse_xas_calculation
+
+    defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
+    bulk_structure = _structure_of(bulk_dir)
+    if any(site.specie.symbol == species for site in bulk_structure):
+        raise DopantEdgeError(f"{bulk_dir}: the host has {species}, so its {species} edge is a host edge: sum it "
+                              "without --dopant-edge")
+    structure = _structure_of(defect_dir)
+    count = sum(1 for site in structure if site.specie.symbol == species)
+    if count == 0:
+        raise DopantEdgeError(f"{defect_dir}: {species} is in neither the host nor this defect cell: it has no "
+                              f"{species} absorber, so it adds nothing to the {species} edge; leave it out")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        defect = parse_xas_calculation(defect_dir)
+    found = {s.metadata.get("species") for s in defect["sites"].values()}
+    if found != {species}:
+        raise DopantEdgeError(f"{defect_dir}: its XAS calculation is of {sorted(map(str, found))}, not {species}")
+    return xas_dopant_edge_from_sites(defect["sites"], absorbers_per_cell=count,
+                                      defect_volume_a3=structure.volume, perturbed_radius=radius,
+                                      alignment_eV=alignment_eV,
+                                      record={"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir)})
+
+
+def dopant_edge_average(result: SampleSpectrum) -> SampleSpectrum:
+    """The sample's dopant edge per dopant absorber: ``sample_spectrum``'s
+    sum_X sum_q N_X f_{X,q} sum_sites mu (its bulk is zero) divided by
+    sum_X sum_q N_X f_{X,q} n_X, the dopant absorbers per cm^3. The
+    contributions are divided by the same total, so they add up to the
+    average. Refused when no defect holds an absorber."""
+    absorbers = sum(float(part.metadata["defect_concentration_cm-3"]) * float(part.metadata["fraction"])
+                    * float(part.metadata["dopant_absorbers_per_defect"]) for part in result.contributions.values())
+    if not absorbers > 0:
+        raise DopantEdgeError("no defect of the sample holds an absorber of this edge (zero concentration of "
+                              "dopant absorbers): there is no dopant edge to average")
+    note = result.bulk.metadata.get("notes")
+
+    def scaled(spectrum, quantity):
+        return Spectrum(positions=spectrum.positions, intensities=np.asarray(spectrum.intensities) / absorbers,
+                        kind=spectrum.kind, units=spectrum.units, is_stick=False,
+                        metadata={**spectrum.metadata, "quantity": quantity, "intensity_units": "per dopant absorber",
+                                  "dopant_absorbers_cm-3": absorbers, "notes": note})
+
+    sample = scaled(result.sample, "sample_dopant_edge")
+    contributions = {label: scaled(part, "dopant_edge_contribution") for label, part in result.contributions.items()}
+    checks = {**result.checks, "dopant_absorbers_cm-3": absorbers, "notes": note}
+    sample.metadata["checks"] = checks
+    return SampleSpectrum(sample=sample, bulk=result.bulk, contributions=contributions, excess=result.excess,
+                          checks=checks)
 
 
 def _common_xas_grid(spectra: dict, first_bulk, grid_eV, units: str = "eV") -> tuple[np.ndarray, dict]:
@@ -1702,6 +1848,9 @@ def _site_shift_route(technique, defect_dir, bulk_dir, options, *, charge, align
 
 def _xas_route(defect_dir, bulk_dir, options, *, alignment, **_):
     options.pop("perturbed_radius", None)  # its R is the perturbed radius
+    dopant = options.pop("dopant_edge", None)
+    if dopant:
+        return xas_dopant_edge(defect_dir, bulk_dir, species=dopant, radius=options["radius"], alignment_eV=alignment)
     return xas_excess(defect_dir, bulk_dir, alignment_eV=alignment, **options)
 
 
@@ -1726,7 +1875,7 @@ ROUTES: dict[str, Route] = {
                  required=("linewidth", "species", "level"), defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
                  flags={"linewidth": "linewidth", "species": "species", "level": "level", "radius": "radius"}),
     "xas": Route(_xas_route, sticks=False, defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
-                 flags={"radius": "radius"}),
+                 flags={"radius": "radius", "dopant_edge": "dopant_edge"}),
 }
 
 #: The techniques of ``ROUTES``, for what only needs their names.
@@ -1899,7 +2048,8 @@ def sample_from_file(technique: str, bulk_dir, file, *, temperature: float = 300
     transform = ROUTES[technique].transform if technique in ROUTES else None
     if transform is not None:
         return transformed(bulk, {name: excess[name] for name in states}, states, transform, metadata=metadata)
-    return sample_spectrum(bulk, {name: excess[name] for name in states}, states, metadata=metadata)
+    result = sample_spectrum(bulk, {name: excess[name] for name in states}, states, metadata=metadata)
+    return dopant_edge_average(result) if bulk.metadata.get("dopant_edge") else result
 
 
 def scan(technique: str, bulk_dir, file, parameter: str, values, *, temperature: float = 300.0,

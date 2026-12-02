@@ -1443,6 +1443,19 @@ not shift rigidly.
   otherwise), and its excess is its spectrum less that site's. Where they
   are all one site (CdTe), that site is every absorber's own, and the bulk
   may be any cell of the host.
+- **XAS at a dopant's own edge** (`spec sample --technique xas
+  --dopant-edge Ti`): the host has no Ti, Nb or Mo site, so there is no
+  bulk spectrum and no excess per host absorber (the host-edge route
+  would divide by zero host absorbers, and now refuses, pointing here).
+  The sample's edge is the average over every dopant absorber:
+  Σ_X Σ_q N_X f_{X,q} Σ_sites μ_site / Σ_X Σ_q N_X f_{X,q} n_X, with n_X
+  the atoms of the element in X's cell, read from its structure and
+  checked against the sites' multiplicities. A cell with two dopants
+  counts both; doubling every concentration leaves the edge unchanged.
+  The bulk term is zero and the result says so in its `notes`. A defect
+  whose cell has no such atom adds to neither sum and is refused by name
+  (leave it out of the file); so is an element the host has, which is a
+  host edge (`sample.dopant_edge_average`, `DopantEdgeError`).
 - **NMR, XPS: each site against its own.** A host's inequivalent sites
   of one species sit at different shifts: NFPP's 15 O sites span 1.82 eV
   of O 1s. So the bulk's line is its sites' lines, each at its shift
@@ -1611,10 +1624,6 @@ None is compared with a measured spectrum yet.
   the sum keeps the range every site has: it trimmed 0.46 eV at the bottom
   and 1.13 eV at the top. Mo's Na and Fe sums needed 22 sites rerun
   ([`backends.md`](backends.md#when-a-site-gives-up-on-bad-counts)).
-- **The dopants' own K edges are parsed, not summed.** The bulk has no Ti,
-  Nb or Mo site to take the excess against, so `spec sample` has no route
-  for them. Compare a dopant edge between cells, or with a reference
-  compound.
 - **EFG.** `spec nmr parse` read all 17 cells. `spec sample` has no route
   for quadrupolar parameters, so they are not summed. The ⁵⁷Fe quadrupole
   splittings are 2.45–3.46 mm/s, except for one Fe in each neutral
