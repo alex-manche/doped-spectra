@@ -2482,7 +2482,7 @@ _SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refract
                       "bulk_fc": "--bulk-fc", "cutoff": "--cutoff", "model": "--model", "device": "--device",
                       "mlip_validation": "--mlip-validation", "mlip_relax": "--mlip-relax",
                       "no_conservative_check": "--no-conservative-check", "model_head": "--model-head",
-                      "allow_level_mismatch": "--allow-level-mismatch"}
+                      "allow_level_mismatch": "--allow-level-mismatch", "dopant_edge": "--dopant-edge"}
 
 
 def _sample_options(args: argparse.Namespace) -> dict:
@@ -2707,6 +2707,9 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--radius", type=float, default=None,
                         help="NMR, XPS, XAS: the sites within R of the defect are its own (A, default 6; XAS: "
                              "at most the setup's --max-radius)")
+    parser.add_argument("--dopant-edge", default=None, metavar="ELEMENT",
+                        help="XAS: the edge of a dopant the host has not (e.g. Ti): the average over every dopant "
+                             "absorber, weighted by concentration; no bulk term, no excess")
     parser.add_argument("--perturbed-radius", type=float, default=None,
                         help="For the overlap check: the radius each defect perturbs (A; default half its "
                              "supercell's smallest width, or --radius)")
