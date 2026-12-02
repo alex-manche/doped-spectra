@@ -2482,11 +2482,12 @@ _SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refract
                       "bulk_fc": "--bulk-fc", "cutoff": "--cutoff", "model": "--model", "device": "--device",
                       "mlip_validation": "--mlip-validation", "mlip_relax": "--mlip-relax",
                       "no_conservative_check": "--no-conservative-check", "model_head": "--model-head",
-                      "allow_level_mismatch": "--allow-level-mismatch",
+                      "allow_level_mismatch": "--allow-level-mismatch", "dopant_edge": "--dopant-edge",
                       # paramagnetic_nmr
                       "shift_temperature": "--shift-temperature", "spin": "--spin", "g_electron": "--g-electron",
                       "core_polarisation": "--core-polarisation", "orbital_shift": "--orbital-shift",
                       "orbital_shift_source": "--orbital-shift-source", "bulk_shielding": "--bulk-shielding"}
+_SAMPLE_FLAG_NAMES["efg_quantity"] = "--efg-quantity"  # sample.ROUTES["efg"]
 
 
 def _sample_options(args: argparse.Namespace) -> dict:
@@ -2703,18 +2704,24 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
                         help="How much of a defect may sit in charge states with no directory before it is refused "
                              "(default 1e-3; recorded)")
     parser.add_argument("--linewidth", type=float, default=None,
-                        help="IR, Raman (cm^-1), NMR (ppm), XPS (eV): FWHM of every line, Lorentzian")
+                        help="IR, Raman (cm^-1), NMR (ppm), XPS (eV), Moessbauer (mm/s), EFG (MHz, or none "
+                             "for eta): FWHM of every line, Lorentzian")
     parser.add_argument("--refractive-index", type=float, default=None,
                         help="IR: the host's refractive index at these wavenumbers (default sqrt(eps_inf); recorded)")
-    parser.add_argument("--species", default=None, help="NMR, XPS: the element observed")
+    parser.add_argument("--species", default=None, help="NMR, XPS, EFG: the element observed")
     parser.add_argument("--level", default=None, help="XPS: the core level, e.g. 3d")
+    parser.add_argument("--efg-quantity", default=None, choices=("c_q", "eta"),
+                        help="EFG: the site distribution of |C_Q| (MHz, the default) or of eta (dimensionless)")
     parser.add_argument("--radius", type=float, default=None,
-                        help="NMR, XPS, XAS: the sites within R of the defect are its own (A, default 6; XAS: "
+                        help="NMR, XPS, XAS, Moessbauer, EFG: the sites within R of the defect are its own (A, default 6; XAS: "
                              "at most the setup's --max-radius)")
+    parser.add_argument("--dopant-edge", default=None, metavar="ELEMENT",
+                        help="XAS: the edge of a dopant the host has not (e.g. Ti): the average over every dopant "
+                             "absorber, weighted by concentration; no bulk term, no excess")
     parser.add_argument("--perturbed-radius", type=float, default=None,
                         help="For the overlap check: the radius each defect perturbs (A; default half its "
                              "supercell's smallest width, or --radius)")
-    parser.add_argument("--component", default="isotropic", help="UV-Vis: the dielectric component")
+    parser.add_argument("--component", default="isotropic", help="UV-Vis, EELS: the dielectric component")
     parser.add_argument("--bulk-tensors", default=None, help="Raman, atomic route: the bulk's tensors (as raman parse)")
     para = parser.add_argument_group(
         "paramagnetic_nmr", "Fermi-contact + orbital shifts by the Curie law (docs/paramagnetic.md); --bulk and each "

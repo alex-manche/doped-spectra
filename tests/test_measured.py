@@ -167,8 +167,8 @@ def test_an_unknown_key_is_refused_not_ignored(tmp_path):
 
 
 def test_a_technique_without_a_spectrum_kind_is_refused(tmp_path):
-    with pytest.raises(MeasuredDataError, match="mossbauer.*xas"):
-        read_measured(_sidecar(tmp_path, ROWS, technique="mossbauer"))
+    with pytest.raises(MeasuredDataError, match="neutron.*xas"):
+        read_measured(_sidecar(tmp_path, ROWS, technique="neutron"))
 
 
 @pytest.mark.parametrize("bad, match", [("", "empty"), ("abc", "not a number"), ("nan", "not finite")])

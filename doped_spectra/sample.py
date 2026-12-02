@@ -40,6 +40,9 @@ and the ``spec sample`` flags it takes, which it needs, and the builder
 option each becomes.
 
 - UV-Vis: ``optical.absorption_cross_section``, routed (cm^2).
+- EELS: not summed itself. The loss -Im(1/eps) is not linear in N; eps
+  is. ``eels_excess`` gives dQ = V (eps_defect - eps_bulk) (cm^3, complex),
+  and ``transformed`` sums eps and takes the loss of the sum (part 2b).
 - IR: one oscillator per mode, in absolute units (part 5): cm^2.
 - Raman: activities relative to the bulk's strongest line per volume. No
   absolute cross-section: that needs the laser frequency and resonance.
@@ -54,9 +57,37 @@ option each becomes.
   paired as NMR and XPS are, and an absorber the defect cell has not takes
   its bulk site's away. Where the bulk's absorbers are all one site, that
   site is every absorber's own.
+- XAS at a dopant's own edge (``dopant_edge``, ``--dopant-edge``): an
+  element the host has not (Ti, Nb, Mo in NFPP) has no bulk spectrum to
+  take an excess against. Its edge is the per-absorber average over every
+  dopant absorber in the sample, sum_X sum_q N_X f_{X,q} sum_sites mu_site
+  / sum_X sum_q N_X f_{X,q} n_X, with n_X the absorbers in X's cell counted
+  from its structure. No bulk term, no excess (``dopant_edge_average``).
+- Moessbauer, EFG: as NMR, from LEFG runs, each atom one line of area
+  one: a 57Fe quadrupole doublet at +-|Delta E_Q|/2 with the isomer shift
+  set to zero, or a Lorentzian at the atom's |C_Q| or eta
+  (``quadrupole_excess``).
 - TAS: ``tas.defects_transient_absorption`` already is the sample
   spectrum, through ``spec tas defect --defects`` and the same file.
 - PL: not applicable. Concentration scales the intensity, not the shape.
+
+2b. Sum what adds, then transform
+---------------------------------
+Where the measured quantity is a non-linear function T of one that adds
+in N (EELS: L = -Im(1/eps) of eps), the route names T (``Route.transform``,
+``TRANSFORMS``) and ``transformed`` gives
+
+    S_sample = T(Q_bulk + sum N f dQ),
+
+where dQ = V (Q_defect - Q_bulk) is the linear excess, carried beside each
+excess in ``metadata["linear"]``. The bulk is T(Q_bulk); a contribution is
+N f V (T(Q_defect) - T(Q_bulk)), the "scaled defect transform" a sum of the
+measured quantity itself would use. ``non_additivity`` is
+T(sum) - (T(Q_bulk) + sum of those): how wrong summing T would be. It
+goes to zero with N, at first order in N: T(Q + N dQ) is linear in N at
+small N, but its slope T'(Q) dQ is V (T(Q + dQ/V) - T(Q)) only when dQ/V
+is small. So relative to the defect signal it need not vanish
+(``checks["non_additivity"]``).
 
 3. Checks, recorded in the metadata
 -----------------------------------
@@ -134,6 +165,9 @@ __all__ = [
     "ir_integrated_absorption",
     "ir_excess",
     "optical_excess",
+    "eels_excess",
+    "TRANSFORMS",
+    "transformed",
     "raman_excess",
     "raman_excess_from_spectra",
     "photoemission_excess",
@@ -143,6 +177,13 @@ __all__ = [
     "paramagnetic_nmr_excess",
     "xas_excess",
     "xas_excess_from_sites",
+    "DopantEdgeError",
+    "xas_dopant_edge",
+    "xas_dopant_edge_from_sites",
+    "dopant_edge_average",
+    "quadrupole_excess",
+    "quadrupole_excess_from_results",
+    "QUADRUPOLE_QUANTITIES",
     "NOT_A_SAMPLE_SUM",
     "SAMPLE_DEFECT_KEYS",
     "Route",
@@ -196,6 +237,8 @@ class SampleSpectrum:
     contributions: dict[str, Spectrum]
     excess: dict[str, Spectrum]
     checks: dict = field(default_factory=dict)
+    #: ``transformed`` only: T(sum) - (T(bulk) + sum of contributions).
+    non_additivity: Spectrum | None = None
 
     @property
     def defect_signal(self) -> np.ndarray:
@@ -332,6 +375,99 @@ def sample_spectrum(
     sample = Spectrum(positions=positions, intensities=total, kind=bulk.kind, units=bulk.units, is_stick=False,
                       metadata=md)
     return SampleSpectrum(sample=sample, bulk=bulk, contributions=contributions, excess=excesses, checks=checks)
+
+
+def _energy_loss(eps: np.ndarray) -> np.ndarray:
+    from .optical import loss_function
+
+    return loss_function(eps)
+
+
+#: The named transforms of ``transformed`` (part 2b): the measured quantity
+#: from the linear one, ``{name: f(array) -> real array}``.
+TRANSFORMS: dict[str, Callable[[np.ndarray], np.ndarray]] = {
+    # EELS loss Im(-1/eps), the rule of optical.energy_loss_function
+    # (M. Dressel & G. Gruener, Electrodynamics of Solids).
+    "energy_loss": _energy_loss,
+}
+
+
+def _linear_of(spectrum: Spectrum, what: str) -> np.ndarray:
+    linear = spectrum.metadata.get("linear")
+    if linear is None:
+        raise ValueError(f"{what} carries no linear quantity (metadata['linear']) to sum before the transform")
+    values = np.asarray(linear["real"], dtype=float)
+    if linear.get("imag") is not None:
+        values = values + 1j * np.asarray(linear["imag"], dtype=float)
+    if values.shape != np.shape(spectrum.positions):
+        raise ValueError(f"{what}: its linear quantity is not on its own grid")
+    return values
+
+
+def _without_linear(spectrum: Spectrum) -> Spectrum:
+    md = {k: v for k, v in spectrum.metadata.items() if k != "linear"}
+    return Spectrum(positions=spectrum.positions, intensities=spectrum.intensities, kind=spectrum.kind,
+                    units=spectrum.units, is_stick=False, labels=None, metadata=md)
+
+
+def transformed(
+    bulk: Spectrum,
+    excess: dict[str, dict[int, Spectrum]],
+    states: dict,
+    transform: str,
+    *,
+    overlap_warning: float = OVERLAP_WARNING,
+    metadata: dict | None = None,
+) -> SampleSpectrum:
+    """T(Q_bulk + sum N_X f_{X,q} dQ_{X,q}) (part 2b): sum the quantity that
+    adds in N, then apply ``TRANSFORMS[transform]``.
+
+    ``bulk`` and each excess are as ``sample_spectrum`` takes them, their
+    intensities already the measured quantity (T(Q_bulk); V (T(Q_defect) -
+    T(Q_bulk)) per defect), with the linear one in ``metadata["linear"]``:
+    ``{"real": array, "imag": array or None}``, Q_bulk or dQ on the same
+    grid. Every check of ``sample_spectrum`` applies, the dilute-limit
+    refusal with them. The contributions are the scaled defect
+    transforms; the sample is T of the linear sum; ``non_additivity`` (a
+    Spectrum, summarised in ``checks``) is the sample less the bulk and
+    the contributions."""
+    if transform not in TRANSFORMS:
+        raise ValueError(f"no transform {transform!r}; the transforms are {', '.join(TRANSFORMS)}")
+    function = TRANSFORMS[transform]
+    bulk_linear = _linear_of(bulk, "the bulk")
+    plain_excess = {name: {q: _without_linear(d) for q, d in charges.items()} for name, charges in excess.items()}
+    summed = sample_spectrum(_without_linear(bulk), plain_excess, states, overlap_warning=overlap_warning,
+                             metadata=metadata)
+    labels = {_label(name, q): (name, q) for name, charges in excess.items() for q in charges}
+    linear_sum = bulk_linear
+    for label, part in summed.contributions.items():
+        name, charge = labels[label]
+        weight = float(part.metadata["defect_concentration_cm-3"]) * float(part.metadata["fraction"])
+        linear_sum = linear_sum + weight * _linear_of(excess[name][charge], f"the excess of {label}")
+    bulk_values = np.asarray(function(bulk_linear), dtype=float)
+    sample_values = np.asarray(function(linear_sum), dtype=float)
+    additive = bulk_values + sum((np.asarray(p.intensities, dtype=float) for p in summed.contributions.values()),
+                                 np.zeros_like(bulk_values))
+    difference = sample_values - additive
+    signal = float(np.max(np.abs(sample_values - bulk_values)))
+    worst = float(np.max(np.abs(difference)))
+    checks = {**summed.checks, "non_additivity": {
+        "transform": transform, "max_abs": worst, "relative_to_defect_signal": worst / signal if signal > 0 else 0.0,
+        "note": ("T(sum) - (T(bulk) + the scaled defect transforms): what summing the measured quantity itself "
+                 "would get wrong. It falls with N at first order, as the defect signal does (sample.py, part 2b)."),
+    }}
+    md = {**summed.sample.metadata, "checks": checks, "transform": transform,
+          "linear_quantity": bulk.metadata["linear"].get("quantity"), "non_additivity": difference}
+    positions = summed.sample.positions
+    sample = Spectrum(positions=positions, intensities=sample_values, kind=bulk.kind, units=bulk.units,
+                      is_stick=False, metadata=md)
+    bulk_out = Spectrum(positions=positions, intensities=bulk_values, kind=bulk.kind, units=bulk.units, is_stick=False,
+                        metadata=dict(summed.bulk.metadata))
+    non_additivity = Spectrum(positions=positions, intensities=difference, kind=bulk.kind, units=bulk.units,
+                              is_stick=False, metadata={"quantity": "non_additivity", "transform": transform,
+                                                        "intensity_units": bulk.metadata.get("intensity_units")})
+    return SampleSpectrum(sample=sample, bulk=bulk_out, contributions=summed.contributions, excess=summed.excess,
+                          checks=checks, non_additivity=non_additivity)
 
 
 def visibility_table(
@@ -588,6 +724,62 @@ def optical_excess(
                              kind="optical", units="eV", is_stick=False,
                              metadata={"quantity": "bulk_absorption_coefficient", "intensity_units": "cm^-1",
                                        "bulk_dir": str(bulk_dir), "component": component})
+    return excess, bulk_spectrum
+
+
+def eels_excess(
+    defect_dir,
+    bulk_dir,
+    *,
+    component: str = "isotropic",
+    local_field_effects: bool | None = None,
+    perturbed_radius: float | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for EELS (part 2b). Intensities are the loss
+    L = -Im(1/eps) (``optical.loss_function``, the rule of
+    ``energy_loss_function``): L(eps_bulk), and V (L(eps_defect) -
+    L(eps_bulk)) in cm^3 per defect. The linear quantity rides in
+    ``metadata["linear"]`` for ``transformed`` to sum: eps_bulk, and
+    dQ = V (eps_defect - eps_bulk) in cm^3. On the bulk's own energies
+    where the defect's cover them, the defect's eps splined onto them
+    (``optical._complex_eps``, as the UV-Vis cross-section); no
+    broadening beyond the runs' own (CSHIFT, eta). Refused when either
+    run has no real part of eps."""
+    from . import optical
+
+    defect = optical.parse_optical_calculation(defect_dir, local_field_effects=local_field_effects)
+    bulk = optical.parse_optical_calculation(bulk_dir, local_field_effects=local_field_effects)
+    for directory, diel in ((defect_dir, defect), (bulk_dir, bulk)):
+        eps1, eps2 = optical._eps1_eps2(diel, component)
+        if not np.all(np.isfinite(eps1)) or (not np.any(eps1) and np.any(eps2)):
+            raise ValueError(f"{directory}: the {component} dielectric function has no real part (eps1 missing or "
+                             "all zero). The loss -Im(1/eps) needs eps1 as well as eps2: rerun so that the real part "
+                             "is written (VASP LOPTICS writes both blocks)")
+    if defect.structure is None:
+        raise ValueError(f"{defect_dir}: no structure to take the supercell volume from")
+    lo, hi = float(defect.energies_eV.min()), float(defect.energies_eV.max())
+    grid = np.asarray(bulk.energies_eV, dtype=float)
+    grid = grid[(grid >= lo) & (grid <= hi)]
+    if grid.size < 2:
+        raise ValueError(f"the dielectric function of {defect_dir} covers {lo:.3g}-{hi:.3g} eV, outside the "
+                         "bulk's grid")
+    eps_bulk = optical._complex_eps(bulk, component, grid)
+    eps_defect = optical._complex_eps(defect, component, grid)
+    volume_a3 = float(defect.structure.volume)
+    volume_cm3 = volume_a3 * 1e-24
+    delta = volume_cm3 * (eps_defect - eps_bulk)
+    loss_bulk = optical.loss_function(eps_bulk)
+    radius = perturbed_radius or _half_width(defect.structure)
+    record = {"technique": "eels", "defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir), "component": component,
+              "linear": {"quantity": "dielectric_function_excess", "units": "cm^3", "real": delta.real,
+                         "imag": delta.imag}}
+    excess = _excess(grid, volume_cm3 * (optical.loss_function(eps_defect) - loss_bulk), "optical", "eV",
+                     volume_a3=volume_a3, perturbed_radius=radius, intensity_units="cm^3", record=record)
+    bulk_spectrum = Spectrum(positions=grid, intensities=loss_bulk, kind="optical", units="eV", is_stick=False,
+                             metadata={"quantity": "bulk_energy_loss_function", "intensity_units": "dimensionless",
+                                       "bulk_dir": str(bulk_dir), "component": component,
+                                       "linear": {"quantity": "dielectric_function", "units": "dimensionless",
+                                                  "real": eps_bulk.real, "imag": eps_bulk.imag}})
     return excess, bulk_spectrum
 
 
@@ -1280,6 +1472,197 @@ def paramagnetic_nmr_excess(
                                  bulk_shifts=bulk_values, partners=partners, removed=pairing["removed"])
 
 
+# ---------------------------------------------------------------------------
+# Quadrupole routes: 57Fe Moessbauer doublets and the NMR EFG (C_Q, eta)
+# ---------------------------------------------------------------------------
+
+#: What each quadrupole route sums: ``(value key, unit, Spectrum kind)``.
+#: ``mossbauer``: |Delta E_Q| of 57Fe in mm/s, Doppler velocity
+#: (``nmr.mossbauer_quadrupole_splitting_mm_s``); ``c_q``: |C_Q| = |e Q
+#: V_zz / h| in MHz (a powder measures its magnitude); ``eta``: the EFG
+#: asymmetry, dimensionless, 0 to 1.
+QUADRUPOLE_QUANTITIES = {
+    "mossbauer": ("splitting_mm_s", "mm/s", "mossbauer"),
+    "c_q": ("c_q_mhz", "MHz", "efg"),
+    "eta": ("eta", "1", "efg"),
+}
+
+#: The note every Moessbauer excess carries (docs/techniques.md).
+MOSSBAUER_NOTE = (
+    "Quadrupole doublets only: every 57Fe doublet is centred at zero velocity, because the isomer shift is not "
+    "computed (it needs the contact density at the nucleus and a calibration against measured shifts, which "
+    "this package does not do). Each site's area is its 57Fe count: equal natural abundance and equal "
+    "Lamb-Moessbauer factor at every Fe site, a thin absorber, a random powder (equal doublet lines)."
+)
+
+
+def _quadrupole_doublet(grid, splitting, linewidth):
+    """One 57Fe site's zero-field powder doublet, area one: two Lorentzians
+    of FWHM ``linewidth`` at -|Delta E_Q|/2 and +|Delta E_Q|/2 about a zero
+    isomer shift. Equal halves: the two 3/2 -> 1/2 transitions of a
+    randomly oriented thin absorber have equal intensity (P. Guetlich, E.
+    Bill, A. X. Trautwein, Moessbauer Spectroscopy and Transition Metal
+    Chemistry, Springer 2011, ch. 4, electric quadrupole interaction)."""
+    half = abs(float(splitting)) / 2.0
+    return 0.5 * (lorentzian(grid, -half, linewidth) + lorentzian(grid, half, linewidth))
+
+
+_quadrupole_doublet.description = "57Fe quadrupole doublet at +-|dE_Q|/2, isomer shift zero, Lorentzian halves"
+
+
+def _quadrupole_values(result, structure, species: str, quantity: str, where) -> dict[int, float]:
+    """``{atom: value}`` for every ``species`` atom of a parsed LEFG run,
+    refusing an atom without one."""
+    values = {}
+    for site in result.sites:
+        if structure[site.index].specie.symbol != species:
+            continue
+        if quantity == "mossbauer":
+            value = site.quadrupole_splitting_mm_s
+        elif quantity == "c_q":
+            value = None if site.c_q_mhz is None else abs(site.c_q_mhz)
+        else:
+            value = site.eta_efg
+        if value is None or not np.isfinite(value):
+            raise ValueError(
+                f"{where}: {species} atom {site.index} has no {QUADRUPOLE_QUANTITIES[quantity][0]}: "
+                + ("no quadrupole moment is known for it (set QUAD_EFG in the run, or add a sourced value "
+                   "to nmr.QUAD_EFG_MOMENTS)" if quantity == "c_q" else "it is not an LEFG run")
+            )
+        values[site.index] = float(value)
+    count = sum(1 for s in structure if s.specie.symbol == species)
+    if len(values) != count:
+        raise ValueError(f"{where}: {count - len(values)} of its {count} {species} atoms have no EFG")
+    return values
+
+
+def check_quadrupole_species(quantity: str, species: str) -> None:
+    """Refuse a species the route cannot observe. Moessbauer is 57Fe only
+    (the one isotope whose Q and E_gamma are in ``nmr``). The EFG route
+    needs a quadrupolar isotope (I > 1/2, ``nmr.QUAD_EFG_MOMENTS`` not
+    None); Fe has none: its 160 mb is the 57Fe Moessbauer state's."""
+    from .nmr import QUAD_EFG_MOMENTS
+
+    if quantity == "mossbauer":
+        if species != "Fe":
+            raise ValueError(f"Moessbauer here is 57Fe only, not {species}: no other isotope's excited-state Q "
+                             "and gamma energy are in the package")
+        return
+    if species == "Fe":
+        raise ValueError("Fe has no quadrupolar NMR isotope (57Fe is I = 1/2 in its ground state); its 160 mb is "
+                         "the Moessbauer state's: use --technique mossbauer")
+    if species in QUAD_EFG_MOMENTS and QUAD_EFG_MOMENTS[species] is None:
+        raise ValueError(f"{species} has no quadrupolar isotope (I <= 1/2, nmr.QUAD_EFG_MOMENTS), so it has no "
+                         "C_Q or eta to observe")
+
+
+def quadrupole_excess_from_results(
+    defect,
+    bulk,
+    *,
+    structure,
+    bulk_structure,
+    defect_frac_coords,
+    quantity: str,
+    species: str,
+    linewidth: float,
+    radius: float,
+    grid: np.ndarray | None = None,
+    record: dict | None = None,
+    where="the defect cell",
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` from two parsed LEFG runs (``nmr.NMRResult``).
+
+    ``quantity="mossbauer"``: each Fe atom is one 57Fe doublet of area one
+    at +-|Delta E_Q|/2 (mm/s, isomer shift zero, ``MOSSBAUER_NOTE``), so a
+    site's area fraction is its share of the Fe atoms. ``"c_q"``, ``"eta"``:
+    each ``species`` atom is one Lorentzian of area one at its |C_Q| (MHz)
+    or eta (dimensionless): a site-weighted distribution.
+
+    The sum is ``site_excess_from_rows``'s: the bulk's lines, area one;
+    each atom within ``radius`` of the defect moves from its own bulk
+    site's line (``geometry.pair_sites``) to its own; an atom the defect
+    cell has not (a vacancy, the site a substitution took) takes its line
+    away. Counting atoms is linear in N: N dS added to the bulk is the
+    sample's lines, with no remainder but the overlap of defects (part 3)."""
+    from .geometry import distance_table, pair_sites
+
+    if quantity not in QUADRUPOLE_QUANTITIES:
+        raise ValueError(f"quantity is one of {', '.join(QUADRUPOLE_QUANTITIES)}, not {quantity!r}")
+    check_quadrupole_species(quantity, species)
+    key, units, kind = QUADRUPOLE_QUANTITIES[quantity]
+    count = sum(1 for site in bulk_structure if site.specie.symbol == species)
+    if count == 0:
+        raise ValueError(f"the bulk has no {species}")
+    bulk_values = _quadrupole_values(bulk, bulk_structure, species, quantity, "the bulk")
+    own = _quadrupole_values(defect, structure, species, quantity, where)
+    frac = defect_frac_coords
+    rows = distance_table(structure, frac, list(own), [species] * len(own), list(own.values()), value_key=key)
+    pairing = pair_sites(structure, bulk_structure, species)
+    for label, cell, indices in (("removed from", bulk_structure, pairing["removed"]),
+                                 ("added to", structure, pairing["added"])):
+        beyond = [i for i in indices if cell.lattice.get_distance_and_image(frac, cell[i].frac_coords)[0] > radius]
+        if beyond:
+            raise ValueError(
+                f"{where}: {len(beyond)} {species} atom(s) {label} the defect cell lie beyond R = {radius:g} A "
+                "of the defect: the defect is not where its position says, or the two cells are not one supercell"
+            )
+    if quantity == "mossbauer":
+        about = {"isotope": "57Fe", "isomer_shift_mm_s": 0.0, "notes": MOSSBAUER_NOTE}
+    else:
+        about = {"notes": f"{species} {'|C_Q| (MHz)' if quantity == 'c_q' else 'EFG asymmetry eta'}: one "
+                          "Lorentzian of area one per atom, a site-weighted distribution, not a lineshape"}
+    record = {"quantity_summed": quantity, "value_units": units, **about,
+              "pairing": {"largest_displacement_ang": pairing["largest_displacement_ang"],
+                          "tolerance_ang": pairing["tolerance_ang"],
+                          "removed": pairing["removed"], "added": pairing["added"]},
+              **(record or {})}
+    partners = {row["site_index"]: pairing["partners"].get(row["site_index"]) for row in rows}
+    excess, bulk_spectrum = site_excess_from_rows(
+        rows, value_key=key, species=species, grid=grid, linewidth=linewidth, radius=radius,
+        species_density_cm3=count / (bulk_structure.volume * 1e-24), kind=kind, units=units,
+        volume_a3=structure.volume, record=record, bulk_shifts=bulk_values, partners=partners,
+        removed=pairing["removed"], line=_quadrupole_doublet if quantity == "mossbauer" else lorentzian)
+    # site_excess_from_rows names the technique by kind; this one's is the quantity's.
+    for spectrum in (excess, bulk_spectrum):
+        spectrum.metadata["technique"] = "MOSSBAUER" if quantity == "mossbauer" else f"EFG ({quantity})"
+    return excess, bulk_spectrum
+
+
+def quadrupole_excess(
+    defect_dir,
+    bulk_dir,
+    grid: np.ndarray | None = None,
+    *,
+    quantity: str,
+    species: str,
+    linewidth: float,
+    radius: float,
+    defect_frac_coords=None,
+    charge: int = 0,
+) -> tuple[Spectrum, Spectrum]:
+    """``quadrupole_excess_from_results`` for two LEFG run directories,
+    parsed with ``nmr.parse_nmr_calculation``. The EFG is a ground-state
+    density property and nothing here sits on an energy zero, so a charged
+    cell needs no alignment."""
+    from .nmr import parse_nmr_calculation
+
+    check_quadrupole_species(quantity, species)  # before any parse
+    defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
+    cells = {d: _structure_of(d) if any((d / n).exists() for n in ("POSCAR", "CONTCAR")) else None
+             for d in (defect_dir, bulk_dir)}
+    defect = parse_nmr_calculation(defect_dir, structure=cells[defect_dir])
+    bulk = parse_nmr_calculation(bulk_dir, structure=cells[bulk_dir])
+    structure = defect.structure or _structure_of(defect_dir)
+    bulk_structure = bulk.structure or _structure_of(bulk_dir)
+    frac = _defect_position(defect, defect_frac_coords, defect_dir)
+    return quadrupole_excess_from_results(
+        defect, bulk, structure=structure, bulk_structure=bulk_structure, defect_frac_coords=frac,
+        quantity=quantity, species=species, linewidth=linewidth, radius=radius, grid=grid, where=defect_dir,
+        record={"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir), "charge": charge,
+                "validity": {"defect": defect.validity, "bulk": bulk.validity}})
+
+
 def xas_excess(
     defect_dir,
     bulk_dir,
@@ -1309,6 +1692,9 @@ def xas_excess(
     bulk_structure, defect_structure = _structure_of(bulk_dir), _structure_of(defect_dir)
     species = next(iter(bulk["sites"].values())).metadata.get("species")
     count = sum(1 for site in bulk_structure if site.specie.symbol == species)
+    if count == 0:
+        raise DopantEdgeError(f"{bulk_dir}: the bulk cell has no {species} atom, so there is no host absorber to "
+                              f"take an excess per; for a dopant's own edge use --dopant-edge {species}")
     sites, own, removed = defect["sites"], None, ()
     record = {"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir)}
     if len(bulk["sites"]) > 1:
@@ -1430,6 +1816,9 @@ def xas_excess_from_sites(
     from .charge import manual_alignment
     from .xas import require_aligned
 
+    if not absorber_density_cm3 > 0:
+        raise DopantEdgeError(f"the host's absorber density is {absorber_density_cm3!r} cm^-3: an edge the host has "
+                              "no absorber of has no excess per host absorber (use the dopant-edge route)")
     borrowed = sorted((float(s.metadata["distance_to_defect"]), index, s.metadata["shares_dir_with"])
                       for index, s in sites.items()
                       if s.metadata.get("shares_dir_with") is not None
@@ -1510,6 +1899,136 @@ def xas_excess_from_sites(
                              metadata={"quantity": f"bulk_{kind}_per_absorber", "intensity_units": "per absorber",
                                        "aligned": True, **record})
     return excess, bulk_spectrum
+
+
+class DopantEdgeError(ValueError):
+    """A dopant-edge XAS sum that cannot be made: the edge element is in the
+    host (use the host-edge route), absent from a defect cell, or held by no
+    defect of the sample, which would be a division by zero absorbers."""
+
+
+def xas_dopant_edge_from_sites(
+    sites: dict[int, Spectrum],
+    *,
+    absorbers_per_cell: int,
+    defect_volume_a3: float,
+    perturbed_radius: float,
+    alignment_eV: float | None = None,
+    record: dict | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(sum, zero)`` for a dopant's own edge in one defect cell: the sum
+    of its absorbers' spectra, sum_sites multiplicity * mu_site (per defect,
+    not per absorber), and a zero "bulk" on the same grid, since the host
+    has no such absorber. ``absorbers_per_cell``, the atoms of the element
+    in the cell's structure, is recorded as ``dopant_absorbers_per_defect``
+    and must equal the sites' multiplicities: every absorber is counted
+    once. ``dopant_edge_average`` divides the sample's sum by the
+    concentration-weighted absorber count. Charged cells must be aligned,
+    as for ``xas_excess_from_sites``."""
+    from .charge import manual_alignment
+    from .xas import require_aligned
+
+    if absorbers_per_cell <= 0:
+        raise DopantEdgeError("the defect cell has no absorber of the edge's element: it adds nothing to the "
+                              "dopant edge; leave it out of the sum")
+    if not sites:
+        raise DopantEdgeError("no absorber spectrum to sum")
+    quantities = {(s.kind, s.units) for s in sites.values()}
+    if len(quantities) > 1:
+        raise ValueError(f"the spectra are not one quantity: {sorted(quantities)}")
+    first = next(iter(sites.values()))
+    kind, units = first.kind, first.units
+    if alignment_eV and units != "eV":
+        raise ValueError(f"alignment_eV = {alignment_eV:g} eV shifts an energy zero; these spectra are on {units}")
+    sites = dict(sites)
+    if alignment_eV is not None:
+        alignment = manual_alignment(float(alignment_eV), source="defects file")
+        for index, spectrum in sites.items():
+            shifted = spectrum.shifted(alignment.delta_v_eV)
+            shifted.metadata.update(alignment.as_metadata())
+            sites[index] = shifted
+    require_aligned({f"site {i}": s for i, s in sites.items()}, caller="sample.xas_dopant_edge")
+    shared = sorted(i for i, s in sites.items() if s.metadata.get("shares_dir_with") is not None)
+    if shared:
+        raise DopantEdgeError(f"site(s) {shared} read another site's calculation (beyond the setup's max_radius): "
+                              "every dopant absorber needs its own; set the defect up with a larger --max-radius")
+    counted = sum(float(s.metadata.get("multiplicity", 1)) for s in sites.values())
+    if abs(counted - absorbers_per_cell) > 1e-9:
+        raise DopantEdgeError(f"the sites' multiplicities count {counted:g} absorbers and the cell has "
+                              f"{absorbers_per_cell}: each must be counted once")
+    grid, energy_record = _common_xas_grid({f"site {i}": s for i, s in sites.items()}, first, None, units)
+    total = sum(float(s.metadata.get("multiplicity", 1)) * np.interp(grid, s.positions, s.intensities)
+                for s in sites.values())
+    note = ("dopant edge: an element the host has not, so there is no bulk term and no excess; the sample "
+            "spectrum is the per-absorber average over every dopant absorber, weighted by concentration")
+    record = {"technique": kind.upper(), "species": first.metadata.get("species"), "dopant_edge": True,
+              "dopant_absorbers_per_defect": int(absorbers_per_cell), "alignment_eV": alignment_eV,
+              "notes": note, **energy_record, **(record or {})}
+    summed = _excess(grid, total, kind, units, volume_a3=defect_volume_a3, perturbed_radius=perturbed_radius,
+                     intensity_units="per defect (sum over its dopant absorbers)", record=record)
+    summed.metadata["quantity"] = "per_defect_dopant_edge_sum"
+    zero = Spectrum(positions=grid, intensities=np.zeros_like(grid), kind=kind, units=units, is_stick=False,
+                    metadata={"quantity": "no_bulk_term", "intensity_units": "per dopant absorber", "aligned": True,
+                              **record})
+    return summed, zero
+
+
+def xas_dopant_edge(defect_dir, bulk_dir, *, species: str, radius: float,
+                    alignment_eV: float | None = None) -> tuple[Spectrum, Spectrum]:
+    """``xas_dopant_edge_from_sites`` from a ``spec xas setup`` calculation
+    of ``species`` in the defect cell; the absorber count is the cell's
+    atoms of ``species``. Refused when the bulk cell has ``species`` (the
+    host-edge route applies) or the defect cell has none. ``radius`` is
+    only the perturbed radius of the overlap check."""
+    from .xas import parse_xas_calculation
+
+    defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
+    bulk_structure = _structure_of(bulk_dir)
+    if any(site.specie.symbol == species for site in bulk_structure):
+        raise DopantEdgeError(f"{bulk_dir}: the host has {species}, so its {species} edge is a host edge: sum it "
+                              "without --dopant-edge")
+    structure = _structure_of(defect_dir)
+    count = sum(1 for site in structure if site.specie.symbol == species)
+    if count == 0:
+        raise DopantEdgeError(f"{defect_dir}: {species} is in neither the host nor this defect cell: it has no "
+                              f"{species} absorber, so it adds nothing to the {species} edge; leave it out")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        defect = parse_xas_calculation(defect_dir)
+    found = {s.metadata.get("species") for s in defect["sites"].values()}
+    if found != {species}:
+        raise DopantEdgeError(f"{defect_dir}: its XAS calculation is of {sorted(map(str, found))}, not {species}")
+    return xas_dopant_edge_from_sites(defect["sites"], absorbers_per_cell=count,
+                                      defect_volume_a3=structure.volume, perturbed_radius=radius,
+                                      alignment_eV=alignment_eV,
+                                      record={"defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir)})
+
+
+def dopant_edge_average(result: SampleSpectrum) -> SampleSpectrum:
+    """The sample's dopant edge per dopant absorber: ``sample_spectrum``'s
+    sum_X sum_q N_X f_{X,q} sum_sites mu (its bulk is zero) divided by
+    sum_X sum_q N_X f_{X,q} n_X, the dopant absorbers per cm^3. The
+    contributions are divided by the same total, so they add up to the
+    average. Refused when no defect holds an absorber."""
+    absorbers = sum(float(part.metadata["defect_concentration_cm-3"]) * float(part.metadata["fraction"])
+                    * float(part.metadata["dopant_absorbers_per_defect"]) for part in result.contributions.values())
+    if not absorbers > 0:
+        raise DopantEdgeError("no defect of the sample holds an absorber of this edge (zero concentration of "
+                              "dopant absorbers): there is no dopant edge to average")
+    note = result.bulk.metadata.get("notes")
+
+    def scaled(spectrum, quantity):
+        return Spectrum(positions=spectrum.positions, intensities=np.asarray(spectrum.intensities) / absorbers,
+                        kind=spectrum.kind, units=spectrum.units, is_stick=False,
+                        metadata={**spectrum.metadata, "quantity": quantity, "intensity_units": "per dopant absorber",
+                                  "dopant_absorbers_cm-3": absorbers, "notes": note})
+
+    sample = scaled(result.sample, "sample_dopant_edge")
+    contributions = {label: scaled(part, "dopant_edge_contribution") for label, part in result.contributions.items()}
+    checks = {**result.checks, "dopant_absorbers_cm-3": absorbers, "notes": note}
+    sample.metadata["checks"] = checks
+    return SampleSpectrum(sample=sample, bulk=result.bulk, contributions=contributions, excess=result.excess,
+                          checks=checks)
 
 
 def _common_xas_grid(spectra: dict, first_bulk, grid_eV, units: str = "eV") -> tuple[np.ndarray, dict]:
@@ -1669,6 +2188,9 @@ class Route:
     required: tuple[str, ...] = ()
     defaults: Mapping[str, object] = field(default_factory=dict)
     per_state: Callable[..., dict] | None = None
+    #: A key of ``TRANSFORMS`` when the measured quantity is not the one
+    #: that adds (part 2b): the sum is then ``transformed``'s.
+    transform: str | None = None
 
 
 #: A filler's flags, which complete a ``--displace-within`` defect
@@ -1687,6 +2209,10 @@ _DEFAULT_SITE_RADIUS_ANG = 6.0
 def _optical_route(defect_dir, bulk_dir, options, **_):
     radius = options.pop("perturbed_radius", None)
     return optical_excess(defect_dir, bulk_dir, perturbed_radius=radius, **options)
+
+
+def _eels_route(defect_dir, bulk_dir, options, **_):
+    return eels_excess(defect_dir, bulk_dir, **options)
 
 
 def _ir_route(defect_dir, bulk_dir, options, *, charge, born_from, **_):
@@ -1720,6 +2246,16 @@ def _photoemission_route(defect_dir, bulk_dir, options, **_):
 def _site_shift_route(technique, defect_dir, bulk_dir, options, *, charge, alignment, defect_frac_coords, **_):
     options.pop("perturbed_radius", None)  # their R is the perturbed radius
     return site_shift_excess(technique, defect_dir, bulk_dir, charge=charge, alignment_eV=alignment,
+                             defect_frac_coords=defect_frac_coords, **options)
+
+
+def _quadrupole_route(technique, defect_dir, bulk_dir, options, *, charge, defect_frac_coords, **_):
+    options.pop("perturbed_radius", None)  # its R is the perturbed radius
+    if technique == "mossbauer":
+        quantity, options["species"] = "mossbauer", "Fe"
+    else:
+        quantity = options.pop("quantity", None) or "c_q"
+    return quadrupole_excess(defect_dir, bulk_dir, quantity=quantity, charge=charge,
                              defect_frac_coords=defect_frac_coords, **options)
 
 
@@ -1757,6 +2293,9 @@ def _paramagnetic_nmr_route(defect_dir, bulk_dir, options, *, charge, defect_fra
 
 def _xas_route(defect_dir, bulk_dir, options, *, alignment, **_):
     options.pop("perturbed_radius", None)  # its R is the perturbed radius
+    dopant = options.pop("dopant_edge", None)
+    if dopant:
+        return xas_dopant_edge(defect_dir, bulk_dir, species=dopant, radius=options["radius"], alignment_eV=alignment)
     return xas_excess(defect_dir, bulk_dir, alignment_eV=alignment, **options)
 
 
@@ -1764,6 +2303,8 @@ def _xas_route(defect_dir, bulk_dir, options, *, alignment, **_):
 ROUTES: dict[str, Route] = {
     "optical": Route(_optical_route, sticks=False,
                      flags={"component": "component", "perturbed_radius": "perturbed_radius"}),
+    "eels": Route(_eels_route, sticks=False, transform="energy_loss",
+                  flags={"component": "component", "perturbed_radius": "perturbed_radius"}),
     "ir": Route(_ir_route, sticks=True, required=("linewidth",),
                 flags={"linewidth": "linewidth_cm1", "refractive_index": "refractive_index",
                        "perturbed_radius": "perturbed_radius", **_FILLER_FLAGS}),
@@ -1779,7 +2320,16 @@ ROUTES: dict[str, Route] = {
                  required=("linewidth", "species", "level"), defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
                  flags={"linewidth": "linewidth", "species": "species", "level": "level", "radius": "radius"}),
     "xas": Route(_xas_route, sticks=False, defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
-                 flags={"radius": "radius"}),
+                 flags={"radius": "radius", "dopant_edge": "dopant_edge"}),
+    # 57Fe only: --linewidth is each doublet line's FWHM, mm/s.
+    "mossbauer": Route(functools.partial(_quadrupole_route, "mossbauer"), sticks=True, required=("linewidth",),
+                       defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
+                       flags={"linewidth": "linewidth", "radius": "radius"}),
+    # --efg-quantity c_q (|C_Q|, MHz; the default) or eta (dimensionless).
+    "efg": Route(functools.partial(_quadrupole_route, "efg"), sticks=True, required=("linewidth", "species"),
+                 defaults={"radius": _DEFAULT_SITE_RADIUS_ANG, "efg_quantity": "c_q"},
+                 flags={"linewidth": "linewidth", "species": "species", "radius": "radius",
+                        "efg_quantity": "quantity"}),
     # Each state's spin and shielding cell come from the defects file (per_state).
     "paramagnetic_nmr": Route(
         _paramagnetic_nmr_route, sticks=True, per_state=_paramagnetic_nmr_state,
@@ -1800,8 +2350,15 @@ def _on_grid(spectrum: Spectrum, grid: np.ndarray, zero_outside: bool) -> Spectr
     order = np.argsort(spectrum.positions)
     x, y = np.asarray(spectrum.positions)[order], np.asarray(spectrum.intensities)[order]
     values = np.interp(grid, x, y, left=0.0, right=0.0) if zero_outside else np.interp(grid, x, y)
+    metadata = dict(spectrum.metadata)
+    linear = metadata.get("linear")
+    if linear is not None:  # a transformed route's linear quantity moves with it (part 2b)
+        metadata["linear"] = {**linear, **{
+            k: (np.interp(grid, x, np.asarray(linear[k], dtype=float)[order], left=0.0, right=0.0) if zero_outside
+                else np.interp(grid, x, np.asarray(linear[k], dtype=float)[order]))
+            for k in ("real", "imag") if linear.get(k) is not None}}
     return Spectrum(positions=grid, intensities=values, kind=spectrum.kind, units=spectrum.units, is_stick=False,
-                    labels=None, metadata=dict(spectrum.metadata))
+                    labels=None, metadata=metadata)
 
 
 def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = None,
@@ -1954,7 +2511,11 @@ def sample_from_file(technique: str, bulk_dir, file, *, temperature: float = 300
     metadata = {"technique": technique, "bulk_dir": str(bulk_dir), "defects_file": str(file.path),
                 "temperature_K": temperature, "max_dropped": max_dropped, "conditions": overrides or {},
                 **(gate.provenance() if built is None else {})}
-    return sample_spectrum(bulk, {name: excess[name] for name in states}, states, metadata=metadata)
+    transform = ROUTES[technique].transform if technique in ROUTES else None
+    if transform is not None:
+        return transformed(bulk, {name: excess[name] for name in states}, states, transform, metadata=metadata)
+    result = sample_spectrum(bulk, {name: excess[name] for name in states}, states, metadata=metadata)
+    return dopant_edge_average(result) if bulk.metadata.get("dopant_edge") else result
 
 
 def scan(technique: str, bulk_dir, file, parameter: str, values, *, temperature: float = 300.0,
