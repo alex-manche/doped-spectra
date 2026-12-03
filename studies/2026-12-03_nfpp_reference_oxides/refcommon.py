@@ -47,9 +47,9 @@ ARCHIVE = Path("/rds/projects/s/scanlodo-nexgenna/michael_archive/pyrophosphate"
 #: matched source relaxations of studies/2026-10-21_nfpp_irloc), plus the
 #: bulk supercell: between them every NFPP element. Read-only.
 PRODUCTION_POTCARS = {
-    "Ti": "Ti/Ti/SnB/Defect_calcs_nupfm",
-    "Nb": "Nb/Nb/SnB/Defects/Defect_calcs_final",
-    "Mo": "Mo/Mo/SnB/Defect_calcs_final",
+    "Ti": "Ti/Ti/SnB/Defect_calcs_nupfm/Ti_Fe_C1_O2.04_+1",
+    "Nb": "Nb/Nb/SnB/Defects/Defect_calcs_final/Nb_Fe_C1_O2.04_+1",
+    "Mo": "Mo/Mo/SnB/Defect_calcs_final/Mo_Fe_C1_O2.04_+1",
     "bulk": "Host/bulk_supercell_v66",
 }
 
