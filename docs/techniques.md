@@ -1098,12 +1098,20 @@ splitting — no simulated XPS lineshape is claimed).
 
 Each species is referenced against its own sites at the same level, so a
 **dopant** has no reference: a bulk cell does not contain it, and in a
-self-referenced cell its only site is the defect. Its shift is left out,
-with a warning, and listed under `unreferenced_species` in the spectrum's
-metadata; the host species are referenced as usual. A level only the
-dopant has (Nb's or Mo's 3d, in a host with no 3d) is dropped the same
-way. A reference that shares no species with the defect cell at all is
-refused, and so is a self-referencing radius that reaches every site.
+self-referenced cell its only site is the defect. Its shift is left out
+of the sticks, with a warning, and listed under `unreferenced_species` in
+the spectrum's metadata; the host species are referenced as usual. Its
+sites are kept, under `unreferenced_sites`, with their binding energies
+(minus the core eigenvalue, as parsed: NFPP's Ti 2p 436.04, Nb 3d 191.59,
+Mo 3d 214.38 eV), `aligned_binding_energy_eV` when an alignment is given,
+and `referenced: false`; `--rows-output` keeps their rows the same way,
+with `shift_eV: null`, and `xps plot --mode distance` leaves them out. A
+level only the dopant has (Nb's or Mo's 3d, in a host with no 3d) is
+handled the same way. Until this version they were dropped from both,
+while the warning said they were kept. A dopant's own line at a
+concentration is `spec sample --dopant-line` (below). A reference that
+shares no species with the defect cell at all is refused, and so is a
+self-referencing radius that reaches every site.
 
 ## UV-Vis/EELS needs a real k-mesh and a lot of empty bands
 
@@ -1457,6 +1465,55 @@ not shift rigidly.
   whose cell has no such atom adds to neither sum and is refused by name
   (leave it out of the file); so is an element the host has, which is a
   host edge (`sample.dopant_edge_average`, `DopantEdgeError`).
+- **XPS of a dopant's own line** (`spec sample --technique xps --level 3d
+  --dopant-line Mo --reference-compound moo2/xps --reference-alignment 0
+  [--reference-be 229.0]`; `--dopant-line` stands for `--species`): the
+  same average as the dopant edge, per dopant atom, of each atom's line
+  (a Lorentzian of FWHM `--linewidth`, area one) at its shift from a
+  reference compound of the element (MoO₂, MoO₃) set up with `spec xps
+  setup` at the same settings:
+
+    ΔE = (BE_atom + C_q) − (⟨BE⟩_ref + C_ref)
+
+  BE is minus the core eigenvalue, as `xps.py` parses it, and ⟨BE⟩_ref
+  the reference's mean over its atoms of the element. C_q is the defect
+  cell's alignment from the defects file (`alignment: {q: eV}`), applied
+  as for a host line (added to the binding energies, as `spec xps parse
+  --alignment` does; a charged cell needs one). C_ref is the reference
+  compound's, in the same convention, and has to be given: a host line is
+  referenced to the host's own sites, but two crystals share no far field,
+  so no alignment between them can be computed here. `--reference-alignment
+  0` takes each cell's own average electrostatic potential as its zero, as
+  VASP does, and is recorded as given; it is an approximation of order the
+  difference of the two compounds' mean potentials, which nothing here
+  measures. With `--reference-be`, the reference's measured binding energy
+  at that level, BE_ref,exp + ΔE is reported as each atom's absolute
+  binding energy and as the sample's mean (`checks.mean_binding_energy_eV`,
+  beside `mean_shift_eV`, the concentration-weighted mean over dopant
+  atoms); the spectrum's axis stays ΔE. The reference's path, formula,
+  mean, site spread, alignment and settings are recorded. Refused
+  (`sample.DopantLineError`): an element the host has (a host line), one
+  in neither host nor cell, no reference or one without the element or the
+  level, no `--reference-alignment`, `--species` another element, the
+  reference flags without `--dopant-line`, and a reference run at other
+  settings than the defect cell: another functional, U on an element both
+  have, ENCUT (one set and one at its POTCARs' default included), POTCAR
+  of an element both have (from the POTCAR or the OUTCAR's echo of it),
+  XPS method, or core-hole charge or treatment (the rules of
+  `pl_workflow.check_consistent_settings`). Spin is not compared: it is
+  the compound's own physics. What neither run records (no ENCUT in
+  either, as `spec xps setup` writes none by default; no POTCAR) is listed
+  under `not_compared` and warned about. A reference whose sites of the
+  element spread by more than half the linewidth (several oxidation
+  states) is warned about. Tests: `tests/test_sample_dopant_xps.py`.
+- **Lines on one grid** (XPS): every excess and the bulk are drawn again
+  on the sum's grid (`Route.common_grid`). Each builder's own grid reaches
+  its lines' range plus 20 linewidths, and padded with zeros onto a wider
+  sum's grid a substitution's excess left the Lorentzian tails of the line
+  it takes away unsubtracted: on NFPP the summed Fe 2p area was off by
+  2.6–4.5 × 10⁻⁵ from 1 − [dopant]/[Fe]. It now equals it to rounding
+  (`tests/test_sample.py`). NMR, Mössbauer and EFG sum their lines the
+  old way still.
 - **NMR, XPS: each site against its own.** A host's inequivalent sites
   of one species sit at different shifts: NFPP's 15 O sites span 1.82 eV
   of O 1s. So the bulk's line is its sites' lines, each at its shift
@@ -1698,8 +1755,7 @@ None is compared with a measured spectrum yet.
 
 **Not done:** a comparison of any sample sum with a measured spectrum
 (`measured.agreement` can make one in Python, [`measured.md`](measured.md),
-but no figure or command does yet, and none has been made); a
-sum for a dopant's own XPS line (its edge is `--dopant-edge`); routes for EXAFS
+but no figure or command does yet, and none has been made); routes for EXAFS
 (the site-resolved pattern of XAS, on χ(k)); a visibility table or scan
 for TAS; Raman absolute cross-sections; and the local field.
 

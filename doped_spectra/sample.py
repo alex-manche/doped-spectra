@@ -63,6 +63,14 @@ option each becomes.
   dopant absorber in the sample, sum_X sum_q N_X f_{X,q} sum_sites mu_site
   / sum_X sum_q N_X f_{X,q} n_X, with n_X the absorbers in X's cell counted
   from its structure. No bulk term, no excess (``dopant_edge_average``).
+- XPS of a dopant's own line (``dopant_line``, ``--dopant-line``): the
+  same average, per dopant atom, of each atom's line (area one) at its
+  shift against a named reference compound run at the same settings
+  (MoO2 for Mo), Delta E = (BE_atom + C_q) - (<BE>_ref + C_ref): C_q the
+  defect cell's alignment, as for a host line, C_ref the reference
+  cell's, given (two compounds share no far field to compute it from).
+  With the reference's measured binding energy, BE_ref,exp + Delta E is
+  the absolute one (``xps_dopant_line``, ``dopant_line_average``).
 - Moessbauer, EFG: as NMR, from LEFG runs, each atom one line of area
   one: a 57Fe quadrupole doublet at +-|Delta E_Q|/2 with the isomer shift
   set to zero, or a Lorentzian at the atom's |C_Q| or eta
@@ -181,6 +189,9 @@ __all__ = [
     "xas_dopant_edge",
     "xas_dopant_edge_from_sites",
     "dopant_edge_average",
+    "DopantLineError",
+    "xps_dopant_line",
+    "dopant_line_average",
     "quadrupole_excess",
     "quadrupole_excess_from_results",
     "QUADRUPOLE_QUANTITIES",
@@ -2042,25 +2053,310 @@ def dopant_edge_average(result: SampleSpectrum) -> SampleSpectrum:
     sum_X sum_q N_X f_{X,q} n_X, the dopant absorbers per cm^3. The
     contributions are divided by the same total, so they add up to the
     average. Refused when no defect holds an absorber."""
-    absorbers = sum(float(part.metadata["defect_concentration_cm-3"]) * float(part.metadata["fraction"])
-                    * float(part.metadata["dopant_absorbers_per_defect"]) for part in result.contributions.values())
-    if not absorbers > 0:
-        raise DopantEdgeError("no defect of the sample holds an absorber of this edge (zero concentration of "
-                              "dopant absorbers): there is no dopant edge to average")
+    return _per_dopant_average(
+        result, count_key="dopant_absorbers_per_defect", density_key="dopant_absorbers_cm-3",
+        per="per dopant absorber", quantity="dopant_edge", error=DopantEdgeError,
+        empty="no defect of the sample holds an absorber of this edge (zero concentration of dopant absorbers): "
+              "there is no dopant edge to average")
+
+
+def _per_dopant_average(result: SampleSpectrum, *, count_key: str, density_key: str, per: str, quantity: str,
+                        error: type, empty: str) -> SampleSpectrum:
+    """``result`` (a sum with no bulk term) divided by sum_X sum_q N_X
+    f_{X,q} n_X, the dopant atoms per cm^3, with n_X each contribution's
+    ``count_key``: ``dopant_edge_average``'s and ``dopant_line_average``'s
+    common step."""
+    atoms = sum(float(part.metadata["defect_concentration_cm-3"]) * float(part.metadata["fraction"])
+                * float(part.metadata[count_key]) for part in result.contributions.values())
+    if not atoms > 0:
+        raise error(empty)
     note = result.bulk.metadata.get("notes")
 
-    def scaled(spectrum, quantity):
-        return Spectrum(positions=spectrum.positions, intensities=np.asarray(spectrum.intensities) / absorbers,
+    def scaled(spectrum, name):
+        return Spectrum(positions=spectrum.positions, intensities=np.asarray(spectrum.intensities) / atoms,
                         kind=spectrum.kind, units=spectrum.units, is_stick=False,
-                        metadata={**spectrum.metadata, "quantity": quantity, "intensity_units": "per dopant absorber",
-                                  "dopant_absorbers_cm-3": absorbers, "notes": note})
+                        metadata={**spectrum.metadata, "quantity": name, "intensity_units": per,
+                                  density_key: atoms, "notes": note})
 
-    sample = scaled(result.sample, "sample_dopant_edge")
-    contributions = {label: scaled(part, "dopant_edge_contribution") for label, part in result.contributions.items()}
-    checks = {**result.checks, "dopant_absorbers_cm-3": absorbers, "notes": note}
+    sample = scaled(result.sample, f"sample_{quantity}")
+    contributions = {label: scaled(part, f"{quantity}_contribution") for label, part in result.contributions.items()}
+    checks = {**result.checks, density_key: atoms, "notes": note}
     sample.metadata["checks"] = checks
     return SampleSpectrum(sample=sample, bulk=result.bulk, contributions=contributions, excess=result.excess,
                           checks=checks)
+
+
+class DopantLineError(ValueError):
+    """A dopant-line XPS sum that cannot be made: the element is in the
+    host (its line is a host line), absent from a defect cell, held by no
+    defect of the sample, or the reference compound it is shifted against
+    is missing, lacks the element or level, or was not run at the defect
+    cells' settings."""
+
+
+def _titels(directory: Path) -> dict[str, str] | None:
+    """``{element: POTCAR TITEL}`` of a run, from its POTCAR or else the
+    OUTCAR's echo of it (the header, ``ir._TITEL_SCAN_LINES`` lines);
+    ``None`` when neither is there."""
+    from .from_doped import _potcar_element, potcar_titels
+    from .ir import _TITEL_SCAN_LINES
+
+    if (directory / "POTCAR").exists():
+        titels = potcar_titels(directory / "POTCAR")
+    elif (directory / "OUTCAR").exists():
+        titels = []
+        with open(directory / "OUTCAR", errors="replace") as handle:
+            for i, line in enumerate(handle):
+                if i >= _TITEL_SCAN_LINES:
+                    break
+                if line.strip().startswith("TITEL") and "=" in line:
+                    value = " ".join(line.split("=", 1)[1].split())
+                    if value and value not in titels:
+                        titels.append(value)
+    else:
+        return None
+    return {_potcar_element(t): t for t in titels} or None
+
+
+def reference_settings_check(defect_dir, reference_dir) -> dict:
+    """Refuse a reference compound run at other settings than the defect
+    cell whose dopant line is shifted against it, and record what was and
+    was not compared. The rules are ``pl_workflow.check_consistent_settings``'
+    for two runs that must share a level of theory: another functional,
+    another U on an element both cells have, another ENCUT (one set and one
+    left at its POTCARs' default included), another POTCAR for an element
+    both have. Also another XPS method (initial or final state) or, final
+    state, another core-hole charge or treatment. Spin is not compared: it
+    is the reference compound's own physics, not a setting (MoO2 is a
+    metal, the doped host need not be). What a directory does not record
+    (no ENCUT in either, no POTCAR or OUTCAR echo of one) is listed under
+    ``not_compared`` and warned about, not assumed equal."""
+    import yaml
+
+    from .pl_workflow import run_settings
+
+    defect_dir, reference_dir = Path(defect_dir), Path(reference_dir)
+    pair = f"{defect_dir} and the reference compound {reference_dir}"
+    settings = {}
+    for name, directory in (("defect", defect_dir), ("reference", reference_dir)):
+        try:
+            settings[name] = run_settings(directory)
+        except (FileNotFoundError, ValueError) as exc:
+            raise DopantLineError(f"{directory}: its settings cannot be read ({exc}), so whether the reference "
+                                  "compound was run at the defect cell's cannot be checked") from None
+        settings[name]["potcar"] = settings[name]["potcar"] or _titels(directory)
+        manifest = yaml.safe_load((directory / "xps_manifest.yaml").read_text())["provenance"]
+        settings[name]["xps"] = {key: manifest.get(key) for key in ("method", "level", "cl_z", "core_hole_method")
+                                 if key in manifest}
+    defect, reference = settings["defect"], settings["reference"]
+    if defect["xps"].get("method") != reference["xps"].get("method"):
+        raise DopantLineError(f"{pair} are not one XPS method: {defect['xps'].get('method')} and "
+                              f"{reference['xps'].get('method')}. An initial-state level and a final-state one "
+                              "differ by the screening of the core hole, which is no chemical shift.")
+    for key in ("cl_z", "core_hole_method"):
+        if defect["xps"].get(key) != reference["xps"].get(key):
+            raise DopantLineError(f"{pair} use different {key}: {defect['xps'].get(key)} and "
+                                  f"{reference['xps'].get(key)}.")
+    if defect["functional"] != reference["functional"]:
+        raise DopantLineError(f"{pair} use different functionals: {defect['functional']} and "
+                              f"{reference['functional']}. Core levels of two functionals are not one scale.")
+    elements = {s.specie.symbol for s in _structure_of(defect_dir)} & {s.specie.symbol for s in
+                                                                         _structure_of(reference_dir)}
+    for element in sorted(elements):
+        a, b = defect["hubbard_u"].get(element, 0.0), reference["hubbard_u"].get(element, 0.0)
+        if abs(a - b) > 1e-6:
+            raise DopantLineError(f"{pair} use different U on {element}: {a:g} and {b:g} eV.")
+    not_compared = []
+    if defect["encut_eV"] is None and reference["encut_eV"] is None:
+        not_compared.append("ENCUT: set in neither, so each ran at its own POTCARs' default, which need not be one")
+    elif defect["encut_eV"] is None or reference["encut_eV"] is None:
+        raise DopantLineError(f"{pair}: one sets ENCUT ({defect['encut_eV'] or reference['encut_eV']:g} eV) and "
+                              "the other runs at its POTCARs' default. Set the same ENCUT in both.")
+    elif abs(defect["encut_eV"] - reference["encut_eV"]) > 1e-6:
+        raise DopantLineError(f"{pair} use different ENCUT: {defect['encut_eV']:g} and "
+                              f"{reference['encut_eV']:g} eV.")
+    if defect["potcar"] is None or reference["potcar"] is None:
+        not_compared.append("POTCARs: no POTCAR, nor an OUTCAR echo of one, in one of them")
+    else:
+        for element in sorted(elements):
+            ours, theirs = defect["potcar"].get(element), reference["potcar"].get(element)
+            if ours is None or theirs is None:
+                not_compared.append(f"POTCAR of {element}: not listed in one of them")
+            elif ours != theirs:
+                raise DopantLineError(f"{pair} use different POTCARs for {element}: {ours!r} and {theirs!r}. "
+                                      "A core level is the POTCAR's frozen core: two of them are two scales.")
+    if not_compared:
+        warnings.warn(f"{pair}: not compared, since not recorded: {'; '.join(not_compared)}. Recorded.",
+                      stacklevel=3)
+    return {"defect": defect, "reference": reference, "compared_elements": sorted(elements),
+            "not_compared": not_compared}
+
+
+def _reference_level(reference_dir: Path, element: str, level: str) -> dict:
+    """The reference compound's mean ``element`` ``level`` binding energy
+    over its atoms (each reported site weighted by the atoms it stands
+    for, as ``xps.core_level_shifts`` takes a host's), with its formula
+    and spread."""
+    from .xps import parse_xps_calculation
+
+    structure = _structure_of(reference_dir)
+    if not any(site.specie.symbol == element for site in structure):
+        raise DopantLineError(f"{reference_dir}: the reference compound ({structure.composition.reduced_formula}) "
+                              f"has no {element}, so it is no reference for the {element} {level} line")
+    result = parse_xps_calculation(reference_dir, levels=[level], structure=structure)
+    values = {s.index: s.binding_energy_eV for s in result.sites if s.level == level and str(s.species) == element}
+    if not values:
+        raise DopantLineError(f"{reference_dir}: its XPS run reports no {element} {level} (set it up for {element}, "
+                              "and check the level's label: 3d, 2p, ...)")
+    atoms = _per_atom(values, result, structure, element, level, reference_dir)
+    energies = np.array(list(atoms.values()), dtype=float)
+    return {"reference_dir": str(reference_dir), "formula": structure.composition.reduced_formula,
+            "element": element, "level": level, "atoms": len(atoms),
+            "mean_binding_energy_eV": float(energies.mean()),
+            "site_spread_eV": float(energies.max() - energies.min())}
+
+
+def xps_dopant_line(
+    defect_dir,
+    bulk_dir,
+    grid: np.ndarray | None = None,
+    *,
+    element: str,
+    level: str,
+    linewidth: float,
+    radius: float,
+    reference_dir,
+    reference_alignment_eV: float | None,
+    reference_be_eV: float | None = None,
+    charge: int = 0,
+    alignment_eV: float | None = None,
+) -> tuple[Spectrum, Spectrum]:
+    """``(sum, zero)`` for the XPS line of a dopant the host has not, in one
+    defect cell: each ``element`` atom's line (a Lorentzian of FWHM
+    ``linewidth``, area one) at its shift against the reference compound,
+
+        Delta E = (BE_atom + C_q) - (<BE>_ref + C_ref),
+
+    summed over the cell's atoms of ``element`` (per defect, not per atom),
+    and a zero "bulk" on the same grid. BE is ``xps.py``'s binding energy,
+    minus the core eigenvalue; <BE>_ref the reference's mean over its atoms
+    of the element. C_q (``alignment_eV``) is the defect cell's potential
+    alignment, the defects file's ``alignment: {q: eV}``, added as it is to
+    a host line's binding energies (``site_shift_excess``,
+    ``xps.core_level_shifts``' ``alignment_shift``); a charged cell needs
+    one. C_ref (``reference_alignment_eV``) is the reference compound's, in
+    the same convention, and must be given: two compounds share no far
+    field, so nothing here can compute it, and 0 (each cell's own average
+    electrostatic potential as its zero, VASP's) is a choice to be stated,
+    not a default. With ``reference_be_eV``, the reference's measured
+    binding energy at this level, BE_ref,exp + Delta E is each atom's
+    absolute binding energy, recorded.
+
+    Refused (``DopantLineError``): ``element`` in the host, or in neither
+    the host nor this cell; a reference that is missing, lacks the element
+    or the level, or was run at other settings (``reference_settings_check``).
+    ``radius`` is only the perturbed radius of the overlap check."""
+    from .xps import core_level_shifts, parse_xps_calculation
+
+    defect_dir, bulk_dir = Path(defect_dir), Path(bulk_dir)
+    what = f"{element} {level}"
+    if any(site.specie.symbol == element for site in _structure_of(bulk_dir)):
+        raise DopantLineError(f"{bulk_dir}: the host has {element}, so its {what} line is a host line: sum it "
+                              "with --species, without --dopant-line")
+    structure = _structure_of(defect_dir)
+    count = sum(1 for site in structure if site.specie.symbol == element)
+    if count == 0:
+        raise DopantLineError(f"{defect_dir}: {element} is in neither the host nor this defect cell: it has no "
+                              f"{element} atom, so it adds nothing to the {what} line; leave it out")
+    if reference_dir is None:
+        raise DopantLineError(f"a dopant's {what} line has no host site to be shifted against: name the reference "
+                              f"compound's XPS run, an {element} compound run at the same settings "
+                              "(reference_dir=, CLI --reference-compound DIR)")
+    reference_dir = Path(reference_dir)
+    if not (reference_dir / "xps_manifest.yaml").exists():
+        raise DopantLineError(f"{reference_dir}: no xps_manifest.yaml, so it is not an XPS run of the reference "
+                              "compound ('spec xps setup' it, or 'spec xps manifest' a run made by hand)")
+    if reference_alignment_eV is None:
+        raise DopantLineError(
+            f"the reference compound {reference_dir} is another crystal than the defect cell's host, with no far "
+            "field in common, so no potential alignment between them can be computed here. Give the one you use "
+            "(reference_alignment_eV=, CLI --reference-alignment EV; 0 takes each cell's own average "
+            "electrostatic potential as its zero, as VASP does): it is recorded with the result."
+        )
+    if charge != 0 and alignment_eV is None:
+        raise DopantLineError(
+            f"{defect_dir} is a charged supercell (q = {charge:+d}), and its core levels sit on an energy zero "
+            "displaced from the bulk's by of order a volt. Give its alignment in the defects file "
+            "(alignment: {q: eV}), as for a host line."
+        )
+    defect = parse_xps_calculation(defect_dir, levels=[level], structure=structure)
+    settings = reference_settings_check(defect_dir, reference_dir)
+    reference = _reference_level(reference_dir, element, level)
+    if reference["site_spread_eV"] > linewidth / 2:
+        warnings.warn(f"{reference_dir}: its {what} sites spread over {reference['site_spread_eV']:.3g} eV, more "
+                      "than half the linewidth, so its mean is no one site's (several oxidation states?). Recorded.",
+                      stacklevel=3)
+    # One number for the reference, C_ref added to its mean as C_q is to
+    # each atom's binding energy: core_level_shifts' absolute mode.
+    shifted_zero = reference["mean_binding_energy_eV"] + float(reference_alignment_eV)
+    ours = {s.index for s in defect.sites if s.level == level and str(s.species) == element}
+    if not ours:
+        raise DopantLineError(f"{defect_dir}: its XPS run reports no {what} (set it up with {element} among its "
+                              "species)")
+    shifts = {i: v for i, v in core_level_shifts(defect, shifted_zero, level, alignment_shift=alignment_eV or 0.0)
+              .items() if i in ours}
+    # Every atom of the element, each counted once: a site stands for the
+    # atoms of its symmetry group, or the grouping is refused.
+    atoms = _per_atom(shifts, defect, structure, element, level, defect_dir)
+    if grid is None:
+        grid = _stick_grid([list(atoms.values())], linewidth)
+    grid = np.asarray(grid, dtype=float)
+    total = sum(lorentzian(grid, value, linewidth) for value in atoms.values())
+    note = ("dopant line: an element the host has not, so there is no bulk term and no excess; the sample "
+            "spectrum is the per-atom average over every dopant atom, weighted by concentration, on an axis of "
+            "shifts from the reference compound")
+    record = {
+        "technique": "XPS", "species": element, "level": level, "dopant_line": True, "linewidth": linewidth,
+        "dopant_atoms_per_defect": int(count), "defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir),
+        "charge": charge, "alignment_eV": alignment_eV,
+        "reference": {**reference, "alignment_eV": float(reference_alignment_eV),
+                      "alignment_source": "given (reference_alignment_eV, CLI --reference-alignment)",
+                      "binding_energy_eV": reference_be_eV, "settings": settings},
+        "shift_rule": "(BE_atom + alignment_eV) - (reference mean BE + reference alignment_eV)",
+        "dopant_shift_sum_eV": float(sum(atoms.values())),
+        "atoms": [{"atom_index": int(i), "shift_eV": float(v),
+                   "binding_energy_eV": None if reference_be_eV is None else float(reference_be_eV) + float(v)}
+                  for i, v in sorted(atoms.items())],
+        "notes": note,
+    }
+    summed = _excess(grid, total, "xps", "eV", volume_a3=structure.volume, perturbed_radius=radius,
+                     intensity_units="per defect (sum over its dopant atoms' lines, area one each)", record=record)
+    summed.metadata["quantity"] = "per_defect_dopant_line_sum"
+    zero = Spectrum(positions=grid, intensities=np.zeros_like(grid), kind="xps", units="eV", is_stick=False,
+                    metadata={"quantity": "no_bulk_term", "intensity_units": "per dopant atom", **record})
+    return summed, zero
+
+
+def dopant_line_average(result: SampleSpectrum) -> SampleSpectrum:
+    """The sample's dopant line per dopant atom: ``sample_spectrum``'s
+    sum_X sum_q N_X f_{X,q} sum_atoms L(E - Delta E_atom) (its bulk is
+    zero) divided by sum_X sum_q N_X f_{X,q} n_X, as
+    ``dopant_edge_average``. Recorded in ``checks``: the same average of
+    the atoms' shifts (``mean_shift_eV``), and with the reference's
+    measured binding energy, the absolute one (``mean_binding_energy_eV``)."""
+    out = _per_dopant_average(
+        result, count_key="dopant_atoms_per_defect", density_key="dopant_atoms_cm-3", per="per dopant atom",
+        quantity="dopant_line", error=DopantLineError,
+        empty="no defect of the sample holds an atom of this element (zero concentration of dopant atoms): there "
+              "is no dopant line to average")
+    shifts = sum(float(part.metadata["defect_concentration_cm-3"]) * float(part.metadata["fraction"])
+                 * float(part.metadata["dopant_shift_sum_eV"]) for part in result.contributions.values())
+    mean = shifts / out.checks["dopant_atoms_cm-3"]
+    reference = result.bulk.metadata.get("reference") or {}
+    absolute = reference.get("binding_energy_eV")
+    out.checks.update({"mean_shift_eV": mean, "reference": {k: v for k, v in reference.items() if k != "settings"},
+                       "mean_binding_energy_eV": None if absolute is None else float(absolute) + mean})
+    return out
 
 
 def _common_xas_grid(spectra: dict, first_bulk, grid_eV, units: str = "eV") -> tuple[np.ndarray, dict]:
@@ -2223,6 +2519,16 @@ class Route:
     #: A key of ``TRANSFORMS`` when the measured quantity is not the one
     #: that adds (part 2b): the sum is then ``transformed``'s.
     transform: str | None = None
+    #: Lines only: the builder takes ``grid=``, and ``build_excesses``
+    #: builds every excess, and the bulk, again on the sum's grid. Each
+    #: builder's own grid reaches only its lines' range plus 20 linewidths,
+    #: and a Lorentzian's tails do not end there: interpolated with zeros
+    #: outside, a narrower excess left the tails of the line it takes away
+    #: unsubtracted (NFPP Fe 2p: 2.6-4.5e-5 of its area).
+    common_grid: bool = False
+    #: ``{flag: required flag}``: a flag that, given, stands for a required
+    #: one (``--dopant-line Mo`` names the element ``--species`` would).
+    stands_for: Mapping[str, str] = field(default_factory=dict)
 
 
 #: A filler's flags, which complete a ``--displace-within`` defect
@@ -2289,6 +2595,33 @@ def _quadrupole_route(technique, defect_dir, bulk_dir, options, *, charge, defec
         quantity = options.pop("quantity", None) or "c_q"
     return quadrupole_excess(defect_dir, bulk_dir, quantity=quantity, charge=charge,
                              defect_frac_coords=defect_frac_coords, **options)
+
+
+#: The XPS route's dopant-line options (``xps_dopant_line``), by builder
+#: option; none but ``dopant_line`` applies without it.
+_DOPANT_LINE_OPTIONS = ("reference_dir", "reference_alignment_eV", "reference_be_eV")
+
+
+def _xps_route(defect_dir, bulk_dir, options, *, charge, alignment, defect_frac_coords, **_):
+    """A host line (``site_shift_excess``), or with ``dopant_line`` the
+    dopant's own (``xps_dopant_line``)."""
+    element = options.pop("dopant_line", None)
+    dopant = {key: options.pop(key, None) for key in _DOPANT_LINE_OPTIONS}
+    if not element:
+        given = [key for key, value in dopant.items() if value is not None]
+        if given:
+            raise DopantLineError(f"{', '.join(given)} belong to a dopant's own line: give dopant_line (CLI "
+                                  "--dopant-line ELEMENT), or leave them out")
+        return _site_shift_route("xps", defect_dir, bulk_dir, options, charge=charge, alignment=alignment,
+                                 defect_frac_coords=defect_frac_coords)
+    species = options.pop("species", None)
+    if species and species != element:
+        raise DopantLineError(f"--species {species} and --dopant-line {element}: the dopant line is of its own "
+                              "element; give one of them")
+    options.pop("perturbed_radius", None)  # its R is the perturbed radius
+    return xps_dopant_line(defect_dir, bulk_dir, options.pop("grid", None), element=element, level=options["level"],
+                           linewidth=options["linewidth"], radius=options["radius"], charge=charge,
+                           alignment_eV=alignment, **dopant)
 
 
 def _paramagnetic_nmr_state(file, name, charges) -> dict[int, dict]:
@@ -2377,9 +2710,14 @@ ROUTES: dict[str, Route] = {
     "nmr": Route(functools.partial(_site_shift_route, "nmr"), sticks=True, required=("linewidth", "species"),
                  defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
                  flags={"linewidth": "linewidth", "species": "species", "radius": "radius"}),
-    "xps": Route(functools.partial(_site_shift_route, "xps"), sticks=True,
+    # --dopant-line X: the line of a dopant the host has not, against a
+    # reference compound (xps_dopant_line); --species is then X.
+    "xps": Route(_xps_route, sticks=True, common_grid=True,
                  required=("linewidth", "species", "level"), defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
-                 flags={"linewidth": "linewidth", "species": "species", "level": "level", "radius": "radius"}),
+                 stands_for={"dopant_line": "species"},
+                 flags={"linewidth": "linewidth", "species": "species", "level": "level", "radius": "radius",
+                        "dopant_line": "dopant_line", "reference_compound": "reference_dir",
+                        "reference_alignment": "reference_alignment_eV", "reference_be": "reference_be_eV"}),
     "xas": Route(_xas_route, sticks=False, defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
                  flags={"radius": "radius", "dopant_edge": "dopant_edge"}),
     # 57Fe only: --linewidth is each doublet line's FWHM, mm/s.
@@ -2488,7 +2826,16 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
         step = min(float(np.min(np.diff(np.sort(sp.positions)))) for sp in bulks)
         if hi <= lo:
             raise ValueError("the spectra share no energy range")
-    grid = np.linspace(lo, hi, int(np.clip((hi - lo) / step, 2, 200000)) + 1)
+    redrawn = sticks and route.common_grid and options.get("grid") is not None
+    grid = options["grid"] if redrawn else np.linspace(lo, hi, int(np.clip((hi - lo) / step, 2, 200000)) + 1)
+    if sticks and route.common_grid and not redrawn:
+        # Every line drawn again on the sum's grid, not on its own
+        # builder's, cut at 20 linewidths and padded with zeros
+        # (Route.common_grid). This pass has warned of everything once.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return build_excesses(technique, bulk_dir, file, options={**options, "grid": grid},
+                                  allow_unconverged=allow_unconverged)
     bulk = _on_grid(bulks[0], grid, zero_outside=sticks)
     excess = {name: {q: _on_grid(d, grid, zero_outside=sticks) for q, d in charges.items()}
               for name, charges in built.items()}
@@ -2576,6 +2923,8 @@ def sample_from_file(technique: str, bulk_dir, file, *, temperature: float = 300
     if transform is not None:
         return transformed(bulk, {name: excess[name] for name in states}, states, transform, metadata=metadata)
     result = sample_spectrum(bulk, {name: excess[name] for name in states}, states, metadata=metadata)
+    if bulk.metadata.get("dopant_line"):
+        return dopant_line_average(result)
     return dopant_edge_average(result) if bulk.metadata.get("dopant_edge") else result
 
 

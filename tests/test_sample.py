@@ -528,6 +528,94 @@ def test_the_xps_route_on_a_host_with_two_o_sites(tmp_path):
     assert removed.metadata["removed_per_defect"] == 1 and removed.metadata["added_per_defect"] == 0
 
 
+def _write_atom_levels(path: Path, levels) -> None:
+    """An ICORELEVEL = 1 OUTCAR with each atom's own ``{level: eigenvalue}``."""
+    header = (" vasp.6.4.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
+              " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
+              " IBRION =     -1\n\n"
+              f"   number of dos      NEDOS =    301   number of ions     NIONS =      {len(levels)}\n")
+    lines = [" the core state eigenenergies are"]
+    lines += [f"      {i}- " + "  ".join(f"{label}  {value:.4f}" for label, value in atom.items())
+              for i, atom in enumerate(levels, start=1)]
+    lines.append(" E-fermi :   0.1302     XC(G=0):  -7.9677    alpha+bet : -5.0607")
+    path.write_text(header + "\n".join(lines) + "\n")
+
+
+def _rocksalt_fe_o():
+    """Fe4O4 in a 10 A cube: Fe on the fcc sites, every Fe one site."""
+    from pymatgen.core import Lattice, Structure
+
+    return Structure(Lattice.cubic(10.0), ["Fe"] * 4 + ["O"] * 4,
+                     [[0, 0, 0], [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5],
+                      [0.5, 0, 0], [0, 0.5, 0], [0, 0, 0.5], [0.5, 0.5, 0.5]])
+
+
+def _xps_run(directory: Path, structure, perturbed: dict | None = None, every_atom: bool = True) -> None:
+    """``spec xps setup`` of ``structure`` (on every atom, or its
+    inequivalent sites) and its OUTCAR: Fe 2p at -700 eV, O 1s at -500,
+    Ti 2p at -436.04, but for ``perturbed`` ``{atom: eigenvalue}``."""
+    import yaml
+
+    from doped_spectra.xps import generate_xps_calculation
+
+    generate_xps_calculation(structure, directory)
+    if every_atom:
+        manifest = yaml.safe_load((directory / "xps_manifest.yaml").read_text())
+        manifest["entries"] = [{"site_index": i, "species": s.specie.symbol, "multiplicity": 1,
+                                "distance_to_defect": None, "dir": "."} for i, s in enumerate(structure)]
+        (directory / "xps_manifest.yaml").write_text(yaml.safe_dump(manifest))
+    default = {"Fe": ("2p", -700.0), "O": ("1s", -500.0), "Ti": ("2p", -436.04)}
+    levels = []
+    for i, site in enumerate(structure):
+        label, value = default[site.specie.symbol]
+        levels.append({label: (perturbed or {}).get(i, value)})
+    _write_atom_levels(directory / "OUTCAR", levels)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize("substitution_first", [True, False])
+def test_the_xps_sum_draws_every_line_on_the_sums_grid(tmp_path, substitution_first):
+    """N9. Ti on Fe takes one Fe 2p line away and moves none (its three Fe
+    neighbours keep their binding energy); an O vacancy moves one Fe by
+    3 eV, so its lines, and the sum's grid, reach 3 eV further. On that
+    grid the substitution's contribution is exactly -c/c_Fe of the bulk
+    line, tails included, so the bulk plus it has the area 1 - c/c_Fe of
+    the bulk's to rounding. Each excess was drawn on its own builder's grid
+    (20 linewidths past its lines) and padded with zeros, so the tails of
+    the line taken away were not subtracted: on NFPP 2.6-4.5e-5 of the Fe
+    2p area. And the bulk line, from whichever defect came first, was cut
+    the same way."""
+    from doped_spectra.core import lorentzian
+
+    host = _rocksalt_fe_o()
+    _xps_run(tmp_path / "bulk", host, every_atom=False)
+    ti = host.copy()
+    ti.replace(0, "Ti")
+    _xps_run(tmp_path / "ti", ti)
+    vacancy = host.copy()
+    vacancy.remove_sites([4])  # O at (1/2, 0, 0): Fe 0, 1, 2 at 5 A, Fe 3 at 8.7 A
+    _xps_run(tmp_path / "vo", vacancy, {0: -703.0})
+    substitution = {"concentration": 2e20, "dark_charge": 0, "dirs": {0: "ti"}, "defect_frac_coords": [0, 0, 0]}
+    oxygen = {"concentration": 1e20, "dark_charge": 0, "dirs": {0: "vo"}, "defect_frac_coords": [0.5, 0, 0]}
+    order = {"Ti_Fe": substitution, "v_O": oxygen} if substitution_first else {"v_O": oxygen, "Ti_Fe": substitution}
+    path = tmp_path / "defects.yaml"
+    path.write_text(json.dumps({"defects": order}))
+    file = read_defects_file(path, defect_keys=sample.SAMPLE_DEFECT_KEYS, top_level_keys=sample.SAMPLE_TOP_LEVEL_KEYS)
+    linewidth = 0.5
+    result = sample.sample_from_file("xps", tmp_path / "bulk", file,
+                                     options={"linewidth": linewidth, "species": "Fe", "level": "2p", "radius": 7.5})
+    grid = result.sample.positions
+    # The vacancy's reach: 3 eV and 20 linewidths.
+    assert (grid[0], grid[-1]) == pytest.approx((-3.0 - 20 * linewidth, 3.0 + 20 * linewidth))
+    line = lorentzian(grid, 0.0, linewidth)
+    assert np.abs(result.bulk.intensities - line).max() < 1e-12 * line.max()
+    fraction = 2e20 / (4 / (host.volume * 1e-24))  # c_Ti / c_Fe
+    part = result.contributions["Ti_Fe, q = 0"].intensities
+    assert np.abs(part + fraction * line).max() < 1e-9 * fraction * line.max()
+    with_ti = np.trapezoid(result.bulk.intensities + part, grid) / np.trapezoid(result.bulk.intensities, grid)
+    assert with_ti == pytest.approx(1.0 - fraction, rel=1e-9)
+
+
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_the_xps_route_refuses_a_bulk_its_symmetry_cannot_explain(tmp_path):
     """The bulk reports one site per symmetry group, with its multiplicity.

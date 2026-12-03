@@ -1089,6 +1089,64 @@ def test_xps_parse_drops_a_level_only_the_dopant_has(cdte_supercell_contcar, tmp
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
+def test_xps_parse_keeps_a_dopant_with_its_binding_energy(cdte_supercell_contcar, tmp_path, capsys):
+    """N10. Nb_Cd against bulk CdTe: Nb has no reference, so no shift, but
+    its site survives the parse, in the spectrum's metadata and in the
+    distance table, with its binding energy (minus the eigenvalue, 191.59
+    eV as NFPP's Nb 3d), aligned by the cell's alignment too, and flagged
+    unreferenced. The warning said they were kept; they were dropped."""
+    bulk = Structure.from_file(str(cdte_supercell_contcar))
+    doped = bulk.copy()
+    doped.replace(0, "Nb")
+    doped_contcar = tmp_path / "Nb_Cd_CONTCAR"
+    doped.to(filename=str(doped_contcar), fmt="poscar")
+    values = {"Cd": "4d  -11.9000", "Te": "4d  -40.0000", "Nb": "3d  -191.5900  4p  -30.1000"}
+    for contcar, d in ((doped_contcar, tmp_path / "doped"), (cdte_supercell_contcar, tmp_path / "bulk")):
+        assert cli.main(["xps", "setup", "--structure", str(contcar), "--output-dir", str(d)]) == 0
+        written = Structure.from_file(str(d / "POSCAR"))
+        header = (" vasp.6.4.0 complex\n\n executed on             LinuxIFC date 2024.01.01\n\n"
+                  " number of bands    NBANDS=     64\n\n total plane-waves  NPLWV =     100000\n\n"
+                  " IBRION =     -1\n\n"
+                  f"   number of dos      NEDOS =    301   number of ions     NIONS =      {len(written)}\n")
+        lines = [" the core state eigenenergies are"] + [
+            f"      {i}- {values[s.specie.symbol]}" for i, s in enumerate(written, start=1)]
+        lines.append(" E-fermi :   0.1302     XC(G=0):  -7.9677    alpha+bet : -5.0607")
+        (d / "OUTCAR").write_text(header + "\n".join(lines) + "\n")
+    nb = next(i for i, s in enumerate(Structure.from_file(str(tmp_path / "doped" / "POSCAR")))
+              if s.specie.symbol == "Nb")
+    frac = [float(x) for x in Structure.from_file(str(tmp_path / "doped" / "POSCAR"))[nb].frac_coords]
+
+    out, rows_path = tmp_path / "xps.json", tmp_path / "rows.json"
+    assert cli.main([
+        "xps", "parse", "--dir", str(tmp_path / "doped"), "--reference", str(tmp_path / "bulk"),
+        "--alignment", "0.1", "--output", str(out), "--rows-output", str(rows_path),
+        "--defect-frac-coords", *map(str, frac),
+    ]) == 0
+    assert "2 unreferenced site(s) kept" in capsys.readouterr().out  # Nb 3d and Nb 4p
+    data = json.loads(out.read_text())
+    assert data["metadata"]["unreferenced_species"] == {"3d": ["Nb"], "4p": ["Nb"]}
+    kept = {site["level"]: site for site in data["metadata"]["unreferenced_sites"]}
+    assert kept["3d"] == {"site_index": nb, "species": "Nb", "level": "3d", "multiplicity": 1,
+                          "binding_energy_eV": pytest.approx(191.59), "referenced": False,
+                          "aligned_binding_energy_eV": pytest.approx(191.69)}
+    assert kept["4p"]["binding_energy_eV"] == pytest.approx(30.1)
+    # The host's sites are referenced as before: every atom but the Nb.
+    assert sum(data["intensities"]) == len(bulk) - 1
+
+    rows = json.loads(rows_path.read_text())
+    dopant = [row for row in rows if row["species"] == "Nb"]
+    assert {row["level"] for row in dopant} == {"3d", "4p"}
+    for row in dopant:
+        assert row["referenced"] is False and row["shift_eV"] is None
+        assert row["distance_ang"] == pytest.approx(0.0, abs=1e-6)
+    assert next(r for r in dopant if r["level"] == "3d")["binding_energy_eV"] == pytest.approx(191.59)
+    assert all("shift_eV" in row and row.get("referenced", True) for row in rows if row["species"] != "Nb")
+    # The table still plots: the dopant has no shift to plot.
+    figure = tmp_path / "distance.png"
+    assert cli.main(["xps", "plot", "--mode", "distance", "--input", str(rows_path), "--output", str(figure)]) == 0
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
 def test_xps_parse_refuses_a_reference_with_none_of_the_species(cdte_supercell_contcar, tmp_path, capsys):
     """Skipping a dopant is fine; a reference sharing no species at all is
     the wrong reference, and an empty spectrum would hide that."""
