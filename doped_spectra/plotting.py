@@ -129,6 +129,7 @@ __all__ = [
     "plot_tas",
     "plot_tas_map",
     "plot_tas_kinetics",
+    "plot_measured_overlay",
 ]
 
 _XLABELS = {
@@ -2408,6 +2409,200 @@ def plot_sample_series(
 _SCAN_NAMES = {"annealing_temperature": "Annealing temperature (K)", "chempot_limit": "Chemical-potential limit",
                "dark_fermi_level": "Fermi level (eV above the VBM)",
                "concentration_scale": "Concentration scale (times the file's totals)"}
+
+
+# ---------------------------------------------------------------------------
+# A computed spectrum over a measured one (measured.agreement)
+# ---------------------------------------------------------------------------
+
+#: The x unit each kind's _XLABELS entry names (measured.X_UNITS spelling);
+#: an axis in another unit gets a plain label with its own.
+_XLABEL_UNITS = {"ir": "cm-1", "raman": "cm-1", "nmr": "ppm", "xas": "eV", "xps": "eV", "optical": "eV",
+                 "photoemission": "eV", "pl": "eV", "exafs": "A^-1", "tas": "eV", "xrd": "deg", "huang_rhys": "meV",
+                 "mossbauer": "mm/s", "efg": "MHz"}
+assert set(_XLABEL_UNITS) == set(get_args(SpectrumKind)), "every SpectrumKind needs its label's unit here"
+#: Drawn with x decreasing to the right, as they are measured and published:
+#: chemical shift (as plot_comparison draws NMR) and binding energy.
+_REVERSED_X = {"nmr", "xps"}
+_NORMALISED_YLABELS = {"none": "Intensity (as given)", "max": "Intensity (largest = 1)",
+                       "area": "Intensity (area = 1)", "edge_step": "Intensity (edge step = 1)",
+                       "host_peak": "Intensity (host peak = 1)"}
+
+
+def _overlay_metrics_line(label: str, metrics) -> str:
+    """One line of the overlay's metrics (``measured.Metrics``)."""
+    if metrics.points < 3:
+        return f"{label}: no overlap ({metrics.points} measured points covered)"
+
+    def number(value) -> str:
+        return "n/a" if value is None else f"{value:.3f}"
+
+    found = len(metrics.matched) + len(metrics.unmatched_measured)
+    return (f"{label}: r = {number(metrics.pearson_r)}, nRMS = {number(metrics.nrms)}, "
+            f"max dev. = {number(metrics.max_deviation)}, peaks {len(metrics.matched)}/{found}")
+
+
+def _computed_color(computed) -> str:
+    """The computed curve's colour: its defects' kind colour when they are
+    all of one kind (a dopant line or edge is extrinsic), else the first
+    series colour. The experiment keeps the ink."""
+    from ._spectra_style import kind_color
+    from .sample import SampleSpectrum
+
+    spectrum = computed.sample if isinstance(computed, SampleSpectrum) else computed
+    md = spectrum.metadata or {}
+    if md.get("dopant_line") or md.get("dopant_edge"):
+        return kind_color("extrinsic")
+    kinds = {(d or {}).get("kind") for d in ((md.get("checks") or {}).get("defects") or {}).values()}
+    if len(kinds) == 1 and None not in kinds:
+        return kind_color(kinds.pop())
+    return PALETTE["blue"]
+
+
+@styled_plot(family="spectrum")
+def plot_measured_overlay(
+    computed,
+    measured: Spectrum,
+    *,
+    result=None,
+    tolerance: float | None = None,
+    computed_label: str = "computed",
+    measured_label: str = "measured",
+    markers: bool | None = None,
+    show_unshifted: bool = True,
+    xlim: tuple[float, float] | None = None,
+    axes=None,
+    style_file: str | None = None,
+    filename: str | None = None,
+    **rules,
+) -> np.ndarray:
+    """A computed spectrum over a measured one (``measured.agreement``),
+    with the residual below.
+
+    Above: the measured spectrum in the ink colour (open markers, or a thin
+    line for more than 200 points) and the computed one after the stated
+    alignment and normalisation; with a non-zero shift, the computed curve
+    at zero shift as well, dotted. Below: measured - computed on the
+    measured points (``measured.residual``), at the shift and, dashed, at
+    zero shift. Above the axes, the metrics at the stated alignment and at
+    zero shift, always both, so a shift cannot hide a disagreement
+    (``gid="agreement-metrics"``). Under the figure, the source, DOI and
+    rules (``measured.caption``, ``gid="measured-caption"``). XPS and NMR
+    run with x decreasing to the right. The x range is the measured one
+    (or ``x_range``) unless ``xlim`` is given.
+
+    Parameters
+    ----------
+    computed
+        A continuous ``Spectrum`` or ``sample.SampleSpectrum``. An XPS
+        dopant line with the reference's measured binding energy goes on
+        absolute binding energy (``measured.absolute_axis``).
+    measured
+        ``measured.read_measured``'s spectrum, in the computed one's units.
+    result
+        An ``Agreement`` already made from these two; otherwise
+        ``tolerance`` and ``**rules`` (``alignment``, ``shift``,
+        ``normalisation``, ... as ``measured.agreement``) make one. Not
+        both.
+    computed_label, measured_label
+        Legend labels.
+    markers
+        Measured points as markers (default: 200 points or fewer).
+    show_unshifted
+        Draw the computed curve and residual at zero shift when the shift is
+        not zero.
+    xlim, axes, style_file, filename
+        As ``plot_sample_spectrum``; ``axes`` is ``(upper, lower)``.
+
+    Returns the two axes, upper first.
+    """
+    from .measured import agreement, caption, residual
+
+    if result is None:
+        if tolerance is None:
+            raise ValueError("give tolerance= (the largest |x_computed - x_measured| of a matched peak pair) and "
+                             "the rules, or result=")
+        result = agreement(computed, measured, tolerance=tolerance, **rules)
+    elif rules or tolerance is not None:
+        raise ValueError("give result= or the rules (tolerance=, alignment=, ...), not both")
+    elif result.measured_source.get("file_sha256") != (measured.metadata or {}).get("file_sha256"):
+        raise ValueError("result= was not made from this measured spectrum (its file's SHA-256 differs)")
+
+    if axes is None:
+        figure, (upper, lower) = plt.subplots(2, 1, sharex=True, figsize=derived_figsize(1.0, 1.4),
+                                              gridspec_kw={"height_ratios": (2.5, 1)})
+    else:
+        upper, lower = axes
+        figure = upper.figure
+    ink = plt.rcParams["text.color"]
+    color = _computed_color(computed)
+    width = float(plt.rcParams["lines.linewidth"])
+    curves = result.curves
+    xm, ym = curves["measured_x"], curves["measured_y"]
+    xc, xu, yc = curves["computed_x"], curves["computed_x_unshifted"], curves["computed_y"]
+    shift = float(result.alignment["shift"])
+
+    if xlim is not None:
+        lo, hi = sorted(float(v) for v in xlim)
+    elif result.x_range is not None:
+        lo, hi = result.x_range
+    else:
+        lo, hi = float(xm.min()), float(xm.max())
+    margin = 0.02 * (hi - lo)
+
+    def shown(x):
+        return (x >= lo - margin) & (x <= hi + margin)
+
+    if markers is None:
+        markers = xm.size <= 200
+    if markers:
+        upper.plot(xm, ym, ls="none", marker="o", ms=0.7 * float(plt.rcParams["lines.markersize"]), mfc="none",
+                   mec=ink, mew=0.6 * width, zorder=2, label=measured_label)
+    else:
+        upper.plot(xm, ym, color=ink, lw=0.6 * width, zorder=2, label=measured_label)
+    upper.plot(xc[shown(xc)], yc[shown(xc)], color=color, zorder=3, label=computed_label)
+    moved = show_unshifted and shift != 0.0
+    if moved and shown(xu).any():
+        upper.plot(xu[shown(xu)], yc[shown(xu)], color=color, ls=":", lw=0.8 * width, zorder=2,
+                   label=f"{computed_label}, no shift")
+    rule = result.normalisation["rule"]
+    upper.set_ylabel(("Doped $-$ undoped" if result.mode == "difference" else "Intensity")
+                     + _NORMALISED_YLABELS[rule].removeprefix("Intensity"))
+    _legend(upper, n_entries=3 if moved else 2)
+    upper.text(0.0, 1.03, "\n".join([_overlay_metrics_line(f"shift {shift:+.4g} {result.units}", result.aligned),
+                                     _overlay_metrics_line("no shift", result.zero_shift)]),
+               transform=upper.transAxes, ha="left", va="bottom", fontsize=get_legend_font_size(),
+               gid="agreement-metrics")
+
+    lower.axhline(0.0, color=MUTED_COLOR, lw=0.6 * width, zorder=1)
+    x, y = residual(result, "aligned")
+    lower.plot(x, y, color=color, lw=0.8 * width, zorder=3, label=f"shift {shift:+.4g}", gid="residual-aligned")
+    if moved:
+        x0, y0 = residual(result, "zero_shift")
+        if x0.size:
+            lower.plot(x0, y0, color=MUTED_COLOR, ls="--", lw=0.8 * width, zorder=2, label="no shift",
+                       gid="residual-zero-shift")
+        _legend(lower, outside=False)
+    # Symmetric about zero and never narrower than 5% of the measured
+    # spread: autoscaled, a residual of rounding noise (1e-14) would fill
+    # the panel and look like structure.
+    drawn = [np.abs(line.get_ydata()).max() for line in lower.get_lines()[1:] if len(line.get_ydata())]
+    floor = 0.05 * float(ym.max() - ym.min()) if ym.size else 0.0
+    half = max([1.1 * v for v in drawn] + [floor])
+    if half > 0:
+        lower.set_ylim(-half, half)
+    lower.set_ylabel("Meas. $-$ calc.")
+    kind = measured.kind
+    lower.set_xlabel(_XLABELS[kind] if _XLABEL_UNITS[kind] == result.units else f"x ({result.units})")
+    upper.set_xlim((hi, lo) if kind in _REVERSED_X else (lo, hi))
+
+    import textwrap
+
+    size = get_legend_font_size() * 0.85
+    columns = max(40, int(figure.get_figwidth() * 72 / (0.5 * size)))
+    figure.text(0.01, 0.0, textwrap.fill(caption(result), columns), ha="left", va="top", fontsize=size,
+                color=MUTED_COLOR, gid="measured-caption")
+    return np.array([upper, lower])
 
 
 @styled_plot(family="spectrum")

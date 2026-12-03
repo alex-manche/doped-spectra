@@ -2559,6 +2559,16 @@ def _cmd_sample(args: argparse.Namespace) -> int:
 
     if args.technique in sample.NOT_A_SAMPLE_SUM:
         raise CLIError(sample.NOT_A_SAMPLE_SUM[args.technique])
+    rules = None
+    if args.measured is None:
+        stray = [flag for dest, flag in _COMPARE_RULE_FLAGS.items() if getattr(args, dest, None) is not None]
+        if stray:
+            raise CLIError(f"{', '.join(stray)} are rules of the comparison with a measured spectrum: give --measured")
+    else:
+        if args.scan:
+            raise CLIError("--measured compares one sample spectrum: with --scan, compare a point's "
+                           "sample_<technique>_<parameter>_<value>.json with 'spec compare'")
+        rules = _compare_rules(args)
     options = _sample_options(args)
     try:
         file = defects_file.read_defects_file(args.defects, defect_keys=sample.SAMPLE_DEFECT_KEYS,
@@ -2649,6 +2659,13 @@ def _cmd_sample(args: argparse.Namespace) -> int:
     figure = output / f"sample_{technique}.png"
     plotting.plot_sample_spectrum(result, filename=str(figure))
     print(f"Wrote {output / f'sample_{technique}.json'}, {figure} and visibility_{technique}.md")
+    if rules is not None:
+        computed_file = output / f"sample_{technique}.json"
+        overlay, _, agreed = _write_comparison(
+            result.sample, computed_file, args.measured, output,
+            f"sample_{technique}_vs_{_file_stem(args.measured)}", rules, computed_label="sample",
+            figure_format=getattr(args, "figure_format", None))
+        _print_comparison(overlay, agreed)
     for name, record in result.checks["defects"].items():
         fractions = ", ".join(f"q = {q}: {f:.3g}" for q, f in record["fractions"].items())
         print(f"  {name}: {record['defect_concentration_cm-3']:.3g} cm^-3 ({record['concentration_from']}); {fractions}")
@@ -2784,10 +2801,195 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--scan-labels", nargs="+", default=None, metavar="LABEL",
                         help="One label per --scan value (x=0.01 x=0.05 ...), recorded with each point and drawn")
     parser.add_argument("--output-dir", default=".")
+    compare = parser.add_argument_group(
+        "against a measured spectrum", "With --measured, also compare_sample_<technique>_vs_<measured>.png and .json "
+        "(as 'spec compare'; docs/measured.md). The rules below need --measured")
+    compare.add_argument("--measured", default=None, metavar="SIDECAR",
+                         help="A measured spectrum's YAML sidecar (measured.read_measured), read in the sample's units")
+    _add_compare_rule_args(compare, sample=True)
     _add_fill_args(parser)
     _add_figure_style_args(parser)
     _add_allow_unconverged(parser)
     parser.set_defaults(func=_cmd_sample)
+
+
+# ---------------------------------------------------------------------------
+# compare: a computed spectrum against a measured one
+# ---------------------------------------------------------------------------
+
+#: The comparison's rule flags (dest: flag), shared by 'spec compare' and 'spec sample --measured'.
+_COMPARE_RULE_FLAGS = {
+    "align": "--align", "shift": "--shift", "edge_windows": "--edge-windows", "peak_window": "--peak-window",
+    "computed_peak_window": "--computed-peak-window", "normalise": "--normalise", "host_window": "--host-window",
+    "tolerance": "--tolerance", "prominence": "--prominence", "troughs": "--troughs", "x_range": "--x-range",
+}
+
+
+def _add_compare_rule_args(parser, *, sample: bool = False) -> None:
+    """The stated rules of ``measured.agreement``, as flags. Defaults are
+    applied in ``_compare_rules``, so ``spec sample`` can tell a flag given
+    without --measured."""
+    from .measured import ALIGNMENTS, NORMALISATIONS
+
+    parser.add_argument("--align", choices=ALIGNMENTS, default=None,
+                        help="How the computed spectrum is moved onto the measured axis (default none): a stated "
+                             "--shift, the edges' half steps (--edge-windows), or the highest points in "
+                             "--peak-window. Nothing is fitted")
+    parser.add_argument("--shift", type=float, default=None, help="--align shift: the shift, in x units")
+    parser.add_argument("--edge-windows", type=float, nargs=4, default=None,
+                        metavar=("PRE_START", "PRE_END", "POST_START", "POST_END"),
+                        help="--align edge_half_step, --normalise edge_step: the pre- and post-edge windows, as "
+                             "offsets from the steepest rise (x units)")
+    parser.add_argument("--peak-window", type=float, nargs=2, default=None, metavar=("MIN", "MAX"),
+                        help="--align reference_peak: the window of the peak that meets its partner (measured axis)")
+    parser.add_argument("--computed-peak-window", type=float, nargs=2, default=None, metavar=("MIN", "MAX"),
+                        help="--align reference_peak: the computed peak's window on its own axis, if elsewhere")
+    parser.add_argument("--normalise", choices=NORMALISATIONS, default=None,
+                        help="How each side is scaled (default max: by its own largest magnitude over the "
+                             "compared range)")
+    parser.add_argument("--host-window", type=float, nargs=2, default=None, metavar=("MIN", "MAX"),
+                        help="--normalise host_peak: the host peak's window on the measured axis")
+    parser.add_argument("--tolerance", type=float, default=None,
+                        help="The largest |x_computed - x_measured| of a matched peak pair, in x units"
+                             + (" (needed with --measured)" if sample else " (required)"))
+    parser.add_argument("--prominence", type=float, default=None,
+                        help="Peaks: scipy find_peaks prominence as a fraction of each side's range (default 0.05)")
+    parser.add_argument("--troughs", action="store_true", default=None, help="Match minima as well as maxima")
+    parser.add_argument("--x-range", type=float, nargs=2, default=None, metavar=("MIN", "MAX"),
+                        help="Compare only there (measured axis)")
+
+
+def _compare_rules(args: argparse.Namespace) -> dict:
+    """``measured.agreement``'s keywords from the rule flags, with its defaults."""
+    if args.tolerance is None:
+        raise CLIError("a comparison needs --tolerance: the largest |x_computed - x_measured| of a matched peak "
+                       "pair, in x units (no default: it is the measurement's resolution, not the package's)")
+    windows = None
+    if args.edge_windows is not None:
+        windows = {"pre": tuple(args.edge_windows[:2]), "post": tuple(args.edge_windows[2:])}
+    return {"tolerance": args.tolerance, "alignment": args.align or "none", "shift": args.shift,
+            "edge_windows": windows,
+            "peak_window": None if args.peak_window is None else tuple(args.peak_window),
+            "computed_peak_window": None if args.computed_peak_window is None else tuple(args.computed_peak_window),
+            "normalisation": args.normalise or "max",
+            "host_window": None if args.host_window is None else tuple(args.host_window),
+            "prominence": 0.05 if args.prominence is None else args.prominence, "troughs": args.troughs,
+            "x_range": None if args.x_range is None else tuple(args.x_range)}
+
+
+def _file_stem(path) -> str:
+    import re
+
+    return re.sub(r"[^A-Za-z0-9_.+-]+", "_", Path(path).stem)
+
+
+def _write_comparison(computed: Spectrum, computed_file, sidecar, output: Path, name: str, rules: dict, *,
+                      fwhm: float | None = None, lineshape: str = "lorentzian", computed_label: str = "computed",
+                      measured_label: str = "measured", xlim=None, figure_format: str | None = None) -> tuple:
+    """``compare_<name>.<format>`` and ``compare_<name>.json`` in ``output``:
+    the measured spectrum read in the computed one's units (exact
+    conversions only, measured.convert_x), a stick spectrum broadened by
+    the stated ``fwhm``, then ``measured.agreement`` by ``rules`` and the
+    overlay. Returns ``(figure, record, result)``."""
+    import hashlib
+
+    from . import plotting
+    from ._code_identity import code_identity
+    from .measured import agreement, broaden, canonical_x_units, caption, read_measured, residual
+
+    units = canonical_x_units(computed.units)
+    if units != computed.units:
+        computed = Spectrum(positions=computed.positions, intensities=computed.intensities, kind=computed.kind,
+                            units=units, is_stick=computed.is_stick, labels=computed.labels,
+                            metadata=computed.metadata)
+    measured = read_measured(sidecar, x_units=units)
+    if measured.kind != computed.kind:
+        raise CLIError(f"{sidecar} is a measured {measured.kind!r} spectrum and {computed_file} a computed "
+                       f"{computed.kind!r} one: compare a spectrum with its own kind")
+    if computed.is_stick and fwhm is None:
+        raise CLIError(f"{computed_file} is a stick spectrum: give --fwhm (and --lineshape) to broaden it by a "
+                       "stated width (nothing here chooses one)")
+    if not computed.is_stick and fwhm is not None:
+        raise CLIError(f"{computed_file} is already a curve: --fwhm would smear it twice")
+    if fwhm is not None:
+        computed = broaden(computed, fwhm=fwhm, shape=lineshape, measured=measured,
+                           shift=rules["shift"] if rules["alignment"] == "shift" else 0.0)
+    result = agreement(computed, measured, **rules)
+    output.mkdir(parents=True, exist_ok=True)
+    figure = output / f"compare_{name}.{figure_format or 'png'}"
+    plotting.plot_measured_overlay(computed, measured, result=result, computed_label=computed_label,
+                                   measured_label=measured_label, xlim=xlim, filename=str(figure))
+    computed_record = {"file": str(computed_file), "kind": computed.kind, "units": computed.units,
+                       "quantity": (computed.metadata or {}).get("quantity"),
+                       "broadening": (computed.metadata or {}).get("broadening") if fwhm is not None else None}
+    if computed_file is not None and Path(computed_file).is_file():
+        computed_record["file_sha256"] = hashlib.sha256(Path(computed_file).read_bytes()).hexdigest()
+    measured_record = {key: measured.metadata.get(key) for key in (
+        "sidecar", "file", "file_sha256", "technique", "source", "conditions", "x_units_in_file", "x_conversion",
+        "quantity", "intensity_units", "y_per_x", "y_jacobian_applied")}
+    residuals = {}
+    for at in ("aligned", "zero_shift"):
+        x, y = residual(result, at)
+        residuals[at] = {"x": x, "measured_minus_computed": y}
+    record = {"name": name, "figure": figure.name, "units": result.units, "computed": computed_record,
+              "measured": measured_record, "caption": caption(result), "agreement": result.as_dict(),
+              "residual": residuals, "code": code_identity()}
+    (output / f"compare_{name}.json").write_text(json.dumps(record, indent=1, default=_json_default))
+    return figure, record, result
+
+
+def _print_comparison(figure: Path, result) -> None:
+    from .plotting import _overlay_metrics_line
+
+    shift = f"shift {result.alignment['shift']:+.4g} {result.units}"
+    print(f"Wrote {figure} and {figure.with_suffix('.json').name}")
+    print(f"  {_overlay_metrics_line(shift, result.aligned)}")
+    print(f"  {_overlay_metrics_line('no shift', result.zero_shift)}")
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    path = Path(args.computed)
+    try:
+        computed = _read_spectrum_json(path)
+    except (KeyError, TypeError, AttributeError, json.JSONDecodeError):
+        raise CLIError(f"{path}: not a spectrum JSON (positions, intensities, kind, units, is_stick), as the "
+                       "package writes from 'parse', 'spec sample' or a scan point") from None
+    name = args.name or f"{_file_stem(path)}_vs_{_file_stem(args.measured)}"
+    figure, _, result = _write_comparison(
+        computed, path, args.measured, Path(args.output_dir), name, _compare_rules(args), fwhm=args.fwhm,
+        lineshape=args.lineshape, computed_label=args.computed_label, measured_label=args.measured_label,
+        xlim=args.xlim, figure_format=args.figure_format)
+    _print_comparison(figure, result)
+    return 0
+
+
+def _add_compare_parser(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser(
+        "compare",
+        help="A computed spectrum over a measured one, with the residual and the agreement at the stated "
+             "alignment and at zero shift (docs/measured.md)",
+    )
+    parser.add_argument("--computed", required=True, metavar="FILE",
+                        help="A spectrum JSON the package wrote: sample_<technique>.json, a per-state parse, or a "
+                             "scan point")
+    parser.add_argument("--measured", required=True, metavar="SIDECAR",
+                        help="The measured spectrum's YAML sidecar (docs/measured.md); read in the computed "
+                             "spectrum's units, by exact conversions only")
+    _add_compare_rule_args(parser)
+    parser.add_argument("--fwhm", type=float, default=None,
+                        help="A stick spectrum only (a per-state parse): broaden each stick to this FWHM, x units "
+                             "(required for one, refused for a curve)")
+    parser.add_argument("--lineshape", choices=("lorentzian", "gaussian"), default="lorentzian",
+                        help="With --fwhm: the line shape (default lorentzian)")
+    parser.add_argument("--name", default=None,
+                        help="Writes compare_<name>.png and .json (default <computed stem>_vs_<measured stem>)")
+    parser.add_argument("--output", dest="output_dir", default=".", metavar="DIR", help="Directory to write to")
+    parser.add_argument("--computed-label", default="computed", help="Legend label of the computed spectrum")
+    parser.add_argument("--measured-label", default="measured", help="Legend label of the measured spectrum")
+    parser.add_argument("--xlim", type=float, nargs=2, default=None, metavar=("MIN", "MAX"),
+                        help="x window (default the measured range, or --x-range)")
+    _add_figure_style_args(parser)
+    parser.set_defaults(func=_cmd_compare)
 
 
 # ---------------------------------------------------------------------------
@@ -6893,6 +7095,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     _add_report_parser(subparsers)
     _add_sample_parser(subparsers)
+    _add_compare_parser(subparsers)
     _add_info_parser(subparsers)
     _add_list_parser(subparsers)
     from .agent._cli import add_agent_parser

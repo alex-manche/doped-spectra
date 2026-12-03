@@ -107,6 +107,26 @@ defects.
 table (a Mössbauer quadrupole splitting per site), paired by name only.
 
 Nothing here passes or fails. A checker reads the numbers.
+
+4. The computed axis, the residual and the caption
+--------------------------------------------------
+An XPS dopant line (``sample.dopant_line_average``) is on an axis of
+shifts Delta E from a reference compound. With the reference's measured
+binding energy E recorded (``spec sample --reference-be E``),
+``agreement`` compares it on absolute binding energy, E + Delta E
+(``absolute_axis``): the axis a measured spectrum is on, so that zero
+shift means no alignment at all. Without E it stays on Delta E, and a
+comparison with no alignment rule is refused: a shift is not a binding
+energy.
+
+``broaden`` turns a computed stick spectrum (a per-state parse) into a
+curve by a stated width and line shape, on a grid that reaches both the
+sticks and the measured range; nothing is chosen for the user.
+
+``residual`` is measured - computed on the measured points a comparison
+used, at its stated alignment or at zero shift, interpolated as the
+metrics were. ``caption`` says in words where the measured data come
+from and which rules were applied.
 """
 
 from __future__ import annotations
@@ -114,6 +134,7 @@ from __future__ import annotations
 import csv
 import dataclasses
 import hashlib
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -128,7 +149,8 @@ from .core import Spectrum, SpectrumKind
 
 __all__ = [
     "ALIGNMENTS", "Agreement", "EdgeWindows", "MeasuredDataError", "Metrics", "NORMALISATIONS", "X_UNITS",
-    "Y_UNITS", "agreement", "compare_parameters", "convert_x", "edge", "read_measured", "reference_peak",
+    "Y_UNITS", "absolute_axis", "agreement", "broaden", "canonical_x_units", "caption", "compare_parameters",
+    "convert_x", "edge", "read_measured", "reference_peak", "residual",
 ]
 
 
@@ -195,6 +217,11 @@ def _x_unit(units, *, where: str = "x") -> str:
     if name not in X_UNITS:
         raise MeasuredDataError(f"{where}: unknown units {units!r}; give one of {sorted(X_UNITS)}")
     return name
+
+
+def canonical_x_units(units: str) -> str:
+    """The spelling of an x unit this module uses (``"cm^-1"`` -> ``"cm-1"``); an unknown one is refused."""
+    return _x_unit(units, where="units")
 
 
 def _y_unit(units, *, where: str = "y") -> str:
@@ -579,7 +606,8 @@ class Metrics:
 class Agreement:
     """What ``agreement`` compared and how, with the metrics at the stated
     alignment and at zero shift. ``curves`` holds the aligned, normalised
-    curves (for an overlay); ``as_dict`` leaves them out."""
+    curves (for an overlay; ``computed_x_unshifted`` is the computed axis
+    at zero shift); ``as_dict`` leaves them out."""
 
     mode: str
     units: str
@@ -590,6 +618,9 @@ class Agreement:
     aligned: Metrics
     zero_shift: Metrics
     measured_source: dict
+    #: How the computed axis was put on the measured one before any
+    #: alignment (``absolute_axis``), or ``None`` if it was not moved.
+    computed_axis: dict | None = None
     curves: dict = field(default_factory=dict, repr=False)
 
     def as_dict(self) -> dict:
@@ -739,6 +770,16 @@ def agreement(
         if computed_bulk is not None:
             raise MeasuredDataError("a SampleSpectrum carries its own bulk: do not give computed_bulk as well")
         computed, computed_bulk = computed.sample, (computed.bulk if mode == "difference" else None)
+    computed, axis = absolute_axis(computed)
+    if computed_bulk is not None:
+        computed_bulk, _ = absolute_axis(computed_bulk)
+    if axis is not None and axis["to"] is None and alignment == "none":
+        raise MeasuredDataError(
+            f"the computed {axis['element']} {axis['level']} line is on an axis of shifts from "
+            f"{axis['reference_formula']}, not of binding energies, and no measured binding energy of the reference "
+            "is recorded: give it (spec sample --reference-be E) to compare on absolute binding energy, or state an "
+            "alignment rule (shift, reference_peak)"
+        )
     if alignment not in ALIGNMENTS:
         raise MeasuredDataError(f"alignment {alignment!r}: give one of {ALIGNMENTS}")
     if normalisation not in NORMALISATIONS:
@@ -860,8 +901,165 @@ def agreement(
         aligned=_metrics(xc, yc, xm, ym, delta, *args),
         zero_shift=_metrics(xc, yc, xm, ym, 0.0, *args),
         measured_source=source,
-        curves={"computed_x": xc + delta, "computed_y": yc, "measured_x": xm, "measured_y": ym},
+        computed_axis=axis,
+        curves={"computed_x": xc + delta, "computed_x_unshifted": xc, "computed_y": yc, "measured_x": xm,
+                "measured_y": ym},
     )
+
+
+def absolute_axis(spectrum: Spectrum) -> tuple[Spectrum, dict | None]:
+    """``spectrum`` on the axis a measured spectrum is on, and how (part 4).
+
+    An XPS dopant line (``metadata["dopant_line"]``, from
+    ``sample.xps_dopant_line`` and ``dopant_line_average``) is on an axis
+    of shifts Delta E from a reference compound. With the reference's
+    measured binding energy E recorded (``metadata["reference"]
+    ["binding_energy_eV"]``, ``spec sample --reference-be``), it is
+    returned on E + Delta E, the absolute binding energy
+    ``sample.xps_dopant_line`` records per atom, with a record of the
+    conversion (``"to": "absolute binding energy"``). Without E it is
+    returned as given, with ``"to": None``. A spectrum already converted
+    is returned as given, with its record; any other spectrum as given,
+    with ``None``."""
+    md = spectrum.metadata or {}
+    if md.get("axis_conversion") is not None:
+        return spectrum, md["axis_conversion"]
+    if spectrum.kind != "xps" or not md.get("dopant_line"):
+        return spectrum, None
+    reference = md.get("reference") or {}
+    energy = reference.get("binding_energy_eV")
+    record = {"from": "shift from the reference compound's mean binding energy (Delta E)",
+              "element": reference.get("element", md.get("species")), "level": reference.get("level", md.get("level")),
+              "reference_formula": reference.get("formula"), "reference_dir": reference.get("reference_dir"),
+              "reference_binding_energy_eV": None if energy is None else float(energy)}
+    if energy is None:
+        return spectrum, {**record, "to": None, "rule": None}
+    record.update({"to": "absolute binding energy", "rule": "BE = reference measured BE + Delta E",
+                   "added_eV": float(energy)})
+    moved = Spectrum(positions=np.asarray(spectrum.positions, dtype=float) + float(energy),
+                     intensities=np.array(spectrum.intensities, dtype=float), kind=spectrum.kind,
+                     units=spectrum.units, is_stick=spectrum.is_stick,
+                     labels=list(spectrum.labels) if spectrum.labels else None,
+                     metadata={**md, "axis_conversion": record})
+    return moved, record
+
+
+def residual(result: Agreement, at: str = "aligned") -> tuple[np.ndarray, np.ndarray]:
+    """``(x, measured - computed)`` on the measured points ``result``
+    compared, at its stated alignment (``"aligned"``) or at zero shift
+    (``"zero_shift"``): the points, and the linear interpolation of the
+    normalised computed curve, that its metrics used (part 4). Empty where
+    nothing overlapped."""
+    if at not in ("aligned", "zero_shift"):
+        raise MeasuredDataError(f"residual at {at!r}: give 'aligned' or 'zero_shift'")
+    metrics = getattr(result, at)
+    curves = result.curves
+    if not curves:
+        raise MeasuredDataError("this Agreement carries no curves (read back from JSON?): compute it again")
+    if metrics.compared_range is None:
+        return np.empty(0), np.empty(0)
+    xm, ym = curves["measured_x"], curves["measured_y"]
+    lo, hi = metrics.compared_range
+    mask = (xm >= lo) & (xm <= hi)
+    computed = np.interp(xm[mask], curves["computed_x_unshifted"] + metrics.shift, curves["computed_y"])
+    return xm[mask].copy(), ym[mask] - computed
+
+
+#: Grid points per FWHM in ``broaden``. Linear interpolation between points
+#: h apart is off by at most h^2 |f''| / 8 at a peak: with h = FWHM / 20,
+#: 0.25% of a Lorentzian's height (f''(0) = -2 f(0) / gamma^2, gamma =
+#: FWHM / 2) and 0.17% of a Gaussian's (f''(0) = -f(0) / sigma^2).
+_POINTS_PER_FWHM = 20
+#: FWHMs of grid beyond the outermost stick and the measured range.
+_BROADEN_PAD_FWHM = 10.0
+
+
+def broaden(computed: Spectrum, *, fwhm: float, shape: str = "lorentzian", measured: Spectrum | None = None,
+            shift: float = 0.0) -> Spectrum:
+    """A stick spectrum as a curve (part 4): each stick a ``shape`` line of
+    the stated ``fwhm`` (x units) and area equal to its intensity
+    (``core.lorentzian``, ``core.gaussian``), on a uniform grid of step
+    ``fwhm / 20`` from 10 FWHM below to 10 FWHM above the sticks and, with
+    ``measured``, its range moved back by ``shift``. Nothing is chosen
+    here: a curve (``is_stick=False``), or a width that is not positive, is
+    refused."""
+    if not computed.is_stick:
+        raise MeasuredDataError("the computed spectrum is already a curve (is_stick false): broadening it again "
+                                "would smear it twice; give no width")
+    if shape not in ("lorentzian", "gaussian"):
+        raise MeasuredDataError(f"line shape {shape!r}: give 'lorentzian' or 'gaussian'")
+    if not (np.isfinite(fwhm) and fwhm > 0):
+        raise MeasuredDataError(f"FWHM {fwhm!r}: needs a positive width in x units")
+    positions = np.asarray(computed.positions, dtype=float)
+    if positions.size == 0:
+        raise MeasuredDataError("the computed stick spectrum has no sticks")
+    lo, hi = float(positions.min()), float(positions.max())
+    if measured is not None:
+        xm = np.asarray(measured.positions, dtype=float)
+        lo, hi = min(lo, float(xm.min()) - shift), max(hi, float(xm.max()) - shift)
+    step = fwhm / _POINTS_PER_FWHM
+    # On whole multiples of the step, so a stick at a round number is on the grid.
+    lo = np.floor((lo - _BROADEN_PAD_FWHM * fwhm) / step) * step
+    hi = hi + _BROADEN_PAD_FWHM * fwhm
+    points = int(np.ceil((hi - lo) / step)) + 1
+    if points > 2_000_000:
+        raise MeasuredDataError(f"a grid of {points} points ({lo:g} to {hi:g} in steps of {step:g}): the FWHM is "
+                                "too small for the range")
+    grid = lo + step * np.arange(points)
+    hi = float(grid[-1])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # Spectrum.broadened warns only for curves, refused above
+        x, y = computed.broadened(x=grid, fwhm=fwhm, shape=shape)
+    record = {"fwhm": float(fwhm), "shape": shape, "units": computed.units, "grid_step": float(grid[1] - grid[0]),
+              "grid_range": (float(lo), float(hi)), "area_of_each_line": "its stick's intensity"}
+    return Spectrum(positions=x, intensities=y, kind=computed.kind, units=computed.units, is_stick=False,
+                    metadata={**(computed.metadata or {}), "broadening": record})
+
+
+_ALIGNMENT_WORDS = {
+    "none": "none",
+    "shift": "a stated shift",
+    "edge_half_step": "the edges meet at half their own edge step",
+    "reference_peak": "the highest points in a stated window meet",
+}
+_NORMALISATION_WORDS = {
+    "none": "none (each side as given)",
+    "max": "each side by its own largest magnitude over the compared range",
+    "area": "each side by its own area over the compared range",
+    "edge_step": "each side less its pre-edge mean, over its edge step",
+    "host_peak": "each side over its host's peak",
+}
+
+
+def caption(result: Agreement) -> str:
+    """In words (part 4): the measured data's source, DOI and figure, the
+    computed axis, the alignment and normalisation rules, and what the
+    residual is."""
+    source = (result.measured_source or {}).get("source") or {}
+    parts = [source.get("reference") or "no source named"]
+    if source.get("doi"):
+        parts.append(f"doi:{source['doi']}")
+    if source.get("figure"):
+        parts.append(str(source["figure"]) + (", digitised" if source.get("digitised") else ""))
+    units = result.units
+    text = [f"Measured: {', '.join(parts)}."]
+    axis = result.computed_axis
+    if axis is not None and axis.get("to"):
+        text.append(f"Computed {axis['element']} {axis['level']} on absolute binding energy: "
+                    f"{axis['reference_binding_energy_eV']:g} eV (measured, {axis['reference_formula']}) + Delta E.")
+    elif axis is not None:
+        text.append(f"Computed {axis['element']} {axis['level']} on shifts from {axis['reference_formula']}.")
+    rule, shift = result.alignment["rule"], result.alignment["shift"]
+    where = ""
+    if rule == "reference_peak":
+        lo, hi = result.alignment["peak_window"]
+        where = f" ({lo:g}-{hi:g} {units})"
+    text.append(f"Alignment: {_ALIGNMENT_WORDS[rule]}{where}; computed moved by {shift:+.4g} {units}.")
+    text.append(f"Normalisation: {_NORMALISATION_WORDS[result.normalisation['rule']]}.")
+    if result.mode == "difference":
+        text.append("Compared: doped minus undoped, against the computed sample minus bulk.")
+    text.append("Residual: measured - computed on the measured points. Metrics also at zero shift; nothing fitted.")
+    return " ".join(text)
 
 
 def compare_parameters(
