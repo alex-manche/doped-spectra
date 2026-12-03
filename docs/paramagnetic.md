@@ -108,11 +108,133 @@ coupled mainly to the host centres are the least affected.
 
 `spec nmr parse` warns when the OUTCAR's local moments show more than
 one kind of centre: more than one species or sign among sites above
-0.5 μB, or moments more than 0.5 μB apart. The spectrum records the
-centres it saw (`magnetic_centres`, `mixed_magnetic_centres`) and the
-single-S model itself (`single_spin_model`) in `metadata["paramagnetic"]`.
-A per-centre treatment, with an S and a coupling for each centre, is
-future work.
+0.5 μB, or moments more than 0.5 μB apart. When such a cell also fails
+the `<S_z>/S = n` check it is refused, and the message names the flip
+input below. The spectrum records the centres it saw
+(`magnetic_centres`, `mixed_magnetic_centres`) and the single-S model
+itself (`single_spin_model`) in `metadata["paramagnetic"]`.
+
+### Mixed centres: one S per group, from spin-flip pairs
+
+In the paramagnetic regime every centre's thermal spin follows the field
+on its own, so the contact shift at nucleus *n* is a sum over centres
+*i*, each with its own spin:
+
+```
+delta_n = sum_i a_{n,i} S_i(S_i + 1) g_e mu_B / (3 k_B T gamma_n/2pi)
+```
+
+`a_{n,i}` is the coupling (MHz) of nucleus *n* to centre *i* per unit
+spin of that centre. A calculation gives, once VASP's normalisation by
+the cell's total ⟨S_z⟩ is undone in that calculation,
+
+```
+U_n = A_VASP,n <S_z>_cell = sum_i a_{n,i} m_i
+```
+
+with `m_i = ±S_i` the S_z of centre *i* in that calculation. One such sum
+cannot say how much of `U_n` came from which centre. Put the centres into
+**groups** *g* (the dopant; the host Fe(II); an Fe(III) hole), each
+sharing one `S_g` and, in the reference calculation, one direction
+`s_g = ±1`, and write `c_{n,g} = sum_{i in g} a_{n,i}`. Then
+
+```
+U_n(config) = sum_g s_g(config) S_g c_{n,g}
+U_n(ref) - U_n(flip d) = 2 s_d S_d c_{n,d}        (= 2 a_{n,d} m_d for one centre)
+```
+
+A calculation of the same cell with group *d* reversed isolates *d*'s
+share; G groups need the reference and **one flip per group but one**
+(the remainder). The shift is
+
+```
+delta_n = sum_g c_{n,g} / (gamma_n/2pi) * g_e mu_B S_g(S_g + 1) / (3 k_B T)
+```
+
+For a single group with no flip, `c_{n,g} = A_VASP <S_z>/S`, which is
+`A_ion` above, so the single-S conversion comes back exactly.
+
+**Sign.** A group set antiparallel in the reference enters the solve with
+`s_g = -1`, and its term in the shift has the sign of `c_{n,g}` alone:
+every centre follows the field. Today's single-S model would have given
+that group `a × m × (S + 1)`, with the reference's sign.
+
+The solve is `hyperfine_pathways`' additive model with one "pathway" per
+group: the same design matrix, rank check (`check_separable`) and
+least-squares solve with residuals (`solve_pathways`), one nucleus at a
+time. Flipping every group is allowed: the extra row checks additivity,
+and its residual is recorded (`max_residual_mhz` refuses a fit above a
+bound in the Python API).
+
+```bash
+spec nmr parse --dir ti-ref --paramagnetic \
+    --group-spin Fe=2 --group-spin Ti=0.5 --flip Ti=ti-flip \
+    --g-electron 2.0023 --temperature 300 --core-polarisation \
+    --orbital-shift 0 --orbital-shift-source omitted
+# an Fe(III) hole by site index (0-based); the other Fe stay in "Fe":
+#   --group-spin hole=2.5 --group-sites hole=17 --flip hole=hole-flip
+```
+
+A group is the species it is named after, unless `--group-sites` gives a
+species or 0-based site indices; a species group takes the centres no
+index group claims. `--group-spin` replaces `--spin`,
+`--n-magnetic-centres` and `--s-z-cell` (refused together). In
+`spec sample --technique paramagnetic_nmr`, per charge state:
+
+```yaml
+Ti_Fe:
+  dirs: {paramagnetic_nmr: {0: ti-ref}}
+  group_spins: {0: {Fe: 2, Ti: 0.5}}
+  flip_dirs: {0: {Ti: ti-flip}}
+  group_sites: {0: {hole: [17]}}     # optional
+```
+
+**What to run, per defect state.** The reference: the relaxed defect
+cell, `LHYPERFINE`, every centre with its intended moment (the dopant
+antiparallel if that is its ground state). Then, for every group but one,
+a single point (`IBRION = -1`, `NSW = 0`) on the **same** POSCAR with
+that group's `MAGMOM` reversed and everything else unchanged: same
+INCAR, k-points, `NGYROMAG`, U, functional and `LORBIT` (the local
+moments are what the pair checks read). `NUPDOWN` is not needed; if
+set, it must be each run's own total moment (`2 sum_g s_g n_g S_g` for
+that arrangement), never the reference's copied into a flip, which
+would fight the flip. Each run must keep a positive net moment, so flip
+the smaller group, not the host. For a dopant among identical host ions
+that is two calculations per state: the reference and the dopant flip.
+
+**Refused**: a group whose centres point both ways in the reference; a
+magnetic centre (local moment ≥ 0.5 μB) in no group; a flip that is not
+the reference with exactly that group reversed (any centre's sign wrong,
+or a moment changed by more than 0.5 μB); a flip on a different cell
+(atoms, order, lattice or positions beyond 1e-3 Å); a run whose converged
+⟨S_z⟩ is not `sum_g s_g n_g S_g` within 0.05; a run with a net ⟨S_z⟩ that
+is not positive; groups left with no flip beyond the remainder; and
+`--curie-law susceptibility` or `mu_eff`.
+
+`metadata["paramagnetic"]` records the groups (sites, S, direction in
+the reference), `couplings_per_unit_spin_mhz` per nucleus per group,
+each calculation's ⟨S_z⟩, the flip pair checks, the residual and the
+model; each site record carries its contact shift per group.
+
+**Assumptions**:
+
+- **isotropic contact only**: the dipolar tensor is not used;
+- **no pseudo-contact term**: it needs a g-tensor VASP does not compute;
+- **Curie regime**: `curie`, or `curie_weiss` with one Weiss constant
+  for every group. A measured susceptibility or μ_eff is the whole
+  material's and does not divide between groups, so those laws are
+  refused here;
+- **groups uncoupled for S(S+1)**: each centre's thermal ⟨S_z⟩ is its
+  own free-spin Curie value;
+- **additivity**: a flip changes the coupling only through the flipped
+  group's spin, with no change in how spin is transferred;
+- VASP's ⟨S_z⟩ normalisation is the cell's **net** spin (VASP wiki,
+  `LHYPERFINE`), also for a cell with an antiparallel group. The hydrogen
+  experiment settled it on ferromagnetic cells with `NUPDOWN` set
+  (`scripts/nmr_sz_convention/`); the ⟨S_z⟩ check above guards each run,
+  and a three-H cell with one H flipped and no `NUPDOWN` would settle the
+  ferrimagnetic case directly (net ⟨S_z⟩ = 1/2, against 3/2 if VASP
+  summed magnitudes).
 
 ---
 
