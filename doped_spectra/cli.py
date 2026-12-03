@@ -2488,6 +2488,8 @@ _SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refract
                       "core_polarisation": "--core-polarisation", "orbital_shift": "--orbital-shift",
                       "orbital_shift_source": "--orbital-shift-source", "bulk_shielding": "--bulk-shielding"}
 _SAMPLE_FLAG_NAMES["efg_quantity"] = "--efg-quantity"  # sample.ROUTES["efg"]
+_SAMPLE_FLAG_NAMES.update({"dopant_line": "--dopant-line", "reference_compound": "--reference-compound",  # xps
+                           "reference_alignment": "--reference-alignment", "reference_be": "--reference-be"})
 
 
 def _sample_options(args: argparse.Namespace) -> dict:
@@ -2517,7 +2519,9 @@ def _sample_options(args: argparse.Namespace) -> dict:
                and "radius" in allowed else "")
         raise CLIError(f"{', '.join(_SAMPLE_FLAG_NAMES[k] for k in stray)} do not apply to --technique "
                        f"{technique}{why}")
-    missing = [_SAMPLE_FLAG_NAMES[k] for k in route.required if getattr(args, k, None) is None]
+    standing_in = {route.stands_for[k] for k in route.stands_for if getattr(args, k, None)}
+    missing = [_SAMPLE_FLAG_NAMES[k] for k in route.required
+               if getattr(args, k, None) is None and k not in standing_in]
     if missing:
         raise CLIError(f"--technique {technique} needs {', '.join(missing)}")
     options: dict = {}
@@ -2650,6 +2654,11 @@ def _cmd_sample(args: argparse.Namespace) -> int:
         print(f"  {name}: {record['defect_concentration_cm-3']:.3g} cm^-3 ({record['concentration_from']}); {fractions}")
     print(f"  probability that a defect has another within its perturbed region: "
           f"{result.checks['overlap_probability']:.2g}")
+    if result.checks.get("mean_shift_eV") is not None:  # xps --dopant-line
+        reference, absolute = result.checks["reference"], result.checks["mean_binding_energy_eV"]
+        print(f"  {reference['element']} {reference['level']}: mean shift {result.checks['mean_shift_eV']:+.3f} eV "
+              f"from {reference['formula']} ({reference['reference_dir']})"
+              + (f"; binding energy {absolute:.2f} eV" if absolute is not None else ""))
     for row in table["rows"]:
         verdict = "" if row["visible"] is None else ("; visible" if row["visible"] else "; not visible")
         print(f"  {row['xmin']:.4g}-{row['xmax']:.4g} {result.sample.units}: defects {row['relative_to_bulk']:.3g} "
@@ -2718,6 +2727,20 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--dopant-edge", default=None, metavar="ELEMENT",
                         help="XAS: the edge of a dopant the host has not (e.g. Ti): the average over every dopant "
                              "absorber, weighted by concentration; no bulk term, no excess")
+    parser.add_argument("--dopant-line", default=None, metavar="ELEMENT",
+                        help="XPS: the --level line of a dopant the host has not (e.g. Mo), averaged per dopant atom "
+                             "and weighted by concentration, on an axis of shifts from --reference-compound; no bulk "
+                             "term, no excess; stands for --species")
+    parser.add_argument("--reference-compound", default=None, metavar="DIR",
+                        help="XPS --dopant-line: the 'spec xps setup' run of a compound of that element (MoO2, "
+                             "MoO3), at the defect cells' settings (functional, U, ENCUT, POTCARs: checked)")
+    parser.add_argument("--reference-alignment", type=float, default=None, metavar="EV",
+                        help="XPS --dopant-line: the reference compound's potential alignment C, as the defects "
+                             "file's alignment: two crystals share no far field, so it is given, not computed (0: "
+                             "each cell's own average potential); recorded")
+    parser.add_argument("--reference-be", type=float, default=None, metavar="EV",
+                        help="XPS --dopant-line: the reference's measured binding energy at --level (e.g. 229.0), "
+                             "for absolute binding energies, recorded beside the shifts")
     parser.add_argument("--perturbed-radius", type=float, default=None,
                         help="For the overlap check: the radius each defect perturbs (A; default half its "
                              "supercell's smallest width, or --radius)")
@@ -3670,6 +3693,7 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
     levels = sorted({site.level for site in result.sites})
     positions, intensities = [], []
     unreferenced: dict[str, list[str]] = {}
+    unreferenced_sites = []
     for level in levels:
         shifts = xps.core_level_shifts(
             result, reference, level, reference_radius=args.reference_radius,
@@ -3682,6 +3706,7 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
         })
         if skipped:
             unreferenced[level] = skipped
+        unreferenced_sites += _unreferenced_xps_sites(result, level, shifts, alignment)
         for site in result.sites:
             if site.level != level or site.index not in shifts:
                 continue
@@ -3700,8 +3725,10 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
         metadata={
             "technique": "XPS", "quantity": "core_level_shift",
             # Species with no reference at a level (a dopant, typically):
-            # their shifts are undefined and left out, not set to zero.
-            **({"unreferenced_species": unreferenced} if unreferenced else {}),
+            # their shifts are undefined and left out of the sticks, not set
+            # to zero; their sites are kept with their binding energies.
+            **({"unreferenced_species": unreferenced, "unreferenced_sites": unreferenced_sites}
+               if unreferenced else {}),
             **(alignment.as_metadata() if alignment is not None else {}),
         },
     )
@@ -3712,12 +3739,33 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
 
     output = args.output or str(Path(args.dir) / "xps_spectrum.json")
     _write_spectrum_json(spectrum, output)
-    print(f"Wrote {output} ({spectrum.positions.size} (site, level) shifts)")
+    print(f"Wrote {output} ({spectrum.positions.size} (site, level) shifts"
+          + (f"; {len(unreferenced_sites)} unreferenced site(s) kept with their binding energies in its metadata"
+             if unreferenced_sites else "") + ")")
 
     if rows is not None:
         _write_rows_json(rows, args.rows_output)
         print(f"Wrote {args.rows_output} ({len(rows)} rows)")
     return 0
+
+
+def _unreferenced_xps_sites(result, level: str, shifts: dict, alignment=None) -> list[dict]:
+    """The sites of ``level`` with no shift (a species the reference has
+    not: a dopant), with their binding energies, minus the core eigenvalue
+    as ``xps.parse_xps_calculation`` reads it, flagged ``referenced:
+    False``: not comparable with a measured binding energy on their own
+    (xps.py, part 1), but what a dopant's line is made from."""
+    out = []
+    for site in result.sites:
+        if site.level != level or site.index in shifts:
+            continue
+        row = {"site_index": int(site.index), "species": str(site.species), "level": level,
+               "multiplicity": int(site.multiplicity), "binding_energy_eV": float(site.binding_energy_eV),
+               "referenced": False}
+        if alignment is not None:  # the shifts' own alignment, on the same energies
+            row["aligned_binding_energy_eV"] = float(site.binding_energy_eV) + float(alignment.delta_v_eV)
+        out.append(row)
+    return out
 
 
 def _xps_distance_rows(args, result, reference, structure, levels: list[str], alignment=None) -> list[dict]:
@@ -3750,21 +3798,32 @@ def _xps_distance_rows(args, result, reference, structure, levels: list[str], al
             "and --defect-frac-coords (or set the calculation up with them)"
         )
 
+    from .geometry import distance_table
+
     rows: list[dict] = []
     for level in levels:
-        rows.extend(
-            xps.shifts_vs_distance(
-                result, rows_structure, frac_coords, level,
-                # reference is result itself in the internal-referencing
-                # case; shifts_vs_distance spells that as reference=None.
-                reference=reference if reference is not result else None,
-                reference_radius=args.reference_radius,
-                # The spectrum's own alignment: without it a charged cell's
-                # table sat C away from its spectrum, with no warning but
-                # core_level_shifts' generic one.
-                alignment_shift=alignment if alignment is not None else 0.0,
-            )
+        referenced = xps.shifts_vs_distance(
+            result, rows_structure, frac_coords, level,
+            # reference is result itself in the internal-referencing
+            # case; shifts_vs_distance spells that as reference=None.
+            reference=reference if reference is not result else None,
+            reference_radius=args.reference_radius,
+            # The spectrum's own alignment: without it a charged cell's
+            # table sat C away from its spectrum, with no warning but
+            # core_level_shifts' generic one.
+            alignment_shift=alignment if alignment is not None else 0.0,
         )
+        rows.extend(referenced)
+        # A species with no reference (a dopant) keeps its rows, with its
+        # binding energy and no shift, flagged: 'xps plot' leaves them out.
+        kept = _unreferenced_xps_sites(result, level, {row["site_index"] for row in referenced}, alignment)
+        if kept:
+            table = distance_table(rows_structure, frac_coords, [s["site_index"] for s in kept],
+                                   [s["species"] for s in kept], [s["binding_energy_eV"] for s in kept],
+                                   value_key="binding_energy_eV")
+            extra = {s["site_index"]: s for s in kept}
+            for row in table:
+                rows.append({**row, **extra[row["site_index"]], "shift_eV": None})
     return rows
 
 
@@ -3774,7 +3833,9 @@ def _cmd_xps_plot(args: argparse.Namespace) -> int:
 
     from . import plotting
 
-    rows = _read_rows_json(args.input)
+    # A site with no reference (a dopant) has a binding energy and no
+    # shift: it is in the table, not on a plot of shifts.
+    rows = [row for row in _read_rows_json(args.input) if row.get("referenced", True)]
     plotting.plot_core_level_shifts(rows, filename=args.output)
     print(f"Wrote {args.output}")
     return 0
