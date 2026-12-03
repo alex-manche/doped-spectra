@@ -1,0 +1,129 @@
+# The reference compounds, in array-task order (task N = the Nth entry, which
+# prepare.py writes as line N of dirs.txt). Task 1 is the pilot.
+#
+# magmom: the FM seed per species (mu_B per atom); everything not listed is 0.
+# nupdown: fixed total moment (mu_B per cell), only for the two Fe phosphates,
+#   whose high-spin state is known and insulating (NFPP's own runs fix it);
+#   null = free, for metals and d0 compounds.
+# expect: the pass criterion's moment, per cation (mu_B), from the oxidation
+#   state's d count: d0 = 0, high-spin Fe2+ = 4, Fe3+ = 5. kind "strict"
+#   fails the compound if the relaxed moment is outside lo..hi; "reported"
+#   (metallic or Mo-Mo / Nb-Nb dimerised d electrons, where the experimental
+#   state is non-magnetic) records it and classifies it, and does not fail it.
+# The lo..hi windows are on PAW-PROJECTED moments (OUTCAR 'magnetization (x)', the
+# sphere integral), which sit below the nominal count: NFPP's own bulk Fe2+ is
+# 3.76 mu_B per Fe (tests/data/NFPP_bulk_LEFG_OUTCAR), and the Mo of the +1 cells is
+# ~2.6 mu_B for a nominal d3 (S = 3/2). "nominal" is the electron-count value.
+# xps: the element and level the calibration is for (spec sample --level).
+# feff: the K edges (absorber species) run on the relaxed cell.
+MoO2:
+  structure: structures/MoO2.vasp
+  mp_id: mp-559140
+  source: "Materials Project mp-559140 (ICSD 152316, 644064): monoclinic P2_1/c MoO2, distorted rutile with Mo-Mo pairs; 12-atom cell"
+  oxidation: "Mo4+ (d2)"
+  magmom: {Mo: 2.0}
+  nupdown: null
+  expect: {element: Mo, kind: reported, nominal: 2.0, lo: 1.2, hi: 2.2}
+  xps: {element: Mo, level: 3d}
+  feff: [Mo]
+MoO3:
+  structure: structures/MoO3.vasp
+  mp_id: mp-20589
+  source: "Materials Project mp-20589 (19 ICSD entries incl. 180590, 36167): alpha-MoO3, Pnma, layered; 16-atom cell"
+  oxidation: "Mo6+ (d0)"
+  magmom: {Mo: 0.6}
+  nupdown: null
+  expect: {element: Mo, kind: strict, nominal: 0.0, lo: -0.1, hi: 0.1}
+  xps: {element: Mo, level: 3d}
+  feff: [Mo]
+Mo2PO43:
+  structure: structures/Mo2PO43.vasp
+  mp_id: mp-32077
+  source: "Materials Project mp-32077: Mo2(PO4)3, C2, NASICON-type, Mo3+ in MoO6 octahedra; HYPOTHETICAL (no ICSD entry, 0.009 eV/atom above the hull); 34-atom cell"
+  oxidation: "Mo3+ (d3)"
+  magmom: {Mo: 3.0}
+  nupdown: null
+  expect: {element: Mo, kind: reported, nominal: 3.0, lo: 2.2, hi: 3.2}
+  xps: {element: Mo, level: 3d}
+  feff: [Mo]
+TiO2_rutile:
+  structure: structures/TiO2_rutile.vasp
+  mp_id: mp-2657
+  source: "Materials Project mp-2657 (ICSD 85495 and 110 more): rutile, P4_2/mnm; 6-atom primitive cell"
+  oxidation: "Ti4+ (d0)"
+  magmom: {Ti: 0.6}
+  nupdown: null
+  expect: {element: Ti, kind: strict, nominal: 0.0, lo: -0.1, hi: 0.1}
+  xps: {element: Ti, level: 2p}
+  feff: [Ti]
+Ti2O3:
+  structure: structures/Ti2O3.vasp
+  mp_id: mp-458
+  source: "Materials Project mp-458 (ICSD 29286 and 19 more): corundum-type Ti2O3, R-3c; 10-atom rhombohedral cell"
+  oxidation: "Ti3+ (d1)"
+  magmom: {Ti: 1.0}
+  nupdown: null
+  expect: {element: Ti, kind: reported, nominal: 1.0, lo: 0.5, hi: 1.1}
+  xps: {element: Ti, level: 2p}
+  feff: [Ti]
+NbO2:
+  structure: structures/NbO2.vasp
+  mp_id: mp-2533
+  source: "Materials Project mp-2533 (ICSD 645142, 75198, 645141, 27487, 56018, 27155): rutile-type NbO2, P4_2/mnm, the high-temperature phase (no Nb-Nb pairing); 6-atom cell. The real low-temperature I4_1/a structure is task 10"
+  oxidation: "Nb4+ (d1)"
+  magmom: {Nb: 1.0}
+  nupdown: null
+  expect: {element: Nb, kind: reported, nominal: 1.0, lo: 0.5, hi: 1.1}
+  xps: {element: Nb, level: 3d}
+  feff: [Nb]
+Nb2O5_B:
+  structure: structures/Nb2O5_B.vasp
+  mp_id: mp-604
+  source: "Materials Project mp-604 (ICSD 16802, 71317, 188460, 188461): B-Nb2O5, C2/c, all Nb in (distorted) octahedra; 14-atom primitive cell"
+  oxidation: "Nb5+ (d0)"
+  magmom: {Nb: 0.6}
+  nupdown: null
+  expect: {element: Nb, kind: strict, nominal: 0.0, lo: -0.1, hi: 0.1}
+  xps: {element: Nb, level: 3d}
+  feff: [Nb]
+LiFePO4:
+  structure: structures/LiFePO4.vasp
+  mp_id: mp-19017
+  source: "Materials Project mp-19017 (ICSD 155635 and 41 more): triphylite, olivine Pnma; 28-atom cell"
+  oxidation: "Fe2+ (d6, high spin)"
+  magmom: {Fe: 4.0}
+  nupdown: 16.0
+  expect: {element: Fe, kind: strict, nominal: 4.0, lo: 3.5, hi: 4.1}
+  xps: {element: Fe, level: 2p}
+  feff: [Fe]
+FePO4:
+  structure: structures/FePO4.vasp
+  mp_id: mp-20361
+  source: "Materials Project mp-20361 (ICSD 184654, 154120, 92199, 99861, 290338): heterosite FePO4, olivine-type Pnma, the delithiated LiFePO4; 24-atom cell"
+  oxidation: "Fe3+ (d5, high spin)"
+  magmom: {Fe: 4.0}
+  nupdown: 20.0
+  expect: {element: Fe, kind: strict, nominal: 5.0, lo: 4.0, hi: 4.6}
+  xps: {element: Fe, level: 2p}
+  feff: [Fe]
+LiMoO2:
+  structure: structures/LiMoO2.vasp
+  mp_id: mp-19338
+  source: "Materials Project mp-19338 (ICSD 165327, 68009, 63270; 0.048 eV/atom above hull): layered LiMoO2, R-3m, Mo3+ in edge-sharing MoO6 octahedra; 4-atom rhombohedral cell. The real material trimerises (Mo3 clusters, lower symmetry), which this ideal cell does not have"
+  oxidation: "Mo3+ (d3)"
+  magmom: {Mo: 3.0}
+  nupdown: null
+  expect: {element: Mo, kind: reported, nominal: 3.0, lo: 2.2, hi: 3.2}
+  xps: {element: Mo, level: 3d}
+  feff: [Mo]
+NbO2_I41a:
+  optional: true   # not in the default batch (48 atoms, ~600 core-h): submit on request, job_big.sh
+  structure: structures/NbO2_I41a.vasp
+  mp_id: mp-821
+  source: "Materials Project mp-821 (ICSD 8244, 34425, 28500, 75197, 96, 88879): low-temperature NbO2, I4_1/a, rutile superstructure with Nb-Nb pairs; 48-atom primitive cell"
+  oxidation: "Nb4+ (d1)"
+  magmom: {Nb: 1.0}
+  nupdown: null
+  expect: {element: Nb, kind: reported, nominal: 1.0, lo: 0.5, hi: 1.1}
+  xps: {element: Nb, level: 3d}
+  feff: [Nb]
