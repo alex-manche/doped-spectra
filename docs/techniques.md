@@ -21,8 +21,9 @@ wired up, what's pinned against real VASP output, and what's still open
 Not rows of their own above, but documented separately:
 
 - **Paramagnetic NMR** — VASP `LHYPERFINE` contact couplings turned into
-  Curie-law contact shifts, plus transferable per-bond-pathway constants
-  (`paramagnetic.py`, `hyperfine_pathways.py`): see
+  Curie-law contact shifts, per-group shifts for mixed centres from
+  spin-flip pairs, plus transferable per-bond-pathway constants
+  (`paramagnetic.py`, `paramagnetic_flip.py`, `hyperfine_pathways.py`): see
   [`paramagnetic.md`](paramagnetic.md). This is the NMR route for a
   magnetic insulator, where `LCHIMAG` is the wrong quantity
   ([`nmr_validity.md`](nmr_validity.md)).
@@ -1500,8 +1501,16 @@ not shift rigidly.
   magnetisation below 0.5 μB). A closed-shell **bulk** is a diamagnetic
   host, its contact shifts zero. The single-spin model of
   `nmr.paramagnetic_shifts` applies: one S per cell, all centres aligned
-  ([`paramagnetic.md`](paramagnetic.md)). Tests:
-  `tests/test_sample_paramagnetic_nmr.py`, on stand-in cells.
+  ([`paramagnetic.md`](paramagnetic.md)). A state whose centres are not
+  alike (a dopant with its own S, or antiparallel to the host) takes
+  `group_spins: {q: {GROUP: S}}`, `flip_dirs: {q: {GROUP: DIR}}` (the
+  same cell with that group's spins reversed, one per group but one) and
+  optionally `group_sites: {q: {GROUP: species or [indices]}}`: each
+  group then enters with its own S(S+1), every centre along the field
+  (`paramagnetic_flip.py`, paramagnetic.md "Mixed centres"). Without
+  them such a state is refused, naming `flip_dirs`. Tests:
+  `tests/test_sample_paramagnetic_nmr.py` and
+  `tests/test_paramagnetic_spin_flip.py`, on stand-in cells.
 - **TAS** at real concentrations already is `spec tas defect --defects`,
   with the same file: it needs the host and the pump. **PL** is not a sum
   over defects: concentration scales its intensity, not its shape. `spec

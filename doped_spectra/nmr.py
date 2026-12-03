@@ -2762,6 +2762,20 @@ def _paramagnetic_site_shifts(
             "conversion by hand."
         )
     resolved_s_z = _resolve_s_z_cell(result, s_z_cell)
+    centres = _magnetic_centres(result)
+    mixed = _mixed_centres(centres)
+    if mixed and spin > 0 and abs(resolved_s_z / spin - n_magnetic_centres) > 1e-6:
+        # The same check paramagnetic.contact_shift makes, refused here with
+        # the reason: one S cannot describe these centres.
+        raise ValueError(
+            f"<S_z>/S = {resolved_s_z / spin:.6g} but n_magnetic_centres = {n_magnetic_centres}, and the "
+            f"magnetic centres are not all alike: {mixed} (local moments above "
+            f"{MAGNETIC_CENTRE_THRESHOLD_MU_B} muB). One S = {spin:g} for every centre, all aligned, cannot "
+            "describe this cell. Give each group of centres its own S and a spin-flip calculation of the "
+            "same cell with that group reversed (one per group but one): spec nmr parse --group-spin "
+            "GROUP=S --flip GROUP=DIR [--group-sites GROUP=SITES], or group_spins and flip_dirs in the "
+            "spec sample defects file (paramagnetic_flip.py, docs/paramagnetic.md)."
+        )
 
     shifts = np.full(len(result.sites), np.nan)
     records: list[dict | None] = [None] * len(result.sites)
@@ -2803,8 +2817,6 @@ def _paramagnetic_site_shifts(
             "shift_ppm": total["shift_ppm"],
         }
 
-    centres = _magnetic_centres(result)
-    mixed = _mixed_centres(centres)
     if mixed:
         warnings.warn(
             f"The magnetic centres are not all alike: {mixed} (local moments "
@@ -2815,8 +2827,9 @@ def _paramagnetic_site_shifts(
             "antiparallel to the rest in the calculation contributes with the "
             "wrong sign as well, since in the paramagnetic regime every "
             "centre's spin follows the field. Shifts at nuclei coupled mainly "
-            "to the majority centres are the least affected. A per-centre "
-            "treatment is not implemented (docs/paramagnetic.md).",
+            "to the majority centres are the least affected. Spin-flip pairs "
+            "give each group of centres its own S (--group-spin GROUP=S --flip "
+            "GROUP=DIR; docs/paramagnetic.md).",
             stacklevel=3,
         )
 
@@ -2845,6 +2858,28 @@ def _paramagnetic_site_shifts(
     return shifts, records, inputs
 
 
+def _paramagnetic_shifts_by_model(result: NMRResult, flips=None, group_spins=None, group_sites=None,
+                                  flip_labels=None, **kwargs):
+    """The single-S conversion, or, given ``group_spins`` (and ``flips``),
+    the per-group one from spin-flip pairs (``paramagnetic_flip``)."""
+    if group_spins is None and not flips and not group_sites:
+        return _paramagnetic_site_shifts(result, **kwargs)
+    from .paramagnetic_flip import group_site_shifts
+
+    if group_spins is None:
+        raise ValueError("flip calculations and group sites need group_spins, the S of each group of centres")
+    single = sorted(k for k in ("spin", "n_magnetic_centres", "s_z_cell", "chi_molar_m3_per_mol", "mu_eff_bohr")
+                    if kwargs.get(k) is not None)
+    if single:
+        raise ValueError(
+            f"{single} belong to the single-S conversion; with group_spins each group has its own S, the "
+            "centres are counted from the OUTCAR and <S_z> is each calculation's own")
+    kwargs = {k: v for k, v in kwargs.items() if k not in ("spin", "n_magnetic_centres", "s_z_cell",
+                                                          "chi_molar_m3_per_mol", "mu_eff_bohr")}
+    return group_site_shifts(result, flips, group_spins=group_spins, group_sites=group_sites,
+                             labels=flip_labels, **kwargs)
+
+
 def paramagnetic_shifts(result: NMRResult, **kwargs) -> np.ndarray:
     """Per-site **total** paramagnetic shift (ppm), ``(natoms,)`` in
     ``result.sites`` order, NaN where the site has no hyperfine coupling
@@ -2868,8 +2903,14 @@ def paramagnetic_shifts(result: NMRResult, **kwargs) -> np.ndarray:
 
     See ``paramagnetic.py``'s module docstring for what each of them
     means and why none of them can be guessed from the calculation.
+
+    **Mixed centres**: ``group_spins={group: S}``, ``flips={group: parsed
+    flip calculation}`` and optionally ``group_sites={group: species or
+    site indices}`` replace ``spin``, ``n_magnetic_centres`` and
+    ``s_z_cell`` with one S per group of centres, separated by spin-flip
+    pairs (``paramagnetic_flip.py``).
     """
-    return _paramagnetic_site_shifts(result, **kwargs)[0]
+    return _paramagnetic_shifts_by_model(result, **kwargs)[0]
 
 
 def paramagnetic_stick_spectrum(
@@ -2889,7 +2930,7 @@ def paramagnetic_stick_spectrum(
     ``complete`` -- so a curve that omits the orbital term can never
     later be read as a total shift that included one.
     """
-    shifts, records, inputs = _paramagnetic_site_shifts(result, **kwargs)
+    shifts, records, inputs = _paramagnetic_shifts_by_model(result, **kwargs)
     indices = list(site_indices) if site_indices is not None else list(range(len(result.sites)))
     positions = shifts[indices]
     finite = np.isfinite(positions)

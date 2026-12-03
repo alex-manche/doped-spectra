@@ -2725,7 +2725,8 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--bulk-tensors", default=None, help="Raman, atomic route: the bulk's tensors (as raman parse)")
     para = parser.add_argument_group(
         "paramagnetic_nmr", "Fermi-contact + orbital shifts by the Curie law (docs/paramagnetic.md); --bulk and each "
-        "state's dirs are hyperfine (LHYPERFINE) runs; per state, spin: {q: S} and shielding_dirs: {q: DIR}")
+        "state's dirs are hyperfine (LHYPERFINE) runs; per state, spin: {q: S} and shielding_dirs: {q: DIR}; "
+        "for mixed centres, group_spins: {q: {GROUP: S}}, flip_dirs: {q: {GROUP: DIR}} and group_sites")
     para.add_argument("--shift-temperature", type=float, default=None, metavar="K",
                       help="paramagnetic_nmr: the temperature the shifts are measured at (no default: they go as "
                            "1/T; --temperature is the defects' own)")
@@ -3262,18 +3263,52 @@ def _cmd_nmr_setup(args: argparse.Namespace) -> int:
     return _run_setup(args, _setup, structure)
 
 
+def _group_options(args: argparse.Namespace) -> dict | None:
+    """``--group-spin``, ``--flip`` and ``--group-sites`` as ``{group:
+    value}`` dicts, or ``None`` when none is given (the single-S model)."""
+    given = {flag: getattr(args, attr, None) or [] for flag, attr in
+             (("--group-spin", "group_spin"), ("--flip", "flip"), ("--group-sites", "group_sites"))}
+    if not any(given.values()):
+        return None
+    parsed = {}
+    for flag, items in given.items():
+        values = {}
+        for item in items:
+            group, separator, value = item.partition("=")
+            if not separator or not group.strip() or not value.strip():
+                raise CLIError(f"{flag} expects GROUP=VALUE, got {item!r}")
+            if group.strip() in values:
+                raise CLIError(f"{flag} gives group {group.strip()!r} twice")
+            values[group.strip()] = value.strip()
+        parsed[flag] = values
+    if not parsed["--group-spin"]:
+        raise CLIError("--flip and --group-sites need --group-spin GROUP=S for every group of magnetic centres")
+    single = [flag for flag, value in (("--spin", args.spin), ("--n-magnetic-centres", args.n_magnetic_centres),
+                                       ("--s-z-cell", args.s_z_cell)) if value is not None]
+    if single:
+        raise CLIError(f"{', '.join(single)} belong to the single-S conversion; with --group-spin each group of "
+                       "centres has its own S, the centres are counted from the OUTCAR and <S_z> is each "
+                       "calculation's own")
+    try:
+        spins = {group: float(value) for group, value in parsed["--group-spin"].items()}
+    except ValueError as exc:
+        raise CLIError(f"--group-spin expects GROUP=S with S a number: {exc}") from None
+    return {"group_spins": spins, "flip_dirs": parsed["--flip"], "group_sites": parsed["--group-sites"] or None}
+
+
 def _missing_paramagnetic_flags(args: argparse.Namespace, needed_by: str) -> None:
     """Refuse a contact-shift conversion with any of its inputs unsaid,
-    naming all of them at once."""
+    naming all of them at once. With ``--group-spin`` (one S per group of
+    centres), ``--spin`` and ``--n-magnetic-centres`` do not apply."""
     required = {
-        "--spin": args.spin,
         "--g-electron": args.g_electron,
         "--temperature": args.temperature,
-        "--n-magnetic-centres": args.n_magnetic_centres,
         "--core-polarisation/--no-core-polarisation": args.core_polarisation,
         "--orbital-shift": args.orbital_shift,
         "--orbital-shift-source": args.orbital_shift_source,
     }
+    if _group_options(args) is None:
+        required.update({"--spin": args.spin, "--n-magnetic-centres": args.n_magnetic_centres})
     missing = [name for name, value in required.items() if value is None]
     if missing:
         raise CLIError(
@@ -3340,21 +3375,45 @@ def _cmd_nmr_parse_hyperfine(args: argparse.Namespace, result) -> int:
 def _write_paramagnetic_spectrum(args: argparse.Namespace, result) -> int:
     from . import nmr
 
-    spectrum = nmr.paramagnetic_stick_spectrum(
-        result,
-        spin=args.spin,
-        g_electron=args.g_electron,
-        temperature_k=args.temperature,
-        n_magnetic_centres=args.n_magnetic_centres,
-        include_core_polarisation=args.core_polarisation,
-        orbital_shift_ppm=args.orbital_shift,
-        orbital_shift_source=args.orbital_shift_source,
-        law=args.curie_law,
-        s_z_cell=args.s_z_cell,
-        theta_k=args.theta,
-        chi_molar_m3_per_mol=args.chi_molar,
-        mu_eff_bohr=args.mu_eff,
-    )
+    groups = _group_options(args)
+    if groups is not None:
+        # One S per group of centres, separated by spin-flip pairs
+        # (paramagnetic_flip.py). Each flip is read on its own POSCAR, so
+        # that the pair check compares two cells rather than one twice.
+        flips = {group: nmr.parse_nmr_calculation(directory) for group, directory in groups["flip_dirs"].items()}
+        spectrum = nmr.paramagnetic_stick_spectrum(
+            result,
+            group_spins=groups["group_spins"],
+            group_sites=groups["group_sites"],
+            flips=flips,
+            flip_labels={"reference": str(args.dir), **groups["flip_dirs"]},
+            g_electron=args.g_electron,
+            temperature_k=args.temperature,
+            include_core_polarisation=args.core_polarisation,
+            orbital_shift_ppm=args.orbital_shift,
+            orbital_shift_source=args.orbital_shift_source,
+            law=args.curie_law,
+            theta_k=args.theta,
+            chi_molar_m3_per_mol=args.chi_molar,
+            mu_eff_bohr=args.mu_eff,
+        )
+        spectrum.metadata["paramagnetic"]["flip_dirs"] = dict(groups["flip_dirs"])
+    else:
+        spectrum = nmr.paramagnetic_stick_spectrum(
+            result,
+            spin=args.spin,
+            g_electron=args.g_electron,
+            temperature_k=args.temperature,
+            n_magnetic_centres=args.n_magnetic_centres,
+            include_core_polarisation=args.core_polarisation,
+            orbital_shift_ppm=args.orbital_shift,
+            orbital_shift_source=args.orbital_shift_source,
+            law=args.curie_law,
+            s_z_cell=args.s_z_cell,
+            theta_k=args.theta,
+            chi_molar_m3_per_mol=args.chi_molar,
+            mu_eff_bohr=args.mu_eff,
+        )
     output = args.output or str(Path(args.dir) / "nmr_spectrum.json")
     _write_spectrum_json(spectrum, output)
     print(f"Wrote {output}")
@@ -3552,6 +3611,11 @@ def _add_nmr_parser(techniques: argparse._SubParsersAction) -> None:
     pnmr.add_argument("--chi-molar", type=float, default=None, metavar="M3_PER_MOL", help="Measured molar susceptibility (SI), for --curie-law susceptibility -- the form to prefer when a measurement exists")
     pnmr.add_argument("--mu-eff", type=float, default=None, metavar="MU_B", help="Effective moment, for --curie-law mu_eff")
     pnmr.add_argument("--s-z-cell", type=float, default=None, metavar="SZ", help="Override <S_z>; by default half the converged total magnetisation this calculation's own OUTCAR reports")
+    # Mixed centres (paramagnetic_flip.py): one S per group, separated by
+    # spin-flip pairs. Replaces --spin/--n-magnetic-centres/--s-z-cell.
+    pnmr.add_argument("--group-spin", action="append", default=None, metavar="GROUP=S", help="Mixed magnetic centres: S of one group of centres, repeatable (e.g. Fe=2 Ti=0.5). Replaces --spin and --n-magnetic-centres; --dir is the reference calculation")
+    pnmr.add_argument("--flip", action="append", default=None, metavar="GROUP=DIR", help="A hyperfine run of --dir's cell, single point, with GROUP's centres reversed; one per group but one (the remainder), repeatable")
+    pnmr.add_argument("--group-sites", action="append", default=None, metavar="GROUP=SITES", help="A group's centres: a species symbol, or comma-separated 0-based site indices (default: the species the group is named after; a species group takes the centres no index group claims)")
     parse.add_argument(
         "--u-sweep", action="store_true",
         help="--dir is a --u-sweep root: parse every U point and also write "

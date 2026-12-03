@@ -1292,14 +1292,17 @@ def _read_nmr_cell(directory):
 
 
 def _paramagnetic_cell(directory, *, species, spin, temperature_k, g_electron, include_core_polarisation,
-                       closed_shell_allowed: bool):
+                       closed_shell_allowed: bool, flip_dirs=None, group_spins=None, group_sites=None):
     """``(result, structure, {atom: Fermi-contact shift, ppm}, record)`` of one
     hyperfine cell, for every ``species`` atom, at ``temperature_k`` by the
     Curie law (``nmr._paramagnetic_site_shifts``: VASP's coupling, which is
     per cell <S_z>, made each site's B_hf; ``paramagnetic.py``). The
     orbital term is the caller's. A closed-shell cell is refused unless
     ``closed_shell_allowed`` (a diamagnetic host): its contact shifts are
-    then zero, which is what no unpaired spin means."""
+    then zero, which is what no unpaired spin means. With ``group_spins``
+    (``{group: S}``) and ``flip_dirs`` (``{group: DIR}``, spin-flip
+    calculations of this cell), each group of centres has its own S
+    (``paramagnetic_flip.group_site_shifts``) instead of one ``spin``."""
     from .nmr import _magnetic_centres, _paramagnetic_site_shifts
 
     result = _read_nmr_cell(directory)
@@ -1322,17 +1325,33 @@ def _paramagnetic_cell(directory, *, species, spin, temperature_k, g_electron, i
         return result, structure, {i: 0.0 for i in atoms}, {
             "closed_shell": True, "total_magnetisation_mu_b": total,
             "contact": "zero: a closed-shell cell has no unpaired spin"}
-    if spin is None:
-        raise ValueError(f"{directory}: give the spin S of its magnetic centres (--spin, or spin: {{q: S}})")
-    n_centres = sum(c["n_sites"] for c in _magnetic_centres(result))
-    if n_centres == 0:
-        raise ValueError(
-            f"{directory}: no local moment above the magnetic-centre threshold was read from its OUTCAR, so the "
-            "number of centres, which <S_z>/S is checked against, is not known")
-    shifts, _, inputs = _paramagnetic_site_shifts(
-        result, spin=float(spin), g_electron=g_electron, temperature_k=temperature_k,
-        n_magnetic_centres=n_centres, include_core_polarisation=include_core_polarisation,
-        orbital_shift_ppm=0.0, orbital_shift_source="added by spec sample")
+    if group_spins is not None or flip_dirs or group_sites:
+        from .paramagnetic_flip import group_site_shifts
+
+        if group_spins is None:
+            raise ValueError(f"{directory}: flip_dirs and group_sites need group_spins, the S of each group of "
+                             "centres")
+        flip_dirs = dict(flip_dirs or {})
+        flips = {group: _read_nmr_cell(path) for group, path in flip_dirs.items()}
+        shifts, _, inputs = group_site_shifts(
+            result, flips, group_spins=group_spins, group_sites=group_sites, g_electron=g_electron,
+            temperature_k=temperature_k, include_core_polarisation=include_core_polarisation,
+            orbital_shift_ppm=0.0, orbital_shift_source="added by spec sample",
+            labels={"reference": str(directory), **{g: str(path) for g, path in flip_dirs.items()}})
+        n_centres = inputs["n_magnetic_centres"]
+        inputs = {**inputs, "flip_dirs": {g: str(path) for g, path in flip_dirs.items()}}
+    else:
+        if spin is None:
+            raise ValueError(f"{directory}: give the spin S of its magnetic centres (--spin, or spin: {{q: S}})")
+        n_centres = sum(c["n_sites"] for c in _magnetic_centres(result))
+        if n_centres == 0:
+            raise ValueError(
+                f"{directory}: no local moment above the magnetic-centre threshold was read from its OUTCAR, so "
+                "the number of centres, which <S_z>/S is checked against, is not known")
+        shifts, _, inputs = _paramagnetic_site_shifts(
+            result, spin=float(spin), g_electron=g_electron, temperature_k=temperature_k,
+            n_magnetic_centres=n_centres, include_core_polarisation=include_core_polarisation,
+            orbital_shift_ppm=0.0, orbital_shift_source="added by spec sample")
     contact = {i: float(shifts[i]) for i in atoms}
     missing = [i for i, v in contact.items() if not np.isfinite(v)]
     if missing:
@@ -1384,6 +1403,9 @@ def paramagnetic_nmr_excess(
     bulk_shielding=None,
     defect_frac_coords=None,
     charge: int = 0,
+    flip_dirs=None,
+    group_spins=None,
+    group_sites=None,
 ) -> tuple[Spectrum, Spectrum]:
     """``(dS, S_bulk)`` for the paramagnetic NMR of ``species``, site by
     site, at ``temperature_k``. Each atom's shift is
@@ -1411,7 +1433,16 @@ def paramagnetic_nmr_excess(
     host's. A closed-shell defect cell (S = 0, or a converged
     magnetisation below ``CLOSED_SHELL_MU_B``) is refused: given as
     paramagnetic, it is not. A closed-shell bulk is a diamagnetic host,
-    its contact shifts zero. ``temperature_k`` has no default."""
+    its contact shifts zero. ``temperature_k`` has no default.
+
+    A defect cell whose centres are not alike (a dopant with its own S, or
+    antiparallel to the host) takes ``group_spins`` (``{group: S}``),
+    ``flip_dirs`` (``{group: DIR}``, the same cell with that group's
+    spins reversed, one per group but one) and optionally
+    ``group_sites`` (``{group: species or site indices}``): each group
+    then enters with its own S(S+1), every centre along the field
+    (``paramagnetic_flip.py``), and ``spin`` is not used for it. Without
+    them, such a cell is refused (``nmr._paramagnetic_site_shifts``)."""
     from .geometry import distance_table, pair_sites
 
     if temperature_k is None:
@@ -1424,8 +1455,9 @@ def paramagnetic_nmr_excess(
                          "(shielding_dirs: {q: DIR}) and the bulk (--bulk-shielding), or of neither")
     common = dict(species=species, temperature_k=temperature_k, g_electron=g_electron,
                   include_core_polarisation=include_core_polarisation)
-    defect, structure, contact, defect_record = _paramagnetic_cell(defect_dir, spin=spin, closed_shell_allowed=False,
-                                                                   **common)
+    defect, structure, contact, defect_record = _paramagnetic_cell(
+        defect_dir, spin=None if group_spins is not None else spin, closed_shell_allowed=False,
+        flip_dirs=flip_dirs, group_spins=group_spins, group_sites=group_sites, **common)
     _, bulk_structure, bulk_contact, bulk_record = _paramagnetic_cell(bulk_dir, spin=bulk_spin,
                                                                       closed_shell_allowed=True, **common)
     if not bulk_contact:
@@ -2080,7 +2112,7 @@ NOT_A_SAMPLE_SUM = {
 #: charge state, because different defects and states have different
 #: cells; a file without it reads exactly as before.
 SAMPLE_DEFECT_KEYS = {"dirs", "configurations", "larger_dirs", "defect_frac_coords", "alignment", "born_from",
-                      "shielding_dirs", "spin"}
+                      "shielding_dirs", "spin", "flip_dirs", "group_spins", "group_sites"}
 SAMPLE_TOP_LEVEL_KEYS = {"larger_bulk"}
 SCAN_PARAMETERS = ("annealing_temperature", "chempot_limit", "dark_fermi_level", "concentration_scale")
 
@@ -2262,13 +2294,29 @@ def _quadrupole_route(technique, defect_dir, bulk_dir, options, *, charge, defec
 def _paramagnetic_nmr_state(file, name, charges) -> dict[int, dict]:
     """Each charge state's ``spin`` (S of its magnetic centres, default
     ``--spin``) and ``shielding_dir``, from the defects file's
-    ``spin: {q: S}`` and ``shielding_dirs: {q: DIR}`` (paramagnetic NMR)."""
+    ``spin: {q: S}`` and ``shielding_dirs: {q: DIR}`` (paramagnetic NMR);
+    and, for a state whose centres are not alike, ``group_spins: {q:
+    {group: S}}``, ``flip_dirs: {q: {group: DIR}}`` (spin-flip runs of
+    that state's cell) and ``group_sites: {q: {group: species or [site
+    indices]}}`` (``paramagnetic_flip.py``)."""
     from .defects_file import DefectsFileError
+
+    def by_group(convert):
+        def converted(mapping):
+            if not isinstance(mapping, dict):
+                raise ValueError(f"expected {{group: value}}, got {mapping!r}")
+            return {str(group): convert(value) for group, value in mapping.items()}
+        return converted
 
     settings = file.defects[name]
     spins = file.charges(settings.get("spin"), "spin", name)
     shielding = file.charges(settings.get("shielding_dirs"), "shielding_dirs", name, convert=file.resolve_path)
-    for key, given in (("spin", spins), ("shielding_dirs", shielding)):
+    group_spins = file.charges(settings.get("group_spins"), "group_spins", name, convert=by_group(float))
+    flips = file.charges(settings.get("flip_dirs"), "flip_dirs", name, convert=by_group(file.resolve_path))
+    sites = file.charges(settings.get("group_sites"), "group_sites", name,
+                         convert=by_group(lambda v: v if isinstance(v, str) else [int(i) for i in v]))
+    for key, given in (("spin", spins), ("shielding_dirs", shielding), ("group_spins", group_spins),
+                       ("flip_dirs", flips), ("group_sites", sites)):
         extra = sorted(set(given) - set(charges))
         if extra:
             raise DefectsFileError(f"{file.path}: {name}'s {key} names charge state(s) {extra} with no "
@@ -2276,11 +2324,23 @@ def _paramagnetic_nmr_state(file, name, charges) -> dict[int, dict]:
     if shielding and settings.get("larger_dirs"):
         raise DefectsFileError(f"{file.path}: {name} has shielding_dirs and larger_dirs; a shielding cell is one "
                                "supercell's -- drop one")
-    return {q: {"spin": spins.get(q), "shielding_dir": shielding.get(q)} for q in charges}
+    if (flips or sites or group_spins) and settings.get("larger_dirs"):
+        raise DefectsFileError(f"{file.path}: {name} has group_spins, flip_dirs or group_sites and larger_dirs; "
+                               "a flip pair is one supercell's -- drop one")
+    for q in sorted(set(flips) | set(sites)):
+        if q not in group_spins:
+            raise DefectsFileError(f"{file.path}: {name}'s state {q:+d} has flip_dirs or group_sites but no "
+                                   "group_spins: give each group of its centres its S")
+    both = sorted(set(spins) & set(group_spins))
+    if both:
+        raise DefectsFileError(f"{file.path}: {name}'s state(s) {both} have both spin and group_spins: one S for "
+                               "the cell, or one per group of centres -- drop one")
+    return {q: {"spin": spins.get(q), "shielding_dir": shielding.get(q), "flip_dirs": flips.get(q),
+                "group_spins": group_spins.get(q), "group_sites": sites.get(q)} for q in charges}
 
 
 def _paramagnetic_nmr_route(defect_dir, bulk_dir, options, *, charge, defect_frac_coords, spin=None,
-                            shielding_dir=None, **_):
+                            shielding_dir=None, flip_dirs=None, group_spins=None, group_sites=None, **_):
     options.pop("perturbed_radius", None)  # its R is the perturbed radius
     core = options.pop("include_core_polarisation")
     if core not in ("yes", "no"):
@@ -2288,7 +2348,8 @@ def _paramagnetic_nmr_route(defect_dir, bulk_dir, options, *, charge, defect_fra
     bulk_spin = options.pop("spin")
     return paramagnetic_nmr_excess(defect_dir, bulk_dir, charge=charge, defect_frac_coords=defect_frac_coords,
                                    spin=bulk_spin if spin is None else spin, bulk_spin=bulk_spin,
-                                   shielding_dir=shielding_dir, include_core_polarisation=core == "yes", **options)
+                                   shielding_dir=shielding_dir, include_core_polarisation=core == "yes",
+                                   flip_dirs=flip_dirs, group_spins=group_spins, group_sites=group_sites, **options)
 
 
 def _xas_route(defect_dir, bulk_dir, options, *, alignment, **_):
