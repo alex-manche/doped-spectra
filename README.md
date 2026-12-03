@@ -100,13 +100,12 @@ needs the external FEFF binary, which is **not** a pip dependency
 
 ## How it fits together
 
-![doped-spectra workflow: set up calculations, run and parse, bulk vs defect, report and compare](assets/workflow.svg)
+![doped's defect workflow (generate defects, perform and process, formation energies, thermodynamics), with doped-spectra adding a Spectroscopies step after thermodynamics](assets/doped_workflow_spectroscopies.gif)
 
-The figure picks up where [`doped`](https://github.com/SMTG-Bham/doped)'s own
-workflow figure stops -- relaxed bulk and defect supercells -- and carries on
-to a spectrum that can be put next to an experiment. Regenerate it with
-`python scripts/workflow_figure.py`; only the SVG is versioned, and
-`--png` renders one locally (inkscape, 192 dpi) for slides or a paper.
+The animation starts from [`doped`](https://github.com/SMTG-Bham/doped)'s own
+workflow figure and adds the step this package covers: from the relaxed bulk
+and defect supercells doped produces to a spectrum that can be put next to an
+experiment.
 
 The same flow in text (you supply the structures and the compute; this package
 writes the inputs and reads the outputs), then where that lives in the code:
