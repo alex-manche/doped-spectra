@@ -2482,7 +2482,11 @@ _SAMPLE_FLAG_NAMES = {"linewidth": "--linewidth", "refractive_index": "--refract
                       "bulk_fc": "--bulk-fc", "cutoff": "--cutoff", "model": "--model", "device": "--device",
                       "mlip_validation": "--mlip-validation", "mlip_relax": "--mlip-relax",
                       "no_conservative_check": "--no-conservative-check", "model_head": "--model-head",
-                      "allow_level_mismatch": "--allow-level-mismatch", "dopant_edge": "--dopant-edge"}
+                      "allow_level_mismatch": "--allow-level-mismatch", "dopant_edge": "--dopant-edge",
+                      # paramagnetic_nmr
+                      "shift_temperature": "--shift-temperature", "spin": "--spin", "g_electron": "--g-electron",
+                      "core_polarisation": "--core-polarisation", "orbital_shift": "--orbital-shift",
+                      "orbital_shift_source": "--orbital-shift-source", "bulk_shielding": "--bulk-shielding"}
 _SAMPLE_FLAG_NAMES["efg_quantity"] = "--efg-quantity"  # sample.ROUTES["efg"]
 
 
@@ -2719,7 +2723,26 @@ def _add_sample_parser(subparsers: argparse._SubParsersAction) -> None:
                              "supercell's smallest width, or --radius)")
     parser.add_argument("--component", default="isotropic", help="UV-Vis, EELS: the dielectric component")
     parser.add_argument("--bulk-tensors", default=None, help="Raman, atomic route: the bulk's tensors (as raman parse)")
-    limits = parser.add_mutually_exclusive_group()
+    para = parser.add_argument_group(
+        "paramagnetic_nmr", "Fermi-contact + orbital shifts by the Curie law (docs/paramagnetic.md); --bulk and each "
+        "state's dirs are hyperfine (LHYPERFINE) runs; per state, spin: {q: S} and shielding_dirs: {q: DIR}")
+    para.add_argument("--shift-temperature", type=float, default=None, metavar="K",
+                      help="paramagnetic_nmr: the temperature the shifts are measured at (no default: they go as "
+                           "1/T; --temperature is the defects' own)")
+    para.add_argument("--spin", type=float, default=None, metavar="S",
+                      help="paramagnetic_nmr: S of the host's magnetic centres, and of a state's without spin: {q: S}")
+    para.add_argument("--g-electron", type=float, default=None, metavar="G", help="paramagnetic_nmr: electron g-factor")
+    para.add_argument("--core-polarisation", choices=("yes", "no"), default=None,
+                      help="paramagnetic_nmr: add VASP's core term A_1c to A_tot")
+    para.add_argument("--orbital-shift", type=float, default=None, metavar="PPM",
+                      help="paramagnetic_nmr: the species' orbital shift (0 with --orbital-shift-source omitted is "
+                           "the usual honest answer)")
+    para.add_argument("--orbital-shift-source", default=None, metavar="TEXT",
+                      help="paramagnetic_nmr: where --orbital-shift came from (required even when it is 0)")
+    para.add_argument("--bulk-shielding", default=None, metavar="DIR",
+                      help="paramagnetic_nmr: the bulk's shielding (LCHIMAG) run, for each atom's orbital shift "
+                           "against the bulk's mean, with shielding_dirs for every state")
+    limits =parser.add_mutually_exclusive_group()
     limits.add_argument("--detection-limit", type=float, default=None,
                         help="Smallest change a measurement resolves, as a fraction of the bulk in each window")
     limits.add_argument("--absolute-detection-limit", type=float, default=None,

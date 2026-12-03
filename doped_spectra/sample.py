@@ -174,6 +174,7 @@ __all__ = [
     "pdos_excess_from_spectra",
     "site_shift_excess",
     "site_excess_from_rows",
+    "paramagnetic_nmr_excess",
     "xas_excess",
     "xas_excess_from_sites",
     "DopantEdgeError",
@@ -1272,6 +1273,205 @@ def site_excess_from_rows(
     return excess, bulk_spectrum
 
 
+#: A cell whose converged total magnetisation is below this (muB) is closed
+#: shell. The smallest open shell, one unpaired electron (S = 1/2), gives a
+#: spin-only 2<S_z> = g_e S = 1.00 muB (g_e = 2.0023, CODATA); half of it
+#: separates the two, the same 0.5 muB ``nmr.MAGNETIC_CENTRE_THRESHOLD_MU_B``
+#: takes for one site's moment.
+CLOSED_SHELL_MU_B = 0.5
+
+
+def _read_nmr_cell(directory):
+    """``nmr.parse_nmr_calculation`` of ``directory``, on its own POSCAR or
+    CONTCAR when it has one. One function, so tests can stand in for VASP."""
+    from .nmr import parse_nmr_calculation
+
+    directory = Path(directory)
+    cell = _structure_of(directory) if any((directory / n).exists() for n in ("POSCAR", "CONTCAR")) else None
+    return parse_nmr_calculation(directory, structure=cell)
+
+
+def _paramagnetic_cell(directory, *, species, spin, temperature_k, g_electron, include_core_polarisation,
+                       closed_shell_allowed: bool):
+    """``(result, structure, {atom: Fermi-contact shift, ppm}, record)`` of one
+    hyperfine cell, for every ``species`` atom, at ``temperature_k`` by the
+    Curie law (``nmr._paramagnetic_site_shifts``: VASP's coupling, which is
+    per cell <S_z>, made each site's B_hf; ``paramagnetic.py``). The
+    orbital term is the caller's. A closed-shell cell is refused unless
+    ``closed_shell_allowed`` (a diamagnetic host): its contact shifts are
+    then zero, which is what no unpaired spin means."""
+    from .nmr import _magnetic_centres, _paramagnetic_site_shifts
+
+    result = _read_nmr_cell(directory)
+    structure = result.structure or _structure_of(Path(directory))
+    if result.calc_type != "hyperfine":
+        raise ValueError(f"{directory}: a {result.calc_type!r} calculation, not a hyperfine one (LHYPERFINE): "
+                         "a paramagnetic shift is its Fermi-contact term, which only a hyperfine run gives")
+    evidence = ((result.metadata or {}).get("nmr_validity") or {}).get("evidence") or {}
+    total = evidence.get("total_magnetisation_mu_b")
+    closed = (total is not None and abs(float(total)) < CLOSED_SHELL_MU_B) or (spin is not None and float(spin) == 0)
+    atoms = [i for i, site in enumerate(result.sites) if site.species == species]
+    if closed:
+        if not closed_shell_allowed:
+            raise ValueError(
+                f"{directory} is closed shell (total magnetisation {total} muB, S = {spin}) and is given as "
+                "paramagnetic: it has no unpaired spin, so no Fermi-contact shift, and the Curie conversion "
+                "divides by its <S_z>. Its NMR is shielding: 'spec sample --technique nmr' on an LCHIMAG run. "
+                f"(Closed shell: S = 0, or below {CLOSED_SHELL_MU_B} muB.)"
+            )
+        return result, structure, {i: 0.0 for i in atoms}, {
+            "closed_shell": True, "total_magnetisation_mu_b": total,
+            "contact": "zero: a closed-shell cell has no unpaired spin"}
+    if spin is None:
+        raise ValueError(f"{directory}: give the spin S of its magnetic centres (--spin, or spin: {{q: S}})")
+    n_centres = sum(c["n_sites"] for c in _magnetic_centres(result))
+    if n_centres == 0:
+        raise ValueError(
+            f"{directory}: no local moment above the magnetic-centre threshold was read from its OUTCAR, so the "
+            "number of centres, which <S_z>/S is checked against, is not known")
+    shifts, _, inputs = _paramagnetic_site_shifts(
+        result, spin=float(spin), g_electron=g_electron, temperature_k=temperature_k,
+        n_magnetic_centres=n_centres, include_core_polarisation=include_core_polarisation,
+        orbital_shift_ppm=0.0, orbital_shift_source="added by spec sample")
+    contact = {i: float(shifts[i]) for i in atoms}
+    missing = [i for i, v in contact.items() if not np.isfinite(v)]
+    if missing:
+        raise ValueError(f"{directory}: {len(missing)} {species} atom(s) have no hyperfine coupling or no "
+                         "gyromagnetic ratio (NGYROMAG); every one is needed")
+    inputs = {k: v for k, v in inputs.items() if not k.startswith("orbital") and k != "complete"}
+    return result, structure, contact, {"closed_shell": False, "n_magnetic_centres": n_centres, **inputs}
+
+
+def _orbital_deviations(shielding_dir, bulk_shielding, structure, species, what) -> tuple[dict, dict]:
+    """``({atom: orbital shift against the bulk's species mean}, record)``
+    from an LCHIMAG cell of the same atoms as the hyperfine cell
+    ``structure`` (``nmr.nmr_shifts`` against the bulk's shielding run)."""
+    from .nmr import g0_constant, nmr_shifts
+
+    # Two parses: nmr_shifts reads "reference is result" as self-referencing.
+    cell, bulk = _read_nmr_cell(shielding_dir), _read_nmr_cell(bulk_shielding)
+    if cell.calc_type != "shielding" or bulk.calc_type != "shielding":
+        raise ValueError(f"{shielding_dir}, {bulk_shielding}: the orbital term needs shielding (LCHIMAG) runs")
+    other = cell.structure or _structure_of(Path(shielding_dir))
+    if len(other) != len(structure) or any(a.specie != b.specie for a, b in zip(other, structure)) or np.max(
+            np.abs((other.frac_coords - structure.frac_coords + 0.5) % 1.0 - 0.5)) > 1e-3:
+        raise ValueError(f"{shielding_dir} is not the cell of {what}: the same atoms, in the same order and "
+                         "place, are needed to add each atom's orbital shift to its contact shift")
+    values = nmr_shifts(cell, bulk)
+    deviations = {i: float(values[i]) for i, site in enumerate(cell.sites) if site.species == species}
+    if not all(np.isfinite(v) for v in deviations.values()):
+        raise ValueError(f"{shielding_dir}: not every {species} atom has a shielding")
+    return deviations, {"shielding_dir": str(shielding_dir), "validity": cell.validity,
+                        "g0_offset_in_shifts_ppm": g0_constant(bulk) - g0_constant(cell)}
+
+
+def paramagnetic_nmr_excess(
+    defect_dir,
+    bulk_dir,
+    grid: np.ndarray | None = None,
+    *,
+    species: str,
+    linewidth: float,
+    radius: float,
+    temperature_k: float | None,
+    spin: float | None,
+    bulk_spin: float | None,
+    g_electron: float,
+    include_core_polarisation: bool,
+    orbital_shift_ppm: float,
+    orbital_shift_source: str,
+    shielding_dir=None,
+    bulk_shielding=None,
+    defect_frac_coords=None,
+    charge: int = 0,
+) -> tuple[Spectrum, Spectrum]:
+    """``(dS, S_bulk)`` for the paramagnetic NMR of ``species``, site by
+    site, at ``temperature_k``. Each atom's shift is
+
+        delta_i = delta_FC,i(T) + delta_orb + d_orb,i
+
+    delta_FC,i the Fermi-contact shift of its hyperfine (LHYPERFINE) cell
+    by the Curie law, g_e mu_B S(S+1) B_hf,i / (3 k_B T)
+    (``paramagnetic.contact_shift``); delta_orb the stated orbital shift
+    of the species (``orbital_shift_source``, as ``spec nmr parse
+    --paramagnetic`` takes it); d_orb,i, given shielding (LCHIMAG) cells
+    of the same atoms (``shielding_dir``, ``bulk_shielding``), each atom's
+    orbital shift against the bulk's mean, else zero. The shifts are
+    absolute: a contact shift is a displacement from the diamagnetic
+    position, not against a reference.
+
+    The bulk's line is its ``species`` atoms' lines at their shifts, area
+    one. The defect cell's atoms within ``radius`` replace their own bulk
+    atoms' lines (``geometry.pair_sites``), as in ``site_shift_excess``,
+    through ``site_excess_from_rows``. Every line is one atom's, linear
+    in N, and nothing transforms the sum: ``non_additivity`` is recorded
+    as zero.
+
+    ``spin``: S of the defect cell's magnetic centres; ``bulk_spin`` the
+    host's. A closed-shell defect cell (S = 0, or a converged
+    magnetisation below ``CLOSED_SHELL_MU_B``) is refused: given as
+    paramagnetic, it is not. A closed-shell bulk is a diamagnetic host,
+    its contact shifts zero. ``temperature_k`` has no default."""
+    from .geometry import distance_table, pair_sites
+
+    if temperature_k is None:
+        raise ValueError("a paramagnetic shift goes as 1/T: give the temperature it is measured at "
+                         "(spec sample --shift-temperature K); it has no default")
+    if temperature_k <= 0:
+        raise ValueError(f"the measurement temperature must be positive, got {temperature_k} K")
+    if (shielding_dir is None) != (bulk_shielding is None):
+        raise ValueError(f"{defect_dir}: the orbital term per atom needs shielding cells of both the defect state "
+                         "(shielding_dirs: {q: DIR}) and the bulk (--bulk-shielding), or of neither")
+    common = dict(species=species, temperature_k=temperature_k, g_electron=g_electron,
+                  include_core_polarisation=include_core_polarisation)
+    defect, structure, contact, defect_record = _paramagnetic_cell(defect_dir, spin=spin, closed_shell_allowed=False,
+                                                                   **common)
+    _, bulk_structure, bulk_contact, bulk_record = _paramagnetic_cell(bulk_dir, spin=bulk_spin,
+                                                                      closed_shell_allowed=True, **common)
+    if not bulk_contact:
+        raise ValueError(f"the bulk has no {species}")
+    orbital_record = {"orbital_shift_ppm": orbital_shift_ppm, "orbital_shift_source": orbital_shift_source,
+                      "per_atom": shielding_dir is not None}
+    deviations, bulk_deviations = dict.fromkeys(contact, 0.0), dict.fromkeys(bulk_contact, 0.0)
+    if shielding_dir is not None:
+        deviations, orbital_record["defect"] = _orbital_deviations(shielding_dir, bulk_shielding, structure,
+                                                                   species, defect_dir)
+        bulk_deviations, orbital_record["bulk"] = _orbital_deviations(bulk_shielding, bulk_shielding,
+                                                                      bulk_structure, species, bulk_dir)
+    shifts = {i: contact[i] + orbital_shift_ppm + deviations[i] for i in contact}
+    bulk_values = {j: bulk_contact[j] + orbital_shift_ppm + bulk_deviations[j] for j in bulk_contact}
+    frac = _defect_position(defect, defect_frac_coords, defect_dir)
+    pairing = pair_sites(structure, bulk_structure, species)
+    for label, cell, indices in (("removed from", bulk_structure, pairing["removed"]),
+                                 ("added to", structure, pairing["added"])):
+        beyond = [i for i in indices if cell.lattice.get_distance_and_image(frac, cell[i].frac_coords)[0] > radius]
+        if beyond:
+            raise ValueError(
+                f"{defect_dir}: {len(beyond)} {species} atom(s) {label} the defect cell lie beyond R = {radius:g} A "
+                "of the defect: the defect is not where its position says, or the two cells are not one supercell")
+    rows = distance_table(structure, frac, list(shifts), [species] * len(shifts), list(shifts.values()),
+                          value_key="shift_ppm")
+    record = {
+        "defect_dir": str(defect_dir), "bulk_dir": str(bulk_dir), "charge": charge,
+        "shift_kind": "paramagnetic (Fermi contact + orbital)", "temperature_K": temperature_k, "law": "curie",
+        "paramagnetic": {"defect": defect_record, "bulk": bulk_record}, "orbital": orbital_record,
+        "contact_ppm": {"defect": {int(i): v for i, v in contact.items()},
+                        "bulk": {int(j): v for j, v in bulk_contact.items()}},
+        "validity": {"defect": defect.validity},
+        "non_additivity": {"value": 0.0, "why": "each line is one atom's: the sample is linear in N and is not "
+                                                "transformed after the sum"},
+        "pairing": {"largest_displacement_ang": pairing["largest_displacement_ang"],
+                    "tolerance_ang": pairing["tolerance_ang"],
+                    "removed": pairing["removed"], "added": pairing["added"]},
+    }
+    partners = {row["site_index"]: pairing["partners"].get(row["site_index"]) for row in rows}
+    return site_excess_from_rows(rows, value_key="shift_ppm", species=species, grid=grid, linewidth=linewidth,
+                                 radius=radius,
+                                 species_density_cm3=len(bulk_values) / (bulk_structure.volume * 1e-24),
+                                 kind="nmr", units="ppm", volume_a3=structure.volume, record=record,
+                                 bulk_shifts=bulk_values, partners=partners, removed=pairing["removed"])
+
+
 # ---------------------------------------------------------------------------
 # Quadrupole routes: 57Fe Moessbauer doublets and the NMR EFG (C_Q, eta)
 # ---------------------------------------------------------------------------
@@ -1879,7 +2079,8 @@ NOT_A_SAMPLE_SUM = {
 #: (``ir.gamma_point_ir_spectrum(born_from=...)``). Per defect and per
 #: charge state, because different defects and states have different
 #: cells; a file without it reads exactly as before.
-SAMPLE_DEFECT_KEYS = {"dirs", "configurations", "larger_dirs", "defect_frac_coords", "alignment", "born_from"}
+SAMPLE_DEFECT_KEYS = {"dirs", "configurations", "larger_dirs", "defect_frac_coords", "alignment", "born_from",
+                      "shielding_dirs", "spin"}
 SAMPLE_TOP_LEVEL_KEYS = {"larger_bulk"}
 SCAN_PARAMETERS = ("annealing_temperature", "chempot_limit", "dark_fermi_level", "concentration_scale")
 
@@ -1976,13 +2177,17 @@ class Route:
     which together make the one option ``fill``. Every other flag is
     refused for this technique. ``required``: the flags it cannot do
     without, in the order the error lists them. ``defaults``: what a flag
-    not given, or given a false value (0, ""), passes instead."""
+    not given, or given a false value (0, ""), passes instead.
+    ``per_state``: for a route that takes more of each charge state than
+    the keywords above, ``per_state(file, name, charges)`` gives
+    ``{q: {keyword: value}}``, passed to ``build`` with them."""
 
     build: Callable[..., tuple[Spectrum, Spectrum]]
     sticks: bool
     flags: Mapping[str, str | None]
     required: tuple[str, ...] = ()
     defaults: Mapping[str, object] = field(default_factory=dict)
+    per_state: Callable[..., dict] | None = None
     #: A key of ``TRANSFORMS`` when the measured quantity is not the one
     #: that adds (part 2b): the sum is then ``transformed``'s.
     transform: str | None = None
@@ -2054,6 +2259,38 @@ def _quadrupole_route(technique, defect_dir, bulk_dir, options, *, charge, defec
                              defect_frac_coords=defect_frac_coords, **options)
 
 
+def _paramagnetic_nmr_state(file, name, charges) -> dict[int, dict]:
+    """Each charge state's ``spin`` (S of its magnetic centres, default
+    ``--spin``) and ``shielding_dir``, from the defects file's
+    ``spin: {q: S}`` and ``shielding_dirs: {q: DIR}`` (paramagnetic NMR)."""
+    from .defects_file import DefectsFileError
+
+    settings = file.defects[name]
+    spins = file.charges(settings.get("spin"), "spin", name)
+    shielding = file.charges(settings.get("shielding_dirs"), "shielding_dirs", name, convert=file.resolve_path)
+    for key, given in (("spin", spins), ("shielding_dirs", shielding)):
+        extra = sorted(set(given) - set(charges))
+        if extra:
+            raise DefectsFileError(f"{file.path}: {name}'s {key} names charge state(s) {extra} with no "
+                                   f"paramagnetic_nmr directory; it has {sorted(charges)}")
+    if shielding and settings.get("larger_dirs"):
+        raise DefectsFileError(f"{file.path}: {name} has shielding_dirs and larger_dirs; a shielding cell is one "
+                               "supercell's -- drop one")
+    return {q: {"spin": spins.get(q), "shielding_dir": shielding.get(q)} for q in charges}
+
+
+def _paramagnetic_nmr_route(defect_dir, bulk_dir, options, *, charge, defect_frac_coords, spin=None,
+                            shielding_dir=None, **_):
+    options.pop("perturbed_radius", None)  # its R is the perturbed radius
+    core = options.pop("include_core_polarisation")
+    if core not in ("yes", "no"):
+        raise ValueError(f"--core-polarisation is yes or no, not {core!r}")
+    bulk_spin = options.pop("spin")
+    return paramagnetic_nmr_excess(defect_dir, bulk_dir, charge=charge, defect_frac_coords=defect_frac_coords,
+                                   spin=bulk_spin if spin is None else spin, bulk_spin=bulk_spin,
+                                   shielding_dir=shielding_dir, include_core_polarisation=core == "yes", **options)
+
+
 def _xas_route(defect_dir, bulk_dir, options, *, alignment, **_):
     options.pop("perturbed_radius", None)  # its R is the perturbed radius
     dopant = options.pop("dopant_edge", None)
@@ -2093,6 +2330,16 @@ ROUTES: dict[str, Route] = {
                  defaults={"radius": _DEFAULT_SITE_RADIUS_ANG, "efg_quantity": "c_q"},
                  flags={"linewidth": "linewidth", "species": "species", "radius": "radius",
                         "efg_quantity": "quantity"}),
+    # Each state's spin and shielding cell come from the defects file (per_state).
+    "paramagnetic_nmr": Route(
+        _paramagnetic_nmr_route, sticks=True, per_state=_paramagnetic_nmr_state,
+        required=("linewidth", "species", "shift_temperature", "spin", "g_electron", "core_polarisation",
+                  "orbital_shift", "orbital_shift_source"),
+        defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
+        flags={"linewidth": "linewidth", "species": "species", "radius": "radius",
+               "shift_temperature": "temperature_k", "spin": "spin", "g_electron": "g_electron",
+               "core_polarisation": "include_core_polarisation", "orbital_shift": "orbital_shift_ppm",
+               "orbital_shift_source": "orbital_shift_source", "bulk_shielding": "bulk_shielding"}),
 }
 
 #: The techniques of ``ROUTES``, for what only needs their names.
@@ -2142,6 +2389,7 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
         frac = settings.get("defect_frac_coords")
         directories = technique_dirs(file, name, technique)
         donors = born_donors(file, name, technique, directories)
+        own = route.per_state(file, name, directories) if route.per_state is not None else {}
         for charge, directory in directories.items():
             if fill is not None and takes_filler:
                 from .ir import is_partial_hessian_directory
@@ -2151,7 +2399,7 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
             with gate:
                 delta, bulk = route.build(directory, bulk_dir, dict(options), charge=charge,
                                           alignment=alignment.get(charge), defect_frac_coords=frac,
-                                          born_from=donors.get(charge))
+                                          born_from=donors.get(charge), **own.get(charge, {}))
             built.setdefault(name, {})[charge] = delta
             bulks.append(bulk)
         for charge, directory in technique_dirs(file, name, technique, key="larger_dirs").items():
@@ -2162,7 +2410,8 @@ def build_excesses(technique: str, bulk_dir, file, *, options: dict | None = Non
             with gate:
                 larger[(name, charge)] = route.build(directory, file.resolve_path(larger_bulk), dict(options),
                                                      charge=charge, alignment=alignment.get(charge),
-                                                     defect_frac_coords=frac, born_from=None)[0]
+                                                     defect_frac_coords=frac, born_from=None,
+                                                     **own.get(charge, {}))[0]
     if fill is not None and takes_filler and not filled:
         raise ValueError(f"--fill {getattr(fill, 'name', fill)} completes a --displace-within calculation, and none "
                          "of the defects file's directories is one: it would apply to nothing")

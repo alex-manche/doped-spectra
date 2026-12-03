@@ -1478,6 +1478,30 @@ not shift rigidly.
   `g0_offset_in_shifts_ppm`. In that v_Cd(0) cell, Te 5.4 Å from the
   vacancy is shifted by 10⁴ ppm too, so R = 5.1 Å (the four nearest Te)
   leaves part of the cell's response out, and the warning says so.
+- **Paramagnetic NMR** (`--technique paramagnetic_nmr`): the same site
+  sum, with each atom at its paramagnetic shift instead of a shielding
+  difference. `--bulk` and each state's `dirs` are hyperfine
+  (LHYPERFINE) runs, and each atom's shift is its Fermi-contact shift
+  at `--shift-temperature` by the Curie law (`paramagnetic.contact_shift`:
+  A_ion = A_VASP ⟨S_z⟩/S, B_hf = A_ion/(γ/2π), δ_FC = B_hf g_e μ_B
+  S(S+1)/(3 k_B T)) plus `--orbital-shift` (with
+  `--orbital-shift-source`, as `spec nmr parse --paramagnetic`).
+  `--spin` is S of the host's centres and of every state without its
+  own `spin: {q: S}` in the defects file; the number of centres is the
+  OUTCAR's local moments above 0.5 μB, checked against ⟨S_z⟩/S. With
+  `--bulk-shielding` and `shielding_dirs: {q: DIR}` (LCHIMAG runs of the
+  same atoms), each atom also gets its orbital shift against the bulk's
+  mean. The shifts are absolute, not referenced. Defect atoms within R
+  replace their own bulk sites' lines, as for NMR. Every line is one
+  atom's, so the sum is linear in N with no transform after it; the
+  excess records `non_additivity` as zero. Refused: a missing
+  temperature (no default, the shift goes as 1/T), a non-hyperfine run,
+  and a closed-shell state given as paramagnetic (S = 0, or a converged
+  magnetisation below 0.5 μB). A closed-shell **bulk** is a diamagnetic
+  host, its contact shifts zero. The single-spin model of
+  `nmr.paramagnetic_shifts` applies: one S per cell, all centres aligned
+  ([`paramagnetic.md`](paramagnetic.md)). Tests:
+  `tests/test_sample_paramagnetic_nmr.py`, on stand-in cells.
 - **TAS** at real concentrations already is `spec tas defect --defects`,
   with the same file: it needs the host and the pump. **PL** is not a sum
   over defects: concentration scales its intensity, not its shape. `spec
@@ -1666,8 +1690,7 @@ None is compared with a measured spectrum yet.
 **Not done:** a comparison of any sample sum with a measured spectrum
 (`measured.agreement` can make one in Python, [`measured.md`](measured.md),
 but no figure or command does yet, and none has been made); a
-sum for a species the bulk does not have (a dopant's own XPS line or
-edge); routes for hyperfine parameters, and EXAFS
+sum for a dopant's own XPS line (its edge is `--dopant-edge`); routes for EXAFS
 (the site-resolved pattern of XAS, on χ(k)); a visibility table or scan
 for TAS; Raman absolute cross-sections; and the local field.
 
