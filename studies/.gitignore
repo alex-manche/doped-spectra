@@ -2,3 +2,6 @@
 */runs/
 */dirs.txt
 */far_atoms.yaml
+*/feff/
+*/results/
+*/potcar_check.yaml
