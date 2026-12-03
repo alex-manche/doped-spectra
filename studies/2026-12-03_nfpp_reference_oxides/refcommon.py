@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gzip
 import math
+import re
 from pathlib import Path
 
 import yaml
@@ -237,8 +238,18 @@ def production_blocks(archive: Path) -> dict[str, tuple[str, str]]:
     return out
 
 
+#: Header lines the PBE.54 library adds and NFPP's older production copies lack;
+#: VASP does not read them, so the datasets are compared without them.
+_HEADER_ONLY = re.compile(r"\s*(SHA256|COPYR)\s*=")
+
+
+def _without_headers(block: str) -> str:
+    return "".join(line for line in block.splitlines(keepends=True) if not _HEADER_ONLY.match(line))
+
+
 def check_against_production(built: str, archive: Path) -> dict:
-    """Every element our POTCAR shares with NFPP must be NFPP's dataset byte for byte."""
+    """Every element our POTCAR shares with NFPP must be NFPP's dataset line for
+    line, apart from the SHA256/COPYR header lines (``_HEADER_ONLY``)."""
     prod = production_blocks(archive)
     report = {}
     for blk in blocks(built):
@@ -247,9 +258,10 @@ def check_against_production(built: str, archive: Path) -> dict:
         if element not in prod:
             report[element] = {"titel": titel, "shared_with_NFPP": False}
             continue
-        same = prod[element][1] == blk
+        same = _without_headers(prod[element][1]) == _without_headers(blk)
         report[element] = {"titel": titel, "shared_with_NFPP": True, "production_titel": prod[element][0],
-                           "identical_dataset": same}
+                           "identical_dataset": same, "byte_identical": prod[element][1] == blk,
+                           "compared": "every line but SHA256/COPYR headers"}
         if not same:
             raise ValueError(f"{element}: {titel} differs from NFPP's {prod[element][0]}")
     return report

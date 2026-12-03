@@ -12,7 +12,8 @@ For each compound of compounds.yaml, in array-task order:
 
 The POTCAR is built from /rds/homes/m/manchea/POT/PBE/potpaw_PBE.54, never
 from POSCAR line 6, and every element NFPP also uses must equal the NFPP
-production relaxations' dataset byte for byte (michael_archive, read-only:
+production relaxations' dataset line for line, apart from the SHA256/COPYR
+header lines the PBE.54 library adds (michael_archive, read-only:
 refcommon.PRODUCTION_POTCARS). The XPS static is written after the
 relaxation, by make_xps.py, from its CONTCAR.
 
