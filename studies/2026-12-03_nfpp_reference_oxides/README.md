@@ -103,9 +103,10 @@ folder's INCARs.
   production runs used (Na_pv 19Sep2006, Fe 06Sep2000, P 06Sep2000, O 08Apr2002, Ti_sv 26Sep2005,
   Nb_sv 25May2007, Mo_sv 02Feb2006): they equal `EXPECTED_TITELS`. (ii) The local PBE.54 library
   carries the same TITELs. (iii) `prepare.py` on BlueBEAR compares every shared element's dataset
-  **byte for byte** with the production relaxations' POTCARs in `michael_archive`
-  (`refcommon.PRODUCTION_POTCARS`, read-only) and stops if any differs. (iii) has not run yet: it needs
-  BlueBEAR, and it is the first thing `run.sh` does. Fe_pv 02Aug2007 (the bulk/DFPT family) cannot
+  **line for line**, apart from the SHA256/COPYR header lines (which the PBE.54 library adds,
+  the older production copies lack, and VASP does not read), with the production relaxations' POTCARs in `michael_archive`
+  (`refcommon.PRODUCTION_POTCARS`, read-only) and stops if any differs. Checked on BlueBEAR 2026-12-03: all seven shared datasets
+  (Na_pv, Ti_sv, Nb_sv, Mo_sv, Fe, P, O) are identical apart from those four header lines. Fe_pv 02Aug2007 (the bulk/DFPT family) cannot
   enter: `job.sh` accepts only the listed TITELs and refuses any other.
 - **XPS method** is what `xps_manifest.yaml` of the tier-1 runs records: `initial_state`
   (ICORELEVEL = 1). PR #73's settings check refuses a final-state run against it.
