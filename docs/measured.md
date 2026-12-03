@@ -174,7 +174,91 @@ compares |values|, since a powder doublet does not give the sign of its
 splitting. Each row has the difference and, with an uncertainty, the
 difference over it; unpaired names are listed on both sides.
 
-## Not yet
+## The overlay figure
 
-The overlay figure with a residual panel and `spec compare` / `spec sample
---measured` come later; until then the comparison is made in Python.
+```python
+from doped_spectra.plotting import plot_measured_overlay
+
+plot_measured_overlay(computed, measured, tolerance=0.5, alignment="shift", shift=1.2,
+                      filename="compare.png")
+# or, with an Agreement already made from the same two: result=result
+```
+
+- **Above**: the measured spectrum in the ink colour (open markers, or a
+  thin line past 200 points) and the computed one after the stated
+  alignment and normalisation. With a non-zero shift, the computed curve
+  at zero shift as well, dotted.
+- **Below**: the residual, measured − computed, on the measured points
+  the metrics used (`measured.residual`), at the shift and, dashed, at
+  zero shift. Its y range is symmetric and at least 5% of the measured
+  spread, so rounding noise is drawn flat.
+- **Above the axes**: r, nRMS, the largest deviation and the matched
+  peaks at the stated shift **and** at zero shift, always both, so a
+  shift cannot hide a disagreement.
+- **Under the figure**: `measured.caption(result)`, which gives the source, DOI, figure,
+  whether digitised, the computed axis, and the alignment and
+  normalisation rules.
+
+The x range is the measured one (or `x_range`). XPS and NMR run with x
+decreasing to the right. The computed curve takes its defects' kind colour
+when they are all of one kind (a dopant line or edge is extrinsic,
+`kind_color`), else the first series colour. The figure works with every
+preset; under `publication` the column width stays 3.35 in.
+
+## `spec compare` and `spec sample --measured`
+
+```bash
+spec compare --computed out/sample_raman.json --measured raman_exp.yaml \
+    --align reference_peak --peak-window 95 105 --tolerance 2 --output figs
+spec compare --computed ir_q0.json --measured ir_exp.yaml --fwhm 4 --tolerance 4   # a per-state parse: sticks
+spec sample --technique xps --bulk bulk/xps --defects defects.yaml --linewidth 0.4 --level 3d \
+    --dopant-line Mo --reference-compound moo2/xps --reference-alignment 0 --reference-be 229.0 \
+    --measured mo3d.yaml --tolerance 0.2 --output-dir sample
+```
+
+`--computed` is any spectrum JSON the package writes: `sample_<technique>.json`, a scan point
+(`sample_<technique>_<parameter>_<value>.json`) or a per-state parse. A
+stick spectrum needs `--fwhm` (and `--lineshape`, Lorentzian by default):
+each stick becomes a line of that width with area equal to its intensity, on a grid of
+FWHM/20 that reaches 10 FWHM past both the sticks and the measured range
+(`measured.broaden`). A curve given `--fwhm` is refused, since broadening it again would
+smear it twice.
+
+The rules are `agreement`'s: `--align`, `--shift`, `--edge-windows PRE_START
+PRE_END POST_START POST_END`, `--peak-window`, `--computed-peak-window`,
+`--normalise` (default `max`), `--host-window`, `--tolerance` (required:
+it is the measurement's resolution, so the package sets no default), `--prominence`, `--troughs`, `--x-range`.
+No new rule is added and nothing is fitted.
+
+Written: `compare_<name>.png` and `compare_<name>.json`, `<name>` being
+`<computed stem>_vs_<measured stem>` unless `--name` is given. The JSON holds
+`agreement` (`Agreement.as_dict()`: rules, shift, scales, metrics at the
+shift and at zero shift), the residual at both, the caption, and the
+provenance of both files: the computed file's path, SHA-256, kind, units,
+quantity and any broadening; the measured sidecar, file, SHA-256, source,
+conditions and unit conversion; and the running code (`code_identity`).
+
+`spec sample --measured SIDECAR` takes the same rule flags and writes
+`compare_sample_<technique>_vs_<measured stem>.png` and `.json` beside
+`sample_<technique>.png`. The rule flags without `--measured` are refused, and so is
+`--measured` with `--scan` (compare a point's JSON with `spec compare`).
+
+**Units.** The measured file is read in the computed spectrum's units,
+by the exact conversions above (`read_measured(..., x_units=)`): an IR
+spectrum measured in eV is compared in cm⁻¹ by hc/e. A conversion with no
+exact rule is refused: a Raman shift in nm, ppm against cm⁻¹, or any conversion
+without `y.per_x` in the sidecar. A measured spectrum of
+another kind is refused too.
+
+**An XPS dopant line on absolute binding energy.** `spec sample
+--dopant-line X --reference-be E` keeps the sample's own axis as ΔE, the
+shift from the reference compound. Its JSON, figure, visibility table and
+scans are unchanged. `agreement` puts it on E + ΔE before any alignment
+(`measured.absolute_axis`, recorded as `computed_axis`), so a measured
+Mo 3d overlays directly, and zero shift means no alignment at all. Without
+`--reference-be` the line stays on ΔE, and a comparison with `--align
+none` is refused, because a shift is not a binding energy. A stated `shift` or
+`reference_peak` (with `--computed-peak-window` on the ΔE axis) may still
+align it, and the zero-shift metrics then show no overlap.
+
+Tests: `tests/test_measured_overlay.py`.

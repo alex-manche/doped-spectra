@@ -1490,7 +1490,11 @@ not shift rigidly.
   at that level, BE_ref,exp + ΔE is reported as each atom's absolute
   binding energy and as the sample's mean (`checks.mean_binding_energy_eV`,
   beside `mean_shift_eV`, the concentration-weighted mean over dopant
-  atoms); the spectrum's axis stays ΔE. The reference's path, formula,
+  atoms); the spectrum's axis stays ΔE. A comparison with a measured
+  spectrum (`spec sample --measured`, `spec compare`, `measured.agreement`)
+  puts the line on E + ΔE first, so a measured line overlays it with no
+  alignment; without `--reference-be` it needs a stated alignment rule
+  ([`measured.md`](measured.md)). The reference's path, formula,
   mean, site spread, alignment and settings are recorded. Refused
   (`sample.DopantLineError`): an element the host has (a host line), one
   in neither host nor cell, no reference or one without the element or the
@@ -1753,9 +1757,19 @@ None is compared with a measured spectrum yet.
   splittings are 2.45–3.46 mm/s, except for one Fe in each neutral
   Na-vacancy cell at 0.83 and 0.85 mm/s: the same Fe as the XPS shoulder.
 
-**Not done:** a comparison of any sample sum with a measured spectrum
-(`measured.agreement` can make one in Python, [`measured.md`](measured.md),
-but no figure or command does yet, and none has been made); routes for EXAFS
+**Against a measured spectrum.** `spec sample ... --measured SIDECAR
+--tolerance T [--align RULE ...]` also writes
+`compare_sample_<technique>_vs_<measured>.png` and `.json`. The figure is the
+measured spectrum, the computed sum over it after the stated alignment and
+normalisation, and the residual below. Above it are the agreement metrics at the
+stated shift and at zero shift. Under it are the source, the DOI and the rules.
+`spec compare --computed FILE --measured SIDECAR` does the same for any
+spectrum JSON the package writes: a sample, a scan point, or a per-state
+parse (sticks broadened by a stated `--fwhm`). The rules are
+`measured.agreement`'s, and nothing is fitted ([`measured.md`](measured.md)).
+
+**Not done:** a comparison of a real sample sum with a measured spectrum
+(none has been made yet); routes for EXAFS
 (the site-resolved pattern of XAS, on χ(k)); a visibility table or scan
 for TAS; Raman absolute cross-sections; and the local field.
 
