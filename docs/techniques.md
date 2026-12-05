@@ -1510,14 +1510,23 @@ not shift rigidly.
   under `not_compared` and warned about. A reference whose sites of the
   element spread by more than half the linewidth (several oxidation
   states) is warned about. Tests: `tests/test_sample_dopant_xps.py`.
-- **Lines on one grid** (XPS): every excess and the bulk are drawn again
-  on the sum's grid (`Route.common_grid`). Each builder's own grid reaches
-  its lines' range plus 20 linewidths, and padded with zeros onto a wider
-  sum's grid a substitution's excess left the Lorentzian tails of the line
-  it takes away unsubtracted: on NFPP the summed Fe 2p area was off by
+- **Lines on one grid** (XPS, NMR, paramagnetic NMR, Mössbauer, EFG):
+  every excess and the bulk are drawn again on the sum's grid
+  (`Route.common_grid`). Each builder's own grid reaches its lines' range
+  plus 20 linewidths, and padded with zeros onto a wider sum's grid a
+  substitution's excess left the Lorentzian tails of the line it takes
+  away unsubtracted: on NFPP the summed Fe 2p area was off by
   2.6–4.5 × 10⁻⁵ from 1 − [dopant]/[Fe]. It now equals it to rounding
-  (`tests/test_sample.py`). NMR, Mössbauer and EFG sum their lines the
-  old way still.
+  (`tests/test_sample.py`). The site routes had the same fault, and the
+  bulk line too, taken from whichever defect came first: on NFPP it
+  differed from the exact sum of its lines by 6.4 × 10⁻⁴ of its maximum
+  for ⁵⁷Fe Mössbauer (zero past the first builder's range) and
+  1.9 × 10⁻³ for ²³Na |C_Q| (0.1 MHz Lorentzians interpolated linearly).
+  Every line is now drawn on the sum's grid
+  (`tests/test_sample_common_grid.py`). IR and Raman still draw each
+  defect's modes on its own grid and interpolate: their builders take
+  `grid_cm1`, and drawing again would compute the phonons, or run the
+  filler, twice.
 - **NMR, XPS: each site against its own.** A host's inequivalent sites
   of one species sit at different shifts: NFPP's 15 O sites span 1.82 eV
   of O 1s. So the bulk's line is its sites' lines, each at its shift

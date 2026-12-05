@@ -1122,7 +1122,9 @@ def test_xps_parse_keeps_a_dopant_with_its_binding_energy(cdte_supercell_contcar
         "--alignment", "0.1", "--output", str(out), "--rows-output", str(rows_path),
         "--defect-frac-coords", *map(str, frac),
     ]) == 0
-    assert "2 unreferenced site(s) kept" in capsys.readouterr().out  # Nb 3d and Nb 4p
+    # One Nb site at two levels: one site, two (site, level) binding energies.
+    printed = capsys.readouterr().out
+    assert "; 1 unreferenced site(s) (Nb at 3d, 4p: 2 (site, level) binding energies) kept" in printed
     data = json.loads(out.read_text())
     assert data["metadata"]["unreferenced_species"] == {"3d": ["Nb"], "4p": ["Nb"]}
     kept = {site["level"]: site for site in data["metadata"]["unreferenced_sites"]}
