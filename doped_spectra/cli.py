@@ -4005,9 +4005,14 @@ def _cmd_xps_parse(args: argparse.Namespace) -> int:
 
     output = args.output or str(Path(args.dir) / "xps_spectrum.json")
     _write_spectrum_json(spectrum, output)
+    # unreferenced_sites holds one entry per (site, level): a dopant site
+    # with two levels is one site, two binding energies.
+    kept_sites = sorted({(row["site_index"], row["species"]) for row in unreferenced_sites})
+    kept_levels = sorted({row["level"] for row in unreferenced_sites})
     print(f"Wrote {output} ({spectrum.positions.size} (site, level) shifts"
-          + (f"; {len(unreferenced_sites)} unreferenced site(s) kept with their binding energies in its metadata"
-             if unreferenced_sites else "") + ")")
+          + (f"; {len(kept_sites)} unreferenced site(s) ({', '.join(sorted({s for _, s in kept_sites}))} at "
+             f"{', '.join(kept_levels)}: {len(unreferenced_sites)} (site, level) binding energies) kept in its "
+             "metadata" if unreferenced_sites else "") + ")")
 
     if rows is not None:
         _write_rows_json(rows, args.rows_output)

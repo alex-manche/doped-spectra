@@ -2497,8 +2497,9 @@ class Route:
     donor or None), and a builder takes the ones it uses.
 
     ``sticks``: broadened lines (IR, Raman, NMR, XPS), summed on the union
-    of their ranges and zero outside; else a continuous spectrum, summed on
-    the range every spectrum covers (``build_excesses``).
+    of their ranges (zero outside, unless ``common_grid`` draws them again
+    on it); else a continuous spectrum, summed on the range every spectrum
+    covers (``build_excesses``).
 
     ``flags``: ``{flag: builder option}``, each ``spec sample`` flag by its
     argparse name. ``None`` for a flag the CLI reads itself: a filler's,
@@ -2524,7 +2525,12 @@ class Route:
     #: builder's own grid reaches only its lines' range plus 20 linewidths,
     #: and a Lorentzian's tails do not end there: interpolated with zeros
     #: outside, a narrower excess left the tails of the line it takes away
-    #: unsubtracted (NFPP Fe 2p: 2.6-4.5e-5 of its area).
+    #: unsubtracted (NFPP Fe 2p: 2.6-4.5e-5 of its area), and the bulk,
+    #: the first builder's, was cut and interpolated the same way (NFPP
+    #: 57Fe: 6.4e-4 of its maximum). Every route drawing site lines
+    #: through ``site_excess_from_rows`` sets it (XPS, NMR, paramagnetic
+    #: NMR, Moessbauer, EFG). IR and Raman do not: their builders take
+    #: ``grid_cm1``, and a second pass would compute the modes again.
     common_grid: bool = False
     #: ``{flag: required flag}``: a flag that, given, stands for a required
     #: one (``--dopant-line Mo`` names the element ``--species`` would).
@@ -2707,7 +2713,8 @@ ROUTES: dict[str, Route] = {
                    flags={"linewidth": "linewidth_cm1", "bulk_tensors": "bulk_tensors",
                           "perturbed_radius": "perturbed_radius", **_FILLER_FLAGS}),
     "photoemission": Route(_photoemission_route, sticks=False, flags={"perturbed_radius": "perturbed_radius"}),
-    "nmr": Route(functools.partial(_site_shift_route, "nmr"), sticks=True, required=("linewidth", "species"),
+    "nmr": Route(functools.partial(_site_shift_route, "nmr"), sticks=True, common_grid=True,
+                 required=("linewidth", "species"),
                  defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
                  flags={"linewidth": "linewidth", "species": "species", "radius": "radius"}),
     # --dopant-line X: the line of a dopant the host has not, against a
@@ -2721,17 +2728,19 @@ ROUTES: dict[str, Route] = {
     "xas": Route(_xas_route, sticks=False, defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
                  flags={"radius": "radius", "dopant_edge": "dopant_edge"}),
     # 57Fe only: --linewidth is each doublet line's FWHM, mm/s.
-    "mossbauer": Route(functools.partial(_quadrupole_route, "mossbauer"), sticks=True, required=("linewidth",),
+    "mossbauer": Route(functools.partial(_quadrupole_route, "mossbauer"), sticks=True, common_grid=True,
+                       required=("linewidth",),
                        defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
                        flags={"linewidth": "linewidth", "radius": "radius"}),
     # --efg-quantity c_q (|C_Q|, MHz; the default) or eta (dimensionless).
-    "efg": Route(functools.partial(_quadrupole_route, "efg"), sticks=True, required=("linewidth", "species"),
+    "efg": Route(functools.partial(_quadrupole_route, "efg"), sticks=True, common_grid=True,
+                 required=("linewidth", "species"),
                  defaults={"radius": _DEFAULT_SITE_RADIUS_ANG, "efg_quantity": "c_q"},
                  flags={"linewidth": "linewidth", "species": "species", "radius": "radius",
                         "efg_quantity": "quantity"}),
     # Each state's spin and shielding cell come from the defects file (per_state).
     "paramagnetic_nmr": Route(
-        _paramagnetic_nmr_route, sticks=True, per_state=_paramagnetic_nmr_state,
+        _paramagnetic_nmr_route, sticks=True, common_grid=True, per_state=_paramagnetic_nmr_state,
         required=("linewidth", "species", "shift_temperature", "spin", "g_electron", "core_polarisation",
                   "orbital_shift", "orbital_shift_source"),
         defaults={"radius": _DEFAULT_SITE_RADIUS_ANG},
