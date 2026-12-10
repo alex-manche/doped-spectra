@@ -74,7 +74,9 @@ doi:10.21105/joss.09145.
 ## Interatomic potentials (`--fill mlip`)
 
 No potential and no weights ship with this package. The `mlip` extra
-installs MACE (`mace-torch`, MIT); MatterSim is installed separately.
+installs MACE (`mace-torch`, MIT). MatterSim and TurboMACE, which evaluates MACE
+models by default (MIT, with LGPL-3.0-or-later and Apache-2.0 parts), are
+installed separately.
 Both download their weights on first use, under the weights' own
 licence, which is not always the code's. `backends/mlip.py` records the
 licence of every model it knows by name, and `unknown` for anything
