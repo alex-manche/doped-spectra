@@ -21,6 +21,11 @@ Conventions on this page:
 Dependencies: core install for everything; `phonons` (phonopy) for IR and
 Raman; `photoemission` (Galore) for photoemission; `mlip` (mace-torch) or
 `nep` (calorine) only for the model routes. The engines are external.
+MACE models are evaluated by TurboMACE (installed separately, from
+`SMTG-Bham/TurboMACE`). mace-torch exports each model once to a cached
+`.tmace` (`$TURBOMACE_CACHE`, default `~/.cache/turbomace`). `MACE_BACKEND=torch`
+evaluates with mace-torch instead. Without TurboMACE, a MACE route stops and
+names that switch. The record's `engine` says which one ran.
 
 ## IR
 

@@ -22,6 +22,10 @@ workflow already has (part 5).
 --------------
 Any ASE calculator: a name from ``KNOWN_MODELS``, a path to a model file,
 or ``module:function`` returning a calculator. Loaded lazily, in float64.
+MACE models (the named ones and ``.model`` files) run on TurboMACE, a
+standalone engine for the same weights, unless ``MACE_BACKEND=torch``
+asks for mace-torch (``backends/turbomace.py``); the record says which
+engine ran (``engine``) and which ``.tmace`` export it read.
 
 - Loew et al., arXiv:2412.16551: MatterSim-v1 is "the most accurate uMLIP
   for the calculation of phonons" of those they tested. ORB and eqV2-M,
@@ -163,6 +167,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from . import turbomace
 
 __all__ = [
     "KNOWN_MODELS",
@@ -306,12 +312,20 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64", head: str
         record["training_level"] = heads[head] if heads is not None else known.get("level")
         if known["loader"] == "mace_mp":
             mace = _import("mace.calculators", "mace-torch", spec)
-            extra = {"head": head} if head is not None else {}
-            calculator = mace.mace_mp(model=known["model"], device=device, default_dtype=dtype, **extra)
-            record.update(loaded_with=f"mace.calculators.mace_mp(model={known['model']!r}"
-                                      + (f", head={head!r})" if head is not None else ")"),
-                          version=_package_version("mace-torch"))
-            path = _mace_checkpoint(known["model"])
+            if turbomace.engine() == "turbomace":  # the weights mace_mp would load, run by TurboMACE
+                path = _mace_checkpoint(known["model"])
+                if path is None:
+                    raise RuntimeError(f"{spec}: mace-torch did not give the checkpoint of {known['model']!r} "
+                                       "to export for TurboMACE (MACE_BACKEND=torch runs it on mace-torch)")
+                calculator, loaded = turbomace.calculator(path, device, dtype, head)
+                record.update(loaded, exported_with=f"mace-torch {_package_version('mace-torch')}")
+            else:
+                extra = {"head": head} if head is not None else {}
+                calculator = mace.mace_mp(model=known["model"], device=device, default_dtype=dtype, **extra)
+                record.update(engine="mace-torch", loaded_with=f"mace.calculators.mace_mp(model={known['model']!r}"
+                                                               + (f", head={head!r})" if head is not None else ")"),
+                              version=_package_version("mace-torch"))
+                path = _mace_checkpoint(known["model"])
         else:
             mattersim = _import("mattersim.forcefield", "mattersim", spec)
             calculator = mattersim.MatterSimCalculator(load_path=known["model"], device=device)  # one head
@@ -352,11 +366,16 @@ def load_model(spec: str, device: str = "cpu", dtype: str = "float64", head: str
                 f"--model-head), one of {', '.join(heads)} (backends/mlip.py, part 1b)."
             )
         mace = _import("mace.calculators", "mace-torch", spec)
-        extra = {"head": head} if head is not None else {}
-        calculator = mace.MACECalculator(model_paths=str(spec), device=device, default_dtype=dtype, **extra)
-        record.update(loaded_with="mace.calculators.MACECalculator(model_paths=...)"
-                                  + (f", head={head!r}" if head is not None else ""),
-                      version=_package_version("mace-torch"), weights_sha256=_sha256(Path(spec)),
+        if turbomace.engine() == "turbomace":
+            calculator, loaded = turbomace.calculator(Path(spec).resolve(), device, dtype, head)
+            record.update(loaded, exported_with=f"mace-torch {_package_version('mace-torch')}")
+        else:
+            extra = {"head": head} if head is not None else {}
+            calculator = mace.MACECalculator(model_paths=str(spec), device=device, default_dtype=dtype, **extra)
+            record.update(engine="mace-torch", loaded_with="mace.calculators.MACECalculator(model_paths=...)"
+                                                           + (f", head={head!r}" if head is not None else ""),
+                          version=_package_version("mace-torch"))
+        record.update(weights_sha256=_sha256(Path(spec)),
                       licence="unknown: a fine-tuned model inherits its foundation model's")
         sidecar = Path(f"{spec}.training.yaml")
         record["training_level"] = None
